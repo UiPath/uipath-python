@@ -10,7 +10,6 @@ from uipath.platform.ontology import (
     OntologyProblem,
     OntologyService,
     RecordsAggregateQuery,
-    RecordsCountQuery,
     RecordsPage,
     RecordsQuery,
     SqlResult,
@@ -151,42 +150,6 @@ class TestRecordsReads:
         )
 
         assert answer.statements() == ["SELECT 1"]
-
-    def test_sync_count_sends_an_empty_body_when_nothing_is_asked(
-        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
-    ) -> None:
-        httpx_mock.add_response(
-            url=f"{api}/{ONTOLOGY_ID}/records/SalesOrder/count",
-            method="POST",
-            json={"count": 8},
-        )
-
-        assert service.count_records(ONTOLOGY_ID, "SalesOrder").count == 8
-        request = httpx_mock.get_request()
-        assert request is not None and json.loads(request.content) == {}
-
-    async def test_count_keeps_alternatives(
-        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
-    ) -> None:
-        httpx_mock.add_response(
-            url=f"{api}/{ONTOLOGY_ID}/records/SalesOrder/count",
-            method="POST",
-            json={"count": 2},
-        )
-
-        await service.count_records_async(
-            ONTOLOGY_ID,
-            "SalesOrder",
-            RecordsCountQuery(
-                any_of=[{"status": {"eq": "A"}}, {"status": {"eq": "B"}}]
-            ),
-        )
-
-        request = httpx_mock.get_request()
-        assert request is not None
-        assert json.loads(request.content) == {
-            "anyOf": [{"status": {"eq": "A"}}, {"status": {"eq": "B"}}]
-        }
 
     async def test_aggregate_answers_rows_like_sql(
         self, httpx_mock: HTTPXMock, service: OntologyService, api: str

@@ -100,17 +100,6 @@ class RecordsQuery(_Request):
         return [self.filter, *self.any_of]
 
 
-class RecordsCountQuery(_Request):
-    """How many records of one object match."""
-
-    filter: Conditions = Field(default_factory=dict)
-    any_of: List[Conditions] = Field(default_factory=list, alias="anyOf")
-
-    def conditions(self) -> List[Conditions]:
-        """Every condition set the count applies."""
-        return [self.filter, *self.any_of]
-
-
 class RecordsAggregateQuery(_Request):
     """Totals and groups of one object's records.
 
@@ -180,12 +169,6 @@ class RecordsResult(_Answer):
             for event in events
             if event.get("kind") == "statement" and "sql" in event.get("detail", {})
         ]
-
-
-class RecordsCount(_Answer):
-    """How many records matched."""
-
-    count: int
 
 
 class OntologyProblemField(_Answer):

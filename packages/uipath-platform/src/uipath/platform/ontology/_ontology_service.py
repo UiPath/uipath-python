@@ -36,8 +36,6 @@ from .ontology import (
 )
 from .records import (
     RecordsAggregateQuery,
-    RecordsCount,
-    RecordsCountQuery,
     RecordsQuery,
     RecordsResult,
 )
@@ -683,67 +681,6 @@ class OntologyService(BaseService):
             headers=spec.headers,
         )
         return RecordsResult.model_validate(response.json())
-
-    @resource_override(
-        resource_type="ontology",
-        resource_identifier="ontology_id",
-        folder_identifier="folder_path",
-    )
-    @traced(name="ontology_count_records", run_type="uipath")
-    def count_records(
-        self,
-        ontology_id: str,
-        object_name: str,
-        query: Optional[RecordsCountQuery] = None,
-        *,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
-    ) -> RecordsCount:
-        """Count the records of one object that match.
-
-        Args:
-            ontology_id: The ontology's id, or its name with a folder.
-            object_name: The object counted.
-            query: The conditions; every record when none.
-            folder_key: The key of the ontology's folder; needed when addressing by name.
-            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
-
-        Returns:
-            RecordsCount: how many matched.
-        """
-        body = (query or RecordsCountQuery()).body()
-        spec = self._records_spec(
-            ontology_id, object_name, "/count", body, False, folder_key, folder_path
-        )
-        response = self.request(
-            spec.method, url=spec.endpoint, json=spec.json, headers=spec.headers
-        )
-        return RecordsCount.model_validate(response.json())
-
-    @resource_override(
-        resource_type="ontology",
-        resource_identifier="ontology_id",
-        folder_identifier="folder_path",
-    )
-    @traced(name="ontology_count_records", run_type="uipath")
-    async def count_records_async(
-        self,
-        ontology_id: str,
-        object_name: str,
-        query: Optional[RecordsCountQuery] = None,
-        *,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
-    ) -> RecordsCount:
-        """Count the records of one object that match. See :meth:`count_records`."""
-        body = (query or RecordsCountQuery()).body()
-        spec = self._records_spec(
-            ontology_id, object_name, "/count", body, False, folder_key, folder_path
-        )
-        response = await self.request_async(
-            spec.method, url=spec.endpoint, json=spec.json, headers=spec.headers
-        )
-        return RecordsCount.model_validate(response.json())
 
     @resource_override(
         resource_type="ontology",
