@@ -1,7 +1,7 @@
 import base64
 import io
 import json
-from typing import Any, Dict
+from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
 import httpx
@@ -1308,6 +1308,79 @@ class TestExecuteHttp:
 
         assert result.status == 500 and result.is_vendor_error
         assert result.body == {"e": 1}
+
+
+class TestRenewedToken:
+    """A token renewed during a job replaces the one the client was built with."""
+
+    @pytest.fixture
+    def renewed(
+        self, service: ConnectionsService, monkeypatch: pytest.MonkeyPatch
+    ) -> List[str]:
+        tokens = ["first", "second", "third"]
+        service._config.secret_from_environment = True
+        monkeypatch.setattr(service, "_current_secret", lambda: tokens.pop(0))
+        return tokens
+
+    def test_each_call_sends_the_current_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        renewed: List[str],
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+        httpx_mock.add_response(url=f"{instance_url}/http-request", json={"code": 200})
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+        service.execute_http(CONNECTION_ID, "/x")
+
+        assert [r.headers["authorization"] for r in httpx_mock.get_requests()] == [
+            "Bearer first",
+            "Bearer second",
+        ]
+
+    def test_a_retry_sends_the_current_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        renewed: List[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("time.sleep", lambda _: None)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=503)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        assert service.execute_activity(CONNECTION_ID, "tickets", max_retries=1).ok
+
+        assert [r.headers["authorization"] for r in httpx_mock.get_requests()] == [
+            "Bearer first",
+            "Bearer second",
+        ]
+
+    async def test_async_call_sends_the_current_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        renewed: List[str],
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        await service.execute_activity_async(CONNECTION_ID, "tickets")
+
+        assert sent(httpx_mock).headers["authorization"] == "Bearer first"
+
+    def test_an_explicit_secret_is_sent_as_is(
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+        expected = service._client.headers["authorization"]
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+
+        assert sent(httpx_mock).headers["authorization"] == expected
 
 
 def test_sdk_exposes_the_execute_methods_on_connections() -> None:

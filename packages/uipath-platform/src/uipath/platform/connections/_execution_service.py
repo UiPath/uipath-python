@@ -723,6 +723,8 @@ class ConnectionExecutionMixin(BaseService):
         if job_key := UiPathConfig.job_key:
             headers[HEADER_ACTIVITY_JOB_ID] = job_key
         _inject_trace_context(headers)
+        # The token of the moment: a renewed one replaces the client's own
+        self._add_authorization(headers)
 
         override = resolve_service_url(request.endpoint)
         if override:
@@ -762,10 +764,11 @@ class ConnectionExecutionMixin(BaseService):
 
     def _send_execute(self, request: _exec.ExecuteRequest) -> ExecuteResult:
         """Send one execute call; a non-2xx response is returned, not raised."""
-        url, kwargs = self._execute_call(request)
         attempt = 0
         while True:
             attempt += 1
+            # Built for each attempt, so a retry carries the current token
+            url, kwargs = self._execute_call(request)
             try:
                 response = self._client.request(request.method, url, **kwargs)
             except TransportError:
@@ -780,10 +783,11 @@ class ConnectionExecutionMixin(BaseService):
 
     async def _send_execute_async(self, request: _exec.ExecuteRequest) -> ExecuteResult:
         """Asynchronously send one execute call; a non-2xx response is returned."""
-        url, kwargs = self._execute_call(request)
         attempt = 0
         while True:
             attempt += 1
+            # Built for each attempt, so a retry carries the current token
+            url, kwargs = self._execute_call(request)
             try:
                 response = await self._client_async.request(
                     request.method, url, **kwargs
