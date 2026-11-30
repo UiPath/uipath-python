@@ -96,7 +96,7 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `action_center/` | Task management for human-in-the-loop workflows |
 | `agenthub/` | System agents and LLM model discovery |
 | `automation_tracker/` | Business Transaction Service (BTS) for Process Mining |
-| `business_rules/` | Business rule runs: rules deployed to Orchestrator, or undeployed rules in a debug job's Studio project, behind one `run()` |
+| `business_rules/` | Business rule runs (`run()`: deployed rules, or undeployed rules in a debug job's Studio project) and rule management (`create_or_upgrade()`, `list()`, `retrieve()`, `retrieve_by_name()`, `update()`, `delete()`) |
 | `chat/` | LLM gateway, conversations, throttling |
 | `connections/` | External connection management |
 | `context_grounding/` | RAG services (DeepRAG, batch RAG, ephemeral indexes) |

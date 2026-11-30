@@ -6,7 +6,9 @@ session, the undeployed rule from the Studio project being debugged.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+from uuid import UUID
 
 from ..common._base_service import BaseService
 from ..common._bindings import resource_override
@@ -15,9 +17,12 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
+from ..common.paging import PagedResult
+from ..common.validation import validate_pagination_params
 from ..constants import HEADER_FOLDER_KEY, HEADER_TRACEPARENT_ID
 from ..orchestrator._folder_service import FolderService
 from .business_rules import (
+    BusinessRule,
     BusinessRuleCaller,
     BusinessRuleDecision,
     BusinessRuleError,
@@ -25,13 +30,19 @@ from .business_rules import (
     BusinessRuleStatus,
     BusinessRuleTraceContext,
     _WireResponse,
+    _WireRuleList,
 )
 
 _EVALUATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/evaluate")
 _DEBUG_EVALUATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/debug/evaluate")
+_RULES_ENDPOINT = Endpoint("businessrules_/api/v1/rules")
+_RULES_FROM_DMN_ENDPOINT = Endpoint("businessrules_/api/v1/rules/from-dmn")
+_RULE_ENDPOINT = Endpoint("businessrules_/api/v1/rules/{rule_key}")
 
 _MAX_INPUT_KEYS = 256
 _MAX_BUSINESS_RULE_NAME_LENGTH = 256
+_MAX_LIST_PAGE_SIZE = 100
+_MAX_LIST_SKIP = 10000
 
 
 @dataclass(frozen=True)
@@ -226,6 +237,484 @@ class BusinessRulesService(FolderContext, BaseService):
             request_spec.method, **_request_options(request_spec, trace_context)
         )
         return _to_run_result(response.json())
+
+    def create_or_upgrade(
+        self,
+        name: str,
+        *,
+        file: Optional[Union[str, Path, bytes]] = None,
+        dmn_xml: Optional[str] = None,
+        description: Optional[str] = None,
+        fail_if_exists: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Create a rule, or upload a new version of one, named by its name.
+
+        Send exactly one of ``file`` and ``dmn_xml``. A ``.uirule`` archive
+        goes up as it is; a ``.dmn`` file or inline DMN text is packed into an
+        archive by the service. The service decides what happens and says so
+        in the result's ``change`` field:
+
+        - The name is free: the rule is created at version 1.0.0
+          (``change`` is ``CREATED``).
+        - The name is taken: the upload is stored as a new version above the
+          rule's highest, and unversioned callers get it from then on
+          (``change`` is ``NEW_VERSION``).
+        - The rule already stores these bytes: nothing changes, so a retry is
+          a safe no-op (``change`` is ``EXISTING_VERSION``).
+
+        Callers never send version numbers; the service picks them.
+
+        Args:
+            name: The rule's name, unique in its folder without regard to case.
+            file: A ``.uirule`` archive or ``.dmn`` document: a path to read,
+                or the archive's bytes.
+            dmn_xml: The DMN document inline, as text; an alternative to ``file``.
+            description: Stored only when the rule is created; an upgrade
+                keeps the rule's own. Edit it with ``update()``.
+            fail_if_exists: True makes the call create-only: a taken name is
+                refused with 409 ``RULE_NAME_CONFLICT`` and nothing is written.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRule: The rule as the grid reads it, plus ``change``.
+
+        Raises:
+            ValueError: If the request is invalid or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: If the service refuses the upload. Notably
+                409 ``RULE_NAME_CONFLICT`` (with ``fail_if_exists``),
+                409 ``RULE_SOLUTION_MANAGED`` (a solution installed the rule),
+                400 ``ARTEFACT_INVALID`` or ``DMN_INVALID`` (the engine's
+                issues are in ``error.details.issues``), and
+                424 ``VALIDATION_UNAVAILABLE`` (retryable: the engine gave no
+                verdict).
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+
+            client = UiPath()
+
+            rule = client.business_rules.create_or_upgrade(
+                "Loan Pricing", file="rules/loan-pricing.uirule", folder_path="Finance"
+            )
+            print(rule.change, rule.default_version.version)
+            ```
+        """
+        upload = _prepare_upload(name, file, dmn_xml)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "POST",
+            url=upload.endpoint,
+            data=_upload_fields(name, description, fail_if_exists),
+            files=upload.files,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return BusinessRule.model_validate(response.json())
+
+    async def create_or_upgrade_async(
+        self,
+        name: str,
+        *,
+        file: Optional[Union[str, Path, bytes]] = None,
+        dmn_xml: Optional[str] = None,
+        description: Optional[str] = None,
+        fail_if_exists: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Asynchronously create a rule, or upload a new version of one.
+
+        See ``create_or_upgrade()`` for the arguments and the outcomes.
+        """
+        upload = _prepare_upload(name, file, dmn_xml)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "POST",
+            url=upload.endpoint,
+            data=_upload_fields(name, description, fail_if_exists),
+            files=upload.files,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return BusinessRule.model_validate(response.json())
+
+    def list(
+        self,
+        *,
+        search: Optional[str] = None,
+        skip: int = 0,
+        top: int = 25,
+        order_by: Optional[str] = None,
+        order: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> PagedResult[BusinessRule]:
+        """List one page of a folder's rules.
+
+        Args:
+            search: Infix match on the rule name or its description, ignoring case.
+            skip: Rows before this page; defaults to 0, at most 10000.
+            top: Page size; defaults to 25, at most 100.
+            order_by: ``NAME`` or ``CREATION_TIME``; the service defaults to ``NAME``.
+            order: ``ASC`` or ``DESC``; the service defaults to ``ASC``.
+            folder_key: The key of the folder whose rules are listed.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            PagedResult[BusinessRule]: The page, with ``has_more`` saying
+            whether another follows.
+
+        Raises:
+            ValueError: If the paging arguments are out of range or a required
+                folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: If the service rejects the request.
+        """
+        validate_pagination_params(
+            skip, top, max_skip=_MAX_LIST_SKIP, max_top=_MAX_LIST_PAGE_SIZE
+        )
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        spec = _list_spec(search, skip, top, order_by, order, resolved_folder_key)
+        response = self.request(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            headers=spec.headers,
+            scoped="tenant",
+        )
+        return _to_rule_page(response.json(), skip, top)
+
+    async def list_async(
+        self,
+        *,
+        search: Optional[str] = None,
+        skip: int = 0,
+        top: int = 25,
+        order_by: Optional[str] = None,
+        order: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> PagedResult[BusinessRule]:
+        """Asynchronously list one page of a folder's rules.
+
+        See ``list()`` for the arguments.
+        """
+        validate_pagination_params(
+            skip, top, max_skip=_MAX_LIST_SKIP, max_top=_MAX_LIST_PAGE_SIZE
+        )
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        spec = _list_spec(search, skip, top, order_by, order, resolved_folder_key)
+        response = await self.request_async(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            headers=spec.headers,
+            scoped="tenant",
+        )
+        return _to_rule_page(response.json(), skip, top)
+
+    def retrieve(
+        self,
+        rule_key: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Retrieve one rule by its key.
+
+        Args:
+            rule_key: The rule's key, a GUID.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRule: The rule as the grid reads it.
+
+        Raises:
+            ValueError: If ``rule_key`` is not a GUID or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 404 ``RULE_NOT_FOUND`` alike for an unknown key,
+                a deleted rule, and a rule that lives in another folder.
+        """
+        endpoint = _rule_endpoint(rule_key)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "GET",
+            url=endpoint,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return BusinessRule.model_validate(response.json())
+
+    async def retrieve_async(
+        self,
+        rule_key: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Asynchronously retrieve one rule by its key.
+
+        See ``retrieve()`` for the arguments.
+        """
+        endpoint = _rule_endpoint(rule_key)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "GET",
+            url=endpoint,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return BusinessRule.model_validate(response.json())
+
+    def retrieve_by_name(
+        self,
+        name: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Retrieve one rule by its name, as the folder knows it.
+
+        The rules list is searched for the name and the row matching it
+        exactly, ignoring case, is returned.
+
+        Args:
+            name: The rule's name.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRule: The rule as the grid reads it.
+
+        Raises:
+            ValueError: If ``name`` is blank, a required folder is missing, or
+                the folder holds more matches than the list can page through,
+                so whether the rule exists cannot be told.
+            LookupError: If the folder holds no rule with the name.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: If the service rejects the request.
+        """
+        _validate_business_rule_name(name)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        skip = 0
+        while True:
+            spec = _list_spec(
+                name, skip, _MAX_LIST_PAGE_SIZE, None, None, resolved_folder_key
+            )
+            response = self.request(
+                spec.method,
+                url=spec.endpoint,
+                params=spec.params,
+                headers=spec.headers,
+                scoped="tenant",
+            )
+            rule_page = _WireRuleList.model_validate(response.json())
+            match = _rule_named(rule_page.items, name)
+            if match is not None:
+                return match
+            skip += _MAX_LIST_PAGE_SIZE
+            if skip >= rule_page.total_count:
+                raise LookupError(f"Business rule with name '{name}' not found")
+            if skip > _MAX_LIST_SKIP:
+                raise _search_limit_error(name, skip)
+
+    async def retrieve_by_name_async(
+        self,
+        name: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Asynchronously retrieve one rule by its name.
+
+        See ``retrieve_by_name()`` for the arguments.
+        """
+        _validate_business_rule_name(name)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        skip = 0
+        while True:
+            spec = _list_spec(
+                name, skip, _MAX_LIST_PAGE_SIZE, None, None, resolved_folder_key
+            )
+            response = await self.request_async(
+                spec.method,
+                url=spec.endpoint,
+                params=spec.params,
+                headers=spec.headers,
+                scoped="tenant",
+            )
+            rule_page = _WireRuleList.model_validate(response.json())
+            match = _rule_named(rule_page.items, name)
+            if match is not None:
+                return match
+            skip += _MAX_LIST_PAGE_SIZE
+            if skip >= rule_page.total_count:
+                raise LookupError(f"Business rule with name '{name}' not found")
+            if skip > _MAX_LIST_SKIP:
+                raise _search_limit_error(name, skip)
+
+    def update(
+        self,
+        rule_key: str,
+        *,
+        name: str,
+        description: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Edit a rule's name and description.
+
+        A full replace of the two fields: a ``description`` left out is a
+        description cleared, never one quietly kept. The rule's folder, its
+        versions and its default version cannot be changed here.
+
+        Args:
+            rule_key: The rule's key, a GUID.
+            name: The rule's new name, unique in its folder without regard to case.
+            description: The rule's new description; omitted or blank clears it.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRule: The rule as the grid reads it after the edit.
+
+        Raises:
+            ValueError: If the request is invalid or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 409 ``RULE_NAME_CONFLICT`` when another rule in
+                the folder already carries the name, and 404 ``RULE_NOT_FOUND``
+                alike for an unknown key, a deleted rule, and a rule that
+                lives in another folder.
+        """
+        endpoint = _rule_endpoint(rule_key)
+        _validate_business_rule_name(name)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "PUT",
+            url=endpoint,
+            json={"name": name, "description": description},
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return BusinessRule.model_validate(response.json())
+
+    async def update_async(
+        self,
+        rule_key: str,
+        *,
+        name: str,
+        description: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRule:
+        """Asynchronously edit a rule's name and description.
+
+        See ``update()`` for the arguments and the full-replace semantics.
+        """
+        endpoint = _rule_endpoint(rule_key)
+        _validate_business_rule_name(name)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "PUT",
+            url=endpoint,
+            json={"name": name, "description": description},
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return BusinessRule.model_validate(response.json())
+
+    def delete(
+        self,
+        rule_key: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> None:
+        """Delete a rule and every version it has.
+
+        The rule is soft-deleted: nothing is recoverable through the API
+        afterwards, the name is free from this moment, and every read of the
+        rule answers 404 from here on — deleting it again included.
+
+        Args:
+            rule_key: The rule's key, a GUID.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Raises:
+            ValueError: If ``rule_key`` is not a GUID or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 404 ``RULE_NOT_FOUND`` alike for an unknown key,
+                an already deleted rule, and a rule that lives in another folder.
+        """
+        endpoint = _rule_endpoint(rule_key)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        self.request(
+            "DELETE",
+            url=endpoint,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+
+    async def delete_async(
+        self,
+        rule_key: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> None:
+        """Asynchronously delete a rule and every version it has.
+
+        See ``delete()`` for the arguments.
+        """
+        endpoint = _rule_endpoint(rule_key)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        await self.request_async(
+            "DELETE",
+            url=endpoint,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+
+    def _management_folder_key(
+        self, folder_key: Optional[str], folder_path: Optional[str]
+    ) -> str:
+        """Return the folder key a management call sends, looking up a path.
+
+        The same fallbacks a run has: an explicit key or path first, then
+        ``UIPATH_FOLDER_KEY``, then ``UIPATH_FOLDER_PATH``.
+        """
+        selected_key, selected_path = self._select_folder(folder_key, folder_path)
+        if selected_key:
+            return selected_key
+        return self._folders_service.retrieve_folder_key(selected_path)
+
+    async def _management_folder_key_async(
+        self, folder_key: Optional[str], folder_path: Optional[str]
+    ) -> str:
+        """Asynchronously return the folder key a management call sends."""
+        selected_key, selected_path = self._select_folder(folder_key, folder_path)
+        if selected_key:
+            return selected_key
+        return await self._folders_service.retrieve_folder_key_async(selected_path)
 
     def _prepare_run(
         self,
@@ -428,6 +917,143 @@ def _headers_with_trace(
 
 def _has_value(text: Optional[str]) -> bool:
     return bool(text and text.strip())
+
+
+@dataclass(frozen=True)
+class _RuleUpload:
+    """A create-or-upgrade upload, settled before anything is sent.
+
+    The endpoint is picked from what the caller sent: an archive goes to the
+    rules route as it is, a DMN document — a ``.dmn`` file or inline text —
+    to the from-dmn route for the service to pack.
+    """
+
+    endpoint: Endpoint
+    files: Dict[str, Any]
+
+
+def _prepare_upload(
+    name: str,
+    file: Optional[Union[str, Path, bytes]],
+    dmn_xml: Optional[str],
+) -> _RuleUpload:
+    """Validate an upload's arguments and read its bytes, before any network call.
+
+    Exactly one of ``file`` and ``dmn_xml`` is required. A file path is read
+    here, so a missing file fails before the folder is resolved.
+    """
+    _validate_business_rule_name(name)
+    if file is not None and dmn_xml is not None:
+        raise ValueError("Only one of file or dmn_xml can be provided")
+    if dmn_xml is not None:
+        if not _has_value(dmn_xml):
+            raise ValueError("dmn_xml must not be blank")
+        return _RuleUpload(
+            endpoint=_RULES_FROM_DMN_ENDPOINT,
+            files={"dmnXml": (f"{name}.dmn", dmn_xml.encode("utf-8"))},
+        )
+    if file is None:
+        raise ValueError("One of file or dmn_xml must be provided")
+    if isinstance(file, bytes):
+        return _RuleUpload(
+            endpoint=_RULES_ENDPOINT,
+            files={"file": (f"{name}.uirule", file)},
+        )
+    file_path = Path(file)
+    file_bytes = file_path.read_bytes()
+    endpoint = (
+        _RULES_FROM_DMN_ENDPOINT
+        if file_path.suffix.lower() == ".dmn"
+        else _RULES_ENDPOINT
+    )
+    return _RuleUpload(
+        endpoint=endpoint,
+        files={"file": (file_path.name, file_bytes)},
+    )
+
+
+def _upload_fields(
+    name: str, description: Optional[str], fail_if_exists: bool
+) -> Dict[str, str]:
+    """Return an upload's form fields; what is not sent is not stored."""
+    fields = {"name": name}
+    if description is not None:
+        fields["description"] = description
+    if fail_if_exists:
+        fields["failIfExists"] = "true"
+    return fields
+
+
+def _list_spec(
+    search: Optional[str],
+    skip: int,
+    top: int,
+    order_by: Optional[str],
+    order: Optional[str],
+    folder_key: str,
+) -> RequestSpec:
+    params: Dict[str, Any] = {"skip": skip, "top": top}
+    if _has_value(search):
+        params["search"] = search
+    if _has_value(order_by):
+        params["orderBy"] = order_by
+    if _has_value(order):
+        params["order"] = order
+    return RequestSpec(
+        method="GET",
+        endpoint=_RULES_ENDPOINT,
+        params=params,
+        headers={HEADER_FOLDER_KEY: folder_key},
+    )
+
+
+def _rule_endpoint(rule_key: str) -> Endpoint:
+    """Return the one-rule endpoint, refusing a key that is not a GUID.
+
+    The key goes into the URL path, so only something GUID-shaped belongs
+    there; the service knows rules by nothing else.
+    """
+    try:
+        parsed_key = UUID(str(rule_key))
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("rule_key must be a GUID") from None
+    return Endpoint(_RULE_ENDPOINT.format(rule_key=parsed_key))
+
+
+def _to_rule_page(response_body: Any, skip: int, top: int) -> PagedResult[BusinessRule]:
+    rule_page = _WireRuleList.model_validate(response_body)
+    return PagedResult(
+        items=rule_page.items,
+        has_more=skip + len(rule_page.items) < rule_page.total_count,
+        skip=skip,
+        top=top,
+    )
+
+
+def _search_limit_error(name: str, rows_seen: int) -> ValueError:
+    """The honest answer when a search ends at the paging limit, not the rules.
+
+    Rows the service will never serve may still hold the name, so claiming
+    "not found" would be wrong; only a search that saw every match may.
+    """
+    return ValueError(
+        f"Cannot tell whether business rule '{name}' exists: more than "
+        f"{rows_seen} rules match the search, which is as far as the list "
+        "can page"
+    )
+
+
+def _rule_named(rules: List[BusinessRule], name: str) -> Optional[BusinessRule]:
+    """Return the rule carrying the name, compared as the folder compares it.
+
+    The search the page came from is an infix match, so the exact name —
+    unique in the folder without regard to case — is picked out here.
+    """
+    wanted = name.strip().casefold()
+    for rule in rules:
+        if rule.name and rule.name.casefold() == wanted:
+            return rule
+    return None
 
 
 def _validate_run_arguments(
