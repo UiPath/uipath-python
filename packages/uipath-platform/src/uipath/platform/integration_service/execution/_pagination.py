@@ -15,6 +15,7 @@ from ..execution_types import (
 )
 from ._request import ExecuteRequest
 from ._response_content import header_value
+from ._v4_execute import to_v4_activity_result
 
 HAS_MORE_HEADER = "elements-has-more"
 NEXT_PAGE_TOKEN_HEADER = "elements-next-page-token"
@@ -178,3 +179,80 @@ def gathered_result(
         headers=strip_pagination_headers(last.headers),
         page=page,
     )
+
+
+class PageGathering:
+    """The state of one `execute_activity` call across the connector's pages.
+
+    Holds the first response and decides what the call sends next, so the
+    synchronous and asynchronous forms share one loop: ask `next_request` for
+    the page to fetch, hand its response to `add`, and read `result` when
+    `next_request` returns None.
+    """
+
+    def __init__(
+        self,
+        request: ExecuteRequest,
+        first: ExecuteResult,
+        max_records: Optional[float],
+        on_v4: bool,
+    ) -> None:
+        """Start from the first response of the call."""
+        self._request = request
+        self._first = first
+        self._last = first
+        self._limit = max_records
+        self._records: List[Any] = []
+        self._seen_tokens: Set[str] = set()
+        self._followed = 0
+        self._page: Optional[ExecutePage] = None
+        self._done: Optional[ExecuteActivityResult] = None
+
+        if on_v4:
+            self._done = to_v4_activity_result(first)
+        elif max_records is None or not needs_paging(
+            request.method, max_records, first
+        ):
+            self._done = to_activity_result(first)
+        else:
+            self._records = list(first.body)
+            self._page = extract_page(first.headers, first.body)
+
+    def next_request(self) -> Optional[ExecuteRequest]:
+        """The request for the next page, or None when the call is finished."""
+        if self._done is not None or self._limit is None or self._page is None:
+            return None
+        if len(self._records) >= self._limit:
+            return None
+        follow, self._page = page_to_follow(
+            self._page, self._seen_tokens, self._followed
+        )
+        if not follow or self._page is None:
+            return None
+        return next_page_request(self._request, self._page)
+
+    def add(self, following: ExecuteResult) -> None:
+        """Take in the response to the request `next_request` returned."""
+        if not following.ok:
+            # A page that fails is the result, so the caller sees the failure
+            self._done = to_activity_result(following)
+            return
+        self._followed += 1
+        self._last = following
+        if isinstance(following.body, list):
+            self._records.extend(following.body)
+        self._page = extract_page(following.headers, following.body)
+
+    def result(self) -> ExecuteActivityResult:
+        """The result of the call, once `next_request` returned None."""
+        if self._done is not None:
+            return self._done
+        assert self._limit is not None
+        return gathered_result(
+            self._first,
+            self._last,
+            self._records,
+            self._limit,
+            self._followed,
+            self._page,
+        )

@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from typing import Any, Dict, Optional, Sequence, Set
+from typing import Any, Dict, Optional, Sequence
 from urllib.parse import urlsplit
 
 from httpx import Response, TransportError
@@ -284,31 +284,12 @@ class IntegrationService(BaseService):
             timeout=timeout,
         )
 
-        first = self._send_execute(request)
-        if on_v4:
-            return _exec.to_v4_activity_result(first)
-        if limit is None or not _exec.needs_paging(request.method, limit, first):
-            return _exec.to_activity_result(first)
-
-        records = list(first.body)
-        last = first
-        followed = 0
-        seen_tokens: Set[str] = set()
-        page = _exec.extract_page(first.headers, first.body)
-        while page and len(records) < limit:
-            follow, page = _exec.page_to_follow(page, seen_tokens, followed)
-            if not follow or page is None:
-                break
-            following = self._send_execute(_exec.next_page_request(request, page))
-            if not following.ok:
-                # A page that fails is the result, so the caller sees the failure
-                return _exec.to_activity_result(following)
-            followed += 1
-            last = following
-            if isinstance(following.body, list):
-                records.extend(following.body)
-            page = _exec.extract_page(following.headers, following.body)
-        return _exec.gathered_result(first, last, records, limit, followed, page)
+        gathering = _exec.PageGathering(
+            request, self._send_execute(request), limit, on_v4
+        )
+        while (following := gathering.next_request()) is not None:
+            gathering.add(self._send_execute(following))
+        return gathering.result()
 
     @resource_override(
         "connection",
@@ -413,33 +394,12 @@ class IntegrationService(BaseService):
             timeout=timeout,
         )
 
-        first = await self._send_execute_async(request)
-        if on_v4:
-            return _exec.to_v4_activity_result(first)
-        if limit is None or not _exec.needs_paging(request.method, limit, first):
-            return _exec.to_activity_result(first)
-
-        records = list(first.body)
-        last = first
-        followed = 0
-        seen_tokens: Set[str] = set()
-        page = _exec.extract_page(first.headers, first.body)
-        while page and len(records) < limit:
-            follow, page = _exec.page_to_follow(page, seen_tokens, followed)
-            if not follow or page is None:
-                break
-            following = await self._send_execute_async(
-                _exec.next_page_request(request, page)
-            )
-            if not following.ok:
-                # A page that fails is the result, so the caller sees the failure
-                return _exec.to_activity_result(following)
-            followed += 1
-            last = following
-            if isinstance(following.body, list):
-                records.extend(following.body)
-            page = _exec.extract_page(following.headers, following.body)
-        return _exec.gathered_result(first, last, records, limit, followed, page)
+        gathering = _exec.PageGathering(
+            request, await self._send_execute_async(request), limit, on_v4
+        )
+        while (following := gathering.next_request()) is not None:
+            gathering.add(await self._send_execute_async(following))
+        return gathering.result()
 
     @resource_override(
         "connection",

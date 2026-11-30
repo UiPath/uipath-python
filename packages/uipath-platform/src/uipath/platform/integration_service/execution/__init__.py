@@ -8,6 +8,7 @@ from ._body_paths import expand_body_paths
 from ._multipart import build_multipart, validate_files
 from ._pagination import (
     MAX_FOLLOWED_PAGES,
+    PageGathering,
     extract_page,
     gathered_result,
     needs_paging,
@@ -43,6 +44,7 @@ __all__ = [
     "BODY_METHODS",
     "ELEMENT_V4_EXECUTE",
     "MAX_FOLLOWED_PAGES",
+    "PageGathering",
     "ExecuteRequest",
     "activity_endpoint",
     "build_multipart",
