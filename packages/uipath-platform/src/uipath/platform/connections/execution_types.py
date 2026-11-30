@@ -1,6 +1,6 @@
 """Models for running connector activities and vendor HTTP requests.
 
-Used by `IntegrationService.execute_activity` and `IntegrationService.execute_http`.
+Used by `ConnectionsService.execute_activity` and `ConnectionsService.execute_http`.
 """
 
 from typing import Any, Dict, Literal, Optional
@@ -54,7 +54,7 @@ class ExecuteResult(BaseModel):
 
 
 class ExecuteActivityResult(ExecuteResult):
-    """Result of `IntegrationService.execute_activity`."""
+    """Result of `ConnectionsService.execute_activity`."""
 
     page: Optional[ExecutePage] = None
     """Paging state of a list response.
@@ -68,7 +68,7 @@ class ExecuteActivityResult(ExecuteResult):
 
 
 class ExecuteHttpResult(ExecuteResult):
-    """Result of `IntegrationService.execute_http`.
+    """Result of `ConnectionsService.execute_http`.
 
     `ok`, `status`, `status_text`, `headers` and `body` describe the vendor's
     response, not the Integration Service call that carried it.

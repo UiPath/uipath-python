@@ -74,7 +74,6 @@ nav:
             - Entities: core/entities.md
             - Jobs: core/jobs.md
             - Guardrails: core/guardrails.md
-            - Integration Service: core/integration_service.md
             - LLM Gateway: core/llm_gateway.md
             - Ontology: core/ontology.md
             - Queues: core/queues.md

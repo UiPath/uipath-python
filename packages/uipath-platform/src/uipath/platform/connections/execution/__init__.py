@@ -1,7 +1,7 @@
-"""Request building and response reading for Integration Service execution.
+"""Request building and response reading for connection execution.
 
-Pure helpers behind `IntegrationService.execute_activity` and
-`IntegrationService.execute_http`. Nothing here performs I/O.
+Pure helpers behind `ConnectionsService.execute_activity` and
+`ConnectionsService.execute_http`. Nothing here performs I/O.
 """
 
 from ._body_paths import expand_body_paths

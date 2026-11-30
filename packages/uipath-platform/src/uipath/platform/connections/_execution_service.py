@@ -1,4 +1,4 @@
-"""Integration Service: connector activity execution and vendor HTTP requests."""
+"""Running a connector activity or a vendor HTTP request through a connection."""
 
 import asyncio
 import time
@@ -10,8 +10,7 @@ from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService, _inject_trace_context
 from ..common._bindings import resource_override
-from ..common._config import UiPathApiConfig, UiPathConfig
-from ..common._execution_context import UiPathExecutionContext
+from ..common._config import UiPathConfig
 from ..common._folder_context import header_folder
 from ..common._service_url_overrides import (
     inject_routing_headers,
@@ -34,7 +33,8 @@ from .execution_types import (
 
 HEADER_ORIGINATOR = "x-uipath-originator"
 HEADER_SOURCE = "x-uipath-source"
-# Lets GenAI activities be stitched back to the parent job for licensing attribution.
+# Sent on outbound Integration Service activity invocations so GenAI activities
+# can be stitched back to the parent job for licensing attribution.
 HEADER_ACTIVITY_JOB_ID = "x-uipath-job-id"
 _ORIGINATOR_VALUE = "uipath-python"
 
@@ -111,23 +111,18 @@ def _traced_inputs(inputs: Any) -> Dict[str, Any]:
     return traced_inputs
 
 
-class IntegrationService(BaseService):
-    """Service for running Integration Service connector operations.
+class ConnectionExecutionMixin(BaseService):
+    """The execute methods of `ConnectionsService` (`sdk.connections`).
 
     Runs a connector activity (`execute_activity`) or sends a raw HTTP request
     to the vendor behind a connection (`execute_http`). Neither raises on a
     non-2xx response: the result carries the status and the vendor's body.
 
-    For looking connections up and fetching their tokens, see
-    `ConnectionsService` (`sdk.connections`).
+    `ConnectionsService.invoke_activity` runs an activity from its
+    `ActivityMetadata` and raises on a non-2xx response. Use `execute_activity`
+    when you have the connector object name, or need paging, files or the
+    response envelope.
     """
-
-    def __init__(
-        self,
-        config: UiPathApiConfig,
-        execution_context: UiPathExecutionContext,
-    ) -> None:
-        super().__init__(config=config, execution_context=execution_context)
 
     @resource_override(
         "connection",
@@ -135,7 +130,7 @@ class IntegrationService(BaseService):
         folder_identifier="folder_key",
     )
     @traced(
-        name="integration_service_execute_activity",
+        name="connections_execute_activity",
         run_type="uipath",
         input_processor=_traced_inputs,
         hide_output=True,
@@ -240,21 +235,21 @@ class IntegrationService(BaseService):
             ValueError: If an argument is missing or invalid.
 
         Examples:
-            >>> result = sdk.integration_service.execute_activity("<connection-id>", "tickets")
+            >>> result = sdk.connections.execute_activity("<connection-id>", "tickets")
             >>> if result.ok:
             ...     print(result.body)
 
-            >>> sdk.integration_service.execute_activity(
+            >>> sdk.connections.execute_activity(
             ...     "<connection-id>", "tickets", "POST",
             ...     body={"subject": "New ticket", "fields.priority": "high"},
             ... )
 
-            >>> everything = sdk.integration_service.execute_activity(
+            >>> everything = sdk.connections.execute_activity(
             ...     "<connection-id>", "tickets", max_records=-1
             ... )
 
             >>> # A connector of version 4 or later: pass its version and key
-            >>> sdk.integration_service.execute_activity(
+            >>> sdk.connections.execute_activity(
             ...     "<connection-id>", "SendMessageToChannel", "POST",
             ...     connector_version="4.0.0",
             ...     connector_key="uipath-salesforce-slack",
@@ -297,7 +292,7 @@ class IntegrationService(BaseService):
         folder_identifier="folder_key",
     )
     @traced(
-        name="integration_service_execute_activity",
+        name="connections_execute_activity",
         run_type="uipath",
         input_processor=_traced_inputs,
         hide_output=True,
@@ -368,7 +363,7 @@ class IntegrationService(BaseService):
             ValueError: If an argument is missing or invalid.
 
         Examples:
-            >>> result = await sdk.integration_service.execute_activity_async(
+            >>> result = await sdk.connections.execute_activity_async(
             ...     "<connection-id>", "tickets"
             ... )
         """
@@ -407,7 +402,7 @@ class IntegrationService(BaseService):
         folder_identifier="folder_key",
     )
     @traced(
-        name="integration_service_execute_http",
+        name="connections_execute_http",
         run_type="uipath",
         input_processor=_traced_inputs,
         hide_output=True,
@@ -476,13 +471,13 @@ class IntegrationService(BaseService):
             ValueError: If an argument is missing or invalid.
 
         Examples:
-            >>> result = sdk.integration_service.execute_http("<connection-id>", "/v2/tickets")
+            >>> result = sdk.connections.execute_http("<connection-id>", "/v2/tickets")
             >>> if result.ok:
             ...     print(result.body)
             ... elif result.is_vendor_error:
             ...     print(f"Vendor returned {result.status}: {result.body}")
 
-            >>> sdk.integration_service.execute_http(
+            >>> sdk.connections.execute_http(
             ...     "<connection-id>", "/v2/tickets", "POST",
             ...     headers={"X-Request-Source": "my-app"},
             ...     query_params={"notify": "true"},
@@ -510,7 +505,7 @@ class IntegrationService(BaseService):
         folder_identifier="folder_key",
     )
     @traced(
-        name="integration_service_execute_http",
+        name="connections_execute_http",
         run_type="uipath",
         input_processor=_traced_inputs,
         hide_output=True,
@@ -560,7 +555,7 @@ class IntegrationService(BaseService):
             ValueError: If an argument is missing or invalid.
 
         Examples:
-            >>> result = await sdk.integration_service.execute_http_async(
+            >>> result = await sdk.connections.execute_http_async(
             ...     "<connection-id>", "/v2/tickets"
             ... )
         """
@@ -723,7 +718,7 @@ class IntegrationService(BaseService):
             HEADER_ORIGINATOR: _ORIGINATOR_VALUE,
             HEADER_SOURCE: _ORIGINATOR_VALUE,
             **header_folder(request.folder_key, request.folder_path),
-            HEADER_USER_AGENT: user_agent_value("IntegrationService.execute"),
+            HEADER_USER_AGENT: user_agent_value("ConnectionsService.execute"),
         }
         if job_key := UiPathConfig.job_key:
             headers[HEADER_ACTIVITY_JOB_ID] = job_key

@@ -2,6 +2,7 @@ import base64
 import io
 import json
 from typing import Any, Dict
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -12,17 +13,18 @@ from uipath.platform.common._bindings import (
     ConnectionResourceOverwrite,
     _resource_overwrites,
 )
-from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_USER_AGENT
-from uipath.platform.integration_service import (
+from uipath.platform.connections import (
+    ConnectionsService,
     ExecuteActivityResult,
     ExecuteFile,
     ExecuteHttpResult,
     ExecutePage,
     ExecuteResult,
-    IntegrationService,
 )
-from uipath.platform.integration_service import execution as ex
-from uipath.platform.integration_service.execution import _pagination as pagination
+from uipath.platform.connections import execution as ex
+from uipath.platform.connections.execution import _pagination as pagination
+from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_USER_AGENT
+from uipath.platform.orchestrator._folder_service import FolderService
 
 CONNECTION_ID = "conn-123"
 
@@ -30,8 +32,12 @@ CONNECTION_ID = "conn-123"
 @pytest.fixture
 def service(
     config: UiPathApiConfig, execution_context: UiPathExecutionContext
-) -> IntegrationService:
-    return IntegrationService(config=config, execution_context=execution_context)
+) -> ConnectionsService:
+    return ConnectionsService(
+        config=config,
+        execution_context=execution_context,
+        folders_service=MagicMock(spec=FolderService),
+    )
 
 
 @pytest.fixture
@@ -391,7 +397,7 @@ class TestExecuteActivity:
     def test_get(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         version: str,
     ) -> None:
@@ -413,11 +419,11 @@ class TestExecuteActivity:
         assert request.headers["x-uipath-originator"] == "uipath-python"
         assert HEADER_FOLDER_KEY not in request.headers
         assert request.headers[HEADER_USER_AGENT].endswith(
-            f"IntegrationService.execute/{version}"
+            f"ConnectionsService.execute/{version}"
         )
 
     def test_non_2xx_is_returned_not_raised(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/tickets", status_code=404, json={"message": "no"}
@@ -431,7 +437,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 1
 
     def test_server_error_is_not_retried_by_default(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=503)
 
@@ -439,7 +445,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 1
 
     def test_post_expands_body_paths(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/issues", json={"id": "1"})
 
@@ -461,7 +467,7 @@ class TestExecuteActivity:
     def test_write_without_body_sends_empty_object(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         method: str,
     ) -> None:
@@ -472,7 +478,7 @@ class TestExecuteActivity:
         assert json.loads(sent(httpx_mock).content) == {}
 
     def test_delete_carries_no_body(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets/1", status_code=204)
 
@@ -484,7 +490,7 @@ class TestExecuteActivity:
         assert sent(httpx_mock).content == b""
 
     def test_object_name_segments_are_encoded(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(json={})
 
@@ -497,7 +503,7 @@ class TestExecuteActivity:
         )
 
     def test_file_upload_is_multipart(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/files", json={"id": "f"})
 
@@ -528,7 +534,7 @@ class TestExecuteActivity:
         assert content.index(b'name="body"') < content.index(b'name="file"')
 
     def test_file_upload_without_body_has_no_body_part(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/files", json={})
 
@@ -544,7 +550,7 @@ class TestExecuteActivity:
         assert b'name="meta"' not in content and b'name="body"' not in content
 
     def test_file_download_detected_from_headers(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/files/1/content",
@@ -557,7 +563,7 @@ class TestExecuteActivity:
         assert result.body == b"\x89PNG"
 
     def test_file_response_forces_bytes(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/export", text="a,b")
 
@@ -566,7 +572,7 @@ class TestExecuteActivity:
         assert result.body == b"a,b"
 
     def test_url_input_fields_are_base64_encoded(
-        self, httpx_mock: HTTPXMock, service: IntegrationService
+        self, httpx_mock: HTTPXMock, service: ConnectionsService
     ) -> None:
         httpx_mock.add_response(json=[])
 
@@ -582,7 +588,7 @@ class TestExecuteActivity:
         assert params["q"] == "t"
 
     def test_single_page_reports_paging_state(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         token = page_token()
         httpx_mock.add_response(
@@ -598,7 +604,7 @@ class TestExecuteActivity:
         assert result.page.has_more and result.page.next_page_token == token
 
     def test_max_records_follows_pages(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         first, second = page_token("2"), page_token("3")
         httpx_mock.add_response(
@@ -630,7 +636,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 3
 
     def test_max_records_all_stops_at_done_token(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         first = page_token("2")
         httpx_mock.add_response(
@@ -650,7 +656,7 @@ class TestExecuteActivity:
         assert result.page is None
 
     def test_has_more_false_is_not_followed(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/tickets",
@@ -664,7 +670,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 1
 
     def test_repeated_page_token_stops_paging(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         token = page_token("2")
         httpx_mock.add_response(
@@ -686,7 +692,7 @@ class TestExecuteActivity:
     def test_paging_stops_at_the_page_cap(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -716,7 +722,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 3
 
     def test_max_records_within_first_page_keeps_page(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/tickets", json=[1, 2], headers=paging_headers()
@@ -729,7 +735,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 1
 
     def test_failed_page_is_the_result(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         first = page_token("2")
         httpx_mock.add_response(
@@ -750,7 +756,7 @@ class TestExecuteActivity:
     def test_opt_in_retry(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -767,7 +773,7 @@ class TestExecuteActivity:
     def test_retry_gives_up_with_last_response(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -784,7 +790,7 @@ class TestExecuteActivity:
     def test_post_is_not_retried_unless_listed(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -802,7 +808,7 @@ class TestExecuteActivity:
         assert len(httpx_mock.get_requests()) == 4
 
     def test_client_error_is_not_retried(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=400)
 
@@ -845,7 +851,7 @@ class TestExecuteActivity:
     def test_validation(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         kwargs: Dict[str, Any],
         message: str,
     ) -> None:
@@ -856,7 +862,7 @@ class TestExecuteActivity:
     def test_connection_overwrite_is_applied(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         base_url: str,
         org: str,
         tenant: str,
@@ -882,7 +888,7 @@ class TestExecuteActivity:
         assert sent(httpx_mock).headers[HEADER_FOLDER_KEY] == "mapped-folder"
 
     async def test_async_get_and_paging(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         first = page_token("2")
         httpx_mock.add_response(
@@ -903,7 +909,7 @@ class TestExecuteActivity:
         assert result.body == [1, 2]
 
     async def test_async_non_2xx_is_returned(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/tickets", status_code=401, text="denied"
@@ -919,7 +925,7 @@ class TestExecuteActivity:
 
 class TestExecuteActivityV4:
     def test_runs_on_the_v4_engine(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, v4_url: str
     ) -> None:
         httpx_mock.add_response(
             url=v4_url,
@@ -968,7 +974,7 @@ class TestExecuteActivityV4:
         assert len(httpx_mock.get_requests()) == 1
 
     def test_script_ref_overrides_object_name_and_empty_request(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, v4_url: str
     ) -> None:
         httpx_mock.add_response(url=v4_url, json={"status": 200, "body": []})
 
@@ -992,7 +998,7 @@ class TestExecuteActivityV4:
         }
 
     def test_vendor_error_is_returned(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, v4_url: str
     ) -> None:
         httpx_mock.add_response(
             url=v4_url, json={"status": 404, "body": {"error": "channel_not_found"}}
@@ -1007,7 +1013,7 @@ class TestExecuteActivityV4:
         assert not hasattr(result, "is_vendor_error")
 
     def test_engine_failure_is_returned_as_is(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, v4_url: str
     ) -> None:
         httpx_mock.add_response(
             url=v4_url, status_code=400, json={"error": "unknown script"}
@@ -1020,7 +1026,7 @@ class TestExecuteActivityV4:
         assert result.status == 400 and result.body == {"error": "unknown script"}
 
     def test_older_version_stays_on_v3(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
 
@@ -1043,7 +1049,7 @@ class TestExecuteActivityV4:
     def test_v4_only_options_are_refused_on_v3(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         kwargs: Dict[str, Any],
         message: str,
     ) -> None:
@@ -1054,7 +1060,7 @@ class TestExecuteActivityV4:
     def test_retry_follows_the_activity_method(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         v4_url: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -1092,7 +1098,7 @@ class TestExecuteActivityV4:
     def test_validation(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         kwargs: Dict[str, Any],
         message: str,
     ) -> None:
@@ -1103,7 +1109,7 @@ class TestExecuteActivityV4:
         assert httpx_mock.get_requests() == []
 
     def test_unset_v3_options_are_accepted(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, v4_url: str
     ) -> None:
         httpx_mock.add_response(url=v4_url, json={"status": 200})
 
@@ -1119,7 +1125,7 @@ class TestExecuteActivityV4:
         ).ok
 
     async def test_async(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, v4_url: str
     ) -> None:
         httpx_mock.add_response(url=v4_url, json={"status": 201, "body": {"id": 1}})
 
@@ -1140,7 +1146,7 @@ class TestExecuteActivityV4:
 
 class TestExecuteHttp:
     def test_v3_passthrough(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/http-request",
@@ -1183,7 +1189,7 @@ class TestExecuteHttp:
         }
 
     def test_v3_minimal_request_and_string_body(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/http-request", json={"code": 200}, is_reusable=True
@@ -1199,7 +1205,7 @@ class TestExecuteHttp:
         assert json.loads(sent(httpx_mock).content)["body"] == "raw"
 
     def test_v3_vendor_error(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/http-request",
@@ -1212,7 +1218,7 @@ class TestExecuteHttp:
         assert result.is_vendor_error and result.body == "missing"
 
     def test_integration_service_failure_is_not_a_vendor_error(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/http-request",
@@ -1228,7 +1234,7 @@ class TestExecuteHttp:
     def test_retry_follows_vendor_method(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         instance_url: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -1276,7 +1282,7 @@ class TestExecuteHttp:
     def test_validation(
         self,
         httpx_mock: HTTPXMock,
-        service: IntegrationService,
+        service: ConnectionsService,
         kwargs: Dict[str, Any],
         message: str,
     ) -> None:
@@ -1285,14 +1291,14 @@ class TestExecuteHttp:
         assert httpx_mock.get_requests() == []
 
     def test_execute_http_has_no_version_4_arguments(
-        self, service: IntegrationService
+        self, service: ConnectionsService
     ) -> None:
         for name in ("connector_version", "connector_key", "file"):
             with pytest.raises(TypeError, match=name):
                 service.execute_http(CONNECTION_ID, "/x", **{name: "4.0.0"})
 
     async def test_async(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/http-request", json={"code": 500, "body": {"e": 1}}
@@ -1304,20 +1310,25 @@ class TestExecuteHttp:
         assert result.body == {"e": 1}
 
 
-def test_sdk_exposes_integration_service_and_leaves_connections_alone() -> None:
+def test_sdk_exposes_the_execute_methods_on_connections() -> None:
     from uipath.platform import UiPath
-    from uipath.platform.connections import ConnectionsService
 
     sdk = UiPath(base_url="https://test.uipath.com/org/tenant", secret="secret")
 
-    assert isinstance(sdk.integration_service, IntegrationService)
     assert isinstance(sdk.connections, ConnectionsService)
-    assert not hasattr(sdk.connections, "execute_activity")
+    for name in (
+        "execute_activity",
+        "execute_activity_async",
+        "execute_http",
+        "execute_http_async",
+    ):
+        assert callable(getattr(sdk.connections, name))
+    assert not hasattr(sdk, "integration_service")
 
 
 class TestTracedInputs:
     def test_only_non_sensitive_arguments_are_kept(self) -> None:
-        from uipath.platform.integration_service._integration_service import (
+        from uipath.platform.connections._execution_service import (
             _traced_inputs,
         )
 
@@ -1356,7 +1367,7 @@ class TestTracedInputs:
         ],
     )
     def test_url_keeps_no_query_or_credentials(self, url: str, expected: str) -> None:
-        from uipath.platform.integration_service._integration_service import (
+        from uipath.platform.connections._execution_service import (
             _traced_inputs,
         )
 
@@ -1366,7 +1377,7 @@ class TestTracedInputs:
         }
 
     def test_object_name_dots_inside_a_segment_are_allowed(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/files/report..v1.pdf", json={})
 
