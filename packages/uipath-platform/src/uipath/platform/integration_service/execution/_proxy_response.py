@@ -1,5 +1,6 @@
 """The version 3 HTTP passthrough: its request body and its answer."""
 
+import io
 import json
 from typing import Any, Dict, Optional
 
@@ -9,22 +10,44 @@ from ..execution_types import (
 )
 
 
+def _is_binary_body(body: Any) -> bool:
+    """True for bytes or a file, which JSON cannot carry."""
+    return isinstance(body, (bytes, bytearray, memoryview, io.IOBase))
+
+
+def serialize_vendor_body(body: Any, caller: str) -> Optional[str]:
+    """The vendor body as the string Integration Service takes.
+
+    A string is sent as is, anything else as JSON. Bytes and files are refused.
+    """
+    if body is None or isinstance(body, str):
+        return body
+    if _is_binary_body(body):
+        raise ValueError(
+            f"{caller} cannot send a binary or file body; "
+            "pass a string, or a value to send as JSON"
+        )
+    return json.dumps(body)
+
+
 def build_proxy_body(
     method: str,
     url: str,
     headers: Optional[Dict[str, str]],
     query_params: Optional[Dict[str, str]],
-    body: Any,
+    body: Optional[str],
 ) -> Dict[str, Any]:
-    """The request the version 3 passthrough accepts for one vendor call."""
+    """The request the version 3 passthrough accepts for one vendor call.
+
+    `body` is the vendor body already serialized by `serialize_vendor_body`.
+    """
     payload: Dict[str, Any] = {"method": method, "url": url}
     if headers is not None:
         payload["headers"] = headers
     if query_params is not None:
         payload["query"] = query_params
     if body is not None:
-        # Integration Service takes the vendor body as a string
-        payload["body"] = body if isinstance(body, str) else json.dumps(body)
+        payload["body"] = body
     return payload
 
 
@@ -40,11 +63,11 @@ def unwrap_proxy_response(result: ExecuteResult) -> ExecuteHttpResult:
     if (
         not result.ok
         or not isinstance(envelope, dict)
-        or not _is_int(envelope.get("code"))
+        or not _is_http_status(envelope.get("code"))
     ):
         return ExecuteHttpResult(**result.model_dump(), is_vendor_error=False)
 
-    code = envelope["code"]
+    code = int(envelope["code"])
     ok = 200 <= code < 300
     status_text = envelope.get("statusText")
     body = envelope.get("body")
@@ -52,19 +75,30 @@ def unwrap_proxy_response(result: ExecuteResult) -> ExecuteHttpResult:
         ok=ok,
         status=code,
         status_text=status_text if isinstance(status_text, str) else "",
-        # The parsed body wins; `rawStringBody` carries a vendor body that is not JSON.
+        # The parsed body wins; `rawStringBody` carries a vendor body that is not
+        # JSON. With no raw body the parsed one stands, so a vendor's JSON `null`
+        # stays None.
         body=body if body is not None else envelope.get("rawStringBody"),
-        headers=_flatten_headers(envelope.get("headers")),
+        headers=_to_header_record(envelope.get("headers")),
         is_vendor_error=not ok,
     )
 
 
-def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _is_http_status(code: Any) -> bool:
+    """A vendor status is a whole number from 100 to 599.
+
+    Any other `code` is not a vendor response.
+    """
+    if isinstance(code, bool) or not isinstance(code, (int, float)):
+        return False
+    return float(code).is_integer() and 100 <= code <= 599
 
 
-def _flatten_headers(value: Any) -> Dict[str, str]:
-    """One string per header name; a repeated header arrives as a list."""
+def _to_header_record(value: Any) -> Dict[str, str]:
+    """The vendor's headers as a flat record with lowercase names.
+
+    A header sent more than once arrives as a list and is joined with `, `.
+    """
     if not isinstance(value, dict):
         return {}
     headers: Dict[str, str] = {}
@@ -72,7 +106,7 @@ def _flatten_headers(value: Any) -> Dict[str, str]:
         if entry is None:
             continue
         if isinstance(entry, list):
-            headers[name] = ", ".join(str(item) for item in entry)
+            headers[str(name).lower()] = ", ".join(str(item) for item in entry)
         else:
-            headers[name] = str(entry)
+            headers[str(name).lower()] = str(entry)
     return headers

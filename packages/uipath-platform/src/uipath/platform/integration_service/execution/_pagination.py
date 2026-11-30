@@ -3,9 +3,10 @@
 import base64
 import binascii
 import json
+import logging
 import math
 from dataclasses import replace
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ..execution_types import (
     ExecuteActivityResult,
@@ -18,6 +19,14 @@ from ._response_content import header_value
 HAS_MORE_HEADER = "elements-has-more"
 NEXT_PAGE_TOKEN_HEADER = "elements-next-page-token"
 NEXT_PAGE_PARAM = "nextPage"
+
+# Most pages one call follows after the first. A connector that never ends its
+# list would otherwise keep a `max_records=-1` call running for ever.
+MAX_FOLLOWED_PAGES = 1000
+
+logger = logging.getLogger(__name__)
+# Some connectors issue tokens that are not base64url JSON; one warning covers them all.
+_warned_unreadable_token = False
 
 _ALL_RECORDS = -1
 # Marker a connector puts in its page token once the list is exhausted.
@@ -46,7 +55,15 @@ def _is_token_exhausted(token: str) -> bool:
         padded = token + "=" * (-len(token) % 4)
         decoded = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
     except (ValueError, binascii.Error):
-        # An unreadable token is still a usable token.
+        # An unreadable token is still a usable token: only a decodable one can
+        # say the list is done.
+        global _warned_unreadable_token
+        if not _warned_unreadable_token:
+            _warned_unreadable_token = True
+            logger.warning(
+                "execute_activity: page token could not be decoded, "
+                "treating it as a next page"
+            )
         return False
     if not isinstance(decoded, dict):
         return False
@@ -60,18 +77,21 @@ def _is_token_exhausted(token: str) -> bool:
 def extract_page(headers: Mapping[str, str], body: Any) -> Optional[ExecutePage]:
     """Read the paging state of a list response.
 
-    Returns None when the response is not a paged list or the connector
-    reported its last page.
+    Returns the paging state when the connector has more records, otherwise
+    None: the response is not a paged list, or the connector reported its last
+    page.
     """
     has_more = header_value(headers, HAS_MORE_HEADER)
     next_page_token = header_value(headers, NEXT_PAGE_TOKEN_HEADER)
-    if not has_more or not next_page_token or not isinstance(body, list):
+    if (
+        (has_more or "").lower() != "true"
+        or not next_page_token
+        or not isinstance(body, list)
+    ):
         return None
     if _is_token_exhausted(next_page_token):
         return None
-    return ExecutePage(
-        has_more=has_more.lower() == "true", next_page_token=next_page_token
-    )
+    return ExecutePage(has_more=True, next_page_token=next_page_token)
 
 
 def strip_pagination_headers(headers: Mapping[str, str]) -> Dict[str, str]:
@@ -106,15 +126,48 @@ def needs_paging(
     )
 
 
+def page_to_follow(
+    page: ExecutePage, seen_tokens: Set[str], followed: int
+) -> Tuple[bool, Optional[ExecutePage]]:
+    """Decide whether a call that gathers pages follows this one.
+
+    Paging stops when the connector hands back a token it already issued, or
+    after `MAX_FOLLOWED_PAGES` pages, so a connector that never ends its list
+    cannot keep the call running.
+
+    Returns whether to follow the page, and the page the result should report:
+    None for a repeated token, which leads back to a page already read.
+    """
+    if page.next_page_token in seen_tokens:
+        logger.warning(
+            "execute_activity: the connector repeated a page token, paging stopped"
+        )
+        return False, None
+    if followed >= MAX_FOLLOWED_PAGES:
+        logger.warning(
+            "execute_activity: paging stopped after %d pages, "
+            "continue from page.next_page_token",
+            MAX_FOLLOWED_PAGES,
+        )
+        return False, page
+    seen_tokens.add(page.next_page_token)
+    return True, page
+
+
 def gathered_result(
     first: ExecuteResult,
     last: ExecuteResult,
     records: List[Any],
     max_records: float,
-    followed: bool,
+    followed: int,
+    page: Optional[ExecutePage],
 ) -> ExecuteActivityResult:
-    """The result of a call that followed pages: every record gathered, as one list."""
-    if not followed and len(records) <= max_records:
+    """The result of a call that followed pages: every record gathered, as one list.
+
+    `page` is the paging state left when the call stopped. When records remain
+    past the ones returned, it hands the caller the token to continue from.
+    """
+    if followed == 0 and len(records) <= max_records:
         return to_activity_result(first)
     limit = len(records) if max_records == math.inf else int(max_records)
     return ExecuteActivityResult(
@@ -123,4 +176,5 @@ def gathered_result(
         status_text=last.status_text,
         body=records[:limit],
         headers=strip_pagination_headers(last.headers),
+        page=page,
     )

@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Set
 from urllib.parse import urlsplit
 
 from httpx import Response, TransportError
@@ -63,6 +63,32 @@ _TRACED_INPUTS = frozenset(
         "timeout",
     }
 )
+
+
+def _is_set(value: Any) -> bool:
+    """True when the caller set an option to something that asks for work.
+
+    That is anything but None, False or an empty list.
+    """
+    if value is None or value is False:
+        return False
+    return not isinstance(value, (list, tuple)) or len(value) > 0
+
+
+def _assert_engine_options(
+    v3_only: Dict[str, Any], v4_only: Dict[str, Any], on_v4: bool, caller: str
+) -> None:
+    """Refuse the options the engine in use cannot honour, so none is dropped silently."""
+    refused = [
+        name
+        for name, value in (v3_only if on_v4 else v4_only).items()
+        if _is_set(value)
+    ]
+    if not refused:
+        return
+    engine = "on a version 4 connector" if on_v4 else "without a version 4 connector"
+    verb = "is" if len(refused) == 1 else "are"
+    raise ValueError(f"{', '.join(refused)} {verb} not supported by {caller} {engine}")
 
 
 def _traced_inputs(inputs: Any) -> Dict[str, Any]:
@@ -140,8 +166,9 @@ class IntegrationService(BaseService):
         """Run a connector activity: one operation on a connector object.
 
         Calls `elements_/v3/element/instances/{connection_id}/{object_name}`, or
-        the version 4 engine when `connector_version` is 4 or later, and adds what a connector activity needs: body keys given as paths, file
-        upload and download, paging, and query parameters that take a URL.
+        the version 4 engine when `connector_version` is 4 or later, and adds
+        what a connector activity needs: body keys given as paths, file upload
+        and download, paging, and query parameters that take a URL.
 
         Unlike most SDK methods, **this does not raise on a non-2xx response**.
         The full HTTP envelope is returned so the caller can read the
@@ -175,23 +202,27 @@ class IntegrationService(BaseService):
                 total. The call follows the connector's pages until it has
                 this many records or the list ends. Pass `-1` for every
                 record. Without it a single page is returned, with `page` set
-                on the result when more records exist.
+                on the result when more records exist. A call that stops with
+                records left (the limit was reached, or 1000 pages were
+                followed) also sets `page`: continuing from its
+                `next_page_token` starts at the next page, so records cut
+                from the last page read are not returned again.
             connector_version: Version of the connector behind the connection,
                 e.g. `4.0.0`. A connector of version 4 or later runs its
                 activities on the version 4 engine (`elements_/v4/execute`),
                 and the call is sent there; without a version, or with an
                 earlier one, the call uses the version 3 engine. The SDK does
                 not look the version up. On the version 4 engine `object_name`
-                names the activity's script, `files` is refused, and
-                `file_response`, `url_input_fields` and `max_records` do not
-                apply.
+                names the activity's script, and `files`, `body_part_name`,
+                `file_response`, `url_input_fields` and `max_records` are
+                refused with a `ValueError`.
             connector_key: Key of the connector behind the connection, e.g.
                 `uipath-salesforce-slack`. Required on the version 4 engine.
             script_ref: Reference of the script the version 4 engine runs for
                 this activity, as the activity's metadata names it. Defaults
-                to `object_name`.
+                to `object_name`. Refused without a version 4 connector.
             headers: Headers the activity's script reads from the call.
-                Version 4 engine only.
+                Refused without a version 4 connector.
             folder_key: Key of the folder the connection is in.
             folder_path: Path of the folder the connection is in. Mutually
                 exclusive with `folder_key`.
@@ -261,19 +292,23 @@ class IntegrationService(BaseService):
 
         records = list(first.body)
         last = first
-        followed = False
+        followed = 0
+        seen_tokens: Set[str] = set()
         page = _exec.extract_page(first.headers, first.body)
-        while page and page.has_more and len(records) < limit:
+        while page and len(records) < limit:
+            follow, page = _exec.page_to_follow(page, seen_tokens, followed)
+            if not follow or page is None:
+                break
             following = self._send_execute(_exec.next_page_request(request, page))
             if not following.ok:
                 # A page that fails is the result, so the caller sees the failure
                 return _exec.to_activity_result(following)
-            followed = True
+            followed += 1
             last = following
             if isinstance(following.body, list):
                 records.extend(following.body)
             page = _exec.extract_page(following.headers, following.body)
-        return _exec.gathered_result(first, last, records, limit, followed)
+        return _exec.gathered_result(first, last, records, limit, followed, page)
 
     @resource_override(
         "connection",
@@ -335,8 +370,10 @@ class IntegrationService(BaseService):
             connector_key: Key of the connector behind the connection.
                 Required on the version 4 engine.
             script_ref: Reference of the script the version 4 engine runs.
-                Defaults to `object_name`.
-            headers: Headers the activity's script reads (version 4 only).
+                Defaults to `object_name`. Refused without a version 4
+                connector.
+            headers: Headers the activity's script reads. Refused without a
+                version 4 connector.
             folder_key: Key of the folder the connection is in.
             folder_path: Path of the folder the connection is in.
             max_retries: How many times to send a failed call again.
@@ -384,21 +421,25 @@ class IntegrationService(BaseService):
 
         records = list(first.body)
         last = first
-        followed = False
+        followed = 0
+        seen_tokens: Set[str] = set()
         page = _exec.extract_page(first.headers, first.body)
-        while page and page.has_more and len(records) < limit:
+        while page and len(records) < limit:
+            follow, page = _exec.page_to_follow(page, seen_tokens, followed)
+            if not follow or page is None:
+                break
             following = await self._send_execute_async(
                 _exec.next_page_request(request, page)
             )
             if not following.ok:
                 # A page that fails is the result, so the caller sees the failure
                 return _exec.to_activity_result(following)
-            followed = True
+            followed += 1
             last = following
             if isinstance(following.body, list):
                 records.extend(following.body)
             page = _exec.extract_page(following.headers, following.body)
-        return _exec.gathered_result(first, last, records, limit, followed)
+        return _exec.gathered_result(first, last, records, limit, followed, page)
 
     @resource_override(
         "connection",
@@ -420,9 +461,6 @@ class IntegrationService(BaseService):
         headers: Optional[Dict[str, str]] = None,
         query_params: Optional[Dict[str, str]] = None,
         body: Any = None,
-        connector_version: Optional[str] = None,
-        connector_key: Optional[str] = None,
-        file: Optional[ExecuteFile] = None,
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
         max_retries: int = 0,
@@ -436,32 +474,30 @@ class IntegrationService(BaseService):
         endpoint the connector has no object for; for a connector object use
         `execute_activity`.
 
-        The result describes the vendor's response. **This does not raise on a
-        non-2xx response**: check `ok`, and `is_vendor_error` to tell a vendor
-        error from a call that never reached the vendor.
+        The result describes the vendor's response: `status`, `headers` and
+        `body` are the vendor's. Header names are lowercase, and a header the
+        vendor sent more than once is one value, joined with `, `. **This does
+        not raise on a non-2xx response**: check `ok`, and `is_vendor_error` to
+        tell a vendor error from a call that never reached the vendor.
+
+        A vendor error status, a 429 or 5xx included, is returned as the result
+        and is not retried: `max_retries` covers only a failure of the
+        Integration Service call that carries the request.
 
         Preview: this method is experimental and may change.
 
         Args:
             connection_id: The connection's id.
             url: Vendor URL. A path such as `/v2/tickets` is resolved against
-                the connection's base URL. On the version 4 engine it must be
-                a full URL.
+                the connection's base URL.
             method: HTTP method to send to the vendor.
-            headers: Headers to send to the vendor.
+            headers: Headers to send to the vendor. The connection's
+                authentication is added for you.
             query_params: Query string parameters to send to the vendor.
-            body: Body to send to the vendor. A string is sent as is; anything
-                else is serialized as JSON.
-            connector_version: Version of the connector behind the connection,
-                e.g. `4.0.0`. A connector of version 4 or later runs on the
-                version 4 engine (`elements_/v4/execute`); without a version,
-                or with an earlier one, the call uses the version 3
-                passthrough. The SDK does not look the version up.
-            connector_key: Key of the connector behind the connection, e.g.
-                `uipath-zendesk`. Used on the version 4 engine.
-            file: A file to send as the whole body of the vendor request.
-                Needs a version 4 connector, and cannot be combined with
-                `body`.
+            body: Body to send to the vendor. A string is sent as is, and any
+                other value as JSON. For a body that is not JSON, pass a
+                string and set the matching `Content-Type` header. Bytes and
+                files are refused with a `ValueError`.
             folder_key: Key of the folder the connection is in.
             folder_path: Path of the folder the connection is in. Mutually
                 exclusive with `folder_key`.
@@ -477,8 +513,7 @@ class IntegrationService(BaseService):
                 Service response when the call did not reach the vendor.
 
         Raises:
-            ValueError: If an argument is missing or invalid, or a version 4
-                file response arrives incomplete.
+            ValueError: If an argument is missing or invalid.
 
         Examples:
             >>> result = sdk.integration_service.execute_http("<connection-id>", "/v2/tickets")
@@ -488,33 +523,26 @@ class IntegrationService(BaseService):
             ...     print(f"Vendor returned {result.status}: {result.body}")
 
             >>> sdk.integration_service.execute_http(
-            ...     "<connection-id>", "https://api.example.com/v2/tickets", "POST",
-            ...     body={"subject": "New ticket"},
-            ...     connector_version="4.0.0",
+            ...     "<connection-id>", "/v2/tickets", "POST",
+            ...     headers={"X-Request-Source": "my-app"},
+            ...     query_params={"notify": "true"},
+            ...     body={"subject": "New ticket", "priority": "high"},
             ... )
         """
-        request, on_v4 = self._http_request(
+        request = self._http_request(
             connection_id,
             url,
             method,
             headers=headers,
             query_params=query_params,
             body=body,
-            connector_version=connector_version,
-            connector_key=connector_key,
-            file=file,
             folder_key=folder_key,
             folder_path=folder_path,
             max_retries=max_retries,
             retry_methods=retry_methods,
             timeout=timeout,
         )
-        result = self._send_execute(request)
-        return (
-            _exec.unwrap_v4_response(result)
-            if on_v4
-            else _exec.unwrap_proxy_response(result)
-        )
+        return _exec.unwrap_proxy_response(self._send_execute(request))
 
     @resource_override(
         "connection",
@@ -536,9 +564,6 @@ class IntegrationService(BaseService):
         headers: Optional[Dict[str, str]] = None,
         query_params: Optional[Dict[str, str]] = None,
         body: Any = None,
-        connector_version: Optional[str] = None,
-        connector_key: Optional[str] = None,
-        file: Optional[ExecuteFile] = None,
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
         max_retries: int = 0,
@@ -555,15 +580,12 @@ class IntegrationService(BaseService):
         Args:
             connection_id: The connection's id.
             url: Vendor URL, or a path resolved against the connection's base
-                URL. A full URL on the version 4 engine.
+                URL.
             method: HTTP method to send to the vendor.
             headers: Headers to send to the vendor.
             query_params: Query string parameters to send to the vendor.
-            body: Body to send to the vendor.
-            connector_version: Version of the connector behind the connection;
-                4 or later selects the version 4 engine.
-            connector_key: Key of the connector behind the connection.
-            file: A file to send as the whole body (version 4 only).
+            body: Body to send to the vendor: a string as is, any other value
+                as JSON. Bytes and files are refused.
             folder_key: Key of the folder the connection is in.
             folder_path: Path of the folder the connection is in.
             max_retries: How many times to send a failed call again.
@@ -575,36 +597,27 @@ class IntegrationService(BaseService):
                 Service response when the call did not reach the vendor.
 
         Raises:
-            ValueError: If an argument is missing or invalid, or a version 4
-                file response arrives incomplete.
+            ValueError: If an argument is missing or invalid.
 
         Examples:
             >>> result = await sdk.integration_service.execute_http_async(
             ...     "<connection-id>", "/v2/tickets"
             ... )
         """
-        request, on_v4 = self._http_request(
+        request = self._http_request(
             connection_id,
             url,
             method,
             headers=headers,
             query_params=query_params,
             body=body,
-            connector_version=connector_version,
-            connector_key=connector_key,
-            file=file,
             folder_key=folder_key,
             folder_path=folder_path,
             max_retries=max_retries,
             retry_methods=retry_methods,
             timeout=timeout,
         )
-        result = await self._send_execute_async(request)
-        return (
-            _exec.unwrap_v4_response(result)
-            if on_v4
-            else _exec.unwrap_proxy_response(result)
-        )
+        return _exec.unwrap_proxy_response(await self._send_execute_async(request))
 
     def _activity_request(
         self,
@@ -643,11 +656,21 @@ class IntegrationService(BaseService):
         if isinstance(body, dict):
             body = _exec.expand_body_paths(body)
 
-        if _exec.uses_v4_engine(connector_version):
-            if files:
-                raise ValueError(
-                    f"files are not supported by {caller} on a version 4 connector"
-                )
+        on_v4 = _exec.uses_v4_engine(connector_version)
+        _assert_engine_options(
+            {
+                "files": files,
+                "body_part_name": body_part_name,
+                "url_input_fields": url_input_fields,
+                "file_response": file_response,
+                "max_records": max_records,
+            },
+            {"script_ref": script_ref, "headers": headers},
+            on_v4,
+            caller,
+        )
+
+        if on_v4:
             if not connector_key:
                 raise ValueError(
                     f"connector_key is required for {caller} on a version 4 connector"
@@ -701,15 +724,12 @@ class IntegrationService(BaseService):
         headers: Optional[Dict[str, str]],
         query_params: Optional[Dict[str, str]],
         body: Any,
-        connector_version: Optional[str],
-        connector_key: Optional[str],
-        file: Optional[ExecuteFile],
         folder_key: Optional[str],
         folder_path: Optional[str],
         max_retries: int,
         retry_methods: Optional[Sequence[str]],
         timeout: Optional[float],
-    ) -> tuple[_exec.ExecuteRequest, bool]:
+    ) -> _exec.ExecuteRequest:
         """Validate the arguments of `execute_http` and build its request."""
         caller = "execute_http"
         if not connection_id:
@@ -717,22 +737,16 @@ class IntegrationService(BaseService):
         if not url:
             raise ValueError(f"url is required for {caller}")
         method = _exec.normalize_method(method, caller)
+        vendor_body = _exec.serialize_vendor_body(body, caller)
 
-        on_v4 = _exec.uses_v4_engine(connector_version)
-        if file is not None:
-            if not on_v4:
-                raise ValueError(
-                    "file needs a version 4 connector: pass connector_version"
-                )
-            if body is not None:
-                raise ValueError(f"file and body cannot both be passed to {caller}")
-            _exec.validate_files([file], caller)
-
-        # The vendor request always travels in a POST; the caller's retry
-        # settings describe the vendor request.
-        request = _exec.ExecuteRequest(
+        return _exec.ExecuteRequest(
+            # The vendor request travels in the body of a POST, whatever its own
+            # method; the caller's retry settings describe the vendor request.
             method="POST",
-            endpoint="",
+            endpoint=_exec.http_request_endpoint(connection_id),
+            body=_exec.build_proxy_body(
+                method, url, headers, query_params, vendor_body
+            ),
             has_body=True,
             folder_key=folder_key,
             folder_path=folder_path,
@@ -740,29 +754,6 @@ class IntegrationService(BaseService):
             retryable=_exec.is_retryable_method(method, retry_methods),
             timeout=timeout,
         )
-
-        if on_v4:
-            manifest = _exec.build_v4_manifest(
-                connection_id=connection_id,
-                connector_key=connector_key,
-                method=method,
-                url=url,
-                headers=headers,
-                query_params=query_params,
-                body=body,
-                file=file,
-            )
-            request.endpoint = _exec.ELEMENT_V4_EXECUTE
-            request.body = manifest
-            if file is not None:
-                request.has_body = False
-                request.files = _exec.build_v4_upload(manifest, file)
-        else:
-            request.endpoint = _exec.http_request_endpoint(connection_id)
-            request.body = _exec.build_proxy_body(
-                method, url, headers, query_params, body
-            )
-        return request, on_v4
 
     def _execute_call(
         self, request: _exec.ExecuteRequest

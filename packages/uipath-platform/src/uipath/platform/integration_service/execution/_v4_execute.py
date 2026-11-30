@@ -3,23 +3,18 @@
 import base64
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from typing import Any, Dict, Optional, Tuple
 
 from ..execution_types import (
     ExecuteActivityResult,
-    ExecuteFile,
     ExecuteHttpResult,
     ExecuteResult,
 )
-from ._multipart import _file_part
-from ._proxy_response import _flatten_headers, _is_int
-from ._request import CONTENT_TYPE, JSON_CONTENT_TYPE, OCTET_STREAM, MultipartPart
+from ._request import CONTENT_TYPE
 from ._response_content import header_value
 
 _V4_MAJOR_VERSION = 4
 _MAJOR_VERSION_RE = re.compile(r"^v?(\d+)(?:\.|$)", re.IGNORECASE)
-_MANIFEST_PART_NAME = "manifest"
 _MULTIPART_MIXED = "multipart/mixed"
 _BOUNDARY_RE = re.compile(r'boundary="?([^";]+)"?', re.IGNORECASE)
 _CRLF = b"\r\n"
@@ -36,66 +31,6 @@ def uses_v4_engine(connector_version: Optional[str]) -> bool:
         return False
     match = _MAJOR_VERSION_RE.match(connector_version.strip())
     return match is not None and int(match.group(1)) >= _V4_MAJOR_VERSION
-
-
-def _with_query(url: str, query_params: Optional[Dict[str, str]]) -> str:
-    if not query_params:
-        return url
-    separator = "&" if "?" in url else "?"
-    return f"{url}{separator}{urlencode(query_params)}"
-
-
-def build_v4_manifest(
-    *,
-    connection_id: str,
-    connector_key: Optional[str],
-    method: str,
-    url: str,
-    headers: Optional[Dict[str, str]],
-    query_params: Optional[Dict[str, str]],
-    body: Any,
-    file: Optional[ExecuteFile],
-) -> Dict[str, Any]:
-    """Build the version 4 request for one vendor call.
-
-    The engine sends the body as given and has no query field, so query
-    parameters join the URL and a serialized body is labelled as JSON.
-    """
-    request_headers = dict(headers or {})
-
-    text: Optional[str] = None
-    if body is not None:
-        if isinstance(body, str):
-            text = body
-        else:
-            text = json.dumps(body)
-            if header_value(request_headers, CONTENT_TYPE) is None:
-                request_headers["Content-Type"] = JSON_CONTENT_TYPE
-
-    outbound: Dict[str, Any] = {"method": method, "url": _with_query(url, query_params)}
-    if request_headers:
-        outbound["headers"] = [
-            {"name": name, "value": value} for name, value in request_headers.items()
-        ]
-
-    manifest: Dict[str, Any] = {"outboundRequestConfig": outbound}
-    if file is not None:
-        outbound["bodyRef"] = file.name
-        manifest["attachments"] = [
-            {
-                "name": file.name,
-                "size": len(file.content),
-                "contentType": file.content_type or OCTET_STREAM,
-            }
-        ]
-    elif text is not None:
-        outbound["body"] = text
-
-    context: Dict[str, Any] = {"connectionId": connection_id}
-    if connector_key:
-        context["connectorKey"] = connector_key
-    manifest["context"] = context
-    return manifest
 
 
 def build_v4_activity_manifest(
@@ -141,14 +76,6 @@ def to_v4_activity_result(result: ExecuteResult) -> ExecuteActivityResult:
     )
 
 
-def build_v4_upload(manifest: Dict[str, Any], file: ExecuteFile) -> List[MultipartPart]:
-    """The form of a version 4 call that uploads a file: the manifest, then the file."""
-    return [
-        (_MANIFEST_PART_NAME, ("blob", json.dumps(manifest), JSON_CONTENT_TYPE)),
-        _file_part(file, file.file_name or file.name),
-    ]
-
-
 def unwrap_v4_response(result: ExecuteResult) -> ExecuteHttpResult:
     """Turn the version 4 engine's answer into the vendor's response.
 
@@ -190,6 +117,25 @@ def _to_vendor_result(envelope: Dict[str, Any], body: Any) -> ExecuteHttpResult:
         headers=_flatten_headers(envelope.get("headers")),
         is_vendor_error=not ok,
     )
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _flatten_headers(value: Any) -> Dict[str, str]:
+    """One string per header name; the engine reports a repeated header as a list."""
+    if not isinstance(value, dict):
+        return {}
+    headers: Dict[str, str] = {}
+    for name, entry in value.items():
+        if entry is None:
+            continue
+        if isinstance(entry, list):
+            headers[name] = ", ".join(str(item) for item in entry)
+        else:
+            headers[name] = str(entry)
+    return headers
 
 
 def _parse_two_part_answer(

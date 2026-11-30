@@ -12,7 +12,7 @@ ExecuteMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 
 
 class ExecuteFile(BaseModel):
-    """A file sent with an `execute_activity` or `execute_http` call."""
+    """A file sent with an `execute_activity` call."""
 
     name: str
     """Name of the form part the connector reads the file from, e.g. `file`."""
@@ -60,7 +60,10 @@ class ExecuteActivityResult(ExecuteResult):
     """Paging state of a list response.
 
     None when the response is not a paged list, when the connector reported
-    its last page, or when `max_records` already gathered the pages.
+    its last page, or when `max_records` gathered every page. Set after a
+    `max_records` call that stopped with records left; continuing from
+    `next_page_token` starts at the next page, so records cut from the last
+    page read are not returned again.
     """
 
 
@@ -69,6 +72,9 @@ class ExecuteHttpResult(ExecuteResult):
 
     `ok`, `status`, `status_text`, `headers` and `body` describe the vendor's
     response, not the Integration Service call that carried it.
+
+    Header names are lowercase. A header the vendor sent more than once is one
+    value, joined with `, `.
     """
 
     is_vendor_error: bool = False

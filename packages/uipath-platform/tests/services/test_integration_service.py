@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 from typing import Any, Dict
 
@@ -16,10 +17,12 @@ from uipath.platform.integration_service import (
     ExecuteActivityResult,
     ExecuteFile,
     ExecuteHttpResult,
+    ExecutePage,
     ExecuteResult,
     IntegrationService,
 )
 from uipath.platform.integration_service import execution as ex
+from uipath.platform.integration_service.execution import _pagination as pagination
 
 CONNECTION_ID = "conn-123"
 
@@ -171,12 +174,34 @@ class TestPagination:
 
     def test_extract_page_none_cases(self) -> None:
         assert ex.extract_page({}, [1]) is None
+        assert ex.extract_page(paging_headers(has_more=False), [1]) is None
         assert ex.extract_page(paging_headers(), {"not": "a list"}) is None
         assert ex.extract_page(paging_headers(token=page_token("done")), [1]) is None
 
     def test_unreadable_token_is_still_a_token(self) -> None:
         page = ex.extract_page(paging_headers(token="!!not-base64!!"), [1])
         assert page is not None and page.next_page_token == "!!not-base64!!"
+
+    def test_unreadable_token_warns_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(pagination, "_warned_unreadable_token", False)
+        with caplog.at_level("WARNING", logger=pagination.logger.name):
+            ex.extract_page(paging_headers(token="!!one!!"), [1])
+            ex.extract_page(paging_headers(token="!!two!!"), [1])
+        assert len(caplog.records) == 1
+
+    def test_page_to_follow(self) -> None:
+        page = ExecutePage(has_more=True, next_page_token="t1")
+        seen: set[str] = set()
+
+        assert ex.page_to_follow(page, seen, 0) == (True, page)
+        assert seen == {"t1"}
+        # A token already issued leads back to a page already read
+        assert ex.page_to_follow(page, seen, 1) == (False, None)
+        # At the cap the page is kept, so the caller can continue from it
+        other = ExecutePage(has_more=True, next_page_token="t2")
+        assert ex.page_to_follow(other, seen, ex.MAX_FOLLOWED_PAGES) == (False, other)
 
 
 class TestV4Helpers:
@@ -195,49 +220,6 @@ class TestV4Helpers:
     )
     def test_uses_v4_engine(self, version: str | None, expected: bool) -> None:
         assert ex.uses_v4_engine(version) is expected
-
-    def test_manifest_for_json_body(self) -> None:
-        manifest = ex.build_v4_manifest(
-            connection_id="c",
-            connector_key="uipath-x",
-            method="POST",
-            url="https://api.example.com/t?a=1",
-            headers={"X-A": "1"},
-            query_params={"b": "2 3"},
-            body={"k": "v"},
-            file=None,
-        )
-        assert manifest == {
-            "outboundRequestConfig": {
-                "method": "POST",
-                "url": "https://api.example.com/t?a=1&b=2+3",
-                "headers": [
-                    {"name": "X-A", "value": "1"},
-                    {"name": "Content-Type", "value": "application/json"},
-                ],
-                "body": '{"k": "v"}',
-            },
-            "context": {"connectionId": "c", "connectorKey": "uipath-x"},
-        }
-
-    def test_manifest_keeps_caller_content_type_and_string_body(self) -> None:
-        manifest = ex.build_v4_manifest(
-            connection_id="c",
-            connector_key=None,
-            method="POST",
-            url="https://x",
-            headers={"content-type": "text/plain"},
-            query_params=None,
-            body="raw",
-            file=None,
-        )
-        assert manifest["outboundRequestConfig"] == {
-            "method": "POST",
-            "url": "https://x",
-            "headers": [{"name": "content-type", "value": "text/plain"}],
-            "body": "raw",
-        }
-        assert manifest["context"] == {"connectionId": "c"}
 
     def test_unwrap_base64_body(self) -> None:
         result = ex.unwrap_v4_response(
@@ -343,6 +325,66 @@ class TestProxyResponse:
         result = ex.unwrap_proxy_response(raw)
         assert result.status == raw.status and result.body == raw.body
         assert result.is_vendor_error is False
+
+    def test_header_names_are_lowercase_and_repeats_joined(self) -> None:
+        result = ex.unwrap_proxy_response(
+            ExecuteResult(
+                ok=True,
+                status=200,
+                body={
+                    "code": 200,
+                    "headers": {
+                        "Content-Type": "text/plain",
+                        "Set-Cookie": ["a=1", "b=2"],
+                        "X-Count": 3,
+                        "X-None": None,
+                    },
+                },
+            )
+        )
+        assert result.headers == {
+            "content-type": "text/plain",
+            "set-cookie": "a=1, b=2",
+            "x-count": "3",
+        }
+
+    @pytest.mark.parametrize("code", [99, 600, 0, -1, 200.5, "200", True, None])
+    def test_code_outside_http_range_is_not_a_vendor_response(self, code: Any) -> None:
+        raw = ExecuteResult(ok=True, status=200, body={"code": code, "body": "x"})
+        result = ex.unwrap_proxy_response(raw)
+        assert result.status == 200 and not result.is_vendor_error
+        assert result.body == {"code": code, "body": "x"}
+
+    @pytest.mark.parametrize("code,ok", [(100, False), (204, True), (599, False)])
+    def test_code_inside_http_range_is_the_vendor_status(
+        self, code: int, ok: bool
+    ) -> None:
+        result = ex.unwrap_proxy_response(
+            ExecuteResult(ok=True, status=200, body={"code": code})
+        )
+        assert result.status == code and result.ok is ok
+        assert result.is_vendor_error is (not ok)
+
+    def test_whole_number_float_code_is_accepted(self) -> None:
+        result = ex.unwrap_proxy_response(
+            ExecuteResult(ok=True, status=200, body={"code": 201.0})
+        )
+        assert result.status == 201 and isinstance(result.status, int)
+
+    def test_json_null_body_stays_none_without_a_raw_body(self) -> None:
+        result = ex.unwrap_proxy_response(
+            ExecuteResult(ok=True, status=200, body={"code": 200, "body": None})
+        )
+        assert result.ok and result.body is None
+
+    def test_serialize_vendor_body(self) -> None:
+        assert ex.serialize_vendor_body(None, "m") is None
+        assert ex.serialize_vendor_body("a=1&b=2", "m") == "a=1&b=2"
+        assert ex.serialize_vendor_body({"a": 1}, "m") == '{"a": 1}'
+        assert ex.serialize_vendor_body([1, 2], "m") == "[1, 2]"
+        for binary in (b"x", bytearray(b"x"), memoryview(b"x"), io.BytesIO(b"x")):
+            with pytest.raises(ValueError, match="m cannot send a binary or file"):
+                ex.serialize_vendor_body(binary, "m")
 
 
 class TestExecuteActivity:
@@ -580,7 +622,9 @@ class TestExecuteActivity:
         )
 
         assert result.body == [1, 2, 3, 4, 5]
-        assert result.page is None
+        # Records remain: the token continues from the page after the last one read
+        assert result.page is not None
+        assert result.page.next_page_token == page_token("4")
         assert "elements-has-more" not in result.headers
         assert "elements-next-page-token" not in result.headers
         assert len(httpx_mock.get_requests()) == 3
@@ -603,6 +647,73 @@ class TestExecuteActivity:
         result = service.execute_activity(CONNECTION_ID, "tickets", max_records=-1)
 
         assert result.body == [1, 2]
+        assert result.page is None
+
+    def test_has_more_false_is_not_followed(
+        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{instance_url}/tickets",
+            json=[1],
+            headers=paging_headers(has_more=False),
+        )
+
+        result = service.execute_activity(CONNECTION_ID, "tickets", max_records=-1)
+
+        assert result.body == [1] and result.page is None
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_repeated_page_token_stops_paging(
+        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
+    ) -> None:
+        token = page_token("2")
+        httpx_mock.add_response(
+            url=f"{instance_url}/tickets", json=[1], headers=paging_headers(token=token)
+        )
+        httpx_mock.add_response(
+            url=f"{instance_url}/tickets?nextPage={token}",
+            json=[2],
+            headers=paging_headers(token=token),
+        )
+
+        result = service.execute_activity(CONNECTION_ID, "tickets", max_records=-1)
+
+        assert result.body == [1, 2]
+        # The token leads back to a page already read: nothing to continue from
+        assert result.page is None
+        assert len(httpx_mock.get_requests()) == 2
+
+    def test_paging_stops_at_the_page_cap(
+        self,
+        httpx_mock: HTTPXMock,
+        service: IntegrationService,
+        instance_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(pagination, "MAX_FOLLOWED_PAGES", 2)
+        tokens = [page_token(str(index)) for index in range(2, 5)]
+        httpx_mock.add_response(
+            url=f"{instance_url}/tickets",
+            json=[1],
+            headers=paging_headers(token=tokens[0]),
+        )
+        httpx_mock.add_response(
+            url=f"{instance_url}/tickets?nextPage={tokens[0]}",
+            json=[2],
+            headers=paging_headers(token=tokens[1]),
+        )
+        httpx_mock.add_response(
+            url=f"{instance_url}/tickets?nextPage={tokens[1]}",
+            json=[3],
+            headers=paging_headers(token=tokens[2]),
+        )
+
+        result = service.execute_activity(CONNECTION_ID, "tickets", max_records=-1)
+
+        assert result.body == [1, 2, 3]
+        assert result.page is not None
+        assert result.page.next_page_token == tokens[2]
+        assert len(httpx_mock.get_requests()) == 3
 
     def test_max_records_within_first_page_keeps_page(
         self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
@@ -826,10 +937,6 @@ class TestExecuteActivityV4:
             headers={"X-Trace": "t"},
             body={"channel": "C1", "blocks[0].type": "section"},
             folder_key="f1",
-            # None of these apply on the version 4 engine
-            url_input_fields=["send_as"],
-            file_response=True,
-            max_records=5,
         )
 
         assert isinstance(result, ExecuteActivityResult)
@@ -918,9 +1025,31 @@ class TestExecuteActivityV4:
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
 
         assert service.execute_activity(
-            CONNECTION_ID, "tickets", connector_version="3.9.0", headers={"X": "1"}
+            CONNECTION_ID, "tickets", connector_version="3.9.0"
         ).ok
-        assert "x" not in sent(httpx_mock).headers
+
+    @pytest.mark.parametrize(
+        "kwargs,message",
+        [
+            ({"headers": {"X": "1"}}, "headers is not supported"),
+            ({"script_ref": "s"}, "script_ref is not supported"),
+            (
+                {"script_ref": "s", "headers": {"X": "1"}},
+                "script_ref, headers are not supported by execute_activity "
+                "without a version 4 connector",
+            ),
+        ],
+    )
+    def test_v4_only_options_are_refused_on_v3(
+        self,
+        httpx_mock: HTTPXMock,
+        service: IntegrationService,
+        kwargs: Dict[str, Any],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            service.execute_activity(CONNECTION_ID, "tickets", **kwargs)
+        assert httpx_mock.get_requests() == []
 
     def test_retry_follows_the_activity_method(
         self,
@@ -948,7 +1077,14 @@ class TestExecuteActivityV4:
                     "connector_key": "k",
                     "files": [ExecuteFile(name="file", content=b"x")],
                 },
-                "files are not supported",
+                "files is not supported by execute_activity on a version 4 connector",
+            ),
+            ({"connector_key": "k", "body_part_name": "p"}, "body_part_name is not"),
+            ({"connector_key": "k", "url_input_fields": ["u"]}, "url_input_fields is"),
+            ({"connector_key": "k", "file_response": True}, "file_response is not"),
+            (
+                {"connector_key": "k", "file_response": True, "max_records": 5},
+                "file_response, max_records are not supported",
             ),
             ({"connector_key": "k", "max_records": 0}, "max_records"),
         ],
@@ -965,6 +1101,22 @@ class TestExecuteActivityV4:
                 CONNECTION_ID, "Send", "POST", connector_version="4.0.0", **kwargs
             )
         assert httpx_mock.get_requests() == []
+
+    def test_unset_v3_options_are_accepted(
+        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
+    ) -> None:
+        httpx_mock.add_response(url=v4_url, json={"status": 200})
+
+        assert service.execute_activity(
+            CONNECTION_ID,
+            "Send",
+            "POST",
+            connector_version="4.0.0",
+            connector_key="k",
+            files=[],
+            url_input_fields=[],
+            file_response=False,
+        ).ok
 
     async def test_async(
         self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
@@ -1073,97 +1225,6 @@ class TestExecuteHttp:
         assert result.status == 403 and not result.is_vendor_error
         assert result.body == {"message": "forbidden"}
 
-    def test_older_connector_version_uses_v3(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
-    ) -> None:
-        httpx_mock.add_response(url=f"{instance_url}/http-request", json={"code": 200})
-
-        assert service.execute_http(CONNECTION_ID, "/x", connector_version="3.2.1").ok
-
-    def test_v4_engine(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
-    ) -> None:
-        httpx_mock.add_response(
-            url=v4_url,
-            json={"status": 200, "headers": {"h": ["a", "b"]}, "body": {"ok": 1}},
-        )
-
-        result = service.execute_http(
-            CONNECTION_ID,
-            "https://api.example.com/v2/tickets",
-            query_params={"a": "1"},
-            connector_version="4.0.0",
-            connector_key="uipath-x",
-        )
-
-        assert result.ok and result.body == {"ok": 1}
-        assert result.headers == {"h": "a, b"}
-        assert json.loads(sent(httpx_mock).content) == {
-            "outboundRequestConfig": {
-                "method": "GET",
-                "url": "https://api.example.com/v2/tickets?a=1",
-            },
-            "context": {"connectionId": CONNECTION_ID, "connectorKey": "uipath-x"},
-        }
-
-    def test_v4_vendor_error(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
-    ) -> None:
-        httpx_mock.add_response(url=v4_url, json={"status": 404, "body": "nope"})
-
-        result = service.execute_http(
-            CONNECTION_ID, "https://api.example.com/x", connector_version="4.1"
-        )
-
-        assert result.status == 404 and result.is_vendor_error
-
-    def test_v4_file_upload(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
-    ) -> None:
-        httpx_mock.add_response(url=v4_url, json={"status": 200})
-
-        service.execute_http(
-            CONNECTION_ID,
-            "https://api.example.com/files",
-            "PUT",
-            connector_version="4.0.0",
-            file=ExecuteFile(
-                name="file", content=b"%PDF-1", content_type="application/pdf"
-            ),
-        )
-
-        request = sent(httpx_mock)
-        assert request.headers["content-type"].startswith("multipart/form-data")
-        content = request.content
-        assert content.index(b'name="manifest"') < content.index(b'name="file"')
-        assert b'"bodyRef": "file"' in content
-        assert (
-            b'"attachments": [{"name": "file", "size": 6, "contentType": "application/pdf"}]'
-            in content
-        )
-        assert b"Content-Type: application/pdf\r\n\r\n%PDF-1" in content
-
-    def test_v4_binary_download(
-        self, httpx_mock: HTTPXMock, service: IntegrationService, v4_url: str
-    ) -> None:
-        document = (
-            b'--xyz\r\nContent-Type: application/json\r\n\r\n{"status": 200, "headers": {"content-type": "image/png"}}'
-            b"\r\n--xyz\r\nContent-Type: application/octet-stream\r\n\r\n\x89PNG\r\n\x00"
-            b"\r\n--xyz--\r\n"
-        )
-        httpx_mock.add_response(
-            url=v4_url,
-            content=document,
-            headers={"content-type": "multipart/mixed; boundary=xyz"},
-        )
-
-        result = service.execute_http(
-            CONNECTION_ID, "https://api.example.com/img", connector_version="4.0.0"
-        )
-
-        assert result.ok and result.body == b"\x89PNG\r\n\x00"
-        assert result.headers == {"content-type": "image/png"}
-
     def test_retry_follows_vendor_method(
         self,
         httpx_mock: HTTPXMock,
@@ -1189,22 +1250,26 @@ class TestExecuteHttp:
             ({"connection_id": "", "url": "/x"}, "connection_id is required"),
             ({"connection_id": "..", "url": "/x"}, "connection_id"),
             (
-                {
-                    "connection_id": "c",
-                    "url": "/x",
-                    "file": ExecuteFile(name="f", content=b"x"),
-                },
-                "version 4 connector",
+                {"connection_id": "c", "url": "/x", "method": "POST", "body": b"x"},
+                "cannot send a binary or file body",
             ),
             (
                 {
                     "connection_id": "c",
-                    "url": "https://x",
-                    "connector_version": "4.0.0",
-                    "body": {"a": 1},
-                    "file": ExecuteFile(name="f", content=b"x"),
+                    "url": "/x",
+                    "method": "POST",
+                    "body": bytearray(b"x"),
                 },
-                "file and body cannot both",
+                "cannot send a binary or file body",
+            ),
+            (
+                {
+                    "connection_id": "c",
+                    "url": "/x",
+                    "method": "POST",
+                    "body": io.BytesIO(b"x"),
+                },
+                "cannot send a binary or file body",
             ),
         ],
     )
@@ -1219,25 +1284,24 @@ class TestExecuteHttp:
             service.execute_http(**kwargs)
         assert httpx_mock.get_requests() == []
 
-    async def test_async_v3_and_v4(
-        self,
-        httpx_mock: HTTPXMock,
-        service: IntegrationService,
-        instance_url: str,
-        v4_url: str,
+    def test_execute_http_has_no_version_4_arguments(
+        self, service: IntegrationService
+    ) -> None:
+        for name in ("connector_version", "connector_key", "file"):
+            with pytest.raises(TypeError, match=name):
+                service.execute_http(CONNECTION_ID, "/x", **{name: "4.0.0"})
+
+    async def test_async(
+        self, httpx_mock: HTTPXMock, service: IntegrationService, instance_url: str
     ) -> None:
         httpx_mock.add_response(
             url=f"{instance_url}/http-request", json={"code": 500, "body": {"e": 1}}
         )
-        httpx_mock.add_response(url=v4_url, json={"status": 200, "body": "ok"})
 
-        v3 = await service.execute_http_async(CONNECTION_ID, "/x")
-        v4 = await service.execute_http_async(
-            CONNECTION_ID, "https://api.example.com/x", connector_version="4.0.0"
-        )
+        result = await service.execute_http_async(CONNECTION_ID, "/x")
 
-        assert v3.status == 500 and v3.is_vendor_error and v3.body == {"e": 1}
-        assert v4.ok and v4.body == "ok"
+        assert result.status == 500 and result.is_vendor_error
+        assert result.body == {"e": 1}
 
 
 def test_sdk_exposes_integration_service_and_leaves_connections_alone() -> None:
