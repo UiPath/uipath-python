@@ -1,8 +1,10 @@
+import json
 import logging
 import re
 from typing import Any, Optional
 
-from httpx import HTTPStatusError
+from httpx import HTTPStatusError, ReadTimeout, Timeout
+from tenacity import retry_if_exception, retry_if_result
 from uipath.core.guardrails import (
     GuardrailScope,
     GuardrailValidationErrorType,
@@ -11,7 +13,11 @@ from uipath.core.guardrails import (
 )
 from uipath.core.tracing import traced
 
-from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_GUARDRAILS_SOURCE
+from uipath.platform.constants import (
+    HEADER_FOLDER_KEY,
+    HEADER_GUARDRAILS_SOURCE,
+    HEADER_GUARDRAILS_TIMEOUT_MS,
+)
 
 from ..chat.llm_trace_context import build_trace_context_headers
 from ..common._base_service import BaseService
@@ -19,7 +25,8 @@ from ..common._config import UiPathApiConfig, UiPathConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
-from ..errors import EnrichedException
+from ..common.retry import is_retryable_response, is_retryable_unless_read_timeout
+from ..errors import EnrichedException, GuardrailValidationTimeoutError
 from .guardrails import (
     BYO_VALIDATOR_TYPE,
     BuiltInValidatorGuardrail,
@@ -29,7 +36,20 @@ from .guardrails import (
 
 logger = logging.getLogger(__name__)
 
-_ATTACHMENT_VALIDATE_TIMEOUT_SECONDS = 60.0
+# A validation can outlast the client's default 30 s while a provider is throttled.
+# The service is told the same wait, so it stops working when the client stops
+# waiting. Connecting keeps the default.
+_VALIDATE_RESPONSE_TIMEOUT_SECONDS = 150.0
+_VALIDATE_TIMEOUT = Timeout(30.0, read=_VALIDATE_RESPONSE_TIMEOUT_SECONDS)
+
+# The retries of ``BaseService.request``, minus the one after a read timeout: the
+# service has the request, and sending it again starts the validation over.
+_request_without_read_timeout_retry = BaseService.request.retry_with(  # type: ignore[attr-defined]
+    retry=(
+        retry_if_exception(is_retryable_unless_read_timeout)
+        | retry_if_result(is_retryable_response)
+    )
+)
 
 
 # x-uipath-traceparent-id header format: {version}-{trace_id}-{span_id}[-{trace_flags}]
@@ -133,7 +153,6 @@ class GuardrailsService(BaseService):
         except ValueError:
             return None
 
-    @traced("evaluate_guardrail", run_type="uipath")
     def evaluate_guardrail(
         self,
         input_data: str | dict[str, Any],
@@ -164,14 +183,92 @@ class GuardrailsService(BaseService):
 
         Returns:
             GuardrailValidationResult: The outcome of the guardrail evaluation.
+
+        Raises:
+            GuardrailValidationTimeoutError: The service did not answer in time.
+                The request is not sent again.
         """
-        parameters = [
-            param.model_dump(by_alias=True) for param in guardrail.validator_parameters
-        ]
+        # In a job, the Guardrails Service publishes its own span for this
+        # evaluation, so a client span would only duplicate it. Local runs don't
+        # get that span in their trace, so they keep the client one.
+        evaluate = (
+            self._evaluate_guardrail
+            if UiPathConfig.job_key
+            else self._traced_evaluate_guardrail
+        )
+        return evaluate(
+            input_data,
+            guardrail,
+            attachments=attachments,
+            termination_mode=termination_mode,
+            scope=scope,
+            execution_stage=execution_stage,
+            action_type=action_type,
+        )
+
+    @traced("evaluate_guardrail", run_type="uipath")
+    def _traced_evaluate_guardrail(
+        self,
+        input_data: str | dict[str, Any],
+        guardrail: BuiltInValidatorGuardrail,
+        **options: Any,
+    ) -> GuardrailValidationResult:
+        return self._evaluate_guardrail(input_data, guardrail, **options)
+
+    def _evaluate_guardrail(
+        self,
+        input_data: str | dict[str, Any],
+        guardrail: BuiltInValidatorGuardrail,
+        *,
+        attachments: list[GuardrailAttachment] | None = None,
+        termination_mode: GuardrailTerminationMode | None = None,
+        scope: GuardrailScope | None = None,
+        execution_stage: str | None = None,
+        action_type: str | None = None,
+    ) -> GuardrailValidationResult:
+        spec = RequestSpec(
+            method="POST",
+            endpoint=Endpoint("/agentsruntime_/api/execution/guardrails/validate"),
+            json=self._build_validate_payload(
+                input_data,
+                guardrail,
+                attachments,
+                termination_mode,
+                scope=scope,
+                execution_stage=execution_stage,
+                action_type=action_type,
+            ),
+        )
+        request_kwargs: dict[str, Any] = {
+            "json": spec.json,
+            "headers": self._build_validate_headers(spec, attachments),
+            "timeout": _VALIDATE_TIMEOUT,
+        }
+
+        response_data, span_id = self._send_validate_request(
+            spec, request_kwargs, guardrail.name
+        )
+        return self._to_validation_result(response_data, span_id, guardrail.name)
+
+    @staticmethod
+    def _build_validate_payload(
+        input_data: str | dict[str, Any],
+        guardrail: BuiltInValidatorGuardrail,
+        attachments: list[GuardrailAttachment] | None,
+        termination_mode: GuardrailTerminationMode | None,
+        *,
+        scope: GuardrailScope | None = None,
+        execution_stage: str | None = None,
+        action_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Build the body of a validate request."""
         payload: dict[str, Any] = {
             "validator": guardrail.validator_type,
             "input": input_data if isinstance(input_data, str) else str(input_data),
-            "parameters": parameters,
+            "parameters": [
+                param.model_dump(by_alias=True)
+                for param in guardrail.validator_parameters
+            ],
             "guardrailName": guardrail.name,
         }
         if guardrail.validator_type == BYO_VALIDATOR_TYPE:
@@ -190,16 +287,20 @@ class GuardrailsService(BaseService):
             payload["executionStage"] = execution_stage
         if action_type is not None:
             payload["actionType"] = action_type
-        spec = RequestSpec(
-            method="POST",
-            endpoint=Endpoint("/agentsruntime_/api/execution/guardrails/validate"),
-            json=payload,
-        )
-        # Include trace context headers for server-side span correlation, plus
-        # the execution source (x-uipath-guardrails-source) and job key headers
-        # for licensing/metering correlation. The execution source is read from
-        # the execution context, propagated from the runtime context.
-        trace_headers = build_trace_context_headers(extra_baggage=["source=agents"])
+        return payload
+
+    def _build_validate_headers(
+        self,
+        spec: RequestSpec,
+        attachments: list[GuardrailAttachment] | None,
+    ) -> dict[str, str]:
+        """Build the headers of a validate request.
+
+        Includes trace context headers for server-side span correlation, plus
+        the execution source (x-uipath-guardrails-source) and job key headers
+        for licensing/metering correlation. The execution source is read from
+        the execution context, propagated from the runtime context.
+        """
         source_headers: dict[str, str] = {}
         execution_source = self._execution_context.execution_source
         if execution_source:
@@ -207,62 +308,58 @@ class GuardrailsService(BaseService):
         folder_headers: dict[str, str] = {}
         if attachments and UiPathConfig.folder_key:
             folder_headers[HEADER_FOLDER_KEY] = UiPathConfig.folder_key
-        request_headers = {
+        return {
             **(spec.headers or {}),
-            **trace_headers,
+            **build_trace_context_headers(extra_baggage=["source=agents"]),
             **source_headers,
             **header_job_key(),
             **folder_headers,
+            HEADER_GUARDRAILS_TIMEOUT_MS: str(
+                int(_VALIDATE_RESPONSE_TIMEOUT_SECONDS * 1000)
+            ),
         }
-        request_kwargs: dict[str, Any] = {
-            "json": spec.json,
-            "headers": request_headers,
-        }
-        if attachments:
-            request_kwargs["timeout"] = _ATTACHMENT_VALIDATE_TIMEOUT_SECONDS
 
-        span_id = None
+    def _send_validate_request(
+        self,
+        spec: RequestSpec,
+        request_kwargs: dict[str, Any],
+        guardrail_name: str,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Send a validate request; return the response body and the service span id."""
         try:
-            response = self.request(
-                spec.method,
-                url=spec.endpoint,
-                **request_kwargs,
+            response = _request_without_read_timeout_retry(
+                self, spec.method, url=spec.endpoint, **request_kwargs
             )
-            span_id = self._extract_span_id_from_traceparent(
-                response.headers.get("x-uipath-traceparent-id")
-            )
-            response_data = response.json()
+        except ReadTimeout as e:
+            raise GuardrailValidationTimeoutError(
+                guardrail_name,
+                _VALIDATE_RESPONSE_TIMEOUT_SECONDS,
+                request=e.request,
+            ) from e
         except EnrichedException as e:
-            # Handle 403 responses: API returns 403 with valid JSON body for
-            # ENTITLEMENTS_MISSING or FEATURE_DISABLED cases
-            if e.status_code == 403:
-                # Access the original HTTPStatusError to get the full response
-                original_error = e.__cause__
-                if (
-                    isinstance(original_error, HTTPStatusError)
-                    and original_error.response
-                ):
-                    try:
-                        span_id = self._extract_span_id_from_traceparent(
-                            original_error.response.headers.get(
-                                "x-uipath-traceparent-id"
-                            )
-                        )
-                        response_data = original_error.response.json()
-                    except Exception:
-                        # If JSON parsing fails, re-raise the original exception
-                        raise
-                else:
-                    # Try to parse from response_content if available
-                    try:
-                        import json
-
-                        response_data = json.loads(e.response_content)
-                    except Exception:
-                        raise
-            else:
+            # The API returns 403 with a valid JSON body for ENTITLEMENTS_MISSING
+            # or FEATURE_DISABLED; any other error is raised.
+            if e.status_code != 403:
                 raise
+            # Read the full response from the original HTTPStatusError when
+            # there is one, else parse the body kept on the exception.
+            original_error = e.__cause__
+            if isinstance(original_error, HTTPStatusError) and original_error.response:
+                response = original_error.response
+            else:
+                return json.loads(e.response_content), None
+        span_id = self._extract_span_id_from_traceparent(
+            response.headers.get("x-uipath-traceparent-id")
+        )
+        return response.json(), span_id
 
+    def _to_validation_result(
+        self,
+        response_data: dict[str, Any],
+        span_id: str | None,
+        guardrail_name: str,
+    ) -> GuardrailValidationResult:
+        """Map a validate response body to a GuardrailValidationResult."""
         result_str = response_data.get("result", "")
         reason = response_data.get("details", "")
 
@@ -272,7 +369,7 @@ class GuardrailsService(BaseService):
             # guardrail action still fires, and report why on error_type.
             logger.warning(
                 "Guardrail '%s' could not be evaluated (%s): %s",
-                guardrail.name,
+                guardrail_name,
                 result_str,
                 reason,
             )
@@ -280,7 +377,6 @@ class GuardrailsService(BaseService):
         else:
             result = self._parse_result(result_str)
 
-        # Prepare model data
         model_data: dict[str, Any] = {
             "result": result.value,
             "reason": reason,
