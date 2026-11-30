@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from uipath.eval._helpers._edit_distance import levenshtein_distance
 from uipath.eval.evaluators import (
     JsonSimilarityEvaluator,
     LegacyJsonSimilarityEvaluator,
@@ -265,13 +266,6 @@ def _reference_levenshtein(source: str, target: str) -> int:
     return rows[-1][-1]
 
 
-@pytest.fixture(params=[JsonSimilarityEvaluator, LegacyJsonSimilarityEvaluator])
-def levenshtein(request: pytest.FixtureRequest) -> Any:
-    """The edit-distance method of each JSON similarity evaluator."""
-    evaluator_class = request.param
-    return evaluator_class.__new__(evaluator_class)._levenshtein
-
-
 class TestLevenshtein:
     @pytest.mark.parametrize(
         ("source", "target", "expected"),
@@ -285,41 +279,69 @@ class TestLevenshtein:
             ("prefix-a-suffix", "prefix-b-suffix", 1),
             ("abc", "abcabc", 3),
             ("aXa", "aa", 1),
+            ("prefixX", "prefix", 1),
+            ("Xsuffix", "suffix", 1),
+            ("文𐐀olé", "文𐐀olè", 1),
         ],
     )
-    def test_known_distances(
-        self, levenshtein: Any, source: str, target: str, expected: int
-    ) -> None:
-        assert levenshtein(source, target) == expected
-        assert levenshtein(target, source) == expected
+    def test_known_distances(self, source: str, target: str, expected: int) -> None:
+        assert levenshtein_distance(source, target) == expected
+        assert levenshtein_distance(target, source) == expected
 
-    def test_matches_reference_on_random_strings(self, levenshtein: Any) -> None:
+    def test_matches_reference_on_random_strings(self) -> None:
         rng = random.Random(7)
         for _ in range(300):
-            source = "".join(rng.choices("abc", k=rng.randint(0, 12)))
-            target = "".join(rng.choices("abc", k=rng.randint(0, 12)))
-            assert levenshtein(source, target) == _reference_levenshtein(source, target)
+            source = "".join(rng.choices("abcé漢𐐀", k=rng.randint(0, 12)))
+            target = "".join(rng.choices("abcé漢𐐀", k=rng.randint(0, 12)))
+            assert levenshtein_distance(source, target) == _reference_levenshtein(
+                source, target
+            )
 
-    def test_long_identical_strings_do_no_matrix_work(self, levenshtein: Any) -> None:
+    def test_long_identical_strings_do_no_matrix_work(self) -> None:
         text = "lorem ipsum " * 170
         tracemalloc.start()
         try:
-            assert levenshtein(text, text) == 0
+            assert levenshtein_distance(text, text) == 0
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
         assert peak < 1_000_000
 
-    def test_memory_stays_linear_for_long_different_strings(
-        self, levenshtein: Any
-    ) -> None:
+    def test_memory_stays_linear_for_long_different_strings(self) -> None:
         source, target = "ab" * 750, "ba" * 750
         tracemalloc.start()
         try:
-            distance = levenshtein(source, target)
+            distance = levenshtein_distance(source, target)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
         assert distance == 2
         # The full matrix for these 1500-char strings held about 18 MB.
         assert peak < 1_000_000
+
+
+@pytest.mark.parametrize(
+    "evaluator_type", [JsonSimilarityEvaluator, LegacyJsonSimilarityEvaluator]
+)
+def test_long_document_similarity_uses_shared_distance(
+    evaluator_type: type[JsonSimilarityEvaluator] | type[LegacyJsonSimilarityEvaluator],
+) -> None:
+    evaluator = evaluator_type.__new__(evaluator_type)
+    expected = "a" * 3500 + "x" + "é" * 3682
+    actual = "a" * 3500 + "y" + "é" * 3682
+    assert evaluator._compare_strings(expected, actual) == (
+        pytest.approx(1 - 1 / len(expected)),
+        1.0,
+    )
+
+
+def test_empty_against_long_unicode_string_skips_buffer_allocation() -> None:
+    text = "𐐀" * 1_000_000
+    tracemalloc.start()
+    try:
+        assert levenshtein_distance(text, "") == len(text)
+        assert levenshtein_distance("", text) == len(text)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 32_768

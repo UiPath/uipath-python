@@ -1,9 +1,9 @@
 """JSON similarity evaluator for flexible structural comparison of outputs."""
 
 import math
-import os
 from typing import Any, Tuple
 
+from .._helpers._edit_distance import levenshtein_distance
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -158,7 +158,7 @@ class JsonSimilarityEvaluator(
         total = 1.0
         if not expected_string and not actual_string:
             return 1.0, total
-        distance = self._levenshtein(expected_string, actual_string)
+        distance = levenshtein_distance(expected_string, actual_string)
         max_length = max(len(expected_string), len(actual_string))
         similarity = 1.0 - (distance / max_length) if max_length else 1.0
         similarity = max(0.0, min(1.0, similarity))
@@ -172,36 +172,6 @@ class JsonSimilarityEvaluator(
         if isinstance(token_node, list):
             return sum(self._count_leaves(child_value) for child_value in token_node)
         return 1.0
-
-    def _levenshtein(self, source_text: str, target_text: str) -> int:
-        if source_text == target_text:
-            return 0
-        # A shared prefix or suffix never changes the distance, so compare only the middle.
-        prefix_len = len(os.path.commonprefix([source_text, target_text]))
-        source_text, target_text = source_text[prefix_len:], target_text[prefix_len:]
-        suffix_len = len(os.path.commonprefix([source_text[::-1], target_text[::-1]]))
-        if suffix_len:
-            source_text, target_text = (
-                source_text[:-suffix_len],
-                target_text[:-suffix_len],
-            )
-        # Two rows of the shorter string replace the full matrix, which needed gigabytes for long strings.
-        if len(source_text) < len(target_text):
-            source_text, target_text = target_text, source_text
-        previous_row = list(range(len(target_text) + 1))
-        for row_idx, source_char in enumerate(source_text, start=1):
-            current_row = [row_idx]
-            for col_idx, target_char in enumerate(target_text, start=1):
-                current_row.append(
-                    min(
-                        previous_row[col_idx] + 1,  # deletion
-                        current_row[col_idx - 1] + 1,  # insertion
-                        previous_row[col_idx - 1]
-                        + (source_char != target_char),  # substitution
-                    )
-                )
-            previous_row = current_row
-        return previous_row[-1]
 
     def _is_number(self, value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool)
