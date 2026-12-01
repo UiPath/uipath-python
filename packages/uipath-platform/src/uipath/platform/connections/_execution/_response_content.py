@@ -2,7 +2,8 @@
 
 import json
 import logging
-from typing import Any, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any
 
 from httpx import Response
 
@@ -40,7 +41,7 @@ _BINARY_CONTENT_TYPE_PREFIXES = (
 )
 
 
-def header_value(headers: Mapping[str, str], name: str) -> Optional[str]:
+def header_value(headers: Mapping[str, str], name: str) -> str | None:
     """Read a header from a flat mapping whatever the case of its name."""
     direct = headers.get(name)
     if direct is not None:

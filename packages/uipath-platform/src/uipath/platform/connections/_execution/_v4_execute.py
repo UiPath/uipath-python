@@ -3,7 +3,7 @@
 import base64
 import json
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 from ..execution_types import (
     ExecuteActivityResult,
@@ -21,7 +21,7 @@ _CRLF = b"\r\n"
 _HEADER_END = b"\r\n\r\n"
 
 
-def uses_v4_engine(connector_version: Optional[str]) -> bool:
+def uses_v4_engine(connector_version: str | None) -> bool:
     """True when a connector of this version runs on the version 4 engine.
 
     That is major version 4 or later. A missing or unreadable version means
@@ -39,15 +39,15 @@ def build_v4_activity_manifest(
     connector_key: str,
     script_ref: str,
     body: Any,
-    query_params: Optional[Dict[str, str]],
-    headers: Optional[Dict[str, str]],
-) -> Dict[str, Any]:
+    query_params: dict[str, str] | None,
+    headers: dict[str, str] | None,
+) -> dict[str, Any]:
     """Build the version 4 request that runs one connector activity.
 
     The engine finds the activity's script by its reference and hands it the
     body, query and headers as the inbound call.
     """
-    request: Dict[str, Any] = {}
+    request: dict[str, Any] = {}
     if body is not None:
         request["body"] = body
     if query_params:
@@ -105,7 +105,7 @@ def unwrap_v4_response(result: ExecuteResult) -> ExecuteHttpResult:
     return _to_vendor_result(result.body, body)
 
 
-def _to_vendor_result(envelope: Dict[str, Any], body: Any) -> ExecuteHttpResult:
+def _to_vendor_result(envelope: dict[str, Any], body: Any) -> ExecuteHttpResult:
     reported = envelope.get("status")
     status: int = reported if isinstance(reported, int) and _is_int(reported) else 0
     ok = 200 <= status < 300
@@ -123,11 +123,11 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _flatten_headers(value: Any) -> Dict[str, str]:
+def _flatten_headers(value: Any) -> dict[str, str]:
     """One string per header name; the engine reports a repeated header as a list."""
     if not isinstance(value, dict):
         return {}
-    headers: Dict[str, str] = {}
+    headers: dict[str, str] = {}
     for name, entry in value.items():
         if entry is None:
             continue
@@ -140,7 +140,7 @@ def _flatten_headers(value: Any) -> Dict[str, str]:
 
 def _parse_two_part_answer(
     document: bytes, content_type: str
-) -> Tuple[Dict[str, Any], bytes]:
+) -> tuple[dict[str, Any], bytes]:
     """Read the two-part answer: the JSON description, then the vendor's bytes.
 
     An answer without its closing delimiter was cut short and is refused.

@@ -2,7 +2,7 @@
 
 import base64
 import re
-from typing import Dict, Optional, Sequence
+from collections.abc import Sequence
 from urllib.parse import unquote, urlsplit
 
 # Paging parameters. Their values are tokens the connector reads as they are.
@@ -20,8 +20,8 @@ def looks_like_url(value: str) -> bool:
 
 
 def encode_url_inputs(
-    query: Optional[Dict[str, str]], fields: Optional[Sequence[str]]
-) -> Optional[Dict[str, str]]:
+    query: dict[str, str] | None, fields: Sequence[str] | None
+) -> dict[str, str] | None:
     """Base64-encode the query values that carry a URL.
 
     Integration Service rejects a request whose query holds an encoded slash,
@@ -35,7 +35,7 @@ def encode_url_inputs(
 
     flagged = {_ARRAY_MARKER_RE.sub("", name).lower() for name in fields}
 
-    encoded: Optional[Dict[str, str]] = None
+    encoded: dict[str, str] | None = None
     for key, value in query.items():
         name = key.lower()
         if (

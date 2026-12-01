@@ -3,7 +3,7 @@
 Used by `ConnectionsService.execute_activity` and `ConnectionsService.execute_http`.
 """
 
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -18,9 +18,9 @@ class ExecuteFile(BaseModel):
     """Name of the form part the connector reads the file from, e.g. `file`."""
     content: bytes
     """The file's bytes."""
-    file_name: Optional[str] = None
+    file_name: str | None = None
     """File name reported to the connector."""
-    content_type: Optional[str] = None
+    content_type: str | None = None
     """Content type of the file. Defaults to `application/octet-stream`."""
 
 
@@ -49,14 +49,14 @@ class ExecuteResult(BaseModel):
     """HTTP reason phrase."""
     body: Any = None
     """Parsed JSON when the response is JSON, the raw text otherwise, `bytes` for a file."""
-    headers: Dict[str, str] = {}
+    headers: dict[str, str] = {}
     """Response headers."""
 
 
 class ExecuteActivityResult(ExecuteResult):
     """Result of `ConnectionsService.execute_activity`."""
 
-    page: Optional[ExecutePage] = None
+    page: ExecutePage | None = None
     """Paging state of a list response.
 
     None when the response is not a paged list, when the connector reported

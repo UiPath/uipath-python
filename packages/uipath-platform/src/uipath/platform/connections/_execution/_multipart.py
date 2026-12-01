@@ -1,7 +1,8 @@
 """Multipart form of a connector call that uploads files."""
 
 import json
-from typing import Any, List, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from ..execution_types import (
     ExecuteFile,
@@ -26,14 +27,14 @@ def _file_part(file: ExecuteFile, file_name: str) -> MultipartPart:
 
 
 def build_multipart(
-    files: Sequence[ExecuteFile], body: Any, body_part_name: Optional[str] = None
-) -> List[MultipartPart]:
+    files: Sequence[ExecuteFile], body: Any, body_part_name: str | None = None
+) -> list[MultipartPart]:
     """Build the multipart form of a connector call that uploads files.
 
     Each file is one part, and a non-empty body travels as a JSON part of its
     own, ahead of the files.
     """
-    parts: List[MultipartPart] = []
+    parts: list[MultipartPart] = []
 
     is_empty = body is None or (isinstance(body, (dict, list)) and len(body) == 0)
     if not is_empty:

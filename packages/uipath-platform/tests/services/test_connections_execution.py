@@ -1,9 +1,10 @@
 import base64
 import io
 import json
-from typing import Any, Dict, List
+from typing import Any
 from unittest.mock import MagicMock
 
+import anyio
 import httpx
 import pytest
 from pytest_httpx import HTTPXMock
@@ -21,8 +22,8 @@ from uipath.platform.connections import (
     ExecutePage,
     ExecuteResult,
 )
-from uipath.platform.connections import execution as ex
-from uipath.platform.connections.execution import _pagination as pagination
+from uipath.platform.connections import _execution as ex
+from uipath.platform.connections._execution import _pagination as pagination
 from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_USER_AGENT
 from uipath.platform.orchestrator._folder_service import FolderService
 
@@ -55,7 +56,7 @@ def page_token(provider_next_page: str = "2") -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def paging_headers(has_more: bool = True, token: str | None = None) -> Dict[str, str]:
+def paging_headers(has_more: bool = True, token: str | None = None) -> dict[str, str]:
     return {
         "elements-has-more": "true" if has_more else "false",
         "elements-next-page-token": token or page_token(),
@@ -94,6 +95,35 @@ class TestBodyPaths:
         assert ex.expand_body_paths({"items[0].a": 1, "items[*]": {"b": {"c": 2}}}) == {
             "items": [{"a": 1, "b": {"c": 2}}]
         }
+
+    def test_caller_body_is_not_changed(self) -> None:
+        fields = {"project": "P"}
+        tags = [{"name": "a"}]
+        body = {
+            "fields": fields,
+            "fields.summary": "new",
+            "tags": tags,
+            "tags[*].on": 1,
+        }
+
+        expanded = ex.expand_body_paths(body)
+
+        assert expanded == {
+            "fields": {"project": "P", "summary": "new"},
+            "tags": [{"name": "a", "on": 1}],
+        }
+        assert fields == {"project": "P"}
+        assert tags == [{"name": "a"}]
+
+    def test_value_given_through_a_path_is_not_changed(self) -> None:
+        project = {"key": "P"}
+
+        expanded = ex.expand_body_paths(
+            {"fields.project": project, "fields.project.id": 7}
+        )
+
+        assert expanded == {"fields": {"project": {"key": "P", "id": 7}}}
+        assert project == {"key": "P"}
 
 
 class TestUrlInputs:
@@ -149,7 +179,7 @@ class TestResponseContent:
             ({}, False),
         ],
     )
-    def test_is_file_response(self, headers: Dict[str, str], expected: bool) -> None:
+    def test_is_file_response(self, headers: dict[str, str], expected: bool) -> None:
         assert ex.is_file_response(headers) is expected
 
     def test_to_result_parses_json_and_keeps_text(self) -> None:
@@ -191,7 +221,9 @@ class TestPagination:
     def test_unreadable_token_warns_once(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        monkeypatch.setattr(pagination, "_warned_unreadable_token", False)
+        monkeypatch.setattr(
+            pagination, "_unreadable_token_warning", pagination._WarnOnce()
+        )
         with caplog.at_level("WARNING", logger=pagination.logger.name):
             ex.extract_page(paging_headers(token="!!one!!"), [1])
             ex.extract_page(paging_headers(token="!!two!!"), [1])
@@ -770,6 +802,33 @@ class TestExecuteActivity:
         assert result.ok and result.body == [1]
         assert len(httpx_mock.get_requests()) == 3
 
+    @pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
+    @pytest.mark.anyio
+    async def test_async_retry_waits_on_any_backend(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        waits: list[float] = []
+        real_sleep = anyio.sleep
+
+        async def no_wait(delay: float) -> None:
+            waits.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("anyio.sleep", no_wait)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=503)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[1])
+
+        result = await service.execute_activity_async(
+            CONNECTION_ID, "tickets", max_retries=1
+        )
+
+        assert result.ok and result.body == [1]
+        assert len(waits) == 1
+
     def test_retry_gives_up_with_last_response(
         self,
         httpx_mock: HTTPXMock,
@@ -852,7 +911,7 @@ class TestExecuteActivity:
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
-        kwargs: Dict[str, Any],
+        kwargs: dict[str, Any],
         message: str,
     ) -> None:
         with pytest.raises(ValueError, match=message):
@@ -1050,7 +1109,7 @@ class TestExecuteActivityV4:
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
-        kwargs: Dict[str, Any],
+        kwargs: dict[str, Any],
         message: str,
     ) -> None:
         with pytest.raises(ValueError, match=message):
@@ -1099,7 +1158,7 @@ class TestExecuteActivityV4:
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
-        kwargs: Dict[str, Any],
+        kwargs: dict[str, Any],
         message: str,
     ) -> None:
         with pytest.raises(ValueError, match=message):
@@ -1283,7 +1342,7 @@ class TestExecuteHttp:
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
-        kwargs: Dict[str, Any],
+        kwargs: dict[str, Any],
         message: str,
     ) -> None:
         with pytest.raises(ValueError, match=message):
@@ -1316,7 +1375,7 @@ class TestRenewedToken:
     @pytest.fixture
     def renewed(
         self, service: ConnectionsService, monkeypatch: pytest.MonkeyPatch
-    ) -> List[str]:
+    ) -> list[str]:
         tokens = ["first", "second", "third"]
         service._config.secret_from_environment = True
         monkeypatch.setattr(service, "_current_secret", lambda: tokens.pop(0))
@@ -1327,7 +1386,7 @@ class TestRenewedToken:
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
         instance_url: str,
-        renewed: List[str],
+        renewed: list[str],
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
         httpx_mock.add_response(url=f"{instance_url}/http-request", json={"code": 200})
@@ -1345,7 +1404,7 @@ class TestRenewedToken:
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
         instance_url: str,
-        renewed: List[str],
+        renewed: list[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr("time.sleep", lambda _: None)
@@ -1364,7 +1423,7 @@ class TestRenewedToken:
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
         instance_url: str,
-        renewed: List[str],
+        renewed: list[str],
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
 

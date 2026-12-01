@@ -1,7 +1,8 @@
 """The request of an execute call: constants, endpoints and method checks."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 from urllib.parse import quote
 
 ELEMENT_INSTANCES_BASE = "/elements_/v3/element/instances"
@@ -17,7 +18,7 @@ OCTET_STREAM = "application/octet-stream"
 CONTENT_TYPE = "content-type"
 CONTENT_DISPOSITION = "content-disposition"
 
-MultipartPart = Tuple[str, Tuple[Optional[str], Any, Optional[str]]]
+MultipartPart = tuple[str, tuple[str | None, Any, str | None]]
 
 
 @dataclass
@@ -26,16 +27,16 @@ class ExecuteRequest:
 
     method: str
     endpoint: str
-    params: Optional[Dict[str, str]] = None
+    params: dict[str, str] | None = None
     body: Any = None
     has_body: bool = False
-    files: Optional[List[MultipartPart]] = None
+    files: list[MultipartPart] | None = None
     file_response: bool = False
-    folder_key: Optional[str] = None
-    folder_path: Optional[str] = None
+    folder_key: str | None = None
+    folder_path: str | None = None
     max_retries: int = 0
     retryable: bool = False
-    timeout: Optional[float] = None
+    timeout: float | None = None
 
 
 def normalize_method(method: str, caller: str) -> str:
@@ -48,7 +49,7 @@ def normalize_method(method: str, caller: str) -> str:
     return normalized
 
 
-def is_retryable_method(method: str, retry_methods: Optional[Sequence[str]]) -> bool:
+def is_retryable_method(method: str, retry_methods: Sequence[str] | None) -> bool:
     """True when a failed call with this method may be sent again."""
     allowed = (
         DEFAULT_RETRY_METHODS

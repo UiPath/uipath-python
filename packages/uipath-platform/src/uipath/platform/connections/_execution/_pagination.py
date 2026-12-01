@@ -5,8 +5,9 @@ import binascii
 import json
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any
 
 from ..execution_types import (
     ExecuteActivityResult,
@@ -27,14 +28,30 @@ MAX_FOLLOWED_PAGES = 1000
 
 logger = logging.getLogger(__name__)
 # Some connectors issue tokens that are not base64url JSON; one warning covers them all.
-_warned_unreadable_token = False
+
+
+class _WarnOnce:
+    """Lets one warning through for the life of the process."""
+
+    def __init__(self) -> None:
+        self._warned = False
+
+    def first_time(self) -> bool:
+        """True on the first call only."""
+        if self._warned:
+            return False
+        self._warned = True
+        return True
+
+
+_unreadable_token_warning = _WarnOnce()
 
 _ALL_RECORDS = -1
 # Marker a connector puts in its page token once the list is exhausted.
 _PROVIDER_DONE = "DONE"
 
 
-def resolve_max_records(max_records: Optional[int], caller: str) -> Optional[float]:
+def resolve_max_records(max_records: int | None, caller: str) -> float | None:
     """Turn the caller's `max_records` into the record limit to page up to.
 
     Returns None when paging is off and `math.inf` for every record.
@@ -58,9 +75,7 @@ def _is_token_exhausted(token: str) -> bool:
     except (ValueError, binascii.Error):
         # An unreadable token is still a usable token: only a decodable one can
         # say the list is done.
-        global _warned_unreadable_token
-        if not _warned_unreadable_token:
-            _warned_unreadable_token = True
+        if _unreadable_token_warning.first_time():
             logger.warning(
                 "execute_activity: page token could not be decoded, "
                 "treating it as a next page"
@@ -75,7 +90,7 @@ def _is_token_exhausted(token: str) -> bool:
     )
 
 
-def extract_page(headers: Mapping[str, str], body: Any) -> Optional[ExecutePage]:
+def extract_page(headers: Mapping[str, str], body: Any) -> ExecutePage | None:
     """Read the paging state of a list response.
 
     Returns the paging state when the connector has more records, otherwise
@@ -95,7 +110,7 @@ def extract_page(headers: Mapping[str, str], body: Any) -> Optional[ExecutePage]
     return ExecutePage(has_more=True, next_page_token=next_page_token)
 
 
-def strip_pagination_headers(headers: Mapping[str, str]) -> Dict[str, str]:
+def strip_pagination_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Drop the paging headers, for a result whose pages were already gathered."""
     dropped = (HAS_MORE_HEADER, NEXT_PAGE_TOKEN_HEADER)
     return {key: value for key, value in headers.items() if key.lower() not in dropped}
@@ -115,9 +130,7 @@ def next_page_request(request: ExecuteRequest, page: ExecutePage) -> ExecuteRequ
     return replace(request, params=params)
 
 
-def needs_paging(
-    method: str, max_records: Optional[float], first: ExecuteResult
-) -> bool:
+def needs_paging(method: str, max_records: float | None, first: ExecuteResult) -> bool:
     """True when `max_records` asks the call to follow the connector's pages."""
     return (
         max_records is not None
@@ -128,8 +141,8 @@ def needs_paging(
 
 
 def page_to_follow(
-    page: ExecutePage, seen_tokens: Set[str], followed: int
-) -> Tuple[bool, Optional[ExecutePage]]:
+    page: ExecutePage, seen_tokens: set[str], followed: int
+) -> tuple[bool, ExecutePage | None]:
     """Decide whether a call that gathers pages follows this one.
 
     Paging stops when the connector hands back a token it already issued, or
@@ -158,10 +171,10 @@ def page_to_follow(
 def gathered_result(
     first: ExecuteResult,
     last: ExecuteResult,
-    records: List[Any],
+    records: list[Any],
     max_records: float,
     followed: int,
-    page: Optional[ExecutePage],
+    page: ExecutePage | None,
 ) -> ExecuteActivityResult:
     """The result of a call that followed pages: every record gathered, as one list.
 
@@ -194,7 +207,7 @@ class PageGathering:
         self,
         request: ExecuteRequest,
         first: ExecuteResult,
-        max_records: Optional[float],
+        max_records: float | None,
         on_v4: bool,
     ) -> None:
         """Start from the first response of the call."""
@@ -202,11 +215,11 @@ class PageGathering:
         self._first = first
         self._last = first
         self._limit = max_records
-        self._records: List[Any] = []
-        self._seen_tokens: Set[str] = set()
+        self._records: list[Any] = []
+        self._seen_tokens: set[str] = set()
         self._followed = 0
-        self._page: Optional[ExecutePage] = None
-        self._done: Optional[ExecuteActivityResult] = None
+        self._page: ExecutePage | None = None
+        self._done: ExecuteActivityResult | None = None
 
         if on_v4:
             self._done = to_v4_activity_result(first)
@@ -218,7 +231,7 @@ class PageGathering:
             self._records = list(first.body)
             self._page = extract_page(first.headers, first.body)
 
-    def next_request(self) -> Optional[ExecuteRequest]:
+    def next_request(self) -> ExecuteRequest | None:
         """The request for the next page, or None when the call is finished."""
         if self._done is not None or self._limit is None or self._page is None:
             return None

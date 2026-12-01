@@ -2,7 +2,7 @@
 
 import io
 import json
-from typing import Any, Dict, Optional
+from typing import Any
 
 from ..execution_types import (
     ExecuteHttpResult,
@@ -15,7 +15,7 @@ def _is_binary_body(body: Any) -> bool:
     return isinstance(body, (bytes, bytearray, memoryview, io.IOBase))
 
 
-def serialize_vendor_body(body: Any, caller: str) -> Optional[str]:
+def serialize_vendor_body(body: Any, caller: str) -> str | None:
     """The vendor body as the string Integration Service takes.
 
     A string is sent as is, anything else as JSON. Bytes and files are refused.
@@ -33,15 +33,15 @@ def serialize_vendor_body(body: Any, caller: str) -> Optional[str]:
 def build_proxy_body(
     method: str,
     url: str,
-    headers: Optional[Dict[str, str]],
-    query_params: Optional[Dict[str, str]],
-    body: Optional[str],
-) -> Dict[str, Any]:
+    headers: dict[str, str] | None,
+    query_params: dict[str, str] | None,
+    body: str | None,
+) -> dict[str, Any]:
     """The request the version 3 passthrough accepts for one vendor call.
 
     `body` is the vendor body already serialized by `serialize_vendor_body`.
     """
-    payload: Dict[str, Any] = {"method": method, "url": url}
+    payload: dict[str, Any] = {"method": method, "url": url}
     if headers is not None:
         payload["headers"] = headers
     if query_params is not None:
@@ -94,14 +94,14 @@ def _is_http_status(code: Any) -> bool:
     return float(code).is_integer() and 100 <= code <= 599
 
 
-def _to_header_record(value: Any) -> Dict[str, str]:
+def _to_header_record(value: Any) -> dict[str, str]:
     """The vendor's headers as a flat record with lowercase names.
 
     A header sent more than once arrives as a list and is joined with `, `.
     """
     if not isinstance(value, dict):
         return {}
-    headers: Dict[str, str] = {}
+    headers: dict[str, str] = {}
     for name, entry in value.items():
         if entry is None:
             continue

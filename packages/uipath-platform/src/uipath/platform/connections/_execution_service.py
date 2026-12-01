@@ -1,10 +1,11 @@
 """Running a connector activity or a vendor HTTP request through a connection."""
 
-import asyncio
 import time
-from typing import Any, Dict, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 from urllib.parse import urlsplit
 
+import anyio
 from httpx import Response, TransportError
 from uipath.core.tracing import traced
 
@@ -23,7 +24,7 @@ from ..common.retry import (
     parse_retry_after,
 )
 from ..constants import HEADER_USER_AGENT
-from . import execution as _exec
+from . import _execution as _exec
 from .execution_types import (
     ExecuteActivityResult,
     ExecuteFile,
@@ -76,7 +77,7 @@ def _is_set(value: Any) -> bool:
 
 
 def _assert_engine_options(
-    v3_only: Dict[str, Any], v4_only: Dict[str, Any], on_v4: bool, caller: str
+    v3_only: dict[str, Any], v4_only: dict[str, Any], on_v4: bool, caller: str
 ) -> None:
     """Refuse the options the engine in use cannot honour, so none is dropped silently."""
     refused = [
@@ -91,7 +92,7 @@ def _assert_engine_options(
     raise ValueError(f"{', '.join(refused)} {verb} not supported by {caller} {engine}")
 
 
-def _traced_inputs(inputs: Any) -> Dict[str, Any]:
+def _traced_inputs(inputs: Any) -> dict[str, Any]:
     """Keep only the non-sensitive arguments of an execute call in the trace."""
     if not isinstance(inputs, dict):
         return {}
@@ -142,21 +143,21 @@ class ConnectionExecutionMixin(BaseService):
         method: str = "GET",
         *,
         body: Any = None,
-        query_params: Optional[Dict[str, str]] = None,
-        files: Optional[Sequence[ExecuteFile]] = None,
-        body_part_name: Optional[str] = None,
-        url_input_fields: Optional[Sequence[str]] = None,
+        query_params: dict[str, str] | None = None,
+        files: Sequence[ExecuteFile] | None = None,
+        body_part_name: str | None = None,
+        url_input_fields: Sequence[str] | None = None,
         file_response: bool = False,
-        max_records: Optional[int] = None,
-        connector_version: Optional[str] = None,
-        connector_key: Optional[str] = None,
-        script_ref: Optional[str] = None,
-        headers: Optional[Dict[str, str]] = None,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        max_records: int | None = None,
+        connector_version: str | None = None,
+        connector_key: str | None = None,
+        script_ref: str | None = None,
+        headers: dict[str, str] | None = None,
+        folder_key: str | None = None,
+        folder_path: str | None = None,
         max_retries: int = 0,
-        retry_methods: Optional[Sequence[str]] = None,
-        timeout: Optional[float] = None,
+        retry_methods: Sequence[str] | None = None,
+        timeout: float | None = None,
     ) -> ExecuteActivityResult:
         """Run a connector activity: one operation on a connector object.
 
@@ -304,21 +305,21 @@ class ConnectionExecutionMixin(BaseService):
         method: str = "GET",
         *,
         body: Any = None,
-        query_params: Optional[Dict[str, str]] = None,
-        files: Optional[Sequence[ExecuteFile]] = None,
-        body_part_name: Optional[str] = None,
-        url_input_fields: Optional[Sequence[str]] = None,
+        query_params: dict[str, str] | None = None,
+        files: Sequence[ExecuteFile] | None = None,
+        body_part_name: str | None = None,
+        url_input_fields: Sequence[str] | None = None,
         file_response: bool = False,
-        max_records: Optional[int] = None,
-        connector_version: Optional[str] = None,
-        connector_key: Optional[str] = None,
-        script_ref: Optional[str] = None,
-        headers: Optional[Dict[str, str]] = None,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        max_records: int | None = None,
+        connector_version: str | None = None,
+        connector_key: str | None = None,
+        script_ref: str | None = None,
+        headers: dict[str, str] | None = None,
+        folder_key: str | None = None,
+        folder_path: str | None = None,
         max_retries: int = 0,
-        retry_methods: Optional[Sequence[str]] = None,
-        timeout: Optional[float] = None,
+        retry_methods: Sequence[str] | None = None,
+        timeout: float | None = None,
     ) -> ExecuteActivityResult:
         """Asynchronously run a connector activity.
 
@@ -413,14 +414,14 @@ class ConnectionExecutionMixin(BaseService):
         url: str,
         method: str = "GET",
         *,
-        headers: Optional[Dict[str, str]] = None,
-        query_params: Optional[Dict[str, str]] = None,
+        headers: dict[str, str] | None = None,
+        query_params: dict[str, str] | None = None,
         body: Any = None,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        folder_key: str | None = None,
+        folder_path: str | None = None,
         max_retries: int = 0,
-        retry_methods: Optional[Sequence[str]] = None,
-        timeout: Optional[float] = None,
+        retry_methods: Sequence[str] | None = None,
+        timeout: float | None = None,
     ) -> ExecuteHttpResult:
         """Send an HTTP request to a vendor API through a connection.
 
@@ -516,14 +517,14 @@ class ConnectionExecutionMixin(BaseService):
         url: str,
         method: str = "GET",
         *,
-        headers: Optional[Dict[str, str]] = None,
-        query_params: Optional[Dict[str, str]] = None,
+        headers: dict[str, str] | None = None,
+        query_params: dict[str, str] | None = None,
         body: Any = None,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        folder_key: str | None = None,
+        folder_path: str | None = None,
         max_retries: int = 0,
-        retry_methods: Optional[Sequence[str]] = None,
-        timeout: Optional[float] = None,
+        retry_methods: Sequence[str] | None = None,
+        timeout: float | None = None,
     ) -> ExecuteHttpResult:
         """Asynchronously send an HTTP request to a vendor API through a connection.
 
@@ -581,22 +582,22 @@ class ConnectionExecutionMixin(BaseService):
         method: str,
         *,
         body: Any,
-        query_params: Optional[Dict[str, str]],
-        files: Optional[Sequence[ExecuteFile]],
-        body_part_name: Optional[str],
-        url_input_fields: Optional[Sequence[str]],
+        query_params: dict[str, str] | None,
+        files: Sequence[ExecuteFile] | None,
+        body_part_name: str | None,
+        url_input_fields: Sequence[str] | None,
         file_response: bool,
-        max_records: Optional[int],
-        connector_version: Optional[str],
-        connector_key: Optional[str],
-        script_ref: Optional[str],
-        headers: Optional[Dict[str, str]],
-        folder_key: Optional[str],
-        folder_path: Optional[str],
+        max_records: int | None,
+        connector_version: str | None,
+        connector_key: str | None,
+        script_ref: str | None,
+        headers: dict[str, str] | None,
+        folder_key: str | None,
+        folder_path: str | None,
         max_retries: int,
-        retry_methods: Optional[Sequence[str]],
-        timeout: Optional[float],
-    ) -> tuple[_exec.ExecuteRequest, Optional[float], bool]:
+        retry_methods: Sequence[str] | None,
+        timeout: float | None,
+    ) -> tuple[_exec.ExecuteRequest, float | None, bool]:
         """Validate the arguments of `execute_activity` and build its request."""
         caller = "execute_activity"
         if not connection_id:
@@ -676,14 +677,14 @@ class ConnectionExecutionMixin(BaseService):
         url: str,
         method: str,
         *,
-        headers: Optional[Dict[str, str]],
-        query_params: Optional[Dict[str, str]],
+        headers: dict[str, str] | None,
+        query_params: dict[str, str] | None,
         body: Any,
-        folder_key: Optional[str],
-        folder_path: Optional[str],
+        folder_key: str | None,
+        folder_path: str | None,
         max_retries: int,
-        retry_methods: Optional[Sequence[str]],
-        timeout: Optional[float],
+        retry_methods: Sequence[str] | None,
+        timeout: float | None,
     ) -> _exec.ExecuteRequest:
         """Validate the arguments of `execute_http` and build its request."""
         caller = "execute_http"
@@ -712,9 +713,9 @@ class ConnectionExecutionMixin(BaseService):
 
     def _execute_call(
         self, request: _exec.ExecuteRequest
-    ) -> tuple[str, Dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any]]:
         """The URL and httpx arguments of one execute call."""
-        headers: Dict[str, str] = {
+        headers: dict[str, str] = {
             HEADER_ORIGINATOR: _ORIGINATOR_VALUE,
             HEADER_SOURCE: _ORIGINATOR_VALUE,
             **header_folder(request.folder_key, request.folder_path),
@@ -733,7 +734,7 @@ class ConnectionExecutionMixin(BaseService):
         else:
             url = self._url.scope_url(request.endpoint, "tenant")
 
-        kwargs: Dict[str, Any] = {"headers": headers}
+        kwargs: dict[str, Any] = {"headers": headers}
         if request.params:
             kwargs["params"] = request.params
         if request.files:
@@ -746,8 +747,8 @@ class ConnectionExecutionMixin(BaseService):
 
     @staticmethod
     def _execute_retry_delay(
-        request: _exec.ExecuteRequest, attempt: int, response: Optional[Response]
-    ) -> Optional[float]:
+        request: _exec.ExecuteRequest, attempt: int, response: Response | None
+    ) -> float | None:
         """Seconds to wait before sending a failed call again, or None to stop."""
         if not request.retryable or attempt > request.max_retries:
             return None
@@ -800,4 +801,4 @@ class ConnectionExecutionMixin(BaseService):
                 delay = self._execute_retry_delay(request, attempt, response)
                 if delay is None:
                     return _exec.to_result(response, request.file_response)
-            await asyncio.sleep(delay)
+            await anyio.sleep(delay)
