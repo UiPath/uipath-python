@@ -1,8 +1,9 @@
-"""Adds and removes declarations in the text of ``uipath_resources.py``.
+"""Adds declarations to the text of ``uipath_resources.py``.
 
 The file is edited as text so that everything else in it (comments, other
 members, formatting) stays as the user wrote it: a declaration is one line
-added after the last member of ``ProjectResources``, or one statement removed.
+added after the last member of ``ProjectResources``. There is no remove, as in
+the ``uip`` CLI: a declaration is one line the user deletes.
 """
 
 import ast
@@ -40,21 +41,6 @@ class InsertResult:
 
     source: str
     added: bool
-    attribute: str | None
-
-
-@dataclass(frozen=True)
-class RemoveResult:
-    """What removing a declaration did.
-
-    Attributes:
-        source: The file's new text; the input unchanged when nothing matched.
-        removed: Whether a declaration was removed.
-        attribute: The attribute the removed declaration was bound to, if any.
-    """
-
-    source: str
-    removed: bool
     attribute: str | None
 
 
@@ -206,46 +192,11 @@ def insert_declaration(
     return InsertResult(source="\n".join(lines), added=True, attribute=attribute)
 
 
-def remove_declaration(
-    source: str, kind: str, key: str, file_name: str
-) -> RemoveResult:
-    """Removes the declaration of ``kind`` with binding key ``key``: the whole statement that holds it.
-
-    Raises:
-        DeclarationsSyntaxError: The file is not valid Python.
-        DeclarationsFileError: The declaration is not a plain
-            ``attribute = resource.<kind>(...)`` statement, so it is left for
-            the user to remove.
-    """
-    parsed = parse_declarations(source, file_name)
-    found = parsed.find(kind, key)
-    if found is None:
-        return RemoveResult(source=source, removed=False, attribute=None)
-    if found.statement_lines is None:
-        raise DeclarationsFileError(
-            f"{file_name}:{found.lineno}: the {found.declaration.label} declaration is "
-            f"part of a larger expression; remove it by hand."
-        )
-    start, end = found.statement_lines
-    lines = source.split("\n")
-    del lines[start - 1 : end]
-
-    info = parsed.project_resources
-    if info is not None and info.body_lines == found.statement_lines:
-        # The class body would be empty, which is not valid Python.
-        lines.insert(start - 1, f"{info.indent}pass" + _line_end(lines, start - 2))
-    return RemoveResult(
-        source="\n".join(lines), removed=True, attribute=found.attribute
-    )
-
-
 __all__ = [
     "DeclarationsFileError",
     "InsertResult",
     "ParsedDeclarations",
-    "RemoveResult",
     "insert_declaration",
-    "remove_declaration",
     "render_declaration",
     "to_python_identifier",
 ]
