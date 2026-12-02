@@ -61,7 +61,7 @@ Uses **click** framework. Commands are organized as `cli_<command>.py` files.
 | `cli_server.py` | `server` | Run as server |
 | `cli_register.py` | `register` | Register resource |
 | `cli_debug.py` | `debug` | Debug execution |
-| `cli_resources.py` | `resources` | Declare the project's platform resources in `uipath_resources.py` (`add`, `list`) and derive `bindings.json` from it (`generate-bindings`); `pack`, `push`, `debug` and `eval` regenerate the bindings first. Parsing and editing live in `_declarations/` |
+| `cli_resources.py` | `resources` | Declare the project's platform resources in `uipath_resources.py` (`add`, `list`, `remove`) and derive `bindings.json` from it (`generate-bindings`); `pack`, `push`, `debug` and `eval` regenerate the bindings first. Parsing and editing live in `_declarations/` |
 
 Sub-commands: `services/cli_assets.py` (asset management), `services/cli_buckets.py` (bucket management).
 

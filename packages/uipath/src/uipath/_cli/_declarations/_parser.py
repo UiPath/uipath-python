@@ -50,7 +50,9 @@ class ParsedDeclaration:
         lineno: The line of the ``resource.<method>(`` call.
         statement_lines: The first and last line of the statement that holds
             the call, when the call is the whole value of an assignment or an
-            expression statement; ``None`` when it is nested in something else.
+            expression statement and no other statement shares those lines;
+            ``None`` when it is nested in something else or shares a line
+            (``a = resource.queue(...); b = ...``), so it cannot be cut out alone.
     """
 
     declaration: Declaration
@@ -214,6 +216,32 @@ def _statement_value(statement: ast.stmt) -> ast.expr | None:
     return None
 
 
+def _statement_lists(tree: ast.Module) -> list[tuple[ast.AST, list[ast.stmt]]]:
+    """Every list of statements in the module (a body, an ``else``, a ``finally``), with the node that holds it."""
+    lists: list[tuple[ast.AST, list[ast.stmt]]] = []
+    for node in ast.walk(tree):
+        for _, field in ast.iter_fields(node):
+            if (
+                isinstance(field, list)
+                and field
+                and all(isinstance(item, ast.stmt) for item in field)
+            ):
+                lists.append((node, field))
+    return lists
+
+
+def _owns_its_lines(parent: ast.AST, body: list[ast.stmt], index: int) -> bool:
+    """Whether no sibling, and not the parent's header, shares a line with ``body[index]``."""
+    node = body[index]
+    start, end = node.lineno, node.end_lineno or node.lineno
+    if index > 0 and (body[index - 1].end_lineno or body[index - 1].lineno) >= start:
+        return False
+    if index + 1 < len(body) and body[index + 1].lineno <= end:
+        return False
+    header = getattr(parent, "lineno", None)
+    return header is None or header < start
+
+
 def _imports_helper(tree: ast.Module) -> bool:
     """Whether the module binds the SDK helper as ``resource``; ``resource as r`` does not."""
     from ._model import SDK_MODULE
@@ -284,35 +312,37 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
     diagnostics: list[str] = []
     # A call that is the whole value of a statement, keyed by its node, so the
     # walk below knows which calls can be removed as one statement.
-    statements: dict[int, tuple[str | None, tuple[int, int]]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.stmt):
+    statements: dict[int, tuple[str | None, tuple[int, int] | None]] = {}
+    for parent, body in _statement_lists(tree):
+        for index, node in enumerate(body):
             value = _statement_value(node)
-            if isinstance(value, ast.Call) and _declared_method(value):
-                statements[id(value)] = (
-                    _bound_name(node),
-                    (node.lineno, node.end_lineno or node.lineno),
-                )
+            if not (isinstance(value, ast.Call) and _declared_method(value)):
+                continue
+            span = (node.lineno, node.end_lineno or node.lineno)
+            statements[id(value)] = (
+                _bound_name(node),
+                span if _owns_its_lines(parent, body, index) else None,
+            )
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
             continue
-        method = _declared_method(node)
+        method = _declared_method(call)
         if method is None:
             continue
-        values = _literal_keywords(node)
+        values = _literal_keywords(call)
         result = values if isinstance(values, str) else _to_declaration(method, values)
         if isinstance(result, str):
             diagnostics.append(
-                f"{file_name}:{node.lineno}: resource.{method}() {result}; skipped"
+                f"{file_name}:{call.lineno}: resource.{method}() {result}; skipped"
             )
             continue
-        attribute, statement_lines = statements.get(id(node), (None, None))
+        attribute, statement_lines = statements.get(id(call), (None, None))
         declarations.append(
             ParsedDeclaration(
                 declaration=result,
                 attribute=attribute,
-                lineno=node.lineno,
+                lineno=call.lineno,
                 statement_lines=statement_lines,
             )
         )

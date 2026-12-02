@@ -428,6 +428,165 @@ class TestResourcesList:
 
 
 @pytest.mark.usefixtures("project")
+class TestResourcesRemove:
+    def _declare(self, runner: CliRunner) -> None:
+        with open(FILE, "w") as f:
+            f.write(
+                "from uipath.resources import resource\n\n\nclass ProjectResources:\n"
+                '    threshold = resource.asset(name="InvoiceThreshold", folder_path="Finance/Shared", type="integer")\n'
+                '    threshold_2 = resource.asset(name="InvoiceThreshold", folder_path="Shared", type="integer")\n'
+                '    review = resource.queue(name="Review")\n'
+                '    review_entity = resource.entity(name="Review")\n'
+                f'    slack = resource.connection(id="{CONNECTION_ID}", connector="uipath-slack", name="Finance Slack")\n'
+                '    a = resource.queue(name="A"); b = resource.queue(name="B")\n'
+            )
+
+    def test_the_name_alone_removes_a_unique_declaration(
+        self, runner: CliRunner
+    ) -> None:
+        self._declare(runner)
+        result = runner.invoke(cli, ["resources", "remove", "Finance Slack"])
+        assert result.exit_code == 0, result.output
+        assert "Removed connection Finance Slack" in result.output
+        assert "ProjectResources.slack needs updating" in result.output
+        assert CONNECTION_ID not in read_file()
+
+    def test_a_missing_declaration_is_an_error(self, runner: CliRunner) -> None:
+        self._declare(runner)
+        before = read_file()
+        result = runner.invoke(cli, ["resources", "remove", "Missing"])
+        assert result.exit_code == 1
+        assert (
+            'No resource "Missing" is declared in uipath_resources.py' in result.output
+        )
+        wrong_folder = runner.invoke(
+            cli,
+            [
+                "resources",
+                "remove",
+                "Review",
+                "--kind",
+                "queue",
+                "--folder-path",
+                "Shared",
+            ],
+        )
+        assert wrong_folder.exit_code == 1
+        assert 'No queue "Review" in folder "Shared" is declared' in wrong_folder.output
+        assert read_file() == before
+
+    def test_several_matches_are_listed_and_nothing_is_removed(
+        self, runner: CliRunner
+    ) -> None:
+        self._declare(runner)
+        before = read_file()
+        by_folder = runner.invoke(cli, ["resources", "remove", "InvoiceThreshold"])
+        assert by_folder.exit_code == 1
+        assert 'resource "InvoiceThreshold" matches 2 declarations' in by_folder.output
+        assert (
+            "line 5: asset InvoiceThreshold, folder Finance/Shared" in by_folder.output
+        )
+        assert "line 6: asset InvoiceThreshold, folder Shared" in by_folder.output
+        assert "Pass --kind, --folder-path or --id to pick one" in by_folder.output
+        by_kind = runner.invoke(cli, ["resources", "remove", "Review"])
+        assert by_kind.exit_code == 1
+        assert "line 7: queue Review; line 8: entity Review" in by_kind.output
+        assert read_file() == before
+
+    def test_folder_kind_and_id_pick_one(self, runner: CliRunner) -> None:
+        self._declare(runner)
+        assert (
+            runner.invoke(
+                cli,
+                ["resources", "remove", "InvoiceThreshold", "--folder-path", "Shared"],
+            ).exit_code
+            == 0
+        )
+        assert (
+            runner.invoke(
+                cli, ["resources", "remove", "Review", "--kind", "entity"]
+            ).exit_code
+            == 0
+        )
+        result = runner.invoke(
+            cli,
+            [
+                "resources",
+                "remove",
+                "--kind",
+                "connection",
+                "--id",
+                CONNECTION_ID,
+                "--format",
+                "json",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == {
+            "removed": True,
+            "kind": "connection",
+            "name": "Finance Slack",
+            "id": CONNECTION_ID,
+            "type": "uipath-slack",
+            "attribute": "slack",
+            "line": 7,
+            "file": FILE,
+        }
+        content = read_file()
+        assert 'folder_path="Shared"' not in content
+        assert "resource.entity" not in content
+        assert CONNECTION_ID not in content
+        assert (
+            'threshold = resource.asset(name="InvoiceThreshold", folder_path="Finance/Shared"'
+            in content
+        )
+        assert 'review = resource.queue(name="Review")' in content
+
+    def test_a_declaration_sharing_its_line_is_refused(self, runner: CliRunner) -> None:
+        self._declare(runner)
+        result = runner.invoke(cli, ["resources", "remove", "A"])
+        assert result.exit_code == 1
+        assert (
+            'uipath_resources.py:10: the queue "A" declaration shares its line'
+            in result.output
+        )
+        assert (
+            'a = resource.queue(name="A"); b = resource.queue(name="B")' in read_file()
+        )
+
+    def test_removing_the_last_declaration_leaves_a_valid_class(
+        self, runner: CliRunner
+    ) -> None:
+        runner.invoke(cli, ["resources", "add", "Review", "--kind", "queue"])
+        assert runner.invoke(cli, ["resources", "remove", "Review"]).exit_code == 0
+        assert read_file().endswith("class ProjectResources:\n    pass\n")
+        assert (
+            runner.invoke(
+                cli, ["resources", "add", "Review", "--kind", "queue"]
+            ).exit_code
+            == 0
+        )
+        assert read_file().endswith(
+            'class ProjectResources:\n    review = resource.queue(name="Review")\n'
+        )
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            ([], "Pass the resource name as declared, or --id"),
+            (["X", "--kind", "widget"], '"widget" is not a resource kind'),
+            (["X"], "nothing to remove"),
+        ],
+    )
+    def test_invalid_options_fail(
+        self, runner: CliRunner, args: list[str], message: str
+    ) -> None:
+        result = runner.invoke(cli, ["resources", "remove", *args])
+        assert result.exit_code == 1, result.output
+        assert message in result.output
+
+
+@pytest.mark.usefixtures("project")
 class TestResourcesBindings:
     def test_writes_bindings_json_over_the_hand_written_entries(
         self, runner: CliRunner

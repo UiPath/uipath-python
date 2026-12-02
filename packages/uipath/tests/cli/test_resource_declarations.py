@@ -15,6 +15,7 @@ from uipath._cli._declarations._bindings import (
 from uipath._cli._declarations._editor import (
     DeclarationsFileError,
     insert_declaration,
+    remove_declaration,
     render_declaration,
     to_python_identifier,
 )
@@ -209,6 +210,29 @@ class TestParse:
         assert parsed.find("Asset", "A.Shared") is not None
         assert parsed.find("asset", "A") is None
 
+    def test_a_declaration_sharing_its_line_is_read_but_not_removable(self) -> None:
+        source = src(
+            """
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                a = resource.queue(name="A"); b = resource.queue(name="B")
+                c = resource.queue(name="C")
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert [p.attribute for p in parsed.declarations] == ["a", "b", "c"]
+        assert [p.statement_lines for p in parsed.declarations] == [None, None, (6, 6)]
+
+    def test_an_inline_class_body_is_read_but_flagged(self) -> None:
+        parsed = parse_declarations(
+            'class ProjectResources: a = resource.queue(name="A")\n', FILE
+        )
+        assert parsed.resources == [Declaration(kind="queue", name="A")]
+        assert parsed.project_resources is not None and parsed.project_resources.inline
+        assert parsed.declarations[0].statement_lines is None
+
 
 class TestResolveKind:
     @pytest.mark.parametrize(
@@ -387,6 +411,63 @@ class TestInsert:
             )
             == '    m = resource.mcp_server(name="Docs", folder_path="Shared")'
         )
+
+
+class TestRemove:
+    SOURCE = src(
+        """
+        from uipath.resources import resource
+
+
+        class ProjectResources:
+            a = resource.queue(name="A")
+            b = resource.asset(
+                name="B",
+                folder_path="Shared",
+            )  # multi-line
+        """
+    )
+
+    def _target(self, parsed, name: str):
+        return next(p for p in parsed.declarations if p.declaration.name == name)
+
+    def test_removes_the_whole_statement(self) -> None:
+        parsed = parse_declarations(self.SOURCE, FILE)
+        result = remove_declaration(
+            self.SOURCE, parsed, self._target(parsed, "B"), FILE
+        )
+        assert result.attribute == "b"
+        assert (
+            result.source
+            == 'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n'
+        )
+
+    def test_the_last_member_leaves_a_pass(self) -> None:
+        parsed = parse_declarations(self.SOURCE, FILE)
+        once = remove_declaration(
+            self.SOURCE, parsed, self._target(parsed, "A"), FILE
+        ).source
+        parsed = parse_declarations(once, FILE)
+        twice = remove_declaration(once, parsed, self._target(parsed, "B"), FILE)
+        assert twice.source.endswith("class ProjectResources:\n    pass\n")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '    q = [resource.queue(name="N")]',
+            '    q = resource.queue(name="N"); r = resource.queue(name="R")',
+        ],
+        ids=["nested", "shared-line"],
+    )
+    def test_a_declaration_that_does_not_own_its_lines_is_left_to_the_user(
+        self, body: str
+    ) -> None:
+        source = f"from uipath.resources import resource\n\n\nclass ProjectResources:\n{body}\n"
+        parsed = parse_declarations(source, FILE)
+        with pytest.raises(
+            DeclarationsFileError, match=f"{FILE}:5: .*remove it by hand"
+        ):
+            remove_declaration(source, parsed, self._target(parsed, "N"), FILE)
 
 
 class TestDeriveBindings:

@@ -262,6 +262,7 @@ def resources() -> None:
         uipath resources add InvoiceReview --kind queue
         uipath resources add "Finance Slack" --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8 --connector uipath-slack
         uipath resources list
+        uipath resources remove InvoiceReview
         uipath resources generate-bindings
     """  # noqa: D301
 
@@ -434,6 +435,129 @@ def list_declarations(
     for row in rows:
         attribute = f"{row.attribute} = " if row.attribute else ""
         console.info(f"  {attribute}{_describe(row.declaration)}")
+
+
+@resources.command(name="remove")
+@click.argument("name", required=False)
+@_kind_option("Resource kind; omit it when the name alone identifies the declaration")
+@click.option(
+    "--folder-path",
+    help="The folder the declaration names; pass it when the same name is declared in several folders.",
+)
+@click.option("--id", "connection_id", help="A connection's id (a GUID)")
+@_format_option
+@_project_path_option
+@track_command("resources remove")
+def remove(
+    name: str | None,
+    kind: str | None,
+    folder_path: str | None,
+    connection_id: str | None,
+    format: str | None,
+    project_path: str | None,
+) -> None:
+    """Remove a declaration from uipath_resources.py.
+
+    Finds the one declaration matching the name (exactly) and whatever else
+    you pass: --kind, --folder-path, or --id for a connection. No match is an
+    error, and so is more than one: the matches are listed so you can pass
+    --folder-path or --kind to pick one. The statement is cut out as a whole.
+    Code that still uses the attribute is left to you; the binding leaves
+    bindings.json at the next `uipath resources generate-bindings`, pack or push.
+
+    \b
+    Examples:
+        uipath resources remove InvoiceReview
+        uipath resources remove InvoiceThreshold --kind asset --folder-path Finance/Shared
+        uipath resources remove --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8
+    """  # noqa: D301
+    from ._declarations._editor import DeclarationsFileError, remove_declaration
+    from ._declarations._model import normalize_folder_path
+    from ._declarations._parser import DeclarationsSyntaxError, parse_declarations
+    from ._declarations._project import read_declarations_file, write_declarations_file
+
+    root = _resolve_root(project_path)
+    wanted_kind = _resolved_kind(kind) if kind is not None else None
+    if not (name or "").strip() and not (connection_id or "").strip():
+        _fail("Pass the resource name as declared, or --id for a connection.")
+    wanted_folder = (
+        normalize_folder_path(folder_path) or "" if folder_path is not None else None
+    )
+
+    file = read_declarations_file(root)
+    if not file.exists:
+        _fail(f"No {file.relative_path} in the project; nothing to remove.")
+    try:
+        parsed = parse_declarations(file.content, file.relative_path)
+    except DeclarationsSyntaxError as error:
+        _fail(str(error))
+        return
+    for diagnostic in parsed.diagnostics:
+        _warn(diagnostic)
+
+    matches = [
+        candidate
+        for candidate in parsed.declarations
+        if (wanted_kind is None or candidate.declaration.kind == wanted_kind)
+        and (not name or candidate.declaration.name == name)
+        and (connection_id is None or candidate.declaration.id == connection_id)
+        and (
+            wanted_folder is None or candidate.declaration.folder_path == wanted_folder
+        )
+    ]
+    asked = " ".join(
+        part
+        for part in [
+            wanted_kind or "resource",
+            f'"{name}"' if name else "",
+            f"with id {connection_id}" if connection_id else "",
+            f'in folder "{wanted_folder}"'
+            if wanted_folder
+            else ("without a folder" if wanted_folder == "" else ""),
+        ]
+        if part
+    )
+    if not matches:
+        _fail(
+            f"No {asked} is declared in {file.relative_path}. "
+            f"Run `uipath resources list` to see the declarations."
+        )
+    if len(matches) > 1:
+        listed = "; ".join(
+            f"line {m.lineno}: {_describe(m.declaration)}" for m in matches
+        )
+        _fail(
+            f"{asked} matches {len(matches)} declarations in {file.relative_path}: {listed}. "
+            f"Pass --kind, --folder-path or --id to pick one."
+        )
+    target = matches[0]
+    try:
+        result = remove_declaration(file.content, parsed, target, file.relative_path)
+    except DeclarationsFileError as error:
+        _fail(str(error))
+        return
+    write_declarations_file(file, result.source)
+
+    if _wants_json():
+        _emit(
+            {
+                "removed": True,
+                **_row(target.declaration),
+                **({"attribute": result.attribute} if result.attribute else {}),
+                "line": target.lineno,
+                "file": file.relative_path,
+            }
+        )
+        return
+    attribute = f" ({result.attribute})" if result.attribute else ""
+    console.success(
+        f"Removed {_describe(target.declaration)}{attribute} from {file.relative_path}."
+    )
+    if result.attribute:
+        console.hint(
+            f"Code that still uses ProjectResources.{result.attribute} needs updating; "
+            f"the binding leaves bindings.json at the next `uipath resources generate-bindings`, pack or push."
+        )
 
 
 @resources.command(name="generate-bindings")
