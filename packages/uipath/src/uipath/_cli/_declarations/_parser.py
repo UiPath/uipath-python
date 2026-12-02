@@ -1,0 +1,316 @@
+"""Reads ``uipath_resources.py`` with ``ast``, literal values only, never importing it.
+
+Grammar, shared with the ``uip`` CLI's reader of the same file: every
+``resource.<method>(...)`` call whose arguments are all keywords with string
+literal values declares a resource. ``name`` is required; ``folder_path``,
+``type`` and ``version`` are optional where the kind takes them; a connection
+takes ``id`` and ``connector`` instead, with an optional ``name``. A call that
+breaks the rules (a positional argument, a variable, an f-string, an unknown
+keyword) is reported with its line and skipped, so a declaration the CLI cannot
+read never silently drops out of the bindings.
+"""
+
+import ast
+from dataclasses import dataclass
+
+from ._model import (
+    CLASS_NAME,
+    CONNECTION_ID_PATTERN,
+    CONNECTION_KIND,
+    KIND_METHODS,
+    SDK_HELPER_NAME,
+    SKILL_BUNDLE_KIND,
+    TYPED_KINDS,
+    Declaration,
+    normalize_folder_path,
+)
+
+_COMMON_KEYWORDS = frozenset({"name", "folder_path"})
+_CONNECTION_KEYWORDS = frozenset({"id", "connector", "name"})
+
+
+class DeclarationsSyntaxError(Exception):
+    """The declarations file is not valid Python."""
+
+    def __init__(self, file_name: str, error: SyntaxError) -> None:
+        line = f":{error.lineno}" if error.lineno else ""
+        super().__init__(f"{file_name}{line}: {error.msg}")
+
+
+@dataclass(frozen=True)
+class ParsedDeclaration:
+    """A declaration and where it sits in the file.
+
+    Attributes:
+        declaration: The resource declared.
+        attribute: The ``ProjectResources`` attribute (or module variable) it
+            is assigned to; ``None`` for a call that is not a plain assignment.
+        lineno: The line of the ``resource.<method>(`` call.
+        statement_lines: The first and last line of the statement that holds
+            the call, when the call is the whole value of an assignment or an
+            expression statement; ``None`` when it is nested in something else.
+    """
+
+    declaration: Declaration
+    attribute: str | None
+    lineno: int
+    statement_lines: tuple[int, int] | None
+
+
+@dataclass(frozen=True)
+class ClassInfo:
+    """The module-level ``class ProjectResources`` in the file.
+
+    Attributes:
+        lineno: The line of the ``class`` statement.
+        end_lineno: The last line of the class.
+        body_lines: The first and last line of its body statements.
+        indent: The indentation of its body.
+        taken: Attribute, method and nested class names already bound in the body.
+        only_placeholder: Whether the body is a lone ``pass`` or ``...``.
+    """
+
+    lineno: int
+    end_lineno: int
+    body_lines: tuple[int, int]
+    indent: str
+    taken: frozenset[str]
+    only_placeholder: bool
+
+
+@dataclass(frozen=True)
+class ParsedDeclarations:
+    """What a read of the file found.
+
+    Attributes:
+        declarations: The declarations read, in file order.
+        diagnostics: One line per call that was skipped, with its line and why.
+        project_resources: The ``ProjectResources`` class, when the file has one.
+        imports_helper: Whether the file binds the SDK helper as ``resource``.
+    """
+
+    declarations: list[ParsedDeclaration]
+    diagnostics: list[str]
+    project_resources: ClassInfo | None
+    imports_helper: bool
+
+    @property
+    def resources(self) -> list[Declaration]:
+        """The declarations without their positions."""
+        return [parsed.declaration for parsed in self.declarations]
+
+    def find(self, kind: str, key: str) -> ParsedDeclaration | None:
+        """The declaration of ``kind`` with binding key ``key``, if the file has one."""
+        wanted = f"{kind.lower()}:{key}"
+        for parsed in self.declarations:
+            if parsed.declaration.identity == wanted:
+                return parsed
+        return None
+
+
+def _declared_method(call: ast.Call) -> str | None:
+    """The ``resource.<method>`` a call names, when it is one the factory has."""
+    func = call.func
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == SDK_HELPER_NAME
+        and func.attr in KIND_METHODS
+    ):
+        return func.attr
+    return None
+
+
+def _literal_keywords(call: ast.Call) -> dict[str, str] | str:
+    """The call's keyword arguments as strings, or why they cannot be read."""
+    if call.args:
+        return "has a positional argument"
+    values: dict[str, str] = {}
+    for keyword in call.keywords:
+        if keyword.arg is None:
+            return "unpacks its arguments"
+        value = keyword.value
+        if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+            return f"has a non-literal {keyword.arg}"
+        values[keyword.arg] = value.value
+    return values
+
+
+def _to_declaration(method: str, values: dict[str, str]) -> Declaration | str:
+    """The declaration a call makes, or why it is not one."""
+    kind = KIND_METHODS[method]
+    if kind == CONNECTION_KIND:
+        unknown = set(values) - _CONNECTION_KEYWORDS
+        if unknown:
+            return f"has an argument a connection does not take: {', '.join(sorted(unknown))}"
+        connection_id = values.get("id")
+        if connection_id is None:
+            return "is missing an id"
+        if not CONNECTION_ID_PATTERN.match(connection_id):
+            return "has an id that is not a connection id (a GUID)"
+        connector = values.get("connector")
+        if connector is None:
+            return "is missing a connector"
+        if not connector.strip():
+            return "has an empty connector"
+        return Declaration(
+            kind=kind,
+            name=values.get("name", ""),
+            folder_path="",
+            type=connector,
+            id=connection_id,
+        )
+
+    allowed = set(_COMMON_KEYWORDS)
+    if kind in TYPED_KINDS:
+        allowed.add("type")
+    if kind == SKILL_BUNDLE_KIND:
+        allowed.add("version")
+    unknown = set(values) - allowed
+    if unknown:
+        return f"has an argument a {kind} does not take: {', '.join(sorted(unknown))}"
+    name = values.get("name")
+    if name is None:
+        return "is missing a name"
+    if not name.strip():
+        return "has an empty name"
+    type_ = values.get("type")
+    if type_ is not None and not type_.strip():
+        return "has an empty type"
+    version = values.get("version")
+    if version is not None and version.strip().lower() in ("", "latest"):
+        version = None
+    return Declaration(
+        kind=kind,
+        name=name,
+        folder_path=normalize_folder_path(values.get("folder_path")) or "",
+        type=type_,
+        version=version,
+    )
+
+
+def _bound_name(statement: ast.stmt) -> str | None:
+    """The single name an assignment binds, when it binds exactly one."""
+    if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        target = statement.targets[0]
+        return target.id if isinstance(target, ast.Name) else None
+    if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+        return statement.target.id
+    return None
+
+
+def _statement_value(statement: ast.stmt) -> ast.expr | None:
+    if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)):
+        return statement.value
+    return None
+
+
+def _imports_helper(tree: ast.Module) -> bool:
+    """Whether the module binds the SDK helper as ``resource``; ``resource as r`` does not."""
+    from ._model import SDK_MODULE
+
+    for statement in tree.body:
+        if not isinstance(statement, ast.ImportFrom) or statement.level != 0:
+            continue
+        if statement.module != SDK_MODULE:
+            continue
+        for alias in statement.names:
+            if alias.name == "*":
+                return True
+            if alias.name == SDK_HELPER_NAME and alias.asname in (
+                None,
+                SDK_HELPER_NAME,
+            ):
+                return True
+    return False
+
+
+def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
+    for statement in tree.body:
+        if isinstance(statement, ast.ClassDef) and statement.name == CLASS_NAME:
+            first, last = statement.body[0], statement.body[-1]
+            indent = lines[first.lineno - 1][: first.col_offset]
+            taken: set[str] = set()
+            for member in statement.body:
+                bound = _bound_name(member)
+                if bound:
+                    taken.add(bound)
+                elif isinstance(
+                    member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    taken.add(member.name)
+            only_placeholder = len(statement.body) == 1 and (
+                isinstance(first, ast.Pass)
+                or (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and first.value.value is Ellipsis
+                )
+            )
+            return ClassInfo(
+                lineno=statement.lineno,
+                end_lineno=statement.end_lineno or statement.lineno,
+                body_lines=(first.lineno, last.end_lineno or last.lineno),
+                indent=indent,
+                taken=frozenset(taken),
+                only_placeholder=only_placeholder,
+            )
+    return None
+
+
+def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
+    """Reads the declarations in ``source``, the text of ``file_name``.
+
+    Raises:
+        DeclarationsSyntaxError: The file is not valid Python.
+    """
+    try:
+        tree = ast.parse(source, filename=file_name)
+    except SyntaxError as error:
+        raise DeclarationsSyntaxError(file_name, error) from error
+
+    lines = source.split("\n")
+    declarations: list[ParsedDeclaration] = []
+    diagnostics: list[str] = []
+    # A call that is the whole value of a statement, keyed by its node, so the
+    # walk below knows which calls can be removed as one statement.
+    statements: dict[int, tuple[str | None, tuple[int, int]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.stmt):
+            value = _statement_value(node)
+            if isinstance(value, ast.Call) and _declared_method(value):
+                statements[id(value)] = (
+                    _bound_name(node),
+                    (node.lineno, node.end_lineno or node.lineno),
+                )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        method = _declared_method(node)
+        if method is None:
+            continue
+        values = _literal_keywords(node)
+        result = values if isinstance(values, str) else _to_declaration(method, values)
+        if isinstance(result, str):
+            diagnostics.append(
+                f"{file_name}:{node.lineno}: resource.{method}() {result}; skipped"
+            )
+            continue
+        attribute, statement_lines = statements.get(id(node), (None, None))
+        declarations.append(
+            ParsedDeclaration(
+                declaration=result,
+                attribute=attribute,
+                lineno=node.lineno,
+                statement_lines=statement_lines,
+            )
+        )
+
+    declarations.sort(key=lambda parsed: parsed.lineno)
+    return ParsedDeclarations(
+        declarations=declarations,
+        diagnostics=diagnostics,
+        project_resources=_class_info(tree, lines) if tree.body else None,
+        imports_helper=_imports_helper(tree),
+    )
