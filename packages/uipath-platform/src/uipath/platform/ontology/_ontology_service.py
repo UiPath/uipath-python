@@ -23,6 +23,8 @@ from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import header_folder
 from ..common._models import Endpoint, RequestSpec
+from ..errors import EnrichedException
+from .graph import OntologyGraphView
 from .ontology import (
     ArtifactDownload,
     OntologyArtifact,
@@ -31,6 +33,11 @@ from .ontology import (
     OntologyDetails,
     SkippedArtifact,
     SqlResult,
+)
+from .records import (
+    RecordsAggregateQuery,
+    RecordsQuery,
+    RecordsResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +49,8 @@ DEFAULT_MAX_ARTIFACT_BYTES = 256_000
 
 #: How many artifacts ``download_artifacts_async`` fetches at once.
 MAX_CONCURRENT_DOWNLOADS = 4
+
+_NOT_MODIFIED = 304
 
 
 def _folder_headers(
@@ -525,6 +534,239 @@ class OntologyService(BaseService):
         )
         return SqlResult.model_validate(response.json())
 
+    # ── typed graph ──────────────────────────────────────────────────────
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_get_graph_view", run_type="uipath")
+    def get_graph_view(
+        self,
+        ontology_id: str,
+        *,
+        if_none_match: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Optional[OntologyGraphView]:
+        """Read the ontology's compiled graph as typed views, with its version.
+
+        Args:
+            ontology_id: The ontology's id, or its name with a folder.
+            if_none_match: The ``etag`` of a graph read before; when the ontology is
+                unchanged the service answers so and nothing is returned.
+            folder_key: The key of the ontology's folder; needed when addressing by name.
+            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
+
+        Returns:
+            Optional[OntologyGraphView]: the graph and its ``etag``, or None when it is
+            the version ``if_none_match`` names.
+        """
+        spec = self._graph_spec(ontology_id, folder_key, folder_path, if_none_match)
+        try:
+            response = self.request(
+                spec.method, url=spec.endpoint, headers=spec.headers
+            )
+        except EnrichedException as error:
+            if error.status_code == _NOT_MODIFIED:
+                return None
+            raise
+        return _graph_view(response)
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_get_graph_view", run_type="uipath")
+    async def get_graph_view_async(
+        self,
+        ontology_id: str,
+        *,
+        if_none_match: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Optional[OntologyGraphView]:
+        """Read the ontology's compiled graph as typed views. See :meth:`get_graph_view`."""
+        spec = self._graph_spec(ontology_id, folder_key, folder_path, if_none_match)
+        try:
+            response = await self.request_async(
+                spec.method, url=spec.endpoint, headers=spec.headers
+            )
+        except EnrichedException as error:
+            if error.status_code == _NOT_MODIFIED:
+                return None
+            raise
+        return _graph_view(response)
+
+    # ── records ──────────────────────────────────────────────────────────
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_read_records", run_type="uipath")
+    def read_records(
+        self,
+        ontology_id: str,
+        object_name: str,
+        query: RecordsQuery,
+        *,
+        trace: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> RecordsResult:
+        """Read records of one object, its joins written as field paths.
+
+        One request reads the object and every related record its field paths name:
+        ``placedBy.customerName`` in ``select`` returns the customer's name with each
+        order, ``shippedBy.shipmentStatus`` in ``filter`` keeps the orders with a
+        shipment in that state. A read that names no limit returns 50 records; at
+        most 200 are returned.
+
+        Args:
+            ontology_id: The ontology's id, or its name with a folder.
+            object_name: The object read.
+            query: What to select, filter, expand and sort.
+            trace: Whether the answer carries the run trace (the statements sent).
+            folder_key: The key of the ontology's folder; needed when addressing by name.
+            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
+
+        Returns:
+            RecordsResult: the records and their page.
+
+        Raises:
+            EnrichedException: when the service refuses the read;
+                ``OntologyProblem.of(error)`` says which part to change.
+        """
+        spec = self._records_spec(
+            ontology_id, object_name, "", query.body(), trace, folder_key, folder_path
+        )
+        response = self.request(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            json=spec.json,
+            headers=spec.headers,
+        )
+        return RecordsResult.model_validate(response.json())
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_read_records", run_type="uipath")
+    async def read_records_async(
+        self,
+        ontology_id: str,
+        object_name: str,
+        query: RecordsQuery,
+        *,
+        trace: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> RecordsResult:
+        """Read records of one object. See :meth:`read_records`."""
+        spec = self._records_spec(
+            ontology_id, object_name, "", query.body(), trace, folder_key, folder_path
+        )
+        response = await self.request_async(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            json=spec.json,
+            headers=spec.headers,
+        )
+        return RecordsResult.model_validate(response.json())
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_aggregate_records", run_type="uipath")
+    def aggregate_records(
+        self,
+        ontology_id: str,
+        object_name: str,
+        query: RecordsAggregateQuery,
+        *,
+        trace: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> SqlResult:
+        """Total and group one object's records.
+
+        A group or measure on a related record follows a to-one field path; a to-one
+        path in ``group_by`` comes back with its dots as underscores.
+
+        Args:
+            ontology_id: The ontology's id, or its name with a folder.
+            object_name: The object whose records are reduced.
+            query: The groups, the measures and the conditions.
+            trace: Whether the answer carries the run trace.
+            folder_key: The key of the ontology's folder; needed when addressing by name.
+            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
+
+        Returns:
+            SqlResult: one row per group, one column per group and measure.
+        """
+        spec = self._records_spec(
+            ontology_id,
+            object_name,
+            "/aggregate",
+            query.body(),
+            trace,
+            folder_key,
+            folder_path,
+        )
+        response = self.request(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            json=spec.json,
+            headers=spec.headers,
+        )
+        return SqlResult.model_validate(response.json())
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_aggregate_records", run_type="uipath")
+    async def aggregate_records_async(
+        self,
+        ontology_id: str,
+        object_name: str,
+        query: RecordsAggregateQuery,
+        *,
+        trace: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> SqlResult:
+        """Total and group one object's records. See :meth:`aggregate_records`."""
+        spec = self._records_spec(
+            ontology_id,
+            object_name,
+            "/aggregate",
+            query.body(),
+            trace,
+            folder_key,
+            folder_path,
+        )
+        response = await self.request_async(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            json=spec.json,
+            headers=spec.headers,
+        )
+        return SqlResult.model_validate(response.json())
+
     # ── specs ────────────────────────────────────────────────────────────
 
     @staticmethod
@@ -590,11 +832,38 @@ class OntologyService(BaseService):
 
     @staticmethod
     def _graph_spec(
-        ontology_id: str, folder_key: Optional[str], folder_path: Optional[str]
+        ontology_id: str,
+        folder_key: Optional[str],
+        folder_path: Optional[str],
+        if_none_match: Optional[str] = None,
     ) -> RequestSpec:
+        headers = _folder_headers(folder_key, folder_path)
+        if if_none_match:
+            headers["If-None-Match"] = if_none_match
         return RequestSpec(
             method="GET",
             endpoint=Endpoint(f"{_BASE}/{_segment(ontology_id, 'ontology_id')}/graph"),
+            headers=headers,
+        )
+
+    @staticmethod
+    def _records_spec(
+        ontology_id: str,
+        object_name: str,
+        suffix: str,
+        body: Dict[str, Any],
+        trace: bool,
+        folder_key: Optional[str],
+        folder_path: Optional[str],
+    ) -> RequestSpec:
+        return RequestSpec(
+            method="POST",
+            endpoint=Endpoint(
+                f"{_BASE}/{_segment(ontology_id, 'ontology_id')}/records/"
+                f"{_segment(object_name, 'object_name')}{suffix}"
+            ),
+            params={"trace": "true"} if trace else {},
+            json=body,
             headers=_folder_headers(folder_key, folder_path),
         )
 
@@ -677,6 +946,13 @@ class OntologyService(BaseService):
                 f"match its ETag {checksum}"
             )
         return content
+
+
+def _graph_view(response: Any) -> OntologyGraphView:
+    """The graph a response holds, with the version its ``ETag`` names."""
+    view = OntologyGraphView.model_validate(response.json())
+    view.etag = response.headers.get("etag")
+    return view
 
 
 def _verify(content: OntologyArtifactContent, expected: OntologyArtifact) -> None:
