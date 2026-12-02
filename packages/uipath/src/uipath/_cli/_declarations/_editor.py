@@ -158,7 +158,7 @@ def insert_declaration(
     Raises:
         DeclarationsSyntaxError: The file is not valid Python.
         DeclarationsFileError: The file has content but no module-level
-            ``class ProjectResources``.
+            ``class ProjectResources``, or the class body sits on the class line.
     """
     if not source.strip():
         return _new_file(declaration)
@@ -174,6 +174,11 @@ def insert_declaration(
             f"Add the declaration by hand, or move your declarations into that class."
         )
 
+    if info.inline:
+        raise DeclarationsFileError(
+            f"{file_name}:{info.lineno}: the body of `class {CLASS_NAME}` is on the "
+            f"class line itself; put its members on their own indented lines, then run the command again."
+        )
     attribute = to_python_identifier(_identifier_source(declaration), info.taken)
     lines = source.split("\n")
     body_start, body_end = info.body_lines

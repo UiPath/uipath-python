@@ -344,6 +344,13 @@ class TestInsert:
                 "x = 1\n", Declaration(kind="queue", name="Review"), FILE
             )
 
+    def test_an_inline_class_body_is_refused(self) -> None:
+        source = 'from uipath.resources import resource\n\n\nclass ProjectResources: a = resource.queue(name="A")\n'
+        with pytest.raises(
+            DeclarationsFileError, match=rf"{FILE}:4: .*own indented lines"
+        ):
+            insert_declaration(source, Declaration(kind="queue", name="B"), FILE)
+
     def test_renders_a_connection_by_id_and_connector(self) -> None:
         line = render_declaration(
             "slack",
@@ -507,6 +514,21 @@ class TestDeriveBindings:
         assert derived.derived == 1
         assert derived.diagnostics == [
             'asset "A" is declared more than once with different types; the first declaration is used.'
+        ]
+
+    def test_skill_bundles_pinned_to_different_versions_are_reported(self) -> None:
+        declared = [
+            Declaration(kind="skillBundle", name="finance", version="7"),
+            Declaration(kind="skillBundle", name="finance", version="8"),
+            Declaration(kind="skillBundle", name="finance", version="7"),
+        ]
+        derived = derive_bindings(declared, None)
+        assert derived.derived == 1
+        assert (
+            derived.document["resources"][0]["value"]["version"]["defaultValue"] == "7"
+        )
+        assert derived.diagnostics == [
+            'skillBundle "finance" is declared more than once with different versions; the first declaration is used.'
         ]
 
 

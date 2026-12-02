@@ -70,6 +70,8 @@ class ClassInfo:
         indent: The indentation of its body.
         taken: Attribute, method and nested class names already bound in the body.
         only_placeholder: Whether the body is a lone ``pass`` or ``...``.
+        inline: Whether the body sits on the ``class`` line itself
+            (``class ProjectResources: a = ...``), where no line can be added.
     """
 
     lineno: int
@@ -78,6 +80,7 @@ class ClassInfo:
     indent: str
     taken: frozenset[str]
     only_placeholder: bool
+    inline: bool
 
 
 @dataclass(frozen=True)
@@ -260,6 +263,7 @@ def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
                 indent=indent,
                 taken=frozenset(taken),
                 only_placeholder=only_placeholder,
+                inline=first.lineno == statement.lineno,
             )
     return None
 
