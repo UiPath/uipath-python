@@ -8,7 +8,7 @@ and ``push`` derive the project's ``bindings.json`` from it.
 
 - ``_model``: a declaration as the commands see it, and its binding key.
 - ``_parser``: the literal-only ``ast`` reader, with a diagnostic per call it skips.
-- ``_editor``: adds declarations to the file's text.
+- ``_editor``: adds and removes declarations in the file's text.
 - ``_bindings``: derives ``bindings.json`` over the hand-written entries.
 - ``_project``: where the files live.
 """
