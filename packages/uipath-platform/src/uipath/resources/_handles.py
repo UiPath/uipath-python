@@ -136,9 +136,15 @@ class ResourceHandle(BaseModel):
 
 
 class EntityHandle(ResourceHandle):
-    """A Data Fabric entity, found by name; the folder is optional."""
+    """A Data Fabric entity, found by name across the tenant.
+
+    An entity is not folder scoped: a declaration never names a folder, and the
+    solution never creates one, so ``folder_path`` is always ``None``. The
+    folder an entity is bound to at deploy time arrives through the override.
+    """
 
     kind: Literal["entity"] = "entity"
+    folder_path: None = None
 
 
 class ConnectionHandle(BaseModel):
@@ -276,9 +282,9 @@ class ResourceFactory:
         """An ontology."""
         return self._generic("ontology", name, folder_path)
 
-    def entity(self, *, name: str, folder_path: str | None = None) -> EntityHandle:
-        """A Data Fabric entity; the folder is optional."""
-        return EntityHandle(name=name, folder_path=normalize_folder_path(folder_path))
+    def entity(self, *, name: str) -> EntityHandle:
+        """A Data Fabric entity, found by name across the tenant; it takes no folder."""
+        return EntityHandle(name=name)
 
     def connection(
         self, *, id: str, connector: str, name: str | None = None

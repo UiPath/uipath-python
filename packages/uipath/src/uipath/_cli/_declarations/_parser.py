@@ -3,7 +3,8 @@
 Grammar, shared with the ``uip`` CLI's reader of the same file: every
 ``resource.<method>(...)`` call whose arguments are all keywords with string
 literal values declares a resource. ``name`` is required; ``folder_path``,
-``type`` and ``version`` are optional where the kind takes them; a connection
+``type`` and ``version`` are optional where the kind takes them (an entity
+takes no folder: it is found by name across the tenant); a connection
 takes ``id`` and ``connector`` instead, with an optional ``name``. A call that
 breaks the rules (a positional argument, a variable, an f-string, an unknown
 keyword) is reported with its line and skipped, so a declaration the CLI cannot
@@ -17,6 +18,7 @@ from ._model import (
     CLASS_NAME,
     CONNECTION_ID_PATTERN,
     CONNECTION_KIND,
+    ENTITY_KIND,
     KIND_METHODS,
     SDK_HELPER_NAME,
     SKILL_BUNDLE_KIND,
@@ -162,13 +164,17 @@ def _to_declaration(method: str, values: dict[str, str]) -> Declaration | str:
         )
 
     allowed = set(_COMMON_KEYWORDS)
+    if kind == ENTITY_KIND:
+        # An entity is found by name across the tenant; it never names a folder.
+        allowed.discard("folder_path")
     if kind in TYPED_KINDS:
         allowed.add("type")
     if kind == SKILL_BUNDLE_KIND:
         allowed.add("version")
     unknown = set(values) - allowed
     if unknown:
-        return f"has an argument a {kind} does not take: {', '.join(sorted(unknown))}"
+        article = "an" if kind[0] in "aeiou" else "a"
+        return f"has an argument {article} {kind} does not take: {', '.join(sorted(unknown))}"
     name = values.get("name")
     if name is None:
         return "is missing a name"

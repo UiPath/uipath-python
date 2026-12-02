@@ -98,12 +98,18 @@ def test_snake_case_methods_declare_camel_case_kinds(method: str, kind: str) -> 
     assert (handle.kind, handle.name, handle.folder_path) == (kind, "X", "Shared")
 
 
-def test_entity_keeps_an_optional_folder() -> None:
-    assert resource.entity(name="Invoices").folder_path is None
-    with_folder = resource.entity(name="Invoices", folder_path="Finance")
-    assert isinstance(with_folder, EntityHandle)
-    assert with_folder.kind == "entity"
-    assert with_folder.binding_key == "Invoices.Finance"
+def test_entity_has_no_folder() -> None:
+    handle = resource.entity(name="Invoices")
+    assert isinstance(handle, EntityHandle)
+    assert (handle.kind, handle.folder_path, handle.binding_key) == (
+        "entity",
+        None,
+        "Invoices",
+    )
+    with pytest.raises(TypeError):
+        resource.entity(name="Invoices", folder_path="Finance")  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        EntityHandle(name="Invoices", folder_path="Finance")  # type: ignore[arg-type]
 
 
 def test_connection_is_identified_by_its_id() -> None:

@@ -150,6 +150,7 @@ def _declaration_from_options(
     from ._declarations._model import (
         CONNECTION_ID_PATTERN,
         CONNECTION_KIND,
+        ENTITY_KIND,
         SKILL_BUNDLE_KIND,
         Declaration,
         normalize_folder_path,
@@ -178,6 +179,12 @@ def _declaration_from_options(
     assert name is not None
     if version is not None and version.strip().lower() in ("", "latest"):
         version = None
+    if kind == ENTITY_KIND and folder_path is not None:
+        # Same as `uip`: an entity is found by name across the tenant and never declares a folder.
+        _warn(
+            f"--folder-path is ignored for an entity: {name} is declared without a folder."
+        )
+        folder_path = None
     return Declaration(
         kind=kind,
         name=name,
@@ -264,7 +271,7 @@ def resources() -> None:
 @_kind_option("Resource kind")
 @click.option(
     "--folder-path",
-    help="Folder the resource sits in. Omit it for a resource the solution creates.",
+    help="Folder the resource sits in. Omit it for a resource the solution creates. An entity takes none.",
 )
 @click.option(
     "--type",

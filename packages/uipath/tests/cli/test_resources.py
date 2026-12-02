@@ -115,6 +115,23 @@ class TestResourcesAdd:
             )
         assert "folder_path" not in read_file()
 
+    def test_an_entity_is_declared_without_a_folder(self, runner: CliRunner) -> None:
+        result = runner.invoke(
+            cli,
+            [
+                "resources",
+                "add",
+                "Invoices",
+                "--kind",
+                "entity",
+                "--folder-path",
+                "Finance",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "--folder-path is ignored for an entity" in result.output
+        assert 'invoices = resource.entity(name="Invoices")' in read_file()
+
     def test_declares_a_connection_by_id_and_connector(self, runner: CliRunner) -> None:
         result = runner.invoke(
             cli,
