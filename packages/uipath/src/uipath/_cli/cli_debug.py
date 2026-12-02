@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any, cast, get_args
 
 import click
@@ -288,6 +289,12 @@ def debug(
                                 await runtime.dispose()
 
                         if project_id := UiPathConfig.project_id:
+                            # The overrides Studio Web returns are keyed by the
+                            # bindings it is sent, which are derived from
+                            # uipath_resources.py.
+                            from .cli_resources import regenerate_bindings
+
+                            regenerate_bindings(os.getcwd())
                             studio_client = StudioClient(project_id)
 
                             async with ResourceOverwritesContext(
