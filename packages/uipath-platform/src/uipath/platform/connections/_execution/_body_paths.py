@@ -105,8 +105,13 @@ def _dict_at(items: list[Any], position: int) -> dict[str, Any]:
 def _assign_to_every_item(
     parent: dict[str, Any], key: str, remaining_path: str, value: Any
 ) -> None:
-    # A list value replaces the whole list
     if isinstance(value, list):
+        # Replacing the list here would drop the items the path points into
+        if remaining_path:
+            raise ValueError(
+                f"body key '{key}[*].{remaining_path}' cannot take a list value"
+            )
+        # A list value replaces the whole list
         parent[key] = value
         return
 

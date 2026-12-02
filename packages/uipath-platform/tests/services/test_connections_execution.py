@@ -1,12 +1,14 @@
 import base64
 import io
 import json
+from functools import partial
 from typing import Any
 from unittest.mock import MagicMock
 
 import anyio
 import httpx
 import pytest
+import sniffio
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
@@ -95,6 +97,10 @@ class TestBodyPaths:
         assert ex.expand_body_paths({"items[0].a": 1, "items[*]": {"b": {"c": 2}}}) == {
             "items": [{"a": 1, "b": {"c": 2}}]
         }
+
+    def test_list_value_on_a_nested_wildcard_path_is_refused(self) -> None:
+        with pytest.raises(ValueError, match=r"items\[\*\]\.tags"):
+            ex.expand_body_paths({"items[0].id": 1, "items[*].tags": ["a", "b"]})
 
     def test_caller_body_is_not_changed(self) -> None:
         fields = {"project": "P"}
@@ -802,32 +808,39 @@ class TestExecuteActivity:
         assert result.ok and result.body == [1]
         assert len(httpx_mock.get_requests()) == 3
 
-    @pytest.mark.parametrize("anyio_backend", ["asyncio", "trio"])
-    @pytest.mark.anyio
-    async def test_async_retry_waits_on_any_backend(
+    @pytest.mark.parametrize("backend", ["asyncio", "trio"])
+    def test_async_retry_waits_on_any_backend(
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
         instance_url: str,
         monkeypatch: pytest.MonkeyPatch,
+        backend: str,
     ) -> None:
-        waits: list[float] = []
+        # Run with anyio.run: an async test here always runs on asyncio
+        waits: list[str] = []
         real_sleep = anyio.sleep
 
         async def no_wait(delay: float) -> None:
-            waits.append(delay)
+            waits.append(sniffio.current_async_library())
             await real_sleep(0)
 
         monkeypatch.setattr("anyio.sleep", no_wait)
         httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=503)
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[1])
 
-        result = await service.execute_activity_async(
-            CONNECTION_ID, "tickets", max_retries=1
+        result = anyio.run(
+            partial(
+                service.execute_activity_async,
+                CONNECTION_ID,
+                "tickets",
+                max_retries=1,
+            ),
+            backend=backend,
         )
 
         assert result.ok and result.body == [1]
-        assert len(waits) == 1
+        assert waits == [backend]
 
     def test_retry_gives_up_with_last_response(
         self,
