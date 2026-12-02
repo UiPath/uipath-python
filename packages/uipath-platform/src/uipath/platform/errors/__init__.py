@@ -4,6 +4,7 @@ This module contains all exception classes used by the UiPath Platform SDK.
 
 Available exceptions:
 - BaseUrlMissingError: Raised when base URL is not configured
+- BucketFileChangedError: Raised when a bucket file changes while it is being read
 - SecretMissingError: Raised when access token is not configured
 - FolderNotFoundException: Raised when a folder cannot be found
 - UnsupportedDataSourceException: Raised when an operation is attempted on an unsupported data source type
@@ -20,6 +21,7 @@ Available exceptions:
 from ._base_url_missing_error import BaseUrlMissingError
 from ._batch_transform_failed_exception import BatchTransformFailedException
 from ._batch_transform_not_complete_exception import BatchTransformNotCompleteException
+from ._bucket_file_changed_error import BucketFileChangedError
 from ._context_grounding_index_not_found_exception import (
     ContextGroundingIndexNotFoundError,
 )
@@ -40,6 +42,7 @@ __all__ = [
     "DataFabricErrorCategory",
     "BatchTransformFailedException",
     "BatchTransformNotCompleteException",
+    "BucketFileChangedError",
     "ContextGroundingIndexNotFoundError",
     "EnrichedException",
     "ExtractedErrorInfo",

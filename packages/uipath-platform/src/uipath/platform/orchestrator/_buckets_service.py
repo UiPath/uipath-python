@@ -7,7 +7,6 @@ from typing import Any, BinaryIO, Dict, NamedTuple, Optional, Union
 
 import httpx
 from anyio import to_thread
-from tenacity import retry, retry_if_exception, stop_after_attempt
 from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
@@ -18,11 +17,6 @@ from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
 from ..common.paging import PagedResult
-from ..common.retry import (
-    MAX_RETRY_ATTEMPTS,
-    is_retryable_platform_exception,
-    platform_wait_strategy,
-)
 from ..common.validation import validate_pagination_params
 from ..errors import EnrichedException
 from ._bucket_file_reader import CHUNK_SIZE, BucketFileReader
@@ -523,7 +517,13 @@ class BucketsService(FolderContext, BaseService):
         opened with `open(path, "rb")`: it can be read, seeked and passed wherever
         such a file is accepted, such as `file=` of
         `sdk.documents.start_ixp_extraction`. Moving back, as a retried upload
-        does, downloads the file again from that position.
+        does, downloads the file again from that position. If the file is
+        replaced in the bucket while it is being read, a read raises
+        `BucketFileChangedError` rather than mixing the two versions.
+
+        Reading waits on the storage, as reading any file waits on the disk. From
+        async code, do the reading in a worker thread, for example by running
+        `open` and the call that reads the file in `asyncio.to_thread`.
 
         Args:
             key (Optional[str]): The key of the bucket.
@@ -548,67 +548,22 @@ class BucketsService(FolderContext, BaseService):
                     project_name="LoanQAQC", tag="live", file=file
                 )
             ```
+
+            From async code:
+            ```python
+            def extract(path):
+                with sdk.buckets.open(name="Loans", blob_file_path=path) as file:
+                    return sdk.documents.start_ixp_extraction(
+                        project_name="LoanQAQC", tag="live", file=file
+                    )
+
+            extraction = await asyncio.to_thread(extract, "loan-123/application.pdf")
+            ```
         """
         bucket = self.retrieve(
             name=name, key=key, folder_key=folder_key, folder_path=folder_path
         )
-        access = self._get_read_access(
-            bucket.id, blob_file_path, folder_key, folder_path
-        )
-        return self._open_reader(
-            bucket.id, blob_file_path, folder_key, folder_path, access
-        )
-
-    @resource_override(resource_type="bucket")
-    @traced(name="buckets_open", run_type="uipath")
-    async def open_async(
-        self,
-        *,
-        name: Optional[str] = None,
-        key: Optional[str] = None,
-        blob_file_path: str,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
-    ) -> BinaryIO:
-        """Open a file in a bucket for reading, without downloading it first.
-
-        Looks up the bucket and the file asynchronously and returns the same file
-        as `open`. Reading the file is synchronous, as with any file object; httpx
-        also reads upload files synchronously, in async requests too.
-
-        Args:
-            key (Optional[str]): The key of the bucket.
-            name (Optional[str]): The name of the bucket.
-            blob_file_path (str): The path to the file in the bucket.
-            folder_key (Optional[str]): The key of the folder where the bucket resides.
-            folder_path (Optional[str]): The path of the folder where the bucket resides.
-
-        Returns:
-            BinaryIO: The opened file. Close it, or use it in a `with` block, when done.
-
-        Raises:
-            ValueError: If neither key nor name is provided.
-            Exception: If the bucket with the specified key or name is not found.
-
-        Examples:
-            ```python
-            with await sdk.buckets.open_async(
-                name="Loans", blob_file_path="loan-123/application.pdf"
-            ) as file:
-                extraction = await sdk.documents.start_ixp_extraction_async(
-                    project_name="LoanQAQC", tag="live", file=file
-                )
-            ```
-        """
-        bucket = await self.retrieve_async(
-            name=name, key=key, folder_key=folder_key, folder_path=folder_path
-        )
-        access = await self._get_read_access_async(
-            bucket.id, blob_file_path, folder_key, folder_path
-        )
-        return self._open_reader(
-            bucket.id, blob_file_path, folder_key, folder_path, access
-        )
+        return self._open_reader(bucket.id, blob_file_path, folder_key, folder_path)
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_upload", run_type="uipath")
@@ -1784,33 +1739,26 @@ class BucketsService(FolderContext, BaseService):
         blob_file_path: str,
         folder_key: Optional[str],
         folder_path: Optional[str],
-        access: _ReadAccess,
     ) -> BinaryIO:
-        unused_access: Optional[_ReadAccess] = access
-
         def open_download(start: int) -> httpx.Response:
-            # The first download uses the URL looked up by open(). The URL
-            # expires, so a later download (a rewind, a retried upload) looks up
-            # a new one.
-            nonlocal unused_access
-            current = unused_access or self._get_read_access(
+            # A new read URL for every download: the URL expires (after an hour
+            # on Orchestrator storage), and a new one also misses any cached
+            # response for an older URL.
+            access = self._get_read_access(
                 bucket_id, blob_file_path, folder_key, folder_path
             )
-            unused_access = None
-            return self._start_download(current, start)
+            return self._start_download(access, start)
 
         name = PurePosixPath(blob_file_path.replace("\\", "/")).name
         reader = BucketFileReader(name, open_download)
         return io.BufferedReader(reader, buffer_size=CHUNK_SIZE)
 
-    @retry(
-        retry=retry_if_exception(is_retryable_platform_exception),
-        wait=platform_wait_strategy,
-        stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
-        reraise=True,
-    )
     def _start_download(self, access: _ReadAccess, start: int) -> httpx.Response:
-        """Start a streamed GET of a bucket file from a byte offset."""
+        """Start a streamed GET of a bucket file from a byte offset.
+
+        Not retried: whoever reads the file retries, such as the retry of the
+        `sdk.documents` upload that reads it, so failures are retried once.
+        """
         # No compression: the bytes read must be the stored bytes, so that they
         # match the size the storage reports.
         headers = {**access.headers, "Accept-Encoding": "identity"}
@@ -1827,12 +1775,13 @@ class BucketsService(FolderContext, BaseService):
         # 416: the start is past the end of the file, which the reader turns
         # into end of file.
         if response.is_error and response.status_code != 416:
-            response.read()
-            response.close()
             try:
+                response.read()
                 response.raise_for_status()
             except httpx.HTTPStatusError as error:
                 raise EnrichedException(error) from error
+            finally:
+                response.close()
         return response
 
     def _retrieve_readUri_spec(

@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
 import httpx
 
+from ..errors import BucketFileChangedError
+
 if TYPE_CHECKING:
     from _typeshed import WriteableBuffer
 
@@ -19,7 +21,9 @@ class BucketFileReader(io.RawIOBase):
     new download from that position otherwise. The size comes from the
     download's headers, so asking for it starts the download that the first
     read then continues. When the storage reports no size, it is known once a
-    download reaches the end of the file.
+    download reaches the end of the file. Every download must return the same
+    version of the file, by ETag and size; if the file was replaced in the
+    bucket, the read raises `BucketFileChangedError`.
     """
 
     def __init__(
@@ -38,7 +42,8 @@ class BucketFileReader(io.RawIOBase):
         self._download_position = 0  # offset of the next byte in _pending/_chunks
         self._position = 0
         self._size: Optional[int] = None
-        self._size_checked = False
+        self._size_checked = False  # a download has reported its headers
+        self._etag: Optional[str] = None
         self._open_download = open_download
         self.name = name
 
@@ -114,13 +119,14 @@ class BucketFileReader(io.RawIOBase):
         if response.status_code == 416:  # Range Not Satisfiable: start is past the end
             response.close()
             # Content-Range: bytes */<total>
-            self._size = _total_size(response, partial=True)
-            self._size_checked = True
+            self._check_version(response, _total_size(response, partial=True))
             return
         partial = response.status_code == 206
-        if not self._size_checked:
-            self._size = _total_size(response, partial)
-            self._size_checked = True
+        try:
+            self._check_version(response, _total_size(response, partial))
+        except BucketFileChangedError:
+            response.close()
+            raise
         self._response = response
         # Raw bytes: the size the storage reports is the size of the stored bytes.
         self._chunks = response.iter_raw(CHUNK_SIZE)
@@ -133,6 +139,23 @@ class BucketFileReader(io.RawIOBase):
             skipped = min(len(chunk), start - self._download_position)
             self._download_position += skipped
             self._pending = chunk[skipped:]
+
+    def _check_version(self, response: httpx.Response, size: Optional[int]) -> None:
+        """Keep the first ETag and size reported; fail if a later download differs.
+
+        Every download of the file must return the same version: a rewind or a
+        retried upload after the file was replaced would otherwise cut a larger
+        file off at the old size, or mix bytes of the two versions.
+        """
+        etag = response.headers.get("ETag")
+        if (etag and self._etag and etag != self._etag) or (
+            size is not None and self._size is not None and size != self._size
+        ):
+            raise BucketFileChangedError(self.name)
+        self._etag = self._etag or etag
+        if self._size is None:
+            self._size = size
+        self._size_checked = True
 
     def _next_chunk(self) -> bytes:
         """Return the download's next chunk, or b"" at its end."""
