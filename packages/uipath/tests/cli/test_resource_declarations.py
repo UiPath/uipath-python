@@ -15,7 +15,6 @@ from uipath._cli._declarations._bindings import (
 from uipath._cli._declarations._editor import (
     DeclarationsFileError,
     insert_declaration,
-    remove_declaration,
     render_declaration,
     to_python_identifier,
 )
@@ -381,47 +380,6 @@ class TestInsert:
             )
             == '    m = resource.mcp_server(name="Docs", folder_path="Shared")'
         )
-
-
-class TestRemove:
-    SOURCE = src(
-        """
-        from uipath.resources import resource
-
-
-        class ProjectResources:
-            a = resource.queue(name="A")
-            b = resource.asset(
-                name="B",
-                folder_path="Shared",
-            )  # multi-line
-        """
-    )
-
-    def test_removes_the_whole_statement(self) -> None:
-        result = remove_declaration(self.SOURCE, "asset", "B.Shared", FILE)
-        assert result.removed and result.attribute == "b"
-        assert (
-            result.source
-            == 'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n'
-        )
-
-    def test_nothing_matching_leaves_the_file(self) -> None:
-        result = remove_declaration(self.SOURCE, "asset", "B", FILE)
-        assert not result.removed
-        assert result.source == self.SOURCE
-
-    def test_the_last_member_leaves_a_pass(self) -> None:
-        once = remove_declaration(self.SOURCE, "queue", "A", FILE).source
-        twice = remove_declaration(once, "asset", "B.Shared", FILE)
-        assert twice.source.endswith("class ProjectResources:\n    pass\n")
-
-    def test_a_nested_call_is_left_to_the_user(self) -> None:
-        source = 'from uipath.resources import resource\n\n\nclass ProjectResources:\n    q = [resource.queue(name="N")]\n'
-        with pytest.raises(
-            DeclarationsFileError, match=f"{FILE}:5: .*remove it by hand"
-        ):
-            remove_declaration(source, "queue", "N", FILE)
 
 
 class TestDeriveBindings:

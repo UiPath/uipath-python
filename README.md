@@ -189,7 +189,6 @@ Publishes the most recently created package to your UiPath Orchestrator.
 uipath resources add InvoiceThreshold --kind asset --folder-path Finance/Shared --type integer
 uipath resources add InvoiceReview --kind queue
 uipath resources list
-uipath resources remove InvoiceReview --kind queue
 uipath resources bindings
 ```
 

@@ -255,7 +255,6 @@ def resources() -> None:
         uipath resources add InvoiceReview --kind queue
         uipath resources add "Finance Slack" --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8 --connector uipath-slack
         uipath resources list
-        uipath resources remove InvoiceReview --kind queue
         uipath resources bindings
     """  # noqa: D301
 
@@ -428,93 +427,6 @@ def list_declarations(
     for row in rows:
         attribute = f"{row.attribute} = " if row.attribute else ""
         console.info(f"  {attribute}{_describe(row.declaration)}")
-
-
-@resources.command(name="remove")
-@click.argument("name", required=False)
-@_kind_option("Resource kind")
-@click.option(
-    "--folder-path",
-    help="The folder the declaration names; omit it for a declaration without one.",
-)
-@click.option("--id", "connection_id", help="A connection's id (a GUID)")
-@_format_option
-@_project_path_option
-@track_command("resources remove")
-def remove(
-    name: str | None,
-    kind: str | None,
-    folder_path: str | None,
-    connection_id: str | None,
-    format: str | None,
-    project_path: str | None,
-) -> None:
-    """Remove a declaration from uipath_resources.py.
-
-    Removes the statement that declares the resource of that kind, name and
-    folder (a connection by its id). Code that still uses the attribute is
-    left to you. bindings.json drops the binding at the next
-    `uipath resources bindings`, pack or push.
-
-    \b
-    Examples:
-        uipath resources remove InvoiceReview --kind queue
-        uipath resources remove InvoiceThreshold --kind asset --folder-path Finance/Shared
-        uipath resources remove --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8
-    """  # noqa: D301
-    from ._declarations._editor import DeclarationsFileError, remove_declaration
-    from ._declarations._model import (
-        CONNECTION_KIND,
-        binding_key,
-        normalize_folder_path,
-    )
-    from ._declarations._parser import DeclarationsSyntaxError
-    from ._declarations._project import read_declarations_file, write_declarations_file
-
-    root = _resolve_root(project_path)
-    resolved_kind = _resolved_kind(kind)
-    if resolved_kind == CONNECTION_KIND:
-        if not connection_id:
-            _fail("A connection is identified by its id: pass --id.")
-        assert connection_id is not None
-        key = connection_id
-        label = f"connection {connection_id}"
-    else:
-        if not name or not name.strip():
-            _fail("Pass the resource name, as declared.")
-        assert name is not None
-        key = binding_key(name, normalize_folder_path(folder_path))
-        label = f"{resolved_kind} {name}"
-
-    file = read_declarations_file(root)
-    if not file.exists:
-        _fail(f"No {file.relative_path} in the project; nothing to remove.")
-    try:
-        result = remove_declaration(
-            file.content, resolved_kind, key, file.relative_path
-        )
-    except (DeclarationsSyntaxError, DeclarationsFileError) as error:
-        _fail(str(error))
-        return
-    if result.removed:
-        write_declarations_file(file, result.source)
-
-    if _wants_json():
-        _emit(
-            {
-                "removed": result.removed,
-                "kind": resolved_kind,
-                "key": key,
-                **({"attribute": result.attribute} if result.attribute else {}),
-                "file": file.relative_path,
-            }
-        )
-        return
-    if result.removed:
-        attribute = f" ({result.attribute})" if result.attribute else ""
-        console.success(f"Removed {label}{attribute} from {file.relative_path}.")
-    else:
-        console.info(f"{label} is not declared in {file.relative_path}.")
 
 
 @resources.command(name="bindings")
