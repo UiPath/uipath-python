@@ -1,11 +1,13 @@
 import asyncio
+import io
 import mimetypes
 import uuid
-from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO, Dict, NamedTuple, Optional, Union
 
 import httpx
 from anyio import to_thread
+from tenacity import retry, retry_if_exception, stop_after_attempt
 from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
@@ -16,12 +18,27 @@ from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
 from ..common.paging import PagedResult
+from ..common.retry import (
+    MAX_RETRY_ATTEMPTS,
+    is_retryable_platform_exception,
+    platform_wait_strategy,
+)
 from ..common.validation import validate_pagination_params
+from ..errors import EnrichedException
+from ._bucket_file_reader import CHUNK_SIZE, BucketFileReader
 from .buckets import Bucket, BucketFile
 
 # Pagination limits
 MAX_PAGE_SIZE = 1000  # Maximum items per page (top parameter)
 MAX_SKIP_OFFSET = 10000  # Maximum skip offset for offset-based pagination
+
+
+class _ReadAccess(NamedTuple):
+    """Where and how to download a bucket file, from Orchestrator's GetReadUri."""
+
+    uri: str
+    headers: Dict[str, str]
+    requires_auth: bool
 
 
 class BucketsService(FolderContext, BaseService):
@@ -429,30 +446,19 @@ class BucketsService(FolderContext, BaseService):
         bucket = self.retrieve(
             name=name, key=key, folder_key=folder_key, folder_path=folder_path
         )
-        spec = self._retrieve_readUri_spec(
-            bucket.id, blob_file_path, folder_key=folder_key, folder_path=folder_path
+        access = self._get_read_access(
+            bucket.id, blob_file_path, folder_key, folder_path
         )
-        result = self.request(
-            spec.method,
-            url=spec.endpoint,
-            params=spec.params,
-            headers=spec.headers,
-        ).json()
-
-        read_uri = result["Uri"]
-
-        headers = {
-            key: value
-            for key, value in zip(
-                result["Headers"]["Keys"], result["Headers"]["Values"], strict=False
-            )
-        }
 
         with open(destination_path, "wb") as file:
-            if result["RequiresAuth"]:
-                file_content = self.request("GET", read_uri, headers=headers).content
+            if access.requires_auth:
+                file_content = self.request(
+                    "GET", access.uri, headers=access.headers
+                ).content
             else:
-                file_content = self.custom_client.get(read_uri, headers=headers).content
+                file_content = self.custom_client.get(
+                    access.uri, headers=access.headers
+                ).content
             file.write(file_content)
 
     @resource_override(resource_type="bucket")
@@ -484,37 +490,125 @@ class BucketsService(FolderContext, BaseService):
         bucket = await self.retrieve_async(
             name=name, key=key, folder_key=folder_key, folder_path=folder_path
         )
-        spec = self._retrieve_readUri_spec(
-            bucket.id, blob_file_path, folder_key=folder_key, folder_path=folder_path
+        access = await self._get_read_access_async(
+            bucket.id, blob_file_path, folder_key, folder_path
         )
-        result = (
-            await self.request_async(
-                spec.method,
-                url=spec.endpoint,
-                params=spec.params,
-                headers=spec.headers,
-            )
-        ).json()
 
-        read_uri = result["Uri"]
-
-        headers = {
-            key: value
-            for key, value in zip(
-                result["Headers"]["Keys"], result["Headers"]["Values"], strict=False
-            )
-        }
-
-        if result["RequiresAuth"]:
+        if access.requires_auth:
             file_content = (
-                await self.request_async("GET", read_uri, headers=headers)
+                await self.request_async("GET", access.uri, headers=access.headers)
             ).content
         else:
             file_content = (
-                await self.custom_client_async.get(read_uri, headers=headers)
+                await self.custom_client_async.get(access.uri, headers=access.headers)
             ).content
 
         await asyncio.to_thread(Path(destination_path).write_bytes, file_content)
+
+    @resource_override(resource_type="bucket")
+    @traced(name="buckets_open", run_type="uipath")
+    def open(
+        self,
+        *,
+        name: Optional[str] = None,
+        key: Optional[str] = None,
+        blob_file_path: str,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BinaryIO:
+        """Open a file in a bucket for reading, without downloading it first.
+
+        The file is downloaded as it is read, so it is never held whole in memory
+        or written to disk. The result is a regular read-only binary file, like one
+        opened with `open(path, "rb")`: it can be read, seeked and passed wherever
+        such a file is accepted, such as `file=` of
+        `sdk.documents.start_ixp_extraction`. Moving back, as a retried upload
+        does, downloads the file again from that position.
+
+        Args:
+            key (Optional[str]): The key of the bucket.
+            name (Optional[str]): The name of the bucket.
+            blob_file_path (str): The path to the file in the bucket.
+            folder_key (Optional[str]): The key of the folder where the bucket resides.
+            folder_path (Optional[str]): The path of the folder where the bucket resides.
+
+        Returns:
+            BinaryIO: The opened file. Close it, or use it in a `with` block, when done.
+
+        Raises:
+            ValueError: If neither key nor name is provided.
+            Exception: If the bucket with the specified key or name is not found.
+
+        Examples:
+            ```python
+            with sdk.buckets.open(
+                name="Loans", blob_file_path="loan-123/application.pdf"
+            ) as file:
+                extraction = sdk.documents.start_ixp_extraction(
+                    project_name="LoanQAQC", tag="live", file=file
+                )
+            ```
+        """
+        bucket = self.retrieve(
+            name=name, key=key, folder_key=folder_key, folder_path=folder_path
+        )
+        access = self._get_read_access(
+            bucket.id, blob_file_path, folder_key, folder_path
+        )
+        return self._open_reader(
+            bucket.id, blob_file_path, folder_key, folder_path, access
+        )
+
+    @resource_override(resource_type="bucket")
+    @traced(name="buckets_open", run_type="uipath")
+    async def open_async(
+        self,
+        *,
+        name: Optional[str] = None,
+        key: Optional[str] = None,
+        blob_file_path: str,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BinaryIO:
+        """Open a file in a bucket for reading, without downloading it first.
+
+        Looks up the bucket and the file asynchronously and returns the same file
+        as `open`. Reading the file is synchronous, as with any file object; httpx
+        also reads upload files synchronously, in async requests too.
+
+        Args:
+            key (Optional[str]): The key of the bucket.
+            name (Optional[str]): The name of the bucket.
+            blob_file_path (str): The path to the file in the bucket.
+            folder_key (Optional[str]): The key of the folder where the bucket resides.
+            folder_path (Optional[str]): The path of the folder where the bucket resides.
+
+        Returns:
+            BinaryIO: The opened file. Close it, or use it in a `with` block, when done.
+
+        Raises:
+            ValueError: If neither key nor name is provided.
+            Exception: If the bucket with the specified key or name is not found.
+
+        Examples:
+            ```python
+            with await sdk.buckets.open_async(
+                name="Loans", blob_file_path="loan-123/application.pdf"
+            ) as file:
+                extraction = await sdk.documents.start_ixp_extraction_async(
+                    project_name="LoanQAQC", tag="live", file=file
+                )
+            ```
+        """
+        bucket = await self.retrieve_async(
+            name=name, key=key, folder_key=folder_key, folder_path=folder_path
+        )
+        access = await self._get_read_access_async(
+            bucket.id, blob_file_path, folder_key, folder_path
+        )
+        return self._open_reader(
+            bucket.id, blob_file_path, folder_key, folder_path, access
+        )
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_upload", run_type="uipath")
@@ -1654,6 +1748,87 @@ class BucketsService(FolderContext, BaseService):
             },
         )
 
+    def _get_read_access(
+        self,
+        bucket_id: int,
+        blob_file_path: str,
+        folder_key: Optional[str],
+        folder_path: Optional[str],
+    ) -> _ReadAccess:
+        spec = self._retrieve_readUri_spec(
+            bucket_id, blob_file_path, folder_key=folder_key, folder_path=folder_path
+        )
+        result = self.request(
+            spec.method, url=spec.endpoint, params=spec.params, headers=spec.headers
+        ).json()
+        return _read_access(result)
+
+    async def _get_read_access_async(
+        self,
+        bucket_id: int,
+        blob_file_path: str,
+        folder_key: Optional[str],
+        folder_path: Optional[str],
+    ) -> _ReadAccess:
+        spec = self._retrieve_readUri_spec(
+            bucket_id, blob_file_path, folder_key=folder_key, folder_path=folder_path
+        )
+        response = await self.request_async(
+            spec.method, url=spec.endpoint, params=spec.params, headers=spec.headers
+        )
+        return _read_access(response.json())
+
+    def _open_reader(
+        self,
+        bucket_id: int,
+        blob_file_path: str,
+        folder_key: Optional[str],
+        folder_path: Optional[str],
+        access: _ReadAccess,
+    ) -> BinaryIO:
+        unused_access: Optional[_ReadAccess] = access
+
+        def open_download(start: int) -> httpx.Response:
+            # The first download uses the URL looked up by open(). The URL
+            # expires, so a later download (a rewind, a retried upload) looks up
+            # a new one.
+            nonlocal unused_access
+            current = unused_access or self._get_read_access(
+                bucket_id, blob_file_path, folder_key, folder_path
+            )
+            unused_access = None
+            return self._start_download(current, start)
+
+        name = PurePosixPath(blob_file_path.replace("\\", "/")).name
+        reader = BucketFileReader(name, open_download)
+        return io.BufferedReader(reader, buffer_size=CHUNK_SIZE)
+
+    @retry(
+        retry=retry_if_exception(is_retryable_platform_exception),
+        wait=platform_wait_strategy,
+        stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
+        reraise=True,
+    )
+    def _start_download(self, access: _ReadAccess, start: int) -> httpx.Response:
+        """Start a streamed GET of a bucket file from a byte offset."""
+        # No compression: the bytes read must be the stored bytes, so that they
+        # match the size the storage reports.
+        headers = {**access.headers, "Accept-Encoding": "identity"}
+        if start:
+            headers["Range"] = f"bytes={start}-"
+        client = self._client if access.requires_auth else self.custom_client
+        response = client.send(
+            client.build_request("GET", access.uri, headers=headers), stream=True
+        )
+        if response.is_error:
+            response.read()
+            response.close()
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                raise EnrichedException(error) from error
+        return response
+
     def _retrieve_readUri_spec(
         self,
         bucket_id: int,
@@ -1814,3 +1989,10 @@ class BucketsService(FolderContext, BaseService):
                 **header_folder(folder_key, folder_path),
             },
         )
+
+
+def _read_access(result: Dict[str, Any]) -> _ReadAccess:
+    headers = dict(
+        zip(result["Headers"]["Keys"], result["Headers"]["Values"], strict=False)
+    )
+    return _ReadAccess(result["Uri"], headers, result["RequiresAuth"])
