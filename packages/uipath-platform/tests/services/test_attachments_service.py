@@ -1292,7 +1292,9 @@ async def test_blob_file_access_spans_do_not_expose_the_auth_headers(
     ]
     assert len(spans) == 2
     for span in spans:
+        assert span.attributes is not None
         output = span.attributes["output.value"]
+        assert isinstance(output, str)
         assert secret not in output
         assert json.loads(output) == {
             "redacted": "Output data not logged for privacy/security"
