@@ -1816,11 +1816,17 @@ class BucketsService(FolderContext, BaseService):
         headers = {**access.headers, "Accept-Encoding": "identity"}
         if start:
             headers["Range"] = f"bytes={start}-"
+        if access.requires_auth:
+            # The current token, as request() sends: it may have been renewed
+            # since the client was created.
+            self._add_authorization(headers)
         client = self._client if access.requires_auth else self.custom_client
         response = client.send(
             client.build_request("GET", access.uri, headers=headers), stream=True
         )
-        if response.is_error:
+        # 416: the start is past the end of the file, which the reader turns
+        # into end of file.
+        if response.is_error and response.status_code != 416:
             response.read()
             response.close()
             try:

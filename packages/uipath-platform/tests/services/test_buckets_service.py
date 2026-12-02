@@ -1,9 +1,10 @@
+import io
 import os
 from pathlib import Path
 
 import httpx
 import pytest
-from pytest_httpx import HTTPXMock
+from pytest_httpx import HTTPXMock, IteratorStream
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.errors import EnrichedException
@@ -2237,3 +2238,82 @@ class TestOpen:
             assert self.CONTENT in body
             assert b'filename="loan-123.pdf"' in body
             assert b"Content-Type: application/pdf" in body
+
+    def test_a_failed_download_is_started_again_by_the_next_read(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        """A rewind after a failure before the first chunk must not read as the end."""
+
+        class ResetBeforeFirstChunk(httpx.SyncByteStream):
+            def __iter__(self):
+                raise httpx.ReadError("connection reset")
+                yield b""  # makes this a generator
+
+        orchestrator(read_uri_lookups=2)
+        httpx_mock.add_response(
+            url=self.BLOB_URL,
+            headers={"Content-Length": str(len(self.CONTENT))},
+            stream=ResetBeforeFirstChunk(),
+        )
+        httpx_mock.add_response(url=self.BLOB_URL, content=self.CONTENT)
+
+        with self.open(service) as file:
+            with pytest.raises(httpx.ReadError):
+                file.read()
+            file.seek(0)
+            assert file.read() == self.CONTENT
+
+        assert len(httpx_mock.get_requests(url=self.BLOB_URL)) == 2
+
+    def test_without_a_reported_size_the_end_is_found_by_reading(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        orchestrator()
+        httpx_mock.add_response(
+            url=self.BLOB_URL, stream=IteratorStream([self.CONTENT])
+        )
+
+        with self.open(service) as file:
+            with pytest.raises(io.UnsupportedOperation):  # no size reported yet
+                file.seek(0, os.SEEK_END)
+            assert file.read() == self.CONTENT
+            assert file.read() == b""
+            assert file.seek(0, os.SEEK_END) == len(self.CONTENT)
+
+        assert len(httpx_mock.get_requests(url=self.BLOB_URL)) == 1
+
+    def test_reading_past_the_end_before_any_read_returns_nothing(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        orchestrator()
+        size = len(self.CONTENT)
+        httpx_mock.add_response(
+            url=self.BLOB_URL,
+            match_headers={"Range": f"bytes={size + 10}-"},
+            status_code=416,
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+
+        with self.open(service) as file:
+            file.seek(size + 10)
+            assert file.read() == b""
+            assert file.seek(0, os.SEEK_END) == size
+
+    def test_storage_that_requires_auth_gets_the_current_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A token renewed during the job replaces the one the client was built with."""
+        orchestrator(requires_auth=True)
+        httpx_mock.add_response(url=self.BLOB_URL, content=self.CONTENT)
+        service._config.secret_from_environment = True
+        monkeypatch.setattr(service, "_current_secret", lambda: "renewed-token")
+
+        with self.open(service) as file:
+            assert file.read() == self.CONTENT
+
+        [download] = httpx_mock.get_requests(url=self.BLOB_URL)
+        assert download.headers["authorization"] == "Bearer renewed-token"

@@ -18,7 +18,8 @@ class BucketFileReader(io.RawIOBase):
     next read continues the open download when it is already there, and starts a
     new download from that position otherwise. The size comes from the
     download's headers, so asking for it starts the download that the first
-    read then continues.
+    read then continues. When the storage reports no size, it is known once a
+    download reaches the end of the file.
     """
 
     def __init__(
@@ -78,9 +79,13 @@ class BucketFileReader(io.RawIOBase):
             return 0
         if self._response is None or self._download_position != self._position:
             self._start(self._position)
+            if self._response is None:  # the position is past the end of the file
+                return 0
         if not self._pending:
-            self._pending = next(self._chunks, b"")
+            self._pending = self._next_chunk()
             if not self._pending:
+                if self._size is None:  # the download ran to the end of the file
+                    self._size = self._download_position
                 self._release()
                 return 0
         view = memoryview(buffer).cast("B")
@@ -106,6 +111,12 @@ class BucketFileReader(io.RawIOBase):
     def _start(self, start: int) -> None:
         self._release()
         response = self._open_download(start)
+        if response.status_code == 416:  # Range Not Satisfiable: start is past the end
+            response.close()
+            # Content-Range: bytes */<total>
+            self._size = _total_size(response, partial=True)
+            self._size_checked = True
+            return
         partial = response.status_code == 206
         if not self._size_checked:
             self._size = _total_size(response, partial)
@@ -116,12 +127,21 @@ class BucketFileReader(io.RawIOBase):
         self._download_position = start if partial else 0
         # The storage ignored the Range header and sent the whole file: skip ahead.
         while self._download_position < start:
-            chunk = next(self._chunks, b"")
+            chunk = self._next_chunk()
             if not chunk:
                 break
             skipped = min(len(chunk), start - self._download_position)
             self._download_position += skipped
             self._pending = chunk[skipped:]
+
+    def _next_chunk(self) -> bytes:
+        """Return the download's next chunk, or b"" at its end."""
+        try:
+            return next(self._chunks, b"")
+        except BaseException:
+            # Drop the failed download, so that the next read starts a new one.
+            self._release()
+            raise
 
     def _release(self) -> None:
         if self._response is not None:
