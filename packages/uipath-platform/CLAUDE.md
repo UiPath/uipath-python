@@ -101,7 +101,7 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `automation_tracker/` | Business Transaction Service (BTS) for Process Mining |
 | `business_rules/` | Business rule runs: rules deployed to Orchestrator, or undeployed rules in a debug job's Studio project, behind one `run()` |
 | `chat/` | LLM gateway, conversations, throttling |
-| `connections/` | External connection management |
+| `connections/` | External connection management, plus running calls through a connection: `execute_activity()` on a connector object and `execute_http()` to the vendor, neither raising on a non-2xx (`_execution_service.py`, pure request/response helpers in the private `_execution/`) |
 | `context_grounding/` | RAG services (DeepRAG, batch RAG, ephemeral indexes) |
 | `documents/` | Document Understanding (IXP) |
 | `entities/` | Data Service entity management |
