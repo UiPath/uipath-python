@@ -1778,6 +1778,25 @@ class AdvancedAgentSettings(BaseCfg):
         return tools
 
 
+class AdvancedSubagent(BaseCfg):
+    """A subagent of an advanced-mode agent (``settings.subagents[]``).
+
+    ``model`` absent means the parent agent's model; ``tools`` absent means every
+    parent tool, while an explicit list names parent tool resource ids. An entry
+    that doesn't parse is logged and dropped by ``AgentSettings``, so it never
+    fails parsing of the agent definition.
+    """
+
+    id: str | None = None
+    name: str
+    description: str
+    system_prompt: str | None = Field(None, alias="systemPrompt")
+    model: str | None = None
+    byom_properties: AgentByomProperties | None = Field(None, alias="byomProperties")
+    mode: Literal["isolated", "fork"] = "isolated"
+    tools: list[str] | None = None
+
+
 class AgentSettings(BaseCfg):
     """Agent settings model."""
 
@@ -1789,7 +1808,34 @@ class AgentSettings(BaseCfg):
     max_iterations: Optional[int] = Field(None, alias="maxIterations")
     persona: Optional[str] = Field(None, alias="persona")
     model_settings: Optional[ModelSettings] = Field(None, alias="modelSettings")
+    mode: str | None = None
+    subagents: list[AdvancedSubagent] | None = None
     advanced_agent: Optional[AdvancedAgentSettings] = Field(None, alias="advancedAgent")
+
+    @field_validator("subagents", mode="before")
+    @classmethod
+    def _drop_malformed_subagents(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            logger.warning(
+                "Ignoring settings.subagents: expected a list, got %s",
+                type(value).__name__,
+            )
+            return None
+        subagents: List[AdvancedSubagent] = []
+        for index, entry in enumerate(value):
+            try:
+                subagents.append(AdvancedSubagent.model_validate(entry))
+            except ValidationError as exc:
+                name = entry.get("name") if isinstance(entry, dict) else None
+                logger.warning(
+                    "Ignoring subagent %r at settings.subagents[%d]: %s",
+                    name,
+                    index,
+                    exc.errors(include_url=False),
+                )
+        return subagents
 
     @field_validator("advanced_agent", mode="before")
     @classmethod
