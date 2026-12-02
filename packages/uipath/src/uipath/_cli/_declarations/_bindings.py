@@ -1,7 +1,7 @@
 """``bindings.json`` derived from the project's resource declarations.
 
 The declarations are the source and the bindings a build output: ``uipath
-resources bindings``, ``pack`` and ``push`` write them before they read them.
+resources generate-bindings``, ``pack`` and ``push`` write them before they read them.
 A hand-written ``bindings.json`` is the base: its entries are kept, except an
 entry a declaration replaces (same kind and key) and entries an earlier
 derivation wrote (``metadata.Source`` is ``code``), so bindings for kinds
@@ -129,19 +129,21 @@ def derive_bindings(
 ) -> DerivedBindings:
     """One entry per declared kind and key, after the base entries the declarations leave in place."""
     derived: dict[str, dict[str, Any]] = {}
-    declared_types: dict[str, str | None] = {}
+    declared_details: dict[str, tuple[str | None, str | None]] = {}
     diagnostics: list[str] = []
     for declaration in declarations:
         identity = declaration.identity
+        details = (declaration.type, declaration.version)
         if identity in derived:
-            if declared_types[identity] != declaration.type:
+            if declared_details[identity] != details:
+                what = "versions" if declaration.kind == SKILL_BUNDLE_KIND else "types"
                 diagnostics.append(
                     f'{declaration.kind} "{declaration.key}" is declared more than once '
-                    f"with different types; the first declaration is used."
+                    f"with different {what}; the first declaration is used."
                 )
             continue
         derived[identity] = binding_entry(declaration)
-        declared_types[identity] = declaration.type
+        declared_details[identity] = details
 
     kept = [
         entry

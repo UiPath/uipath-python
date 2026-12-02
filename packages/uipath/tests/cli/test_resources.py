@@ -169,6 +169,18 @@ class TestResourcesAdd:
                     "--id",
                     CONNECTION_ID,
                     "--connector",
+                    "  ",
+                ],
+                "pass --id and --connector",
+            ),
+            (
+                [
+                    "X",
+                    "--kind",
+                    "connection",
+                    "--id",
+                    CONNECTION_ID,
+                    "--connector",
                     "x",
                     "--folder-path",
                     "F",
@@ -456,7 +468,7 @@ class TestResourcesBindings:
                 "uipath-slack",
             ],
         )
-        result = runner.invoke(cli, ["resources", "bindings"])
+        result = runner.invoke(cli, ["resources", "generate-bindings"])
         assert result.exit_code == 0, result.output
         assert "2 declared, 1 hand-written kept" in result.output
         document = read_bindings()
@@ -469,11 +481,13 @@ class TestResourcesBindings:
             "BindingsVersion": "2.2",
             "Source": "code",
         }
-        again = runner.invoke(cli, ["resources", "bindings", "--format", "json"])
+        again = runner.invoke(
+            cli, ["resources", "generate-bindings", "--format", "json"]
+        )
         assert json.loads(again.stdout)["changed"] is False
 
     def test_without_a_declarations_file_fails(self, runner: CliRunner) -> None:
-        result = runner.invoke(cli, ["resources", "bindings"])
+        result = runner.invoke(cli, ["resources", "generate-bindings"])
         assert result.exit_code == 1
         assert "No uipath_resources.py in the project" in result.output
         assert not os.path.exists("bindings.json")
@@ -482,7 +496,7 @@ class TestResourcesBindings:
         runner.invoke(cli, ["resources", "add", "Review", "--kind", "queue"])
         with open("bindings.json", "w") as f:
             f.write("{")
-        result = runner.invoke(cli, ["resources", "bindings"])
+        result = runner.invoke(cli, ["resources", "generate-bindings"])
         assert result.exit_code == 1
         assert "not valid JSON" in result.output
 

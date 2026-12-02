@@ -189,7 +189,7 @@ Publishes the most recently created package to your UiPath Orchestrator.
 uipath resources add InvoiceThreshold --kind asset --folder-path Finance/Shared --type integer
 uipath resources add InvoiceReview --kind queue
 uipath resources list
-uipath resources bindings
+uipath resources generate-bindings
 ```
 
 Declares the platform resources the project uses in one place, `uipath_resources.py`:
@@ -203,7 +203,7 @@ class ProjectResources:
     invoice_review = resource.queue(name="InvoiceReview")  # no folder: the project's own
 ```
 
-The code passes a handle's fields to the SDK (`sdk.assets.retrieve(name=ProjectResources.invoice_threshold.name, folder_path=ProjectResources.invoice_threshold.folder_path)`). `uipath resources bindings`, `uipath pack` and `uipath push` derive `bindings.json` from the file, keeping any hand-written entries, so the package carries exactly the bindings the code declares. The commands work offline; looking a resource up in the tenant and adding it to a solution is done by the `uip` CLI (`uip codedagent resources`, `uip function resources`), which forwards to these commands.
+The code passes a handle's fields to the SDK (`sdk.assets.retrieve(name=ProjectResources.invoice_threshold.name, folder_path=ProjectResources.invoice_threshold.folder_path)`). `uipath resources generate-bindings`, `uipath pack` and `uipath push` derive `bindings.json` from the file, keeping any hand-written entries, so the package carries exactly the bindings the code declares. The commands work offline; looking a resource up in the tenant and adding it to a solution is done by the `uip` CLI (`uip codedagent resources`, `uip function resources`), which forwards to these commands.
 
 ## Project Structure
 

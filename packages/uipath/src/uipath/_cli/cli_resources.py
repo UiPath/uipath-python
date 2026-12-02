@@ -157,7 +157,7 @@ def _declaration_from_options(
     )
 
     if kind == CONNECTION_KIND:
-        if not connection_id or not connector:
+        if not (connection_id or "").strip() or not (connector or "").strip():
             _fail(
                 "A connection is declared by its id and connector key: pass --id and "
                 "--connector (uip codedagent resources add looks them up by name)."
@@ -252,7 +252,7 @@ def resources() -> None:
 
     \b
     The file is the one place a coded project names the platform resources it
-    uses; bindings.json is derived from it by `uipath resources bindings`,
+    uses; bindings.json is derived from it by `uipath resources generate-bindings`,
     `uipath pack` and `uipath push`. These commands work offline and never
     import the file.
 
@@ -262,7 +262,7 @@ def resources() -> None:
         uipath resources add InvoiceReview --kind queue
         uipath resources add "Finance Slack" --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8 --connector uipath-slack
         uipath resources list
-        uipath resources bindings
+        uipath resources generate-bindings
     """  # noqa: D301
 
 
@@ -360,7 +360,7 @@ def add(
             f"{click.style(result.attribute or '', fg='cyan')} = {_describe(declaration)}"
         )
         console.hint(
-            f"Run {click.style('uipath resources bindings', fg='cyan')} to regenerate "
+            f"Run {click.style('uipath resources generate-bindings', fg='cyan')} to regenerate "
             f"bindings.json now; pack and push do it for you."
         )
     else:
@@ -436,11 +436,11 @@ def list_declarations(
         console.info(f"  {attribute}{_describe(row.declaration)}")
 
 
-@resources.command(name="bindings")
+@resources.command(name="generate-bindings")
 @_format_option
 @_project_path_option
-@track_command("resources bindings")
-def bindings(format: str | None, project_path: str | None) -> None:
+@track_command("resources generate-bindings")
+def generate_bindings(format: str | None, project_path: str | None) -> None:
     """Write bindings.json from the declarations in uipath_resources.py.
 
     One binding per declared resource, after the hand-written entries the
@@ -450,7 +450,7 @@ def bindings(format: str | None, project_path: str | None) -> None:
 
     \b
     Examples:
-        uipath resources bindings
+        uipath resources generate-bindings
     """  # noqa: D301
     from ._declarations._bindings import BindingsFileError, sync_bindings
     from ._declarations._parser import DeclarationsSyntaxError
