@@ -491,7 +491,7 @@ def eval(
                                 # from uipath_resources.py.
                                 from .cli_resources import regenerate_bindings
 
-                                regenerate_bindings(os.getcwd())
+                                regenerate_bindings(os.getcwd(), via_logger=True)
                                 studio_client = StudioClient(project_id)
 
                                 await stack.enter_async_context(

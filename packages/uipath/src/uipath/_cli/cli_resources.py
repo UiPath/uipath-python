@@ -10,6 +10,7 @@ which forwards to these commands.
 """
 
 import json
+import logging
 from typing import Any
 
 import click
@@ -21,6 +22,7 @@ from ._utils._console import ConsoleLogger
 from ._utils._context import CliContext
 
 console = ConsoleLogger()
+logger = logging.getLogger(__name__)
 
 _KIND_CHOICES = list(RESOURCE_KINDS)
 _PROJECT_PATH_HELP = (
@@ -609,12 +611,20 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
     _report_sync(sync)
 
 
-def regenerate_bindings(root: str) -> None:
-    """Regenerates ``bindings.json`` before a pack or a push, when the project declares resources.
+def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
+    """Regenerates ``bindings.json`` before a pack, push, debug or eval, when the project declares resources.
 
     A project without ``uipath_resources.py`` keeps its ``bindings.json`` as it
     is. Errors in either file stop the command: a package built on stale
     bindings would deploy wrong.
+
+    Args:
+        root: The project folder.
+        via_logger: Report through ``logging`` instead of the console. Debug
+            and eval call this inside their execution loop, where the console
+            stream is not theirs to write to (on Windows, click refuses it).
+            An error is then raised as a ``click.ClickException`` for the
+            command's own handler to report.
     """
     from ._declarations._bindings import BindingsFileError, sync_bindings
     from ._declarations._parser import DeclarationsSyntaxError
@@ -622,6 +632,21 @@ def regenerate_bindings(root: str) -> None:
     try:
         sync = sync_bindings(root)
     except (DeclarationsSyntaxError, BindingsFileError) as error:
+        if via_logger:
+            raise click.ClickException(str(error)) from error
         console.error(str(error))
-    if sync is not None:
+    if sync is None:
+        return
+    if not via_logger:
         _report_sync(sync, quiet=not sync.changed)
+        return
+    for diagnostic in sync.diagnostics:
+        logger.warning(diagnostic)
+    if sync.changed:
+        logger.info(
+            "Updated %s from %s: %d declared, %d hand-written kept.",
+            sync.path,
+            sync.declarations_file,
+            sync.derived,
+            sync.kept,
+        )
