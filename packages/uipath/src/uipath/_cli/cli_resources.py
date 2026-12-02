@@ -1,0 +1,652 @@
+"""``uipath resources``: the resources a coded project declares in ``uipath_resources.py``.
+
+The file is the one place a project names the platform resources it uses
+(see ``uipath.resources``), and ``bindings.json`` is derived from it, so the
+bindings a package carries are exactly what the code declares. These commands
+edit the file as text and never import it; they make no requests, so they work
+offline. Looking a resource up in the tenant and adding it to a solution is the
+``uip`` CLI's part (``uip codedagent resources``, ``uip function resources``),
+which forwards to these commands.
+"""
+
+import json
+import logging
+from typing import Any
+
+import click
+
+from uipath.resources import ASSET_TYPES, BUCKET_TYPES, RESOURCE_KINDS
+
+from ._telemetry import track_command
+from ._utils._console import ConsoleLogger
+from ._utils._context import CliContext
+
+console = ConsoleLogger()
+logger = logging.getLogger(__name__)
+
+_KIND_CHOICES = list(RESOURCE_KINDS)
+_PROJECT_PATH_HELP = (
+    "Project folder, the one with pyproject.toml (default: current directory)"
+)
+
+
+def _project_path_option(f: Any) -> Any:
+    return click.option("--project-path", help=_PROJECT_PATH_HELP)(f)
+
+
+def _format_option(f: Any) -> Any:
+    return click.option(
+        "--format",
+        "format",
+        type=click.Choice(["json", "table"]),
+        default=None,
+        help="Output format (overrides the global --format)",
+    )(f)
+
+
+def _kind_option(help_text: str) -> Any:
+    return click.option(
+        "--kind",
+        metavar="<kind>",
+        help=f"{help_text}: one of {', '.join(_KIND_CHOICES)} (mcp_server and the other snake_case spellings work too)",
+    )
+
+
+def _wants_json() -> bool:
+    """Whether the command runs with ``--format json``, on the command or on ``uipath`` itself."""
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return False
+    if ctx.params.get("format") is not None:
+        return ctx.params["format"] == "json"
+    if isinstance(ctx.obj, CliContext):
+        return ctx.obj.output_format == "json"
+    return False
+
+
+def _emit(data: Any) -> None:
+    """Prints ``data`` as JSON when the CLI runs with ``--format json``."""
+    click.echo(json.dumps(data, indent=2))
+
+
+def _warn(message: str) -> None:
+    """A warning, kept off stdout when stdout carries JSON."""
+    if _wants_json():
+        click.echo(f"Warning: {message}", err=True)
+    else:
+        console.warning(message)
+
+
+def _row(declaration: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {"kind": declaration.kind, "name": declaration.name}
+    if declaration.id:
+        row["id"] = declaration.id
+    if declaration.folder_path:
+        row["folderPath"] = declaration.folder_path
+    if declaration.type:
+        row["type"] = declaration.type
+    if declaration.version:
+        row["version"] = declaration.version
+    return row
+
+
+def _describe(declaration: Any) -> str:
+    parts = [
+        f"{declaration.kind} {click.style(declaration.name or declaration.id, fg='cyan')}"
+    ]
+    if declaration.id and declaration.name:
+        parts.append(f"id {declaration.id}")
+    if declaration.folder_path:
+        parts.append(f"folder {declaration.folder_path}")
+    if declaration.type:
+        parts.append(f"type {declaration.type}")
+    if declaration.version:
+        parts.append(f"version {declaration.version}")
+    return ", ".join(parts)
+
+
+def _fail(message: str) -> None:
+    if _wants_json():
+        _emit({"error": message})
+        click.get_current_context().exit(1)
+    console.error(message)
+
+
+def _resolve_root(project_path: str | None) -> str:
+    from ._declarations._project import NotAProjectError, resolve_project_root
+
+    try:
+        return resolve_project_root(project_path)
+    except NotAProjectError as error:
+        _fail(str(error))
+        raise AssertionError("unreachable") from error
+
+
+def _checked_type(kind: str, type_: str | None) -> str | None:
+    """``--type`` checked against the values the kind takes."""
+    from ._declarations._model import TYPED_KINDS
+
+    if type_ is None:
+        return None
+    if kind not in TYPED_KINDS:
+        _fail(
+            f"--type does not apply to a {kind}: only assets, buckets and processes "
+            f"carry one (a connection takes --connector)."
+        )
+    if kind == "asset" and type_.lower() not in ASSET_TYPES:
+        _fail(f'"{type_}" is not an asset type. Use one of: {", ".join(ASSET_TYPES)}.')
+    if kind == "bucket" and type_.lower() not in BUCKET_TYPES:
+        _fail(f'"{type_}" is not a bucket type. Use one of: {", ".join(BUCKET_TYPES)}.')
+    return type_.lower() if kind in ("asset", "bucket") else type_
+
+
+def _declaration_from_options(
+    name: str | None,
+    kind: str,
+    folder_path: str | None,
+    type_: str | None,
+    connection_id: str | None,
+    connector: str | None,
+    version: str | None,
+) -> Any:
+    from ._declarations._model import (
+        CONNECTION_ID_PATTERN,
+        CONNECTION_KIND,
+        ENTITY_KIND,
+        SKILL_BUNDLE_KIND,
+        Declaration,
+        normalize_folder_path,
+    )
+
+    if kind == CONNECTION_KIND:
+        if not (connection_id or "").strip() or not (connector or "").strip():
+            _fail(
+                "A connection is declared by its id and connector key: pass --id and "
+                "--connector (uip codedagent resources add looks them up by name)."
+            )
+        assert connection_id is not None
+        if not CONNECTION_ID_PATTERN.match(connection_id):
+            _fail(f'"{connection_id}" is not a connection id (a GUID).')
+        if folder_path is not None or type_ is not None or version is not None:
+            _fail("--folder-path, --type and --version do not apply to a connection.")
+        return Declaration(
+            kind=kind, name=name or "", folder_path="", type=connector, id=connection_id
+        )
+    if not name or not name.strip():
+        _fail("Pass the resource name, as Orchestrator shows it.")
+    if connection_id is not None or connector is not None:
+        _fail("--id and --connector apply to a connection only.")
+    if version is not None and kind != SKILL_BUNDLE_KIND:
+        _fail("--version applies to a skill bundle only.")
+    assert name is not None
+    if version is not None and version.strip().lower() in ("", "latest"):
+        version = None
+    if kind == ENTITY_KIND and folder_path is not None:
+        # Same as `uip`: an entity is found by name across the tenant and never declares a folder.
+        _warn(
+            f"--folder-path is ignored for an entity: {name} is declared without a folder."
+        )
+        folder_path = None
+    return Declaration(
+        kind=kind,
+        name=name,
+        folder_path=normalize_folder_path(folder_path) or "",
+        type=_checked_type(kind, type_),
+        version=version,
+    )
+
+
+def _check_saved_declaration(file: Any, declaration: Any) -> None:
+    """Fails when the same resource is already declared with another type or version: the file is the source of truth, so the line is edited, not overwritten."""
+    from ._declarations._parser import parse_declarations
+
+    if not file.exists:
+        return
+    saved = parse_declarations(file.content, file.relative_path).find(
+        declaration.kind, declaration.key
+    )
+    if saved is None:
+        return
+    for field_name in ("type", "version"):
+        wanted = getattr(declaration, field_name)
+        current = getattr(saved.declaration, field_name)
+        if wanted is not None and current != wanted:
+            has = (
+                f"with {field_name} {current}" if current else f"without a {field_name}"
+            )
+            _fail(
+                f"{declaration.label} is already declared in {file.relative_path}:"
+                f"{saved.lineno} {has}. Edit or remove that line to change the "
+                f"{field_name}, then run the command again."
+            )
+
+
+def _resolved_kind(kind: str | None) -> str:
+    from ._declarations._model import resolve_kind
+
+    if kind is None:
+        _fail(f"Pass --kind with one of: {', '.join(_KIND_CHOICES)}.")
+    assert kind is not None
+    resolved = resolve_kind(kind)
+    if resolved is None:
+        _fail(
+            f'"{kind}" is not a resource kind. Use one of: {", ".join(_KIND_CHOICES)}.'
+        )
+    assert resolved is not None
+    return resolved
+
+
+def _report_sync(sync: Any, quiet: bool = False) -> None:
+    for diagnostic in sync.diagnostics:
+        _warn(diagnostic)
+    if quiet:
+        return
+    state = "Updated" if sync.changed else "Unchanged"
+    console.success(
+        f"{state} {click.style(sync.path, fg='cyan')} from {sync.declarations_file}: "
+        f"{sync.derived} declared, {sync.kept} hand-written kept."
+    )
+
+
+@click.group()
+def resources() -> None:
+    """Declare the resources the project uses, in uipath_resources.py.
+
+    \b
+    The file is the one place a coded project names the platform resources it
+    uses; bindings.json is derived from it by `uipath resources generate-bindings`,
+    `uipath pack` and `uipath push`. These commands work offline and never
+    import the file.
+
+    \b
+    Examples:
+        uipath resources add InvoiceThreshold --kind asset --folder-path Finance/Shared --type integer
+        uipath resources add InvoiceReview --kind queue
+        uipath resources add "Finance Slack" --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8 --connector uipath-slack
+        uipath resources list
+        uipath resources remove InvoiceReview
+        uipath resources generate-bindings
+    """  # noqa: D301
+
+
+@resources.command(name="add")
+@click.argument("name", required=False)
+@_kind_option("Resource kind")
+@click.option(
+    "--folder-path",
+    help="Folder the resource sits in. Omit it for a resource the solution creates. An entity takes none.",
+)
+@click.option(
+    "--type",
+    "type_",
+    help=(
+        "Asset value type (text, integer, bool, credential, secret, json), bucket "
+        "provider (orchestrator, amazon, azure) or process kind."
+    ),
+)
+@click.option("--id", "connection_id", help="A connection's id (a GUID)")
+@click.option("--connector", help="A connection's connector key, e.g. uipath-slack")
+@click.option(
+    "--version",
+    help="A skill bundle's pinned version; omit it or pass 'latest' to take the newest at run start.",
+)
+@click.option(
+    "--skip-verify",
+    is_flag=True,
+    hidden=True,
+    help="Accepted for parity with `uip <tool> resources add`; declarations here are never looked up.",
+)
+@_format_option
+@_project_path_option
+@track_command("resources add")
+def add(
+    name: str | None,
+    kind: str | None,
+    folder_path: str | None,
+    type_: str | None,
+    connection_id: str | None,
+    connector: str | None,
+    version: str | None,
+    skip_verify: bool,
+    format: str | None,
+    project_path: str | None,
+) -> None:
+    """Declare a resource in uipath_resources.py.
+
+    Creates the file, with the import and the ProjectResources class, when
+    the project has none, and appends the declaration as a new attribute.
+    A resource of the same kind and key that is already declared leaves the
+    file unchanged. Nothing is looked up: the declaration is written as given.
+
+    \b
+    Examples:
+        uipath resources add InvoiceThreshold --kind asset --folder-path Finance/Shared --type integer
+        uipath resources add InvoiceReview --kind queue
+        uipath resources add Invoices --kind bucket --type orchestrator
+        uipath resources add "Finance Slack" --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8 --connector uipath-slack
+        uipath resources add finance --kind skillBundle --folder-path Shared/Skills --version 7
+    """  # noqa: D301
+    from ._declarations._editor import DeclarationsFileError, insert_declaration
+    from ._declarations._parser import DeclarationsSyntaxError
+    from ._declarations._project import read_declarations_file, write_declarations_file
+
+    root = _resolve_root(project_path)
+    resolved_kind = _resolved_kind(kind)
+    declaration = _declaration_from_options(
+        name, resolved_kind, folder_path, type_, connection_id, connector, version
+    )
+
+    file = read_declarations_file(root)
+    try:
+        _check_saved_declaration(file, declaration)
+        result = insert_declaration(file.content, declaration, file.relative_path)
+    except (DeclarationsSyntaxError, DeclarationsFileError) as error:
+        _fail(str(error))
+        return
+    if result.added:
+        write_declarations_file(file, result.source)
+
+    if _wants_json():
+        _emit(
+            {
+                "added": result.added,
+                **_row(declaration),
+                **({"attribute": result.attribute} if result.attribute else {}),
+                "file": file.relative_path,
+            }
+        )
+        return
+    if result.added:
+        verb = "Created" if not file.exists else "Updated"
+        console.success(
+            f"{verb} {click.style(file.relative_path, fg='cyan')}: "
+            f"{click.style(result.attribute or '', fg='cyan')} = {_describe(declaration)}"
+        )
+        console.hint(
+            f"Run {click.style('uipath resources generate-bindings', fg='cyan')} to regenerate "
+            f"bindings.json now; pack and push do it for you."
+        )
+    else:
+        console.info(
+            f"{_describe(declaration)} is already declared in {file.relative_path}."
+        )
+
+
+@resources.command(name="list")
+@_kind_option("Only declarations of this kind")
+@_format_option
+@_project_path_option
+@track_command("resources list")
+def list_declarations(
+    kind: str | None, format: str | None, project_path: str | None
+) -> None:
+    """List the resources declared in uipath_resources.py.
+
+    A declaration the CLI cannot read (a value that is not a string literal)
+    is reported as a warning with its line and left out.
+
+    \b
+    Examples:
+        uipath resources list
+        uipath resources list --kind asset
+        uipath --format json resources list
+    """  # noqa: D301
+    from ._declarations._parser import DeclarationsSyntaxError, parse_declarations
+    from ._declarations._project import read_declarations_file
+
+    root = _resolve_root(project_path)
+    wanted = _resolved_kind(kind) if kind else None
+    file = read_declarations_file(root)
+    rows: list[Any] = []
+    if file.exists:
+        try:
+            parsed = parse_declarations(file.content, file.relative_path)
+        except DeclarationsSyntaxError as error:
+            _fail(str(error))
+            return
+        for diagnostic in parsed.diagnostics:
+            _warn(diagnostic)
+        rows = [
+            parsed_declaration
+            for parsed_declaration in parsed.declarations
+            if wanted is None or parsed_declaration.declaration.kind == wanted
+        ]
+
+    if _wants_json():
+        _emit(
+            [
+                {
+                    **_row(row.declaration),
+                    **({"attribute": row.attribute} if row.attribute else {}),
+                }
+                for row in rows
+            ]
+        )
+        return
+    if not file.exists:
+        console.info(
+            f"No {file.relative_path} in the project; "
+            f"run {click.style('uipath resources add', fg='cyan')} to declare a resource."
+        )
+        return
+    if not rows:
+        console.info(
+            f"No {wanted + ' ' if wanted else ''}declarations in {file.relative_path}."
+        )
+        return
+    for row in rows:
+        attribute = f"{row.attribute} = " if row.attribute else ""
+        console.info(f"  {attribute}{_describe(row.declaration)}")
+
+
+@resources.command(name="remove")
+@click.argument("name", required=False)
+@_kind_option("Resource kind; omit it when the name alone identifies the declaration")
+@click.option(
+    "--folder-path",
+    help="The folder the declaration names; pass it when the same name is declared in several folders.",
+)
+@click.option("--id", "connection_id", help="A connection's id (a GUID)")
+@_format_option
+@_project_path_option
+@track_command("resources remove")
+def remove(
+    name: str | None,
+    kind: str | None,
+    folder_path: str | None,
+    connection_id: str | None,
+    format: str | None,
+    project_path: str | None,
+) -> None:
+    """Remove a declaration from uipath_resources.py.
+
+    Finds the one declaration matching the name (exactly) and whatever else
+    you pass: --kind, --folder-path, or --id for a connection. No match is an
+    error, and so is more than one: the matches are listed so you can pass
+    --folder-path or --kind to pick one. The statement is cut out as a whole.
+    Code that still uses the attribute is left to you; the binding leaves
+    bindings.json at the next `uipath resources generate-bindings`, pack or push.
+
+    \b
+    Examples:
+        uipath resources remove InvoiceReview
+        uipath resources remove InvoiceThreshold --kind asset --folder-path Finance/Shared
+        uipath resources remove --kind connection --id 3121165f-ce9b-4503-8c10-289ae6b21bd8
+    """  # noqa: D301
+    from ._declarations._editor import DeclarationsFileError, remove_declaration
+    from ._declarations._model import normalize_folder_path
+    from ._declarations._parser import DeclarationsSyntaxError, parse_declarations
+    from ._declarations._project import read_declarations_file, write_declarations_file
+
+    root = _resolve_root(project_path)
+    wanted_kind = _resolved_kind(kind) if kind is not None else None
+    if not (name or "").strip() and not (connection_id or "").strip():
+        _fail("Pass the resource name as declared, or --id for a connection.")
+    wanted_folder = (
+        normalize_folder_path(folder_path) or "" if folder_path is not None else None
+    )
+
+    file = read_declarations_file(root)
+    if not file.exists:
+        _fail(f"No {file.relative_path} in the project; nothing to remove.")
+    try:
+        parsed = parse_declarations(file.content, file.relative_path)
+    except DeclarationsSyntaxError as error:
+        _fail(str(error))
+        return
+    for diagnostic in parsed.diagnostics:
+        _warn(diagnostic)
+
+    matches = [
+        candidate
+        for candidate in parsed.declarations
+        if (wanted_kind is None or candidate.declaration.kind == wanted_kind)
+        and (not name or candidate.declaration.name == name)
+        and (connection_id is None or candidate.declaration.id == connection_id)
+        and (
+            wanted_folder is None or candidate.declaration.folder_path == wanted_folder
+        )
+    ]
+    asked = " ".join(
+        part
+        for part in [
+            wanted_kind or "resource",
+            f'"{name}"' if name else "",
+            f"with id {connection_id}" if connection_id else "",
+            f'in folder "{wanted_folder}"'
+            if wanted_folder
+            else ("without a folder" if wanted_folder == "" else ""),
+        ]
+        if part
+    )
+    if not matches:
+        _fail(
+            f"No {asked} is declared in {file.relative_path}. "
+            f"Run `uipath resources list` to see the declarations."
+        )
+    if len(matches) > 1:
+        listed = "; ".join(
+            f"line {m.lineno}: {_describe(m.declaration)}" for m in matches
+        )
+        _fail(
+            f"{asked} matches {len(matches)} declarations in {file.relative_path}: {listed}. "
+            f"Pass --kind, --folder-path or --id to pick one."
+        )
+    target = matches[0]
+    try:
+        result = remove_declaration(file.content, parsed, target, file.relative_path)
+    except DeclarationsFileError as error:
+        _fail(str(error))
+        return
+    write_declarations_file(file, result.source)
+
+    if _wants_json():
+        _emit(
+            {
+                "removed": True,
+                **_row(target.declaration),
+                **({"attribute": result.attribute} if result.attribute else {}),
+                "line": target.lineno,
+                "file": file.relative_path,
+            }
+        )
+        return
+    attribute = f" ({result.attribute})" if result.attribute else ""
+    console.success(
+        f"Removed {_describe(target.declaration)}{attribute} from {file.relative_path}."
+    )
+    if result.attribute:
+        console.hint(
+            f"Code that still uses ProjectResources.{result.attribute} needs updating; "
+            f"the binding leaves bindings.json at the next `uipath resources generate-bindings`, pack or push."
+        )
+
+
+@resources.command(name="generate-bindings")
+@_format_option
+@_project_path_option
+@track_command("resources generate-bindings")
+def generate_bindings(format: str | None, project_path: str | None) -> None:
+    """Write bindings.json from the declarations in uipath_resources.py.
+
+    One binding per declared resource, after the hand-written entries the
+    declarations leave in place (an entry of the same kind and key is
+    replaced). `uipath pack` and `uipath push` run this first, so the
+    package carries exactly what the code declares.
+
+    \b
+    Examples:
+        uipath resources generate-bindings
+    """  # noqa: D301
+    from ._declarations._bindings import BindingsFileError, sync_bindings
+    from ._declarations._parser import DeclarationsSyntaxError
+    from ._declarations._project import read_declarations_file
+
+    root = _resolve_root(project_path)
+    try:
+        sync = sync_bindings(root)
+    except (DeclarationsSyntaxError, BindingsFileError) as error:
+        _fail(str(error))
+        return
+    if sync is None:
+        file = read_declarations_file(root)
+        _fail(
+            f"No {file.relative_path} in the project; "
+            f"run `uipath resources add` to declare a resource first."
+        )
+        return
+    if _wants_json():
+        _emit(
+            {
+                "file": sync.path,
+                "declarationsFile": sync.declarations_file,
+                "declared": sync.declared,
+                "derived": sync.derived,
+                "kept": sync.kept,
+                "changed": sync.changed,
+                "diagnostics": sync.diagnostics,
+            }
+        )
+        return
+    _report_sync(sync)
+
+
+def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
+    """Regenerates ``bindings.json`` before a pack, push, debug or eval, when the project declares resources.
+
+    A project without ``uipath_resources.py`` keeps its ``bindings.json`` as it
+    is. Errors in either file stop the command: a package built on stale
+    bindings would deploy wrong.
+
+    Args:
+        root: The project folder.
+        via_logger: Report through ``logging`` instead of the console. Debug
+            and eval call this inside their execution loop, where the console
+            stream is not theirs to write to (on Windows, click refuses it).
+            An error is then raised as a ``click.ClickException`` for the
+            command's own handler to report.
+    """
+    from ._declarations._bindings import BindingsFileError, sync_bindings
+    from ._declarations._parser import DeclarationsSyntaxError
+
+    try:
+        sync = sync_bindings(root)
+    except (DeclarationsSyntaxError, BindingsFileError) as error:
+        if via_logger:
+            raise click.ClickException(str(error)) from error
+        console.error(str(error))
+    if sync is None:
+        return
+    if not via_logger:
+        _report_sync(sync, quiet=not sync.changed)
+        return
+    for diagnostic in sync.diagnostics:
+        logger.warning(diagnostic)
+    if sync.changed:
+        logger.info(
+            "Updated %s from %s: %d declared, %d hand-written kept.",
+            sync.path,
+            sync.declarations_file,
+            sync.derived,
+            sync.kept,
+        )

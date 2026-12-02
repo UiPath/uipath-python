@@ -486,6 +486,12 @@ def eval(
                         # time, and those lookups need the overwritten folder paths.
                         async with AsyncExitStack() as stack:
                             if project_id:
+                                # The overrides Studio Web returns are keyed by
+                                # the bindings it is sent, which are derived
+                                # from uipath_resources.py.
+                                from .cli_resources import regenerate_bindings
+
+                                regenerate_bindings(os.getcwd(), via_logger=True)
                                 studio_client = StudioClient(project_id)
 
                                 await stack.enter_async_context(

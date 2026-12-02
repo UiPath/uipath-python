@@ -1,0 +1,658 @@
+"""Tests for reading, editing and deriving bindings from ``uipath_resources.py``."""
+
+import json
+import os
+import textwrap
+
+import pytest
+
+from uipath._cli._declarations._bindings import (
+    BindingsFileError,
+    binding_entry,
+    derive_bindings,
+    sync_bindings,
+)
+from uipath._cli._declarations._editor import (
+    DeclarationsFileError,
+    insert_declaration,
+    remove_declaration,
+    render_declaration,
+    to_python_identifier,
+)
+from uipath._cli._declarations._model import Declaration, resolve_kind
+from uipath._cli._declarations._parser import (
+    DeclarationsSyntaxError,
+    parse_declarations,
+)
+
+FILE = "uipath_resources.py"
+CONNECTION_ID = "3121165f-ce9b-4503-8c10-289ae6b21bd8"
+
+
+def src(body: str) -> str:
+    return textwrap.dedent(body).lstrip("\n")
+
+
+class TestParse:
+    def test_reads_every_kind_with_its_arguments(self) -> None:
+        source = src(
+            f'''
+            """The project's resources."""
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                threshold = resource.asset(name="InvoiceThreshold", folder_path="Finance/Shared", type="integer")
+                review = resource.queue(name="Review")  # the project's own folder
+                files = resource.bucket(name='Invoices', folder_path='.', type='orchestrator')
+                runner = resource.process(name="Runner", folder_path="solution_folder", type="agent")
+                docs = resource.mcp_server(name="Docs", folder_path="Shared")
+                invoices = resource.entity(name="Invoices")
+                slack = resource.connection(id="{CONNECTION_ID}", connector="uipath-slack", name="Finance Slack")
+                skills = resource.skill_bundle(name="finance", folder_path="Shared/Skills", version="7")
+                latest = resource.skill_bundle(name="ops", version="latest")
+            '''
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.diagnostics == []
+        assert parsed.imports_helper
+        assert [p.attribute for p in parsed.declarations] == [
+            "threshold",
+            "review",
+            "files",
+            "runner",
+            "docs",
+            "invoices",
+            "slack",
+            "skills",
+            "latest",
+        ]
+        assert parsed.resources == [
+            Declaration(
+                kind="asset",
+                name="InvoiceThreshold",
+                folder_path="Finance/Shared",
+                type="integer",
+            ),
+            Declaration(kind="queue", name="Review"),
+            Declaration(kind="bucket", name="Invoices", type="orchestrator"),
+            Declaration(kind="process", name="Runner", type="agent"),
+            Declaration(kind="mcpServer", name="Docs", folder_path="Shared"),
+            Declaration(kind="entity", name="Invoices"),
+            Declaration(
+                kind="connection",
+                name="Finance Slack",
+                type="uipath-slack",
+                id=CONNECTION_ID,
+            ),
+            Declaration(
+                kind="skillBundle",
+                name="finance",
+                folder_path="Shared/Skills",
+                version="7",
+            ),
+            Declaration(kind="skillBundle", name="ops"),
+        ]
+        assert [d.key for d in parsed.resources][:2] == [
+            "InvoiceThreshold.Finance/Shared",
+            "Review",
+        ]
+        assert parsed.resources[6].key == CONNECTION_ID
+
+    @pytest.mark.parametrize(
+        ("call", "reason"),
+        [
+            ("resource.asset(name=ASSET_NAME)", "has a non-literal name"),
+            ('resource.queue("Review")', "has a positional argument"),
+            ('resource.queue(name=f"{x}")', "has a non-literal name"),
+            ("resource.queue(**kwargs)", "unpacks its arguments"),
+            ('resource.queue(folder_path="Shared")', "is missing a name"),
+            ('resource.queue(name="")', "has an empty name"),
+            (
+                'resource.queue(name="Q", type="text")',
+                "has an argument a queue does not take: type",
+            ),
+            (
+                'resource.bucket(name="B", region="eu")',
+                "has an argument a bucket does not take: region",
+            ),
+            ('resource.connection(connector="x")', "is missing an id"),
+            (
+                'resource.connection(id="nope", connector="x")',
+                "has an id that is not a connection id (a GUID)",
+            ),
+            (f'resource.connection(id="{CONNECTION_ID}")', "is missing a connector"),
+            (
+                f'resource.connection(id="{CONNECTION_ID}", connector=" ")',
+                "has an empty connector",
+            ),
+            (
+                f'resource.connection(id="{CONNECTION_ID}", connector="x", folder_path="F")',
+                "has an argument a connection does not take: folder_path",
+            ),
+        ],
+    )
+    def test_a_call_that_breaks_the_rules_is_a_diagnostic_with_its_line(
+        self, call: str, reason: str
+    ) -> None:
+        source = src(
+            f"""
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                good = resource.queue(name="Good")
+                bad = {call}
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert [d.name for d in parsed.resources] == ["Good"]
+        assert len(parsed.diagnostics) == 1
+        assert parsed.diagnostics[0].startswith(f"{FILE}:6: resource.")
+        assert parsed.diagnostics[0].endswith(f"{reason}; skipped")
+
+    def test_calls_in_comments_and_strings_are_not_declarations(self) -> None:
+        source = src(
+            """
+            from uipath.resources import resource
+
+            # old = resource.queue(name="Old")
+            DOC = 'resource.queue(name="InString")'
+
+
+            class ProjectResources:
+                review = resource.queue(name="Review")
+            """
+        )
+        assert [d.name for d in parse_declarations(source, FILE).resources] == [
+            "Review"
+        ]
+
+    def test_a_call_nested_in_an_expression_is_read_but_not_a_statement(self) -> None:
+        source = src(
+            """
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                queues = [resource.queue(name="Nested")]
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.resources == [Declaration(kind="queue", name="Nested")]
+        assert parsed.declarations[0].attribute is None
+        assert parsed.declarations[0].statement_lines is None
+
+    def test_an_aliased_helper_is_not_the_import(self) -> None:
+        source = "from uipath.resources import resource as r\n\n\nclass ProjectResources:\n    pass\n"
+        parsed = parse_declarations(source, FILE)
+        assert not parsed.imports_helper
+        assert parsed.project_resources is not None
+        assert parsed.project_resources.only_placeholder
+
+    def test_a_syntax_error_names_the_line(self) -> None:
+        with pytest.raises(DeclarationsSyntaxError, match=rf"{FILE}:2: "):
+            parse_declarations(
+                'class ProjectResources:\n    x = resource.queue(name="A"\n', FILE
+            )
+
+    def test_find_matches_kind_and_key_without_case_on_the_kind(self) -> None:
+        source = src(
+            """
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                a = resource.asset(name="A", folder_path="Shared")
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.find("Asset", "A.Shared") is not None
+        assert parsed.find("asset", "A") is None
+
+    def test_a_declaration_sharing_its_line_is_read_but_not_removable(self) -> None:
+        source = src(
+            """
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                a = resource.queue(name="A"); b = resource.queue(name="B")
+                c = resource.queue(name="C")
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert [p.attribute for p in parsed.declarations] == ["a", "b", "c"]
+        assert [p.statement_lines for p in parsed.declarations] == [None, None, (6, 6)]
+
+    def test_an_inline_class_body_is_read_but_flagged(self) -> None:
+        parsed = parse_declarations(
+            'class ProjectResources: a = resource.queue(name="A")\n', FILE
+        )
+        assert parsed.resources == [Declaration(kind="queue", name="A")]
+        assert parsed.project_resources is not None and parsed.project_resources.inline
+        assert parsed.declarations[0].statement_lines is None
+
+
+class TestResolveKind:
+    @pytest.mark.parametrize(
+        ("value", "kind"),
+        [
+            ("asset", "asset"),
+            ("mcpServer", "mcpServer"),
+            ("mcp_server", "mcpServer"),
+            ("MCPSERVER", "mcpServer"),
+            ("skill-bundle", "skillBundle"),
+            ("widget", None),
+        ],
+    )
+    def test_accepts_binding_kinds_and_method_names(
+        self, value: str, kind: str | None
+    ) -> None:
+        assert resolve_kind(value) == kind
+
+
+class TestIdentifier:
+    @pytest.mark.parametrize(
+        ("name", "taken", "expected"),
+        [
+            ("InvoiceThreshold", set(), "invoice_threshold"),
+            ("Finance Slack", set(), "finance_slack"),
+            ("my-queue.v2", set(), "my_queue_v2"),
+            ("2FA", set(), "_2_fa"),
+            ("class", set(), "class_"),
+            ("resource", set(), "resource_2"),
+            ("Review", {"review"}, "review_2"),
+            ("Review", {"review", "review_2"}, "review_3"),
+            ("***", set(), "resource_2"),
+        ],
+    )
+    def test_snake_case_unique_and_never_a_keyword(
+        self, name: str, taken: set[str], expected: str
+    ) -> None:
+        assert to_python_identifier(name, taken) == expected
+
+
+class TestInsert:
+    def test_a_blank_file_becomes_a_new_file(self) -> None:
+        result = insert_declaration(
+            "",
+            Declaration(
+                kind="asset",
+                name="InvoiceThreshold",
+                folder_path="Finance/Shared",
+                type="integer",
+            ),
+            FILE,
+        )
+        assert result.added
+        assert result.attribute == "invoice_threshold"
+        assert result.source == src(
+            """
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                invoice_threshold = resource.asset(name="InvoiceThreshold", folder_path="Finance/Shared", type="integer")
+            """
+        )
+
+    def test_appends_after_the_last_member_with_the_class_indent(self) -> None:
+        source = src(
+            """
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+              review = resource.queue(name="Review")
+
+              def helper(self):
+                  return 1
+            """
+        )
+        result = insert_declaration(
+            source, Declaration(kind="queue", name="Review 2"), FILE
+        )
+        assert result.added and result.attribute == "review_2"
+        assert result.source.endswith(
+            '      return 1\n  review_2 = resource.queue(name="Review 2")\n'
+        )
+
+    def test_the_same_kind_and_key_is_not_added_twice(self) -> None:
+        source = insert_declaration(
+            "", Declaration(kind="queue", name="Review"), FILE
+        ).source
+        again = insert_declaration(
+            source, Declaration(kind="queue", name="Review"), FILE
+        )
+        assert not again.added
+        assert again.source == source
+        # Same name in another folder, or another kind with the same name, is another resource.
+        assert insert_declaration(
+            source, Declaration(kind="queue", name="Review", folder_path="Shared"), FILE
+        ).added
+        assert insert_declaration(
+            source, Declaration(kind="asset", name="Review"), FILE
+        ).added
+
+    def test_replaces_a_placeholder_body_and_adds_the_import_after_docstring_and_future(
+        self,
+    ) -> None:
+        source = '"""Resources."""\nfrom __future__ import annotations\n\n\nclass ProjectResources:\n    ...\n'
+        result = insert_declaration(
+            source, Declaration(kind="queue", name="Review"), FILE
+        )
+        assert result.source == (
+            '"""Resources."""\nfrom __future__ import annotations\n'
+            "from uipath.resources import resource\n\n\n"
+            'class ProjectResources:\n    review = resource.queue(name="Review")\n'
+        )
+
+    def test_the_import_goes_after_a_shebang_and_encoding_cookie(self) -> None:
+        source = "#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n\n\nclass ProjectResources:\n    pass\n"
+        result = insert_declaration(
+            source, Declaration(kind="queue", name="Review"), FILE
+        )
+        assert result.source.startswith(
+            "#!/usr/bin/env python\n# -*- coding: utf-8 -*-\nfrom uipath.resources import resource\n"
+        )
+
+    def test_keeps_crlf_line_endings(self) -> None:
+        source = 'from uipath.resources import resource\r\n\r\n\r\nclass ProjectResources:\r\n    a = resource.queue(name="A")\r\n'
+        result = insert_declaration(source, Declaration(kind="queue", name="B"), FILE)
+        assert result.source == source + '    b = resource.queue(name="B")\r\n'
+
+    def test_a_file_without_the_class_is_refused(self) -> None:
+        with pytest.raises(DeclarationsFileError, match="no `class ProjectResources:`"):
+            insert_declaration(
+                "x = 1\n", Declaration(kind="queue", name="Review"), FILE
+            )
+
+    def test_an_inline_class_body_is_refused(self) -> None:
+        source = 'from uipath.resources import resource\n\n\nclass ProjectResources: a = resource.queue(name="A")\n'
+        with pytest.raises(
+            DeclarationsFileError, match=rf"{FILE}:4: .*own indented lines"
+        ):
+            insert_declaration(source, Declaration(kind="queue", name="B"), FILE)
+
+    def test_renders_a_connection_by_id_and_connector(self) -> None:
+        line = render_declaration(
+            "slack",
+            Declaration(
+                kind="connection",
+                name="Finance Slack",
+                type="uipath-slack",
+                id=CONNECTION_ID,
+            ),
+        )
+        assert (
+            line
+            == f'    slack = resource.connection(id="{CONNECTION_ID}", connector="uipath-slack", name="Finance Slack")'
+        )
+        unnamed = insert_declaration(
+            "",
+            Declaration(
+                kind="connection", name="", type="uipath-slack", id=CONNECTION_ID
+            ),
+            FILE,
+        )
+        assert unnamed.attribute == "uipath_slack"
+
+    def test_renders_a_skill_bundle_version_and_escapes_quotes(self) -> None:
+        assert (
+            render_declaration(
+                "s", Declaration(kind="skillBundle", name='a"b', version="7")
+            )
+            == '    s = resource.skill_bundle(name="a\\"b", version="7")'
+        )
+        assert (
+            render_declaration(
+                "m", Declaration(kind="mcpServer", name="Docs", folder_path="Shared")
+            )
+            == '    m = resource.mcp_server(name="Docs", folder_path="Shared")'
+        )
+
+
+class TestRemove:
+    SOURCE = src(
+        """
+        from uipath.resources import resource
+
+
+        class ProjectResources:
+            a = resource.queue(name="A")
+            b = resource.asset(
+                name="B",
+                folder_path="Shared",
+            )  # multi-line
+        """
+    )
+
+    def _target(self, parsed, name: str):
+        return next(p for p in parsed.declarations if p.declaration.name == name)
+
+    def test_removes_the_whole_statement(self) -> None:
+        parsed = parse_declarations(self.SOURCE, FILE)
+        result = remove_declaration(
+            self.SOURCE, parsed, self._target(parsed, "B"), FILE
+        )
+        assert result.attribute == "b"
+        assert (
+            result.source
+            == 'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n'
+        )
+
+    def test_the_last_member_leaves_a_pass(self) -> None:
+        parsed = parse_declarations(self.SOURCE, FILE)
+        once = remove_declaration(
+            self.SOURCE, parsed, self._target(parsed, "A"), FILE
+        ).source
+        parsed = parse_declarations(once, FILE)
+        twice = remove_declaration(once, parsed, self._target(parsed, "B"), FILE)
+        assert twice.source.endswith("class ProjectResources:\n    pass\n")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '    q = [resource.queue(name="N")]',
+            '    q = resource.queue(name="N"); r = resource.queue(name="R")',
+        ],
+        ids=["nested", "shared-line"],
+    )
+    def test_a_declaration_that_does_not_own_its_lines_is_left_to_the_user(
+        self, body: str
+    ) -> None:
+        source = f"from uipath.resources import resource\n\n\nclass ProjectResources:\n{body}\n"
+        parsed = parse_declarations(source, FILE)
+        with pytest.raises(
+            DeclarationsFileError, match=f"{FILE}:5: .*remove it by hand"
+        ):
+            remove_declaration(source, parsed, self._target(parsed, "N"), FILE)
+
+
+class TestDeriveBindings:
+    def test_entry_shapes(self) -> None:
+        asset = binding_entry(
+            Declaration(
+                kind="asset",
+                name="InvoiceThreshold",
+                folder_path="Finance/Shared",
+                type="integer",
+            )
+        )
+        assert asset == {
+            "resource": "asset",
+            "key": "InvoiceThreshold.Finance/Shared",
+            "value": {
+                "name": {
+                    "defaultValue": "InvoiceThreshold",
+                    "isExpression": False,
+                    "displayName": "Name",
+                },
+                "folderPath": {
+                    "defaultValue": "Finance/Shared",
+                    "isExpression": False,
+                    "displayName": "Folder Path",
+                },
+            },
+            "metadata": {
+                "BindingsVersion": "2.2",
+                "SubType": "integer",
+                "Source": "code",
+            },
+        }
+        queue = binding_entry(Declaration(kind="queue", name="Review"))
+        assert queue["key"] == "Review"
+        assert queue["value"]["folderPath"]["defaultValue"] == "."
+        assert queue["metadata"] == {"BindingsVersion": "2.2", "Source": "code"}
+        connection = binding_entry(
+            Declaration(
+                kind="connection", name="Slack", type="uipath-slack", id=CONNECTION_ID
+            )
+        )
+        assert connection == {
+            "resource": "connection",
+            "key": CONNECTION_ID,
+            "value": {
+                "ConnectionId": {
+                    "defaultValue": CONNECTION_ID,
+                    "isExpression": False,
+                    "displayName": "Connection",
+                }
+            },
+            "metadata": {
+                "BindingsVersion": "2.2",
+                "Connector": "uipath-slack",
+                "UseConnectionService": "true",
+                "SolutionsSupport": "true",
+                "Source": "code",
+            },
+        }
+        bundle = binding_entry(
+            Declaration(
+                kind="skillBundle",
+                name="finance",
+                folder_path="Shared/Skills",
+                version="7",
+            )
+        )
+        assert bundle["key"] == "finance.Shared/Skills"
+        assert bundle["value"]["version"] == {
+            "defaultValue": "7",
+            "isExpression": False,
+            "displayName": "Version",
+        }
+        assert (
+            binding_entry(Declaration(kind="skillBundle", name="ops"))["value"][
+                "version"
+            ]["defaultValue"]
+            == "latest"
+        )
+
+    def test_keeps_hand_written_entries_and_replaces_derived_and_same_key_ones(
+        self,
+    ) -> None:
+        base = {
+            "version": "2.1",
+            "resources": [
+                {
+                    "resource": "mcpServer",
+                    "key": "Legacy",
+                    "value": {},
+                    "metadata": {"BindingsVersion": "2.2"},
+                },
+                {
+                    "resource": "queue",
+                    "key": "Gone",
+                    "value": {},
+                    "metadata": {"Source": "code"},
+                },
+                {"resource": "Asset", "key": "A.Shared", "value": {"old": True}},
+            ],
+        }
+        declared = [
+            Declaration(kind="asset", name="A", folder_path="Shared", type="text"),
+            Declaration(kind="queue", name="Review"),
+        ]
+        derived = derive_bindings(declared, base)
+        assert derived.document["version"] == "2.1"
+        assert [(r["resource"], r["key"]) for r in derived.document["resources"]] == [
+            ("mcpServer", "Legacy"),
+            ("asset", "A.Shared"),
+            ("queue", "Review"),
+        ]
+        assert (derived.derived, derived.kept) == (2, 1)
+        assert derived.document["resources"][1]["metadata"]["SubType"] == "text"
+
+    def test_no_base_gives_version_2_0_and_duplicates_are_reported_once(self) -> None:
+        declared = [
+            Declaration(kind="asset", name="A", type="text"),
+            Declaration(kind="asset", name="A", type="json"),
+            Declaration(kind="asset", name="A", type="text"),
+        ]
+        derived = derive_bindings(declared, None)
+        assert derived.document["version"] == "2.0"
+        assert derived.derived == 1
+        assert derived.diagnostics == [
+            'asset "A" is declared more than once with different types; the first declaration is used.'
+        ]
+
+    def test_skill_bundles_pinned_to_different_versions_are_reported(self) -> None:
+        declared = [
+            Declaration(kind="skillBundle", name="finance", version="7"),
+            Declaration(kind="skillBundle", name="finance", version="8"),
+            Declaration(kind="skillBundle", name="finance", version="7"),
+        ]
+        derived = derive_bindings(declared, None)
+        assert derived.derived == 1
+        assert (
+            derived.document["resources"][0]["value"]["version"]["defaultValue"] == "7"
+        )
+        assert derived.diagnostics == [
+            'skillBundle "finance" is declared more than once with different versions; the first declaration is used.'
+        ]
+
+
+class TestSyncBindings:
+    def test_without_a_declarations_file_nothing_happens(self, tmp_path) -> None:
+        assert sync_bindings(str(tmp_path)) is None
+        assert not os.path.exists(tmp_path / "bindings.json")
+
+    def test_writes_bindings_json_and_reports_unchanged_on_a_rerun(
+        self, tmp_path
+    ) -> None:
+        (tmp_path / "uipath_resources.py").write_text(
+            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n    bad = resource.queue(name=NAME)\n'
+        )
+        sync = sync_bindings(str(tmp_path))
+        assert sync is not None
+        assert (sync.declared, sync.derived, sync.kept, sync.changed) == (1, 1, 0, True)
+        assert sync.diagnostics == [
+            "uipath_resources.py:6: resource.queue() has a non-literal name; skipped"
+        ]
+        document = json.loads((tmp_path / "bindings.json").read_text())
+        assert [r["key"] for r in document["resources"]] == ["A"]
+        again = sync_bindings(str(tmp_path))
+        assert again is not None and not again.changed
+
+    def test_reads_src_uipath_resources_py_too(self, tmp_path) -> None:
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "uipath_resources.py").write_text(
+            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n'
+        )
+        sync = sync_bindings(str(tmp_path))
+        assert sync is not None and sync.declarations_file == os.path.join(
+            "src", "uipath_resources.py"
+        )
+        assert (tmp_path / "bindings.json").exists()
+
+    def test_a_broken_bindings_file_stops_the_sync(self, tmp_path) -> None:
+        (tmp_path / "uipath_resources.py").write_text(
+            "from uipath.resources import resource\n\n\nclass ProjectResources:\n    pass\n"
+        )
+        (tmp_path / "bindings.json").write_text("not json")
+        with pytest.raises(BindingsFileError, match="not valid JSON"):
+            sync_bindings(str(tmp_path))
+        (tmp_path / "bindings.json").write_text('{"version": "2.0"}')
+        with pytest.raises(BindingsFileError, match='"resources" list'):
+            sync_bindings(str(tmp_path))

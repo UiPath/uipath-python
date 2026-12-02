@@ -235,6 +235,11 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
     ensure_config_file(root)
     config = get_project_config(root)
     validate_config(config)
+
+    # The bindings pushed (and the resources imported) are derived from uipath_resources.py.
+    from .cli_resources import regenerate_bindings
+
+    regenerate_bindings(root)
     validate_project_files(root)
 
     project_id = UiPathConfig.project_id
