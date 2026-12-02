@@ -595,3 +595,132 @@ class TestBindingsRegeneration:
             assert result.exit_code == 1, result.output
             assert "UIPATH_PROJECT_ID environment variable not found" in result.output
             assert [r["key"] for r in read_bindings()["resources"]] == ["Review"]
+
+
+def _write_declarations_and_stale_bindings() -> None:
+    with open(FILE, "w") as f:
+        f.write(
+            "from uipath.resources import resource\n\n\nclass ProjectResources:\n"
+            '    review = resource.queue(name="Review")\n'
+        )
+    with open("bindings.json", "w") as f:
+        json.dump({"version": "2.0", "resources": []}, f)
+
+
+def _recording_studio_client(seen: list[list[str]]):
+    """A Studio client whose override fetch records the bindings file as it is at that moment."""
+    from unittest.mock import AsyncMock, Mock
+
+    async def get_resource_overwrites() -> dict:
+        seen.append([r["key"] for r in read_bindings()["resources"]])
+        return {}
+
+    client = Mock()
+    client.get_resource_overwrites = AsyncMock(side_effect=get_resource_overwrites)
+    return client
+
+
+class TestOverridesRegeneration:
+    def test_eval_regenerates_bindings_before_fetching_overrides(
+        self, runner: CliRunner, temp_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        from tests.cli.eval.test_eval_resource_overwrites import (
+            _enter_base_patches,
+            _make_mock_factory,
+            _make_mock_runtime,
+            _write_project_files,
+        )
+
+        monkeypatch.setenv("UIPATH_PROJECT_ID", "project-123")
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            _write_project_files()
+            _write_declarations_and_stale_bindings()
+            seen: list[list[str]] = []
+            mock_runtime = _make_mock_runtime()
+            with ExitStack() as stack:
+                _enter_base_patches(stack, _make_mock_factory(mock_runtime))
+                stack.enter_context(
+                    patch(
+                        "uipath._cli.cli_eval.StudioClient",
+                        return_value=_recording_studio_client(seen),
+                    )
+                )
+                result = runner.invoke(cli, ["eval"])
+            assert result.exit_code == 0, result.output
+            assert seen == [["Review"]]
+
+    def test_debug_regenerates_bindings_before_fetching_overrides(
+        self, runner: CliRunner, temp_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from contextlib import ExitStack
+        from unittest.mock import AsyncMock, Mock, patch
+
+        from uipath._cli.middlewares import MiddlewareResult
+
+        monkeypatch.setenv("UIPATH_PROJECT_ID", "project-123")
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("entrypoint.py", "w") as f:
+                f.write("def main(input): return {'result': 'success'}")
+            with open("uipath.json", "w") as f:
+                json.dump({"functions": {"main": "entrypoint.py:main"}}, f)
+            _write_declarations_and_stale_bindings()
+            seen: list[list[str]] = []
+
+            mock_runtime = Mock()
+            mock_runtime.dispose = AsyncMock()
+            mock_runtime.get_schema = AsyncMock(return_value=Mock(metadata=None))
+            mock_factory = Mock()
+            mock_factory.new_runtime = AsyncMock(return_value=mock_runtime)
+            mock_factory.get_settings = AsyncMock(
+                return_value=Mock(trace_settings=None)
+            )
+            mock_factory.dispose = AsyncMock()
+            mock_debug_runtime = Mock()
+            mock_debug_runtime.dispose = AsyncMock()
+            mock_mock_runtime = Mock()
+            mock_mock_runtime.execute = AsyncMock(
+                return_value=Mock(status="SUCCESSFUL", output={})
+            )
+
+            with ExitStack() as stack:
+                stack.enter_context(
+                    patch(
+                        "uipath._cli.cli_debug.Middlewares.next",
+                        return_value=MiddlewareResult(
+                            should_continue=True,
+                            info_message=None,
+                            error_message=None,
+                            should_include_stacktrace=False,
+                        ),
+                    )
+                )
+                stack.enter_context(
+                    patch(
+                        "uipath._cli.cli_debug.UiPathRuntimeFactoryRegistry.get",
+                        return_value=mock_factory,
+                    )
+                )
+                stack.enter_context(patch("uipath._cli.cli_debug.get_debug_bridge"))
+                stack.enter_context(
+                    patch(
+                        "uipath._cli.cli_debug.UiPathDebugRuntime",
+                        return_value=mock_debug_runtime,
+                    )
+                )
+                stack.enter_context(
+                    patch(
+                        "uipath._cli.cli_debug.UiPathMockRuntime",
+                        return_value=mock_mock_runtime,
+                    )
+                )
+                stack.enter_context(
+                    patch(
+                        "uipath._cli.cli_debug.StudioClient",
+                        return_value=_recording_studio_client(seen),
+                    )
+                )
+                runner.invoke(cli, ["debug", "main", "{}"])
+            assert seen == [["Review"]]
