@@ -46,7 +46,7 @@ async def test_uploads_are_linked_to_the_job(sdk: FakeSdk) -> None:
     assert list(sdk.attachments.blobs.values()) == [b"draft"]
 
 
-async def test_attachment_calls_use_the_job_folder(
+async def test_resumed_run_gets_its_files_back_from_the_job_folder(
     sdk: FakeSdk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(ENV_FOLDER_KEY, "folder-1")
@@ -55,8 +55,9 @@ async def test_attachment_calls_use_the_job_folder(
     await _run(
         FileRuntime(write="draft", status=UiPathRuntimeStatus.SUSPENDED), storage
     )
-    await _run(FileRuntime(), storage)
+    resumed = await _run(FileRuntime(), storage)
 
+    assert resumed.output == {"report": "draft"}
     assert sdk.attachments.folder_keys
     assert sdk.jobs.folder_keys
     assert set(sdk.attachments.folder_keys + sdk.jobs.folder_keys) == {"folder-1"}
