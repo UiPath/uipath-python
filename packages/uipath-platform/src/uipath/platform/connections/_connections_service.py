@@ -399,6 +399,11 @@ class ConnectionsService(ConnectionExecutionMixin, BaseService):
         Returns:
             ConnectionToken: The authentication token details, including the token
                 value and any associated metadata.
+
+        Note:
+            `ConnectionTokenType.DIRECT`, the default, returns the connection's raw
+            vendor token. Integration Service restricts it to existing callers, so
+            new code should not build on it.
         """
         spec = self._retrieve_token_spec(key, token_type)
         response = self.request(spec.method, url=spec.endpoint, params=spec.params)
@@ -425,6 +430,11 @@ class ConnectionsService(ConnectionExecutionMixin, BaseService):
         Returns:
             ConnectionToken: The authentication token details, including the token
                 value and any associated metadata.
+
+        Note:
+            `ConnectionTokenType.DIRECT`, the default, returns the connection's raw
+            vendor token. Integration Service restricts it to existing callers, so
+            new code should not build on it.
         """
         spec = self._retrieve_token_spec(key, token_type)
         response = await self.request_async(

@@ -45,7 +45,11 @@ class Connection(BaseModel):
 
 
 class ConnectionTokenType(str, Enum):
-    """Enum representing types of connection tokens."""
+    """Enum representing types of connection tokens.
+
+    `DIRECT` returns the connection's raw vendor token. Integration Service
+    restricts it to existing callers, so new code should not build on it.
+    """
 
     DIRECT = "direct"
     BEARER = "bearer"
