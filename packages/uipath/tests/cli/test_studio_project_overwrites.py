@@ -127,6 +127,7 @@ def debug_job_config(tmp_path: Path, studio_client: StudioClient):
 async def test_get_resource_overwrites_uses_the_ones_the_debug_job_carries(
     studio_client: StudioClient, debug_job_config, httpx_mock: HTTPXMock
 ) -> None:
+    Path("bindings.json").write_text(_bindings_file(_asset_binding("A")))
     debug_job_config(
         {
             "debug.executor": json.dumps(
@@ -153,6 +154,13 @@ async def test_get_resource_overwrites_uses_the_ones_the_debug_job_carries(
 async def test_get_resource_overwrites_respells_the_kinds_the_debug_job_carries(
     studio_client: StudioClient, debug_job_config, httpx_mock: HTTPXMock
 ) -> None:
+    Path("bindings.json").write_text(
+        _bindings_file(
+            _asset_binding("c-1", resource="Connection"),
+            _asset_binding("c-2", resource="Connection"),
+            _asset_binding("A", resource="Asset"),
+        )
+    )
     debug_job_config(
         {
             "debug.executor": json.dumps(
@@ -185,13 +193,16 @@ async def test_get_resource_overwrites_skips_unknown_entries_the_debug_job_carri
     debug_job_config,
     studio_logs: pytest.LogCaptureFixture,
 ) -> None:
+    Path("bindings.json").write_text(
+        _bindings_file(_asset_binding("A"), _asset_binding("X", resource="weird"))
+    )
     debug_job_config(
         {
             "debug.executor": json.dumps(
                 {
                     "resourceOverwrites": {
                         "asset.A": {"name": "B", "folderPath": "F"},
-                        "weird.X": {"foo": 1},
+                        "weird.X": {"name": "B", "folderPath": "F"},
                     }
                 }
             )
@@ -258,6 +269,37 @@ async def test_get_resource_overwrites_uses_carried_ones_keyed_as_the_project_bi
     assert httpx_mock.get_requests() == []
 
 
+async def test_get_resource_overwrites_leaves_out_carried_ones_the_project_does_not_bind(
+    studio_client: StudioClient, debug_job_config, httpx_mock: HTTPXMock
+) -> None:
+    Path("bindings.json").write_text(_bindings_file(_asset_binding("MyAsset.Shared")))
+    debug_job_config(
+        _carrying(
+            {
+                "asset.MyAsset.Shared": {"name": "B", "folderPath": "F"},
+                "asset.SolutionWide": {"name": "Other", "folderPath": "F"},
+            }
+        )
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.MyAsset.Shared"}
+    assert httpx_mock.get_requests() == []
+
+
+async def test_get_resource_overwrites_uses_no_carried_ones_without_a_bindings_file(
+    studio_client: StudioClient, debug_job_config, httpx_mock: HTTPXMock
+) -> None:
+    Path("bindings.json").unlink()
+    debug_job_config(_carrying({"asset.MyAsset": {"name": "B", "folderPath": "F"}}))
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert overwrites == {}
+    assert httpx_mock.get_requests() == []
+
+
 @pytest.mark.parametrize(
     "bindings",
     [
@@ -265,8 +307,11 @@ async def test_get_resource_overwrites_uses_carried_ones_keyed_as_the_project_bi
         _bindings_file(_asset_binding("MyAsset.Shared")),
         _bindings_file(_asset_binding("myasset")),
         _bindings_file(_asset_binding("MyAsset"), _asset_binding("Other")),
+        # The entry lacks the folder path Studio always answers with.
+        _bindings_file(_asset_binding("Incomplete")),
         "not a bindings file",
         json.dumps({"version": "2.0"}),
+        json.dumps({"version": "2.0", "resources": ["asset"]}),
     ],
 )
 async def test_get_resource_overwrites_asks_studio_when_carried_ones_do_not_cover_the_bindings(
@@ -276,7 +321,14 @@ async def test_get_resource_overwrites_asks_studio_when_carried_ones_do_not_cove
     bindings: str,
 ) -> None:
     Path("bindings.json").write_text(bindings)
-    debug_job_config(_carrying({"asset.MyAsset": {"name": "B", "folderPath": "F"}}))
+    debug_job_config(
+        _carrying(
+            {
+                "asset.MyAsset": {"name": "B", "folderPath": "F"},
+                "asset.Incomplete": {"name": "B"},
+            }
+        )
+    )
     UiPathConfig.studio_solution_id = _SOLUTION_ID
     httpx_mock.add_response(
         method="POST",
@@ -292,7 +344,7 @@ async def test_get_resource_overwrites_asks_studio_when_carried_ones_do_not_cove
 @pytest.mark.parametrize(
     "binding",
     [
-        # What Studio resolves nothing for is not asked of the carried list either.
+        # What Studio resolves nothing for gets no overwrite from the carried list.
         _asset_binding("P", resource="Property"),
         _asset_binding("Nightly", resource="TimeTrigger"),
         _asset_binding("NotInASolution", metadata={"BindingsVersion": "2.1"}),
@@ -306,18 +358,19 @@ async def test_get_resource_overwrites_asks_studio_when_carried_ones_do_not_cove
         },
     ],
 )
-async def test_get_resource_overwrites_uses_carried_ones_past_bindings_studio_skips(
+async def test_get_resource_overwrites_leaves_out_carried_ones_of_bindings_studio_skips(
     studio_client: StudioClient,
     debug_job_config,
     httpx_mock: HTTPXMock,
     binding: dict[str, object],
 ) -> None:
     Path("bindings.json").write_text(_bindings_file(binding))
-    debug_job_config(_carrying({"asset.MyAsset": {"name": "B", "folderPath": "F"}}))
+    key = f"{binding['resource']}.{binding['key']}"
+    debug_job_config(_carrying({key: {"name": "B", "folderPath": "F"}}))
 
     overwrites = await studio_client.get_resource_overwrites()
 
-    assert set(overwrites) == {"asset.MyAsset"}
+    assert overwrites == {}
     assert httpx_mock.get_requests() == []
 
 

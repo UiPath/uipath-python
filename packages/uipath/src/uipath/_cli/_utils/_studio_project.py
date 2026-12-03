@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 _BINDING_TYPES_WITHOUT_OVERWRITES = frozenset(
     {"property", "timetrigger", "appstrigger", "ixp"}
 )
+# Binding types Studio answers with a connection id instead of a name and a folder path.
+_CONNECTION_BINDING_TYPES = frozenset({"connection", "eventtrigger"})
 
 
 def _is_solution_binding(metadata: Any) -> bool:
@@ -80,6 +82,19 @@ def _overwrite_key_of(binding: Any) -> str | None:
     ):
         return None
     return f"{resource}.{key}"
+
+
+def _is_complete_overwrite(resource: str, overwrite: Any) -> bool:
+    """Whether an overwrite holds what Studio always answers for its kind of resource.
+
+    A connection is answered with its id, any other resource with its name and
+    folder path. An entry that lacks them would leave a design-time value in place.
+    """
+    if not isinstance(overwrite, dict):
+        return False
+    if resource.lower() in _CONNECTION_BINDING_TYPES:
+        return any(str(name).lower() == "connectionid" for name in overwrite)
+    return "name" in overwrite and "folderPath" in overwrite
 
 
 def _in_one_type_case(overwrite_key: str) -> str:
@@ -672,27 +687,27 @@ class StudioClient:
         a kind added later does not fail a debug or eval run. A malformed entry
         of a known kind still raises.
 
-        A debug job that carries its overwrites is not asked of Studio at all: the
-        ones in the job are what Studio would answer with.
+        A debug job that carries the overwrites of this project's bindings is not
+        asked of Studio at all: those are what Studio would answer with.
 
         Returns:
             dict[str, ResourceOverwrite]: Dict of resource overwrites
         """
         carried = UiPathConfig.debug_resource_overwrites
-        if carried is not None and not self._covers_bindings(carried):
+        if carried is not None:
+            of_bindings = self._carried_of_bindings(carried)
+            if of_bindings is not None:
+                logger.info(
+                    "Resource overwrites carried by the debug job (%d entries):\n%s",
+                    len(of_bindings),
+                    json.dumps(of_bindings, indent=2),
+                )
+                return self._parse_resource_overwrites(
+                    self._in_this_sdks_spelling(of_bindings), origin="the debug job"
+                )
             logger.info(
                 "The resource overwrites the debug job carries do not cover the "
                 "project's bindings; asking Studio for them"
-            )
-            carried = None
-        if carried is not None:
-            logger.info(
-                "Resource overwrites carried by the debug job (%d entries):\n%s",
-                len(carried),
-                json.dumps(carried, indent=2),
-            )
-            return self._parse_resource_overwrites(
-                self._in_this_sdks_spelling(carried), origin="the debug job"
             )
 
         if not os.path.exists(UiPathConfig.bindings_file_path):
@@ -744,34 +759,44 @@ class StudioClient:
         return self._parse_resource_overwrites(data, origin="Studio")
 
     @staticmethod
-    def _covers_bindings(carried: dict[str, Any]) -> bool:
-        """Whether the overwrites a debug job carries name every binding Studio resolves.
+    def _carried_of_bindings(carried: dict[str, Any]) -> dict[str, Any] | None:
+        """The carried overwrites of the bindings Studio resolves for this project.
 
-        Studio keys its answer by the bindings file's own keys, so a carried
-        list keyed any other way, by resource name for one, is not this
-        project's. A project with no bindings file binds nothing; a file that
-        cannot be read as one is not covered, so Studio is asked.
+        That is what Studio would answer for the bindings file: entries for
+        anything else, a resource the project does not bind for one, are left
+        out, as Studio leaves them out. None when the file cannot be read as a
+        bindings file, or when one of those bindings has no complete entry, so
+        Studio is asked. A project with no bindings file binds nothing.
         """
         if not os.path.exists(UiPathConfig.bindings_file_path):
-            return True
+            return {}
 
         try:
             with open(UiPathConfig.bindings_file_path, encoding="utf-8") as f:
                 bindings = json.load(f)
         except (OSError, ValueError):
-            return False
+            return None
 
         resources = bindings.get("resources") if isinstance(bindings, dict) else None
         if not isinstance(resources, list):
-            return False
+            return None
 
-        carried_keys = {_in_one_type_case(key) for key in carried}
-        expected_keys = (_overwrite_key_of(binding) for binding in resources)
-        return all(
-            _in_one_type_case(key) in carried_keys
-            for key in expected_keys
-            if key is not None
-        )
+        resource_of: dict[str, str] = {}
+        for binding in resources:
+            if not isinstance(binding, dict):
+                return None
+            key = _overwrite_key_of(binding)
+            if key is not None:
+                resource_of[_in_one_type_case(key)] = binding["resource"]
+
+        of_bindings = {
+            key: overwrite
+            for key, overwrite in carried.items()
+            if _in_one_type_case(key) in resource_of
+            and _is_complete_overwrite(resource_of[_in_one_type_case(key)], overwrite)
+        }
+        covered = {_in_one_type_case(key) for key in of_bindings}
+        return of_bindings if covered == set(resource_of) else None
 
     @staticmethod
     def _in_this_sdks_spelling(carried: dict[str, Any]) -> dict[str, Any]:
