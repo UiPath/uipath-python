@@ -6,6 +6,12 @@ from typing import Any, Optional
 
 import httpx
 import pytest
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pytest_httpx import HTTPXMock, IteratorStream
 from tenacity import wait_none
 
@@ -2107,6 +2113,22 @@ class TestOpen:
 
         return mock
 
+    @pytest.fixture
+    def http_spans(self, httpx_mock: HTTPXMock):
+        """The spans of httpx instrumentation, as the agents runtime sets it up.
+
+        Instrumented after `httpx_mock`, so that it wraps the mocked transport.
+        """
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        instrumentor = HTTPXClientInstrumentor()
+        instrumentor.instrument(tracer_provider=provider)
+        try:
+            yield exporter
+        finally:
+            instrumentor.uninstrument()
+
     def open(self, service: BucketsService):
         return service.open(key=self.BUCKET_KEY, blob_file_path=self.BLOB_FILE_PATH)
 
@@ -2463,6 +2485,34 @@ class TestOpen:
         assert error.value.status_code == 503
         assert is_retryable_platform_exception(error.value)
         assert extract_retry_after_from_chain(error.value) == 7
+
+    @pytest.mark.parametrize("status_code", [200, 403])
+    def test_the_signature_stays_out_of_http_spans(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        http_spans: InMemorySpanExporter,
+        status_code: int,
+    ):
+        """HTTP client spans record the URL; OTel redacts `sig`, not every signature."""
+        signed_url = f"{self.BLOB_URL}?X-Amz-Credential=KEY&X-Amz-Signature=SECRET"
+        orchestrator(uri=signed_url)
+        httpx_mock.add_response(
+            url=signed_url, status_code=status_code, content=self.CONTENT
+        )
+
+        with self.open(service) as file:
+            if status_code == 200:
+                assert file.read() == self.CONTENT
+            else:
+                with pytest.raises(EnrichedException):
+                    file.read()
+
+        spans = [span.to_json() for span in http_spans.get_finished_spans()]
+        # The other requests are traced: the instrumentation is on.
+        assert any("GetReadUri" in span for span in spans)
+        assert not any("SECRET" in span for span in spans)
 
     def test_the_read_url_lookup_is_not_retried_by_the_reader(
         self,

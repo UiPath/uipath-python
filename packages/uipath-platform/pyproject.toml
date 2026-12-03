@@ -50,6 +50,7 @@ dev = [
   "pytest-mock>=3.11.1",
   "pre-commit>=4.1.0",
   "types-PyYAML>=6.0",
+  "opentelemetry-instrumentation-httpx>=0.60b0",
 ]
 
 [tool.hatch.build.targets.wheel]

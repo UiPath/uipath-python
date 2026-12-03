@@ -8,6 +8,7 @@ from typing import Any, BinaryIO, Dict, NamedTuple, Optional, Union
 
 import httpx
 from anyio import to_thread
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from tenacity import stop_after_attempt
 from uipath.core.tracing import traced
 
@@ -1793,9 +1794,12 @@ class BucketsService(FolderContext, BaseService):
             # since the client was created.
             self._add_authorization(headers)
         client = self._client if access.requires_auth else self.custom_client
-        response = client.send(
-            client.build_request("GET", access.uri, headers=headers), stream=True
-        )
+        # The read URL's query string is its signature: keep the download out
+        # of the spans of HTTP client instrumentation, which record its URL.
+        with suppress_http_instrumentation():
+            response = client.send(
+                client.build_request("GET", access.uri, headers=headers), stream=True
+            )
         # 416: the start is past the end of the file, which the reader turns
         # into end of file.
         if response.is_error and response.status_code != 416:
