@@ -27,13 +27,12 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from uipath.platform.attachments import Attachment
-
 from uipath.platform._guardrails_service import (
     BuiltInValidatorGuardrail,
     EnumParameterValue,
     GuardrailAttachment,
 )
+from uipath.platform.attachments import Attachment
 
 logger = logging.getLogger(__name__)
 
