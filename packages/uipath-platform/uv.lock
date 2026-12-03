@@ -1116,7 +1116,7 @@ dev = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.23"
+version = "0.3.24"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
