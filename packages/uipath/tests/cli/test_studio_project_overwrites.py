@@ -8,6 +8,7 @@ still does.
 
 import json
 import logging
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from uipath.platform.common import (
     GenericResourceOverwrite,
     UiPathConfig,
 )
+from uipath.platform.constants import ENV_UIPATH_CONFIG_PATH
 
 _ORG_URL = "https://cloud.uipath.com/organization"
 _PROJECT_ID = "test-project-id"
@@ -111,8 +113,12 @@ async def test_get_resource_overwrites_raises_for_a_malformed_known_kind(
 
 
 @pytest.fixture
-def debug_job_config(tmp_path: Path, studio_client: StudioClient):
+def debug_job_config(
+    tmp_path: Path, studio_client: StudioClient, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[dict[str, str]], None]]:
     """Writes the config file of a debug job, read from the working directory."""
+    # Set, it names another file for UiPathConfig to read.
+    monkeypatch.delenv(ENV_UIPATH_CONFIG_PATH, raising=False)
 
     def write(fps_properties: dict[str, str]) -> None:
         (tmp_path / UiPathConfig.config_file_name).write_text(
@@ -186,6 +192,35 @@ async def test_get_resource_overwrites_respells_the_kinds_the_debug_job_carries(
     # The entry already in this SDK's spelling wins, wherever it sits in the job.
     assert overwrites["connection.c-2"].resource_identifier == "own"
     assert httpx_mock.get_requests() == []
+
+
+async def test_get_resource_overwrites_keeps_the_first_of_two_respelled_entries(
+    studio_client: StudioClient,
+    debug_job_config,
+    studio_logs: pytest.LogCaptureFixture,
+) -> None:
+    Path("bindings.json").write_text(
+        _bindings_file(_asset_binding("c", resource="Connection"))
+    )
+    debug_job_config(
+        {
+            "debug.executor": json.dumps(
+                {
+                    "projectId": _PROJECT_ID,
+                    "resourceOverwrites": {
+                        "Connection.c": {"ConnectionId": "first", "folderKey": "k"},
+                        "CONNECTION.c": {"ConnectionId": "second", "folderKey": "k"},
+                    },
+                }
+            )
+        }
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert list(overwrites) == ["connection.c"]
+    assert overwrites["connection.c"].resource_identifier == "first"
+    assert "'CONNECTION.c'" in studio_logs.text
 
 
 async def test_get_resource_overwrites_skips_unknown_entries_the_debug_job_carries(

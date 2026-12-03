@@ -804,13 +804,23 @@ class StudioClient:
 
         Studio resolves them for every runtime of the solution, so a type can
         come in another runtime's case ("Connection.<key>"). An entry already in
-        this SDK's spelling wins over a respelled one with the same key.
+        this SDK's spelling wins over a respelled one with the same key, and of
+        two respelled ones the first wins. The entry left out is logged.
         """
         respelled: dict[str, Any] = {}
         for key, value in carried.items():
             own_spelling = ResourceOverwriteParser.in_this_sdks_spelling(key)
-            if own_spelling == key or own_spelling not in carried:
-                respelled[own_spelling] = value
+            if own_spelling != key and (
+                own_spelling in carried or own_spelling in respelled
+            ):
+                logger.warning(
+                    "Skipping resource overwrite '%s' from the debug job: "
+                    "'%s' is already there",
+                    key,
+                    own_spelling,
+                )
+                continue
+            respelled[own_spelling] = value
         return respelled
 
     @staticmethod
