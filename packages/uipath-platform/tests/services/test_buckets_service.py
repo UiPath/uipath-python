@@ -1,14 +1,25 @@
 import io
 import os
+import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 import pytest
 from pytest_httpx import HTTPXMock, IteratorStream
+from tenacity import wait_none
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
-from uipath.platform.errors import BucketFileChangedError, EnrichedException
+from uipath.platform.common._base_service import BaseService
+from uipath.platform.common.retry import (
+    extract_retry_after_from_chain,
+    is_retryable_platform_exception,
+)
+from uipath.platform.errors import (
+    BucketFileChangedError,
+    BucketFileReadError,
+    EnrichedException,
+)
 from uipath.platform.orchestrator._buckets_service import BucketsService
 
 
@@ -2049,6 +2060,7 @@ class TestOpen:
     BLOB_URL = "https://test-storage.com/loans/loan-123.pdf"
     UPLOAD_URL = "https://test-du.com/digitization/start"
     CONTENT = b"%PDF-1.7\n" + bytes(range(256)) * 1024  # spans several 64 KiB chunks
+    ETAG = {"ETag": '"v1"'}
 
     @pytest.fixture
     def read_uri_url(self, base_url: str, org: str, tenant: str) -> str:
@@ -2068,7 +2080,12 @@ class TestOpen:
     ):
         """Mock the bucket lookup and the read-URL lookups for the file."""
 
-        def mock(*, requires_auth: bool = False, read_uri_lookups: int = 1) -> None:
+        def mock(
+            *,
+            requires_auth: bool = False,
+            read_uri_lookups: int = 1,
+            uri: Optional[str] = None,
+        ) -> None:
             httpx_mock.add_response(
                 url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets/UiPath.Server.Configuration.OData.GetByKey(identifier='{self.BUCKET_KEY}')",
                 json={
@@ -2079,7 +2096,7 @@ class TestOpen:
                 httpx_mock.add_response(
                     url=read_uri_url,
                     json={
-                        "Uri": self.BLOB_URL,
+                        "Uri": uri or self.BLOB_URL,
                         "Headers": {
                             "Keys": ["x-ms-blob-type"],
                             "Values": ["BlockBlob"],
@@ -2148,7 +2165,7 @@ class TestOpen:
     ):
         orchestrator(read_uri_lookups=2)
         httpx_mock.add_response(
-            url=self.BLOB_URL, content=self.CONTENT, is_reusable=True
+            url=self.BLOB_URL, headers=self.ETAG, content=self.CONTENT, is_reusable=True
         )
 
         with self.open(service) as file:
@@ -2241,7 +2258,7 @@ class TestOpen:
         """The way `sdk.documents` uploads it: httpx `files=`, sent again on a retry."""
         orchestrator(read_uri_lookups=2)
         httpx_mock.add_response(
-            url=self.BLOB_URL, content=self.CONTENT, is_reusable=True
+            url=self.BLOB_URL, headers=self.ETAG, content=self.CONTENT, is_reusable=True
         )
         httpx_mock.add_response(url=self.UPLOAD_URL, method="POST", status_code=503)
         httpx_mock.add_response(url=self.UPLOAD_URL, method="POST")
@@ -2274,14 +2291,17 @@ class TestOpen:
         orchestrator(read_uri_lookups=2)
         httpx_mock.add_response(
             url=self.BLOB_URL,
-            headers={"Content-Length": str(len(self.CONTENT))},
+            headers={**self.ETAG, "Content-Length": str(len(self.CONTENT))},
             stream=ResetBeforeFirstChunk(),
         )
-        httpx_mock.add_response(url=self.BLOB_URL, content=self.CONTENT)
+        httpx_mock.add_response(
+            url=self.BLOB_URL, headers=self.ETAG, content=self.CONTENT
+        )
 
         with self.open(service) as file:
-            with pytest.raises(httpx.ReadError):
+            with pytest.raises(BucketFileReadError, match="loan-123.pdf") as error:
                 file.read()
+            assert isinstance(error.value.__cause__, httpx.ReadError)
             file.seek(0)
             assert file.read() == self.CONTENT
 
@@ -2377,13 +2397,13 @@ class TestOpen:
         orchestrator(read_uri_lookups=2)
         start, size = 70_000, len(self.CONTENT)
         httpx_mock.add_response(
-            url=self.BLOB_URL, stream=IteratorStream([self.CONTENT])
+            url=self.BLOB_URL, headers=self.ETAG, stream=IteratorStream([self.CONTENT])
         )
         httpx_mock.add_response(
             url=self.BLOB_URL,
             match_headers={"Range": f"bytes={start}-"},
             status_code=206,
-            headers={"Content-Range": f"bytes {start}-{size - 1}/{size}"},
+            headers={**self.ETAG, "Content-Range": f"bytes {start}-{size - 1}/{size}"},
             content=self.CONTENT[start:],
         )
 
@@ -2414,7 +2434,158 @@ class TestOpen:
         httpx_mock.add_response(url=self.BLOB_URL, status_code=503, stream=body)
 
         with self.open(service) as file:
-            with pytest.raises(httpx.ReadTimeout):
+            with pytest.raises(BucketFileReadError) as error:
                 file.read()
 
+        assert isinstance(error.value.__cause__, httpx.ReadTimeout)
         assert body.closed
+
+    def test_a_failed_download_keeps_the_signature_out_of_the_error(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        """The query string of a read URL is its signature, which gives access."""
+        signed_url = f"{self.BLOB_URL}?sv=2024&se=2099&sig=SECRET"
+        orchestrator(uri=signed_url)
+        httpx_mock.add_response(
+            url=signed_url, status_code=503, headers={"Retry-After": "7"}
+        )
+
+        with self.open(service) as file:
+            with pytest.raises(EnrichedException) as error:
+                file.read()
+
+        assert "SECRET" not in "".join(traceback.format_exception(error.value))
+        assert error.value.url == self.BLOB_URL
+        cause = error.value.__cause__
+        assert isinstance(cause, httpx.HTTPStatusError)
+        assert cause.request.url == self.BLOB_URL
+        # What the retry of whoever reads the file needs.
+        assert error.value.status_code == 503
+        assert is_retryable_platform_exception(error.value)
+        assert extract_retry_after_from_chain(error.value) == 7
+
+    def test_the_read_url_lookup_is_not_retried_by_the_reader(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        read_uri_url: str,
+    ):
+        """Whoever reads the file retries, so a lookup 503 is retried at one layer."""
+        orchestrator(read_uri_lookups=0)
+        httpx_mock.add_response(
+            url=read_uri_url, status_code=503, headers={"Retry-After": "0"}
+        )
+
+        with self.open(service) as file:
+            with pytest.raises(EnrichedException) as error:
+                file.read()
+
+        assert error.value.status_code == 503
+        assert len(httpx_mock.get_requests(url=read_uri_url)) == 1
+
+    def test_a_lookup_failure_is_retried_at_one_layer_by_an_upload(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        read_uri_url: str,
+    ):
+        """The upload's five attempts make five lookups, not five each."""
+        orchestrator(read_uri_lookups=0)
+        httpx_mock.add_response(
+            url=read_uri_url,
+            status_code=503,
+            headers={"Retry-After": "0"},
+            is_reusable=True,
+        )
+
+        with self.open(service) as file:
+            with pytest.raises(EnrichedException):
+                service.request(
+                    "POST", "/du_/api/digitization/start", files={"File": file}
+                )
+
+        assert len(httpx_mock.get_requests(url=read_uri_url)) == 5
+
+    def test_an_upload_retries_a_dropped_download_with_the_whole_file(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A platform upload, as `sdk.documents` makes, sends the file again."""
+
+        class ResetAfterFirstChunk(httpx.SyncByteStream):
+            def __init__(self, content: bytes):
+                self.content = content
+
+            def __iter__(self):
+                yield self.content[:1000]
+                raise httpx.ReadError("connection reset")
+
+        monkeypatch.setattr(BaseService.request.retry, "wait", wait_none())  # type: ignore[attr-defined]
+        orchestrator(read_uri_lookups=2)
+        httpx_mock.add_response(
+            url=self.BLOB_URL,
+            headers={**self.ETAG, "Content-Length": str(len(self.CONTENT))},
+            stream=ResetAfterFirstChunk(self.CONTENT),
+        )
+        httpx_mock.add_response(
+            url=self.BLOB_URL, headers=self.ETAG, content=self.CONTENT
+        )
+        upload_url = f"{base_url}{org}{tenant}/du_/api/digitization/start"
+        httpx_mock.add_response(url=upload_url, method="POST", is_reusable=True)
+
+        with self.open(service) as file:
+            service.request("POST", "/du_/api/digitization/start", files={"File": file})
+
+        upload = httpx_mock.get_requests(url=upload_url)[-1]
+        body = upload.read()
+        assert int(upload.headers["content-length"]) == len(body)
+        assert self.CONTENT in body
+        assert len(httpx_mock.get_requests(url=self.BLOB_URL)) == 2
+
+    def test_a_download_that_ends_before_the_end_of_the_file_raises(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        """A storage can send less of the file than the range asked for."""
+        orchestrator()
+        start, size = 70_000, len(self.CONTENT)
+        httpx_mock.add_response(
+            url=self.BLOB_URL,
+            match_headers={"Range": f"bytes={start}-"},
+            status_code=206,
+            headers={
+                **self.ETAG,
+                "Content-Range": f"bytes {start}-{start + 999}/{size}",
+            },
+            content=self.CONTENT[start : start + 1000],
+        )
+
+        with self.open(service) as file:
+            file.seek(start)
+            with pytest.raises(BucketFileReadError, match="before the end of the file"):
+                file.read()
+
+    def test_without_an_etag_the_file_is_not_downloaded_again(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        """Without an ETag, a replacement of the same size can't be detected."""
+        orchestrator(read_uri_lookups=2)
+        httpx_mock.add_response(
+            url=self.BLOB_URL, content=self.CONTENT, is_reusable=True
+        )
+
+        with self.open(service) as file:
+            assert file.read() == self.CONTENT
+            file.seek(0)
+            with pytest.raises(BucketFileChangedError) as error:
+                file.read()
+
+        assert not error.value.verified
+        assert "ETag" in str(error.value)

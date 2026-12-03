@@ -6,12 +6,24 @@ class BucketFileChangedError(Exception):
     replaced in the meantime, the new download would return another version, so
     the read fails instead of mixing bytes of the two versions. Open the file
     again to read its current version.
+
+    Only an ETag tells two versions of the same size apart, so when the storage
+    reports no ETag, the file is not downloaded a second time: that read fails
+    with this error too, with `verified` False.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, verified: bool = True) -> None:
         self.name = name
+        self.verified = verified
+        if verified:
+            reason = "changed while it was being read"
+        else:
+            reason = (
+                "can't be downloaded again while it is being read: the storage "
+                "reports no version (ETag) for it, so a change could not be detected"
+            )
         self.message = (
-            f"The bucket file '{name}' changed while it was being read. "
+            f"The bucket file '{name}' {reason}. "
             "Open it again to read its current version."
         )
         super().__init__(self.message)

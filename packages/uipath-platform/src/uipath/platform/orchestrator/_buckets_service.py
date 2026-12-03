@@ -2,11 +2,13 @@ import asyncio
 import io
 import mimetypes
 import uuid
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Dict, NamedTuple, Optional, Union
 
 import httpx
 from anyio import to_thread
+from tenacity import stop_after_attempt
 from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
@@ -25,6 +27,11 @@ from .buckets import Bucket, BucketFile
 # Pagination limits
 MAX_PAGE_SIZE = 1000  # Maximum items per page (top parameter)
 MAX_SKIP_OFFSET = 10000  # Maximum skip offset for offset-based pagination
+
+
+# `request` with a single attempt, for the read-URL lookup of an opened file:
+# whoever reads the file retries, so the lookup is retried at that one layer.
+_request_once = BaseService.request.retry_with(stop=stop_after_attempt(1))  # type: ignore[attr-defined]
 
 
 class _ReadAccess(NamedTuple):
@@ -519,7 +526,15 @@ class BucketsService(FolderContext, BaseService):
         `sdk.documents.start_ixp_extraction`. Moving back, as a retried upload
         does, downloads the file again from that position. If the file is
         replaced in the bucket while it is being read, a read raises
-        `BucketFileChangedError` rather than mixing the two versions.
+        `BucketFileChangedError` rather than mixing the two versions. A storage
+        that reports no ETag can't show a replacement, so there the file is not
+        downloaded a second time: that read raises `BucketFileChangedError` too.
+
+        A read is not retried: whoever reads the file retries. If a download
+        fails, the read raises `BucketFileReadError`, or `EnrichedException` for
+        an error status. The platform retry treats `BucketFileReadError` and
+        statuses such as 503 as transient, so a `sdk.documents` upload sends the
+        file again.
 
         Reading waits on the storage, as reading any file waits on the disk. From
         async code, do the reading in a worker thread, for example by running
@@ -538,6 +553,9 @@ class BucketsService(FolderContext, BaseService):
         Raises:
             ValueError: If neither key nor name is provided.
             Exception: If the bucket with the specified key or name is not found.
+            BucketFileReadError: When reading, if a download from the storage fails.
+            BucketFileChangedError: When reading, if the file was replaced in the
+                bucket, or a replacement can't be ruled out.
 
         Examples:
             ```python
@@ -1709,11 +1727,14 @@ class BucketsService(FolderContext, BaseService):
         blob_file_path: str,
         folder_key: Optional[str],
         folder_path: Optional[str],
+        *,
+        retry: bool = True,
     ) -> _ReadAccess:
         spec = self._retrieve_readUri_spec(
             bucket_id, blob_file_path, folder_key=folder_key, folder_path=folder_path
         )
-        result = self.request(
+        send = self.request if retry else partial(_request_once, self)
+        result = send(
             spec.method, url=spec.endpoint, params=spec.params, headers=spec.headers
         ).json()
         return _read_access(result)
@@ -1745,7 +1766,7 @@ class BucketsService(FolderContext, BaseService):
             # on Orchestrator storage), and a new one also misses any cached
             # response for an older URL.
             access = self._get_read_access(
-                bucket_id, blob_file_path, folder_key, folder_path
+                bucket_id, blob_file_path, folder_key, folder_path, retry=False
             )
             return self._start_download(access, start)
 
@@ -1756,8 +1777,9 @@ class BucketsService(FolderContext, BaseService):
     def _start_download(self, access: _ReadAccess, start: int) -> httpx.Response:
         """Start a streamed GET of a bucket file from a byte offset.
 
-        Not retried: whoever reads the file retries, such as the retry of the
-        `sdk.documents` upload that reads it, so failures are retried once.
+        Not retried, like the read-URL lookup: whoever reads the file retries,
+        such as the retry of the `sdk.documents` upload that reads it, so
+        failures are retried at one layer.
         """
         # No compression: the bytes read must be the stored bytes, so that they
         # match the size the storage reports.
@@ -1777,11 +1799,10 @@ class BucketsService(FolderContext, BaseService):
         if response.is_error and response.status_code != 416:
             try:
                 response.read()
-                response.raise_for_status()
-            except httpx.HTTPStatusError as error:
-                raise EnrichedException(error) from error
             finally:
                 response.close()
+            error = _status_error_without_query(response)
+            raise EnrichedException(error) from error
         return response
 
     def _retrieve_readUri_spec(
@@ -1944,6 +1965,23 @@ class BucketsService(FolderContext, BaseService):
                 **header_folder(folder_key, folder_path),
             },
         )
+
+
+def _status_error_without_query(response: httpx.Response) -> httpx.HTTPStatusError:
+    """The error for a failed download, with no query string in its URL.
+
+    The query string of a read URL is its signature, which gives access to the
+    file, so it must not reach error messages, logs or traces. The status and
+    the headers stay, for the retry of whoever reads the file.
+    """
+    url = response.request.url.copy_with(query=None, fragment=None)
+    response.request = httpx.Request(response.request.method, url)
+    return httpx.HTTPStatusError(
+        f"Bucket storage returned {response.status_code} {response.reason_phrase} "
+        f"for {url}",
+        request=response.request,
+        response=response,
+    )
 
 
 def _read_access(result: Dict[str, Any]) -> _ReadAccess:
