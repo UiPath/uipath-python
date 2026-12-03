@@ -26,24 +26,27 @@ from uipath.eval.models.models import (
     NumericEvaluationResult,
     WorkloadExecution,
 )
+from uipath.platform.chat.llm_gateway import ChatCompletion
 
 MODEL = "anthropic.claude-sonnet-5"
 MISSING_SCORE = {"justification": "Both outputs convey the same core message."}
 WELL_FORMED = {"justification": "Semantically equivalent.", "score": 78}
 
 
-def _response(arguments: dict[str, Any]) -> Any:
+def _response(arguments: Any, finish_reason: str | None = "tool_calls") -> Any:
     tool_call = SimpleNamespace(
         id="call_1", name="submit_evaluation", arguments=arguments
     )
     message = SimpleNamespace(content=None, tool_calls=[tool_call])
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)]
+    )
 
 
 class _ScriptedLlm:
     """Stands in for UiPathLlmChatService, replaying one response per call."""
 
-    def __init__(self, *arguments: dict[str, Any]) -> None:
+    def __init__(self, *arguments: Any) -> None:
         self._responses = [_response(a) for a in arguments]
         self.calls = 0
 
@@ -125,7 +128,7 @@ async def test_persistent_missing_score_still_errors(make: Any) -> None:
     result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
 
     assert isinstance(result, ErrorEvaluationResult)
-    assert f"Missing 'score' in tool call arguments from model {MODEL}" in str(
+    assert "Missing 'score' in tool call arguments after 3 attempt(s)" in str(
         result.details
     )
     assert llm.calls == 3
@@ -141,13 +144,158 @@ async def test_well_formed_first_response_makes_one_call(make: Any) -> None:
     assert llm.calls == 1
 
 
-async def test_malformed_arguments_are_logged_at_warning(
+_PAYLOAD = "DONOTLOG_fake_synthetic_payload"
+_ZERO = {"score": 0, "justification": "Valid zero"}
+_INVALID = [
+    pytest.param({"justification": _PAYLOAD}, id="missing-score"),
+    pytest.param({"score": 10}, id="missing-justification"),
+    pytest.param({"score": True, "justification": _PAYLOAD}, id="boolean"),
+    pytest.param({"score": float("nan"), "justification": _PAYLOAD}, id="nan"),
+    pytest.param({"score": float("inf"), "justification": _PAYLOAD}, id="positive-inf"),
+    pytest.param(
+        {"score": float("-inf"), "justification": _PAYLOAD}, id="negative-inf"
+    ),
+    pytest.param({"score": 101, "justification": _PAYLOAD}, id="above-range"),
+    pytest.param({"score": -1, "justification": _PAYLOAD}, id="below-range"),
+    pytest.param({"score": _PAYLOAD, "justification": _PAYLOAD}, id="nonnumeric"),
+    pytest.param(
+        {"score": 10, "justification": {"field": _PAYLOAD}}, id="invalid-justification"
+    ),
+    pytest.param([_PAYLOAD], id="non-object"),
+]
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+@pytest.mark.parametrize("invalid", _INVALID)
+async def test_invalid_is_retried_and_preserves_a_valid_zero(
+    make: Any, invalid: Any
+) -> None:
+    llm = _ScriptedLlm(invalid, _ZERO)
+
+    result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, NumericEvaluationResult)
+    assert result.score == 0.0
+    assert llm.calls == 2
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+async def test_malformed_response_does_not_log_or_return_payload(
+    make: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm = _ScriptedLlm(
+        {"score": _PAYLOAD, "justification": _PAYLOAD, _PAYLOAD: _PAYLOAD}
+    )
+    llm._responses[0].choices[0].finish_reason = _PAYLOAD
+    with caplog.at_level("DEBUG"):
+        result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Non-numeric score" in str(result.details)
+    assert _PAYLOAD not in str(result.details)
+    assert _PAYLOAD not in caplog.text
+    records = [r for r in caplog.records if hasattr(r, "judge_attempt")]
+    assert [vars(r)["judge_attempt"] for r in records] == [1, 2, 3]
+    assert all(vars(r)["judge_max_attempts"] == 3 for r in records)
+    assert all(vars(r)["judge_finish_reason"] == "unknown" for r in records)
+    assert all(vars(r)["judge_response_shape"] == "object" for r in records)
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+async def test_transport_failure_is_not_retried_or_exposed(
+    make: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm = _ScriptedLlm()
+    with patch.object(llm, "chat_completions", side_effect=OSError(_PAYLOAD)) as call:
+        result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Legacy judge request failed" in str(result.details)
+    assert _PAYLOAD not in str(result.details)
+    assert _PAYLOAD not in caplog.text
+    assert call.await_count == 1
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
+    make: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm = _ScriptedLlm()
+
+    # Use the actual normalized gateway response model: a non-object
+    # arguments field does not survive validation as a Python response.
+    def parse_gateway_response(*args: Any, **kwargs: Any) -> Any:
+        if call.await_count > 1:
+            return _response(_ZERO)
+        return ChatCompletion.model_validate(
+            {
+                "id": "test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": MODEL,
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "id": "t1",
+                                    "name": "submit_evaluation",
+                                    "arguments": [_PAYLOAD],
+                                }
+                            ]
+                        },
+                    }
+                ],
+            }
+        )
+
+    with patch.object(
+        llm, "chat_completions", side_effect=parse_gateway_response
+    ) as call:
+        result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+    assert isinstance(result, NumericEvaluationResult), result.details
+    assert result.score == 0.0
+    assert call.await_count == 2
+    assert _PAYLOAD not in caplog.text
+    assert any(
+        getattr(r, "judge_response_shape", None) == "rejected_by_gateway"
+        for r in caplog.records
+    )
+
+
+async def test_finish_reason_does_not_conflate_truncation_with_normal_stop(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    llm = _ScriptedLlm(MISSING_SCORE, WELL_FORMED)
+    llm = _ScriptedLlm(MISSING_SCORE, MISSING_SCORE, WELL_FORMED)
+    llm._responses[0].choices[0].finish_reason = "length"
+    llm._responses[1].choices[0].finish_reason = "stop"
+    result = await _judge(llm).evaluate(_EXECUTION, _CRITERIA)
+    assert isinstance(result, NumericEvaluationResult)
+    assert [
+        vars(r)["judge_finish_reason"]
+        for r in caplog.records
+        if hasattr(r, "judge_finish_reason")
+    ] == ["length", "stop"]
 
-    with caplog.at_level("WARNING"):
-        await _judge(llm).evaluate(_EXECUTION, _CRITERIA)
 
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert any("attempt 1/3" in m and "justification" in m for m in warnings), warnings
+@pytest.mark.parametrize("make", EVALUATORS)
+async def test_unrelated_gateway_schema_error_is_not_retried(make: Any) -> None:
+    llm = _ScriptedLlm()
+
+    def parse_gateway_response(*args: Any, **kwargs: Any) -> Any:
+        return ChatCompletion.model_validate({"id": [_PAYLOAD]})
+
+    with patch.object(
+        llm, "chat_completions", side_effect=parse_gateway_response
+    ) as call:
+        result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Legacy judge response validation failed" in str(result.details)
+    assert _PAYLOAD not in str(result.details)
+    assert call.await_count == 1

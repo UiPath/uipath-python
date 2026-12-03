@@ -161,10 +161,7 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
         """Create the evaluation prompt for the LLM."""
         # Validate that expected output is not empty
         if is_empty_value(expected_output):
-            logger.error(
-                "❌ EMPTY_EXPECTED_OUTPUT: Expected output is empty or contains only empty values. "
-                f"Received: {repr(expected_output)}"
-            )
+            logger.error("EMPTY_EXPECTED_OUTPUT")
             raise UiPathEvaluationError(
                 code="EMPTY_EXPECTED_OUTPUT",
                 title="Expected output cannot be empty",

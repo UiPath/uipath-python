@@ -117,10 +117,7 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
         """Create the evaluation prompt for the LLM."""
         # Validate that expected agent behavior is not empty
         if is_empty_value(expected_agent_behavior):
-            logger.error(
-                "❌ EMPTY_EXPECTED_AGENT_BEHAVIOR: Expected agent behavior is empty or contains only empty values. "
-                f"Received: {repr(expected_agent_behavior)}"
-            )
+            logger.error("EMPTY_EXPECTED_AGENT_BEHAVIOR")
             raise UiPathEvaluationError(
                 code="EMPTY_EXPECTED_AGENT_BEHAVIOR",
                 title="Expected agent behavior cannot be empty",
