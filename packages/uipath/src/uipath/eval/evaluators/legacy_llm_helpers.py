@@ -15,6 +15,13 @@ from ..models.models import LLMResponse
 
 logger = logging.getLogger(__name__)
 
+# Tool schemas mark score/justification required, but providers such as
+# Anthropic do not enforce `required` on tool arguments, so a judge model
+# occasionally returns a complete submit_evaluation call without `score`.
+# The miss is intermittent, so a fresh attempt almost always succeeds.
+MAX_EVALUATION_ATTEMPTS = 3
+_ARGUMENTS_PREVIEW_CHARS = 500
+
 
 def create_evaluation_tool() -> ToolDefinition:
     """Create the standard evaluation tool definition for function calling.
@@ -127,3 +134,53 @@ def extract_tool_call_response(response: Any, model: str) -> LLMResponse:
         logger.error(f"❌ {error_msg}")
         logger.debug(f"Response: {response}")
         raise ValueError(error_msg) from e
+
+
+def _tool_call_arguments_preview(response: Any) -> str:
+    """Best-effort, truncated rendering of the first tool call's arguments."""
+    try:
+        arguments = response.choices[0].message.tool_calls[0].arguments
+    except (AttributeError, IndexError, TypeError):
+        return "<no tool call>"
+    return repr(arguments)[:_ARGUMENTS_PREVIEW_CHARS]
+
+
+async def request_evaluation(
+    llm: Any,
+    request_data: dict[str, Any],
+    model: str,
+    max_attempts: int = MAX_EVALUATION_ATTEMPTS,
+) -> LLMResponse:
+    """Call the judge model and parse its submit_evaluation tool call.
+
+    A response whose tool call is malformed (no tool call, missing or
+    non-numeric score, out-of-range score) is retried with a fresh request, up
+    to ``max_attempts`` in total. Transport errors are not retried here; the
+    LLM client owns those.
+
+    Args:
+        llm: Chat service exposing an async ``chat_completions(**request_data)``
+        request_data: Keyword arguments for ``chat_completions``
+        model: The model name (for error logging)
+        max_attempts: Total number of judge calls allowed
+
+    Returns:
+        LLMResponse parsed from the first well-formed tool call
+
+    Raises:
+        ValueError: If every attempt returned a malformed tool call
+    """
+    last_error: ValueError | None = None
+    for attempt in range(1, max_attempts + 1):
+        response = await llm.chat_completions(**request_data)
+        try:
+            return extract_tool_call_response(response, model)
+        except ValueError as e:
+            last_error = e
+            logger.warning(
+                f"Malformed submit_evaluation response from model {model} "
+                f"(attempt {attempt}/{max_attempts}): {e}. "
+                f"Tool call arguments: {_tool_call_arguments_preview(response)}"
+            )
+    assert last_error is not None
+    raise last_error

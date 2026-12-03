@@ -26,7 +26,7 @@ from .base_legacy_evaluator import (
     LegacyEvaluationCriteria,
     LegacyEvaluatorConfig,
 )
-from .legacy_llm_helpers import create_evaluation_tool, extract_tool_call_response
+from .legacy_llm_helpers import create_evaluation_tool, request_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -175,5 +175,4 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
             "tool_choice": tool_choice,
         }
 
-        response = await self.llm.chat_completions(**request_data)
-        return extract_tool_call_response(response, model)
+        return await request_evaluation(self.llm, request_data, model)
