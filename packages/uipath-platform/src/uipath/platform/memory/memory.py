@@ -5,10 +5,16 @@ which enriches traces/feedback before forwarding to ECS.
 Escalation memory operations also go through LLMOps.
 """
 
+import json
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..common._span_utils import ExecutionType
+
+# Capitalized keys some stored escalation answers use, mapped to CachedRecall's.
+_CACHED_RECALL_KEYS = {"Output": "output", "Outcome": "outcome"}
 
 # ── Enums ──────────────────────────────────────────────────────────────
 
@@ -144,6 +150,10 @@ class MemorySearchRequest(BaseModel):
     definition_system_prompt: Optional[str] = Field(
         None, alias="definitionSystemPrompt"
     )
+    # Whether the calling run is a debug or a deployed run. LLMOps counts how often
+    # deployed runs use each memory. Left unset, the service fills it from
+    # resolve_execution_type(), the same value agent spans report.
+    execution_type: Optional[ExecutionType] = Field(None, alias="executionType")
 
 
 class MemoryMatch(BaseModel):
@@ -204,6 +214,25 @@ class EscalationMemoryMatch(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     answer: Optional[CachedRecall] = Field(None, alias="answer")
+
+    @field_validator("answer", mode="before")
+    @classmethod
+    def _parse_stored_answer(cls, value: Any) -> Any:
+        """Parse the answer LLMOps returns as the stored JSON string.
+
+        Keys may be stored capitalized (``Output`` / ``Outcome``). An answer that
+        is not valid JSON is passed through unchanged and still fails validation.
+        """
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                return value
+        if isinstance(value, dict):
+            return {
+                _CACHED_RECALL_KEYS.get(key, key): item for key, item in value.items()
+            }
+        return value
 
 
 class EscalationMemorySearchResponse(BaseModel):

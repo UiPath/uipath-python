@@ -11,7 +11,7 @@ from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
 from ..common._bindings import resource_override
-from ..common._config import UiPathApiConfig
+from ..common._config import UiPathApiConfig, resolve_execution_type
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._models import Endpoint, RequestSpec
@@ -28,6 +28,25 @@ from .memory import (
 
 _MEMORY_SPACES_BASE = "/ecs_/v2/episodicmemories"
 _LLMOPS_AGENT_BASE = "/llmopstenant_/api/Agent/memory"
+# vNext search: one route for both memory types, told apart by memoryType. It is
+# the only search route that takes executionType.
+_LLMOPS_MEMORY_BASE = "/llmopstenant_/api/Memory"
+
+# LLMOps MemoryType, which the search route binds as an integer.
+_MEMORY_TYPE_EPISODIC = 0
+_MEMORY_TYPE_ESCALATION = 1
+
+
+def _search_body(request: MemorySearchRequest, memory_type: int) -> dict[str, Any]:
+    """Build the vNext search body for one memory type.
+
+    ``executionType`` defaults to the run's own value, so every search tells
+    LLMOps whether a debug or a deployed run is asking.
+    """
+    body = request.model_dump(by_alias=True, exclude_none=True)
+    body["memoryType"] = memory_type
+    body.setdefault("executionType", resolve_execution_type())
+    return body
 
 
 class MemoryService(FolderContext, BaseService):
@@ -213,7 +232,7 @@ class MemoryService(FolderContext, BaseService):
         response = self.request(
             spec.method,
             spec.endpoint,
-            json=request.model_dump(by_alias=True, exclude_none=True),
+            json=_search_body(request, _MEMORY_TYPE_EPISODIC),
             headers=spec.headers,
         ).json()
         return MemorySearchResponse.model_validate(response)
@@ -245,7 +264,7 @@ class MemoryService(FolderContext, BaseService):
             await self.request_async(
                 spec.method,
                 spec.endpoint,
-                json=request.model_dump(by_alias=True, exclude_none=True),
+                json=_search_body(request, _MEMORY_TYPE_EPISODIC),
                 headers=spec.headers,
             )
         ).json()
@@ -279,7 +298,7 @@ class MemoryService(FolderContext, BaseService):
         response = self.request(
             spec.method,
             spec.endpoint,
-            json=request.model_dump(by_alias=True, exclude_none=True),
+            json=_search_body(request, _MEMORY_TYPE_ESCALATION),
             headers=spec.headers,
         ).json()
         return EscalationMemorySearchResponse.model_validate(response)
@@ -311,7 +330,7 @@ class MemoryService(FolderContext, BaseService):
             await self.request_async(
                 spec.method,
                 spec.endpoint,
-                json=request.model_dump(by_alias=True, exclude_none=True),
+                json=_search_body(request, _MEMORY_TYPE_ESCALATION),
                 headers=spec.headers,
             )
         ).json()
@@ -458,7 +477,7 @@ class MemoryService(FolderContext, BaseService):
         folder_key = self._resolve_folder(folder_key, folder_path)
         return RequestSpec(
             method="POST",
-            endpoint=Endpoint(f"{_LLMOPS_AGENT_BASE}/{memory_space_id}/search"),
+            endpoint=Endpoint(f"{_LLMOPS_MEMORY_BASE}/{memory_space_id}/search"),
             headers={**header_folder(folder_key, None)},
         )
 
@@ -471,9 +490,7 @@ class MemoryService(FolderContext, BaseService):
         folder_key = self._resolve_folder(folder_key, folder_path)
         return RequestSpec(
             method="POST",
-            endpoint=Endpoint(
-                f"{_LLMOPS_AGENT_BASE}/{memory_space_id}/escalation/search"
-            ),
+            endpoint=Endpoint(f"{_LLMOPS_MEMORY_BASE}/{memory_space_id}/search"),
             headers={**header_folder(folder_key, None)},
         )
 

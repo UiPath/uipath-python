@@ -1,9 +1,12 @@
 import os
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from ._span_utils import ExecutionType
 
 
 class UiPathApiConfig(BaseModel):
@@ -267,3 +270,35 @@ def resolve_coded_agenthub_config() -> str | None:
         and not UiPathConfig.is_rooted_to_debug_job
     )
     return None if deployed else AGENTHUB_CONFIG_CODED_AGENTS_PLAYGROUND
+
+
+_DEBUG_EXECUTION_SOURCES = frozenset({"playground", "eval"})
+
+
+def resolve_execution_type() -> "ExecutionType":
+    """Whether the current run is a debug run or a deployed run.
+
+    This is the value agent spans report as ``executionType`` and memory search
+    sends to LLMOps, so both describe a run the same way. The run is ``Debug``
+    when any of these says so, and ``Runtime`` otherwise:
+
+    - ``UIPATH_IS_DEBUG=true``, set in the environment of debug and eval jobs.
+    - Orchestrator's ``isDebug`` internal argument, which marks a debug job and
+      every job started from it. A Maestro solution debug runs a deployed
+      process with ``uipath run`` under one, so the command alone says runtime.
+    - The CLI command: ``uipath debug`` / ``dev`` (playground) or ``eval``.
+
+    Each signal can only turn a run into ``Debug``; none turns a debug run into
+    ``Runtime``.
+    """
+    from uipath.platform.constants import ENV_IS_DEBUG
+
+    from ._execution_context import UiPathExecutionContext
+    from ._span_utils import ExecutionType
+
+    is_debug = (
+        os.getenv(ENV_IS_DEBUG, "").lower() == "true"
+        or UiPathConfig.is_rooted_to_debug_job
+        or UiPathExecutionContext().execution_source in _DEBUG_EXECUTION_SOURCES
+    )
+    return ExecutionType.DEBUG if is_debug else ExecutionType.RUNTIME
