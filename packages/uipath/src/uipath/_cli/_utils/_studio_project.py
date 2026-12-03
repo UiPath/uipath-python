@@ -27,6 +27,66 @@ from uipath.tracing import traced
 
 logger = logging.getLogger(__name__)
 
+# Binding types Studio's binding-overwrites endpoint never answers for.
+_BINDING_TYPES_WITHOUT_OVERWRITES = frozenset(
+    {"property", "timetrigger", "appstrigger", "ixp"}
+)
+
+
+def _is_solution_binding(metadata: Any) -> bool:
+    """Whether a binding's metadata marks it as one a solution resolves.
+
+    Solution support is stated outright, or implied by bindings version 2.2
+    and later.
+    """
+    if not isinstance(metadata, dict):
+        return False
+
+    by_name = {str(name).lower(): value for name, value in metadata.items()}
+    if str(by_name.get("solutionssupport")).lower() == "true":
+        return True
+
+    version = str(by_name.get("bindingsversion", "")).split(".")
+    if len(version) < 2 or not (version[0].isdigit() and version[1].isdigit()):
+        return False
+    return (int(version[0]), int(version[1])) >= (2, 2)
+
+
+def _overwrite_key_of(binding: Any) -> str | None:
+    """The key Studio answers a binding under, or None for one it resolves nothing for.
+
+    Follows the resource builder's own rule: a solution binding with a key and
+    a value that is not an expression is answered as ``<resource>.<key>``.
+    """
+    if not isinstance(binding, dict):
+        return None
+
+    resource, key, value = (
+        binding.get("resource"),
+        binding.get("key"),
+        binding.get("value"),
+    )
+    if not isinstance(resource, str) or not isinstance(key, str):
+        return None
+    if not resource or not key:
+        return None
+    if resource.lower() in _BINDING_TYPES_WITHOUT_OVERWRITES:
+        return None
+    if not _is_solution_binding(binding.get("metadata")):
+        return None
+    if not isinstance(value, dict) or all(
+        isinstance(entry, dict) and entry.get("isExpression") is True
+        for entry in value.values()
+    ):
+        return None
+    return f"{resource}.{key}"
+
+
+def _in_one_type_case(overwrite_key: str) -> str:
+    """An overwrite key with its resource type lowercased; the binding key keeps its case."""
+    resource, separator, key = overwrite_key.partition(".")
+    return f"{resource.lower()}{separator}{key}"
+
 
 class NonCodedAgentProjectException(Exception):
     """Raised when the targeted project is not a coded agent one."""
@@ -619,6 +679,12 @@ class StudioClient:
             dict[str, ResourceOverwrite]: Dict of resource overwrites
         """
         carried = UiPathConfig.debug_resource_overwrites
+        if carried is not None and not self._covers_bindings(carried):
+            logger.info(
+                "The resource overwrites the debug job carries do not cover the "
+                "project's bindings; asking Studio for them"
+            )
+            carried = None
         if carried is not None:
             logger.info(
                 "Resource overwrites carried by the debug job (%d entries):\n%s",
@@ -676,6 +742,36 @@ class StudioClient:
         )
 
         return self._parse_resource_overwrites(data, origin="Studio")
+
+    @staticmethod
+    def _covers_bindings(carried: dict[str, Any]) -> bool:
+        """Whether the overwrites a debug job carries name every binding Studio resolves.
+
+        Studio keys its answer by the bindings file's own keys, so a carried
+        list keyed any other way, by resource name for one, is not this
+        project's. A project with no bindings file binds nothing; a file that
+        cannot be read as one is not covered, so Studio is asked.
+        """
+        if not os.path.exists(UiPathConfig.bindings_file_path):
+            return True
+
+        try:
+            with open(UiPathConfig.bindings_file_path, encoding="utf-8") as f:
+                bindings = json.load(f)
+        except (OSError, ValueError):
+            return False
+
+        resources = bindings.get("resources") if isinstance(bindings, dict) else None
+        if not isinstance(resources, list):
+            return False
+
+        carried_keys = {_in_one_type_case(key) for key in carried}
+        expected_keys = (_overwrite_key_of(binding) for binding in resources)
+        return all(
+            _in_one_type_case(key) in carried_keys
+            for key in expected_keys
+            if key is not None
+        )
 
     @staticmethod
     def _in_this_sdks_spelling(carried: dict[str, Any]) -> dict[str, Any]:

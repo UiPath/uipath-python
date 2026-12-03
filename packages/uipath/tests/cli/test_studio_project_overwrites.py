@@ -209,6 +209,118 @@ async def test_get_resource_overwrites_skips_unknown_entries_the_debug_job_carri
     ]
 
 
+def _bindings_file(*bindings: dict[str, object]) -> str:
+    return json.dumps({"version": "2.0", "resources": list(bindings)})
+
+
+def _asset_binding(
+    key: str, metadata: object = None, resource: str = "asset"
+) -> dict[str, object]:
+    return {
+        "resource": resource,
+        "key": key,
+        "value": {"name": {"defaultValue": "MyAsset", "isExpression": False}},
+        "metadata": {"SolutionsSupport": "true"} if metadata is None else metadata,
+    }
+
+
+def _carrying(overwrites: dict[str, object]) -> dict[str, str]:
+    return {
+        "debug.executor": json.dumps(
+            {"projectId": _PROJECT_ID, "resourceOverwrites": overwrites}
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        _asset_binding("MyAsset.Shared"),
+        # The kind is matched whatever its case; the binding key is not.
+        _asset_binding("MyAsset.Shared", resource="Asset"),
+        _asset_binding("MyAsset.Shared", metadata={"BindingsVersion": "2.2"}),
+    ],
+)
+async def test_get_resource_overwrites_uses_carried_ones_keyed_as_the_project_binds(
+    studio_client: StudioClient,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+    binding: dict[str, object],
+) -> None:
+    Path("bindings.json").write_text(_bindings_file(binding))
+    debug_job_config(
+        _carrying({"asset.MyAsset.Shared": {"name": "B", "folderPath": "F"}})
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.MyAsset.Shared"}
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        # Keyed by resource name, not by the project's binding key.
+        _bindings_file(_asset_binding("MyAsset.Shared")),
+        _bindings_file(_asset_binding("myasset")),
+        _bindings_file(_asset_binding("MyAsset"), _asset_binding("Other")),
+        "not a bindings file",
+        json.dumps({"version": "2.0"}),
+    ],
+)
+async def test_get_resource_overwrites_asks_studio_when_carried_ones_do_not_cover_the_bindings(
+    studio_client: StudioClient,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+    bindings: str,
+) -> None:
+    Path("bindings.json").write_text(bindings)
+    debug_job_config(_carrying({"asset.MyAsset": {"name": "B", "folderPath": "F"}}))
+    UiPathConfig.studio_solution_id = _SOLUTION_ID
+    httpx_mock.add_response(
+        method="POST",
+        url=_OVERWRITES_URL,
+        json={"asset.FromStudio": {"name": "B", "folderPath": "F"}},
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.FromStudio"}
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        # What Studio resolves nothing for is not asked of the carried list either.
+        _asset_binding("P", resource="Property"),
+        _asset_binding("Nightly", resource="TimeTrigger"),
+        _asset_binding("NotInASolution", metadata={"BindingsVersion": "2.1"}),
+        _asset_binding("NoMetadata", metadata={}),
+        _asset_binding(""),
+        {
+            "resource": "asset",
+            "key": "OnlyExpressions",
+            "value": {"name": {"defaultValue": "x", "isExpression": True}},
+            "metadata": {"SolutionsSupport": "true"},
+        },
+    ],
+)
+async def test_get_resource_overwrites_uses_carried_ones_past_bindings_studio_skips(
+    studio_client: StudioClient,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+    binding: dict[str, object],
+) -> None:
+    Path("bindings.json").write_text(_bindings_file(binding))
+    debug_job_config(_carrying({"asset.MyAsset": {"name": "B", "folderPath": "F"}}))
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.MyAsset"}
+    assert httpx_mock.get_requests() == []
+
+
 async def test_get_resource_overwrites_asks_studio_when_the_debug_job_carries_none(
     studio_client: StudioClient, debug_job_config, httpx_mock: HTTPXMock
 ) -> None:
