@@ -2572,10 +2572,10 @@ class TestOpen:
             with pytest.raises(BucketFileReadError, match="before the end of the file"):
                 file.read()
 
-    def test_without_an_etag_the_file_is_not_downloaded_again(
+    def test_without_an_etag_a_rewind_downloads_the_whole_file_again(
         self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
     ):
-        """Without an ETag, a replacement of the same size can't be detected."""
+        """A download from the start has the whole file, so it can't mix versions."""
         orchestrator(read_uri_lookups=2)
         httpx_mock.add_response(
             url=self.BLOB_URL, content=self.CONTENT, is_reusable=True
@@ -2584,8 +2584,98 @@ class TestOpen:
         with self.open(service) as file:
             assert file.read() == self.CONTENT
             file.seek(0)
+            assert file.read() == self.CONTENT
+
+        assert len(httpx_mock.get_requests(url=self.BLOB_URL)) == 2
+
+    def test_without_an_etag_the_file_is_not_downloaded_again_from_the_middle(
+        self, httpx_mock: HTTPXMock, service: BucketsService, orchestrator
+    ):
+        """Bytes of two versions of the same size can't be told apart."""
+        orchestrator(read_uri_lookups=2)
+        start, size = 70_000, len(self.CONTENT)
+        httpx_mock.add_response(url=self.BLOB_URL, content=self.CONTENT)
+        httpx_mock.add_response(
+            url=self.BLOB_URL,
+            match_headers={"Range": f"bytes={start}-"},
+            status_code=206,
+            headers={"Content-Range": f"bytes {start}-{size - 1}/{size}"},
+            content=self.CONTENT[start:],
+        )
+
+        with self.open(service) as file:
+            assert file.read() == self.CONTENT
+            file.seek(start)
             with pytest.raises(BucketFileChangedError) as error:
                 file.read()
 
         assert not error.value.verified
         assert "ETag" in str(error.value)
+
+    @pytest.mark.parametrize(
+        "replacement",
+        [
+            pytest.param(CONTENT + b"%" * 10, id="larger"),
+            pytest.param(CONTENT[:-10], id="shorter"),
+        ],
+    )
+    def test_without_an_etag_or_size_a_replacement_of_another_length_fails(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        replacement: bytes,
+    ):
+        """The length is checked as the download is read: neither cut nor short."""
+        orchestrator(read_uri_lookups=2)
+        httpx_mock.add_response(
+            url=self.BLOB_URL, stream=IteratorStream([self.CONTENT])
+        )
+        httpx_mock.add_response(url=self.BLOB_URL, stream=IteratorStream([replacement]))
+
+        with self.open(service) as file:
+            assert file.read() == self.CONTENT
+            file.seek(0)
+            with pytest.raises(BucketFileChangedError) as error:
+                file.read()
+
+        assert error.value.verified
+
+    def test_an_upload_retries_a_dropped_download_without_a_version_or_size(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A storage that streams with no ETag or size still gets the retry."""
+
+        class ResetAfterFirstChunk(httpx.SyncByteStream):
+            def __init__(self, content: bytes):
+                self.content = content
+
+            def __iter__(self):
+                yield self.content[:1000]
+                raise httpx.ReadError("connection reset")
+
+        monkeypatch.setattr(BaseService.request.retry, "wait", wait_none())  # type: ignore[attr-defined]
+        orchestrator(read_uri_lookups=2)
+        httpx_mock.add_response(
+            url=self.BLOB_URL, stream=ResetAfterFirstChunk(self.CONTENT)
+        )
+        httpx_mock.add_response(
+            url=self.BLOB_URL, stream=IteratorStream([self.CONTENT])
+        )
+        upload_url = f"{base_url}{org}{tenant}/du_/api/digitization/start"
+        httpx_mock.add_response(url=upload_url, method="POST", is_reusable=True)
+
+        with self.open(service) as file:
+            service.request("POST", "/du_/api/digitization/start", files={"File": file})
+
+        upload = httpx_mock.get_requests(url=upload_url)[-1]
+        assert upload.headers["transfer-encoding"] == "chunked"  # no size to send
+        assert self.CONTENT in upload.read()
+        assert len(httpx_mock.get_requests(url=self.BLOB_URL)) == 2

@@ -527,8 +527,9 @@ class BucketsService(FolderContext, BaseService):
         does, downloads the file again from that position. If the file is
         replaced in the bucket while it is being read, a read raises
         `BucketFileChangedError` rather than mixing the two versions. A storage
-        that reports no ETag can't show a replacement, so there the file is not
-        downloaded a second time: that read raises `BucketFileChangedError` too.
+        that reports no ETag can't show a replacement of the same size: there, a
+        new download from the start of the file is checked by its length, and
+        a new download from the middle raises `BucketFileChangedError` too.
 
         A read is not retried: whoever reads the file retries. If a download
         fails, the read raises `BucketFileReadError`, or `EnrichedException` for
@@ -555,7 +556,8 @@ class BucketsService(FolderContext, BaseService):
             Exception: If the bucket with the specified key or name is not found.
             BucketFileReadError: When reading, if a download from the storage fails.
             BucketFileChangedError: When reading, if the file was replaced in the
-                bucket, or a replacement can't be ruled out.
+                bucket, or a replacement can't be ruled out for a download from
+                the middle of the file.
 
         Examples:
             ```python
