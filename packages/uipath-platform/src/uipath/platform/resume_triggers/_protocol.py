@@ -91,15 +91,15 @@ def _documents_service(
     )
 
 
-# Timeouts, conflicts and throttling are not the caller's fault.
-_RETRYABLE_CLIENT_STATUSES = frozenset({408, 409, 429})
+# Auth (job token), timeouts, conflicts and throttling are not the caller's fault.
+_SYSTEM_CLIENT_STATUSES = frozenset({401, 408, 409, 429})
 
 
 def _trigger_creation_category(error: Exception) -> ErrorCategory:
     if (
         isinstance(error, EnrichedException)
         and 400 <= error.status_code < 500
-        and error.status_code not in _RETRYABLE_CLIENT_STATUSES
+        and error.status_code not in _SYSTEM_CLIENT_STATUSES
     ):
         return ErrorCategory.USER
     return ErrorCategory.SYSTEM

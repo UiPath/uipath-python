@@ -1869,6 +1869,7 @@ class TestHitlProcessor:
         ("status_code", "expected_category"),
         [
             (400, ErrorCategory.USER),
+            (401, ErrorCategory.SYSTEM),
             (403, ErrorCategory.USER),
             (404, ErrorCategory.USER),
             (408, ErrorCategory.SYSTEM),
