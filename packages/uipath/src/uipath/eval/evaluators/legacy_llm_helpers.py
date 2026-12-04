@@ -152,6 +152,7 @@ async def request_evaluation(
 ) -> LLMResponse:
     """Retry recoverable malformed tool calls without exposing the response."""
     attempt_data = request_data
+    truncation_retry_sent = False
     for attempt in range(1, MAX_EVALUATION_ATTEMPTS + 1):
         try:
             response = await llm.chat_completions(**attempt_data)
@@ -195,19 +196,22 @@ async def request_evaluation(
                 "judge_max_attempts": MAX_EVALUATION_ATTEMPTS,
             },
         )
-        if attempt == MAX_EVALUATION_ATTEMPTS or finish_reason == "content_filter":
-            break
-        # A non-object tool argument can be truncated JSON. Normalization
-        # rejects it before we get the choice's finish reason. Give that
-        # recognized schema error one larger window without reading its input.
-        if finish_reason in ("length", "max_tokens") or (
-            argument_shape == "rejected_by_gateway"
+        # Normalization can reject malformed arguments before we see the
+        # finish reason. That could be a terminal content filter, not truncation.
+        if (
+            attempt == MAX_EVALUATION_ATTEMPTS
+            or finish_reason == "content_filter"
+            or argument_shape == "rejected_by_gateway"
+            or truncation_retry_sent
         ):
+            break
+        if finish_reason in ("length", "max_tokens"):
             if attempt_data.get("max_tokens", _DEFAULT_GATEWAY_MAX_TOKENS) >= (
                 _TRUNCATION_RETRY_MAX_TOKENS
             ):
                 break
             attempt_data = {**attempt_data, "max_tokens": _TRUNCATION_RETRY_MAX_TOKENS}
+            truncation_retry_sent = True
         if attempt_data["messages"] is request_data["messages"]:
             attempt_data = {
                 **attempt_data,

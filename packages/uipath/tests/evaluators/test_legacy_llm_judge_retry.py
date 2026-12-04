@@ -290,7 +290,7 @@ async def test_gateway_http_failure_exposes_only_the_numeric_status(
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
-async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
+async def test_gateway_schema_rejects_non_object_without_retry(
     make: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     llm = _ScriptedLlm()
@@ -298,8 +298,6 @@ async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
     # Use the actual normalized gateway response model: a non-object
     # arguments field does not survive validation as a Python response.
     def parse_gateway_response(*args: Any, **kwargs: Any) -> Any:
-        if call.await_count > 1:
-            return _response(_ZERO)
         return ChatCompletion.model_validate(
             {
                 "id": "test",
@@ -332,9 +330,9 @@ async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
         llm, "chat_completions", side_effect=parse_gateway_response
     ) as call:
         result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
-    assert isinstance(result, NumericEvaluationResult), result.details
-    assert result.score == 0.0
-    assert call.await_count == 2
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "finish_reason=unavailable" in str(result.details)
+    assert call.await_count == 1
     assert _PAYLOAD not in caplog.text
     assert any(
         getattr(r, "judge_response_shape", None) == "rejected_by_gateway"
@@ -342,9 +340,24 @@ async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
     )
 
 
-@pytest.mark.parametrize("recovered", [False, True])
-async def test_normalized_gateway_rejecting_truncated_json_gets_one_larger_retry(
-    recovered: bool, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "finish_reason,rejected_by_gateway,second_score,expected_caps",
+    [
+        ("content_filter", True, 0, [4096]),
+        ("content_filter", False, 0, [4096]),
+        ("stop", True, 0, [4096]),
+        ("stop", False, 0, [4096, 4096]),
+        ("length", True, 0, [4096]),
+        ("length", False, 0, [4096, 8000]),
+        ("length", False, None, [4096, 8000]),
+    ],
+)
+async def test_normalized_gateway_retry_uses_proven_finish_reason(
+    finish_reason: str,
+    rejected_by_gateway: bool,
+    second_score: int | None,
+    expected_caps: list[int],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     def wire_response(finish_reason: str, arguments: Any) -> httpx.Response:
         return httpx.Response(
@@ -377,8 +390,15 @@ async def test_normalized_gateway_rejecting_truncated_json_gets_one_larger_retry
             },
         )
 
-    rejected = wire_response("length", '{"justification":"' + _PAYLOAD)
-    second = wire_response("tool_calls", {"score": 0}) if recovered else rejected
+    malformed = (
+        '{"justification":"' + _PAYLOAD
+        if rejected_by_gateway
+        else {"justification": _PAYLOAD}
+    )
+    first = wire_response(finish_reason, malformed)
+    second = wire_response(
+        "stop", {"score": second_score} if second_score is not None else malformed
+    )
     service = UiPathLlmChatService(
         config=UiPathApiConfig(base_url="https://example.invalid", secret="synthetic"),
         execution_context=UiPathExecutionContext(),
@@ -402,21 +422,29 @@ async def test_normalized_gateway_rejecting_truncated_json_gets_one_larger_retry
             service,
             "request_async",
             new_callable=AsyncMock,
-            side_effect=[rejected, second],
+            side_effect=[first, second],
         ) as transport,
     ):
         result = await judge.evaluate(_EXECUTION, _CRITERIA)
 
     requests = [call.kwargs["json"] for call in transport.await_args_list]
-    assert [body["max_tokens"] for body in requests] == [4096, 8000]
-    assert [len(body["messages"]) for body in requests] == [1, 2]
-    if recovered:
+    assert [body["max_tokens"] for body in requests] == expected_caps
+    assert [len(body["messages"]) for body in requests] == list(
+        range(1, len(expected_caps) + 1)
+    )
+    if len(expected_caps) == 2 and second_score is not None:
         assert isinstance(result, NumericEvaluationResult)
         assert result.score == 0.0
     else:
         assert isinstance(result, ErrorEvaluationResult)
-        assert "Gateway rejected the judge tool argument object" in str(result.details)
-        assert "finish_reason=unavailable" in str(result.details)
+        expected_reason = (
+            "unavailable"
+            if rejected_by_gateway
+            else "stop"
+            if len(expected_caps) == 2
+            else finish_reason
+        )
+        assert f"finish_reason={expected_reason}" in str(result.details)
     assert _PAYLOAD not in str(result.details)
     assert _PAYLOAD not in caplog.text
 
