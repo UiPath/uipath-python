@@ -176,9 +176,21 @@ def _scaffold_agent(name: str, agent_framework: str | None) -> MiddlewareResult:
     help="Directory to scaffold the project into, created when missing. "
     "Defaults to the current directory.",
 )
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Overwrite main.py, pyproject.toml and uipath.json when they already "
+    "exist. Applies to function projects; agent framework scaffolds decide "
+    "for themselves.",
+)
 @track_command("new")
 def new(
-    name: str, project_type: str, agent_framework: str | None, target_dir: str | None
+    name: str,
+    project_type: str,
+    agent_framework: str | None,
+    target_dir: str | None,
+    force: bool,
 ):
     """Generate a quick-start project."""
     directory = os.path.abspath(target_dir) if target_dir else os.getcwd()
@@ -231,11 +243,11 @@ def new(
         for f in ("main.py", PYTHON_CONFIGURATION_FILE, UIPATH_CONFIG_FILE)
         if os.path.exists(os.path.join(directory, f))
     ]
-    if existing:
+    if existing and not force:
         console.error(
             f"Refusing to overwrite existing {', '.join(repr(f) for f in existing)} "
             f"in {target_dir or 'the current directory'}. "
-            "Run `uipath new` in an empty folder."
+            "Run `uipath new` in an empty folder, or pass --force to overwrite."
         )
 
     location = f"in '{target_dir}'" if target_dir else "in current directory"

@@ -71,11 +71,27 @@ class TestNew:
             result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
             assert result.exit_code == 1
             assert "Refusing to overwrite existing 'main.py'" in result.output
-            assert "empty folder" in result.output
+            assert "--force" in result.output
             with open("main.py") as f:
                 assert f.read() == "print('Existing file')"
             assert not os.path.exists("pyproject.toml")
             assert not os.path.exists("uipath.json")
+
+    def test_new_project_with_existing_files_force_overwrites(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """--force keeps the in-place overwrite."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("main.py", "w") as f:
+                f.write("print('Existing file')")
+
+            result = runner.invoke(
+                cli, ["new", "my_project", "--type", "function", "--force"]
+            )
+            assert result.exit_code == 0
+            assert "Created 'main.py' file." in result.output
+            assert os.path.exists("pyproject.toml")
+            assert os.path.exists("uipath.json")
 
     def test_new_dir_scaffolds_into_that_directory(
         self, runner: CliRunner, temp_dir: str
