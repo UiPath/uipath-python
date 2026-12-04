@@ -226,6 +226,18 @@ def new(
                 "function project."
             )
 
+    existing = [
+        f
+        for f in ("main.py", PYTHON_CONFIGURATION_FILE, UIPATH_CONFIG_FILE)
+        if os.path.exists(os.path.join(directory, f))
+    ]
+    if existing:
+        console.error(
+            f"Refusing to overwrite existing {', '.join(repr(f) for f in existing)} "
+            f"in {target_dir or 'the current directory'}. "
+            "Run `uipath new` in an empty folder."
+        )
+
     location = f"in '{target_dir}'" if target_dir else "in current directory"
     with console.spinner(f"Creating new project {name} {location} ..."):
         generate_script(directory)
