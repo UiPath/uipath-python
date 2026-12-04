@@ -232,6 +232,19 @@ async def test_transport_failure_is_not_retried_or_exposed(
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
+async def test_transport_failure_keeps_type_and_status(make: Any) -> None:
+    error = RuntimeError(_PAYLOAD)
+    error.status_code = 429  # type: ignore[attr-defined]
+    llm = _ScriptedLlm()
+    with patch.object(llm, "chat_completions", side_effect=error):
+        result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "(RuntimeError, status=429)" in str(result.details)
+    assert _PAYLOAD not in str(result.details)
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
 async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
     make: Any, caplog: pytest.LogCaptureFixture
 ) -> None:

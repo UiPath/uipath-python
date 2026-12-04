@@ -163,10 +163,12 @@ async def request_evaluation(
                 raise RuntimeError("Legacy judge response validation failed") from None
             reason = "Gateway rejected the judge tool argument object"
             argument_shape, finish_reason = "rejected_by_gateway", "unavailable"
-        except Exception:
-            # The legacy error result displays exception text. Gateway failures
-            # can embed response bodies, so don't re-export their exceptions.
-            raise RuntimeError("Legacy judge request failed") from None
+        except Exception as error:
+            # Keep only type and HTTP status; exception text can embed response bodies.
+            status = getattr(error, "status_code", None)
+            raise RuntimeError(
+                f"Legacy judge request failed ({type(error).__name__}, status={status})"
+            ) from None
         else:
             try:
                 return extract_tool_call_response(response, model)
