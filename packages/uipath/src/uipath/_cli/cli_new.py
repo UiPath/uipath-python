@@ -2,7 +2,9 @@ import contextlib
 import importlib.metadata
 import json
 import os
+import re
 import shutil
+import tomllib
 import uuid
 from collections.abc import Iterator
 
@@ -56,6 +58,77 @@ requires-python = ">=3.11"
 
     with open(project_toml_path, "w") as f:
         f.write(toml_content)
+
+
+# What `uv init` writes, plus the `uv add uipath` of the quickstart. These hold
+# nothing to lose, so a function scaffold may replace them without --force.
+UV_STARTER_MAIN = re.compile(
+    r'def main\(\):\n    print\("Hello from [^"\n]*!"\)\n\n\n'
+    r'if __name__ == "__main__":\n    main\(\)\n?'
+)
+UV_STARTER_PROJECT_KEYS = {
+    "name",
+    "version",
+    "description",
+    "readme",
+    "requires-python",
+    "dependencies",
+}
+# name and requires-python come from the folder and --python, so they vary.
+UV_STARTER_DEFAULTS = {
+    "version": "0.1.0",
+    "description": "Add your description here",
+    "readme": "README.md",
+}
+UIPATH_REQUIREMENT = re.compile(r"uipath(?![\w.-])", re.IGNORECASE)
+
+
+def _read_text(path: str) -> str | None:
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _is_uv_starter(path: str) -> bool:
+    name = os.path.basename(path)
+    text = _read_text(path)
+    if text is None or name not in ("main.py", PYTHON_CONFIGURATION_FILE):
+        return False
+    if name == "main.py":
+        return UV_STARTER_MAIN.fullmatch(text) is not None
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False
+    if not data:
+        return True
+    project = data.get("project")
+    if set(data) != {"project"} or not isinstance(project, dict):
+        return False
+    dependencies = project.get("dependencies", [])
+    return (
+        set(project) <= UV_STARTER_PROJECT_KEYS
+        and all(project.get(k, v) == v for k, v in UV_STARTER_DEFAULTS.items())
+        and isinstance(dependencies, list)
+        and all(
+            isinstance(d, str) and UIPATH_REQUIREMENT.match(d.strip())
+            for d in dependencies
+        )
+    )
+
+
+def existing_project_files(directory: str) -> list[str]:
+    """Files a function scaffold would overwrite that hold more than a uv starter."""
+    return [
+        f
+        for f in ("main.py", PYTHON_CONFIGURATION_FILE, UIPATH_CONFIG_FILE)
+        if os.path.lexists(path := os.path.join(directory, f))
+        and not _is_uv_starter(path)
+    ]
 
 
 def generate_uipath_json(target_directory):
@@ -180,8 +253,9 @@ def _scaffold_agent(name: str, agent_framework: str | None) -> MiddlewareResult:
     "--force",
     is_flag=True,
     default=False,
-    help="Overwrite main.py and uipath.json when they already exist. Applies to function projects; agent framework scaffolds decide "
-    "for themselves.",
+    help="Overwrite main.py, pyproject.toml and uipath.json when they already exist. "
+    "The files `uv init` writes are replaced without it. Applies to function "
+    "projects; agent framework scaffolds decide for themselves.",
 )
 @track_command("new")
 def new(
@@ -237,11 +311,7 @@ def new(
                 "function project."
             )
 
-    existing = [
-        f
-        for f in ("main.py", UIPATH_CONFIG_FILE)
-        if os.path.lexists(os.path.join(directory, f))
-    ]
+    existing = existing_project_files(directory)
     if existing and not force:
         console.error(
             f"Refusing to overwrite existing {', '.join(repr(f) for f in existing)} "
