@@ -1,6 +1,7 @@
 """Running a connector activity or a vendor HTTP request through a connection."""
 
 import time
+import uuid
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -11,12 +12,13 @@ from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService, _inject_trace_context
 from ..common._bindings import resource_override
-from ..common._config import UiPathConfig
+from ..common._config import UiPathConfig, resolve_execution_type
 from ..common._folder_context import header_folder
 from ..common._service_url_overrides import (
     inject_routing_headers,
     resolve_service_url,
 )
+from ..common._span_utils import ExecutionType
 from ..common._user_agent import user_agent_value
 from ..common.retry import (
     RETRYABLE_STATUS_CODES,
@@ -38,6 +40,36 @@ HEADER_SOURCE = "x-uipath-source"
 # can be stitched back to the parent job for licensing attribution.
 HEADER_ACTIVITY_JOB_ID = "x-uipath-job-id"
 _ORIGINATOR_VALUE = "uipath-python"
+
+# The automation that makes an Integration Service call. Integration Service applies
+# its access policies to this automation (an Agent and its process key).
+HEADER_IS_EXECUTABLE_TYPE = "x-uipath-is-executable-type"
+HEADER_IS_EXECUTABLE_ID = "x-uipath-is-executable-id"
+EXECUTABLE_HEADERS = frozenset({HEADER_IS_EXECUTABLE_TYPE, HEADER_IS_EXECUTABLE_ID})
+_EXECUTABLE_TYPE_AGENT = "Agent"
+
+
+def executable_headers() -> dict[str, str]:
+    """The executable headers of an Integration Service call from a deployed job.
+
+    The SDK sends both headers or neither. It sends them only for a deployed
+    Orchestrator job: the run has a job key, it is not a debug run, and its
+    process key is a GUID. The values come from the job's environment, never
+    from the caller's input. A local run or a debug run sends no headers, as
+    Maestro and agents-api do.
+    """
+    if not UiPathConfig.job_key or resolve_execution_type() != ExecutionType.RUNTIME:
+        return {}
+    try:
+        process_key = uuid.UUID((UiPathConfig.process_uuid or "").strip())
+    except ValueError:
+        return {}
+    return {
+        HEADER_IS_EXECUTABLE_TYPE: _EXECUTABLE_TYPE_AGENT,
+        # The canonical form: Integration Service reads only a hyphenated GUID.
+        HEADER_IS_EXECUTABLE_ID: str(process_key),
+    }
+
 
 # Statuses of the Integration Service call that an opted-in retry sends again.
 _EXECUTE_RETRYABLE_STATUS_CODES = RETRYABLE_STATUS_CODES | {500}
@@ -723,6 +755,7 @@ class ConnectionExecutionMixin(BaseService):
         }
         if job_key := UiPathConfig.job_key:
             headers[HEADER_ACTIVITY_JOB_ID] = job_key
+        headers.update(executable_headers())
         _inject_trace_context(headers)
         # The token of the moment: a renewed one replaces the client's own
         self._add_authorization(headers)
