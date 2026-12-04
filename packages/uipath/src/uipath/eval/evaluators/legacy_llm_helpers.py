@@ -12,6 +12,7 @@ from uipath.platform.chat.llm_gateway import (
     ToolParametersDefinition,
     ToolPropertyDefinition,
 )
+from uipath.platform.errors import EnrichedException
 
 from ..models.models import LLMResponse
 
@@ -21,6 +22,13 @@ logger = logging.getLogger(__name__)
 # Anthropic do not enforce `required` on tool arguments, so a judge model
 # occasionally returns a complete submit_evaluation call without `score`.
 MAX_EVALUATION_ATTEMPTS = 3
+# The normalized gateway defaults to 4096. Give a truncated tool call
+# one larger output window rather than sending the same capped request.
+_DEFAULT_GATEWAY_MAX_TOKENS = 4096
+_TRUNCATION_RETRY_MAX_TOKENS = 8000
+_RETRY_INSTRUCTION = (
+    "Call submit_evaluation with a numeric score (0-100) and a justification."
+)
 _FINISH_REASONS = (
     "stop",
     "tool_calls",
@@ -99,15 +107,6 @@ def extract_tool_call_response(response: Any, model: str) -> LLMResponse:
         raise _MalformedEvaluationResponse(
             "Missing 'score' in tool call arguments", "object"
         )
-    if "justification" not in arguments:
-        raise _MalformedEvaluationResponse(
-            "Missing 'justification' in tool call arguments", "object"
-        )
-
-    justification = arguments["justification"]
-    if not isinstance(justification, str):
-        raise _MalformedEvaluationResponse("Invalid justification format", "object")
-
     value = arguments["score"]
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise _MalformedEvaluationResponse(
@@ -125,6 +124,9 @@ def extract_tool_call_response(response: Any, model: str) -> LLMResponse:
             "Invalid score: expected a finite number between 0 and 100", "object"
         )
 
+    # Older SDKs stringified a supplied justification. Do not turn an
+    # otherwise valid score into an error if the provider omits it.
+    justification = str(arguments.get("justification", ""))
     return LLMResponse(score=score, justification=justification)
 
 
@@ -148,21 +150,25 @@ async def request_evaluation(
     request_data: dict[str, Any],
     model: str,
 ) -> LLMResponse:
-    """Retry malformed tool-call responses, not failed gateway requests."""
+    """Retry recoverable malformed tool calls without exposing the response."""
+    attempt_data = request_data
     for attempt in range(1, MAX_EVALUATION_ATTEMPTS + 1):
         try:
-            response = await llm.chat_completions(**request_data)
+            response = await llm.chat_completions(**attempt_data)
         except ValidationError as error:
             if not _gateway_rejected_tool_arguments(error):
                 raise RuntimeError("Legacy judge response validation failed") from None
             reason = "Gateway rejected the judge tool argument object"
             argument_shape, finish_reason = "rejected_by_gateway", "unavailable"
-        except Exception as error:
-            # Keep only type and HTTP status; exception text can embed response bodies.
-            status = getattr(error, "status_code", None)
+        except EnrichedException as error:
+            # Retain the numeric status, not the URL or response body.
             raise RuntimeError(
-                f"Legacy judge request failed ({type(error).__name__}, status={status})"
+                f"Legacy judge request failed (HTTP {error.status_code})"
             ) from None
+        except Exception:
+            # The legacy error result displays exception text. Gateway failures
+            # can embed response bodies, so don't re-export their exceptions.
+            raise RuntimeError("Legacy judge request failed") from None
         else:
             try:
                 return extract_tool_call_response(response, model)
@@ -189,4 +195,28 @@ async def request_evaluation(
                 "judge_max_attempts": MAX_EVALUATION_ATTEMPTS,
             },
         )
-    raise ValueError(f"{reason} after {MAX_EVALUATION_ATTEMPTS} attempt(s)")
+        if attempt == MAX_EVALUATION_ATTEMPTS or finish_reason == "content_filter":
+            break
+        # A non-object tool argument can be truncated JSON. Normalization
+        # rejects it before we get the choice's finish reason. Give that
+        # recognized schema error one larger window without reading its input.
+        if finish_reason in ("length", "max_tokens") or (
+            argument_shape == "rejected_by_gateway"
+        ):
+            if attempt_data.get("max_tokens", _DEFAULT_GATEWAY_MAX_TOKENS) >= (
+                _TRUNCATION_RETRY_MAX_TOKENS
+            ):
+                break
+            attempt_data = {**attempt_data, "max_tokens": _TRUNCATION_RETRY_MAX_TOKENS}
+        if attempt_data["messages"] is request_data["messages"]:
+            attempt_data = {
+                **attempt_data,
+                "messages": [
+                    *request_data["messages"],
+                    {"role": "user", "content": _RETRY_INSTRUCTION},
+                ],
+            }
+
+    raise ValueError(
+        f"{reason} after {attempt} attempt(s) (finish_reason={finish_reason})"
+    )

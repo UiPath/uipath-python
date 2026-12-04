@@ -7,12 +7,15 @@ legacy evaluators made a single attempt, so one malformed response became an
 """
 
 import logging
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
+from uipath.eval.evaluators import legacy_llm_helpers
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.evaluators.legacy_llm_as_judge_evaluator import (
     LegacyLlmAsAJudgeEvaluator,
@@ -27,7 +30,10 @@ from uipath.eval.models.models import (
     NumericEvaluationResult,
     WorkloadExecution,
 )
+from uipath.platform import UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.chat import UiPathLlmChatService
 from uipath.platform.chat.llm_gateway import ChatCompletion
+from uipath.platform.errors import EnrichedException
 
 MODEL = "anthropic.claude-sonnet-5"
 MISSING_SCORE = {"justification": "Both outputs convey the same core message."}
@@ -49,12 +55,33 @@ class _ScriptedLlm:
 
     def __init__(self, *arguments: Any) -> None:
         self._responses = [_response(a) for a in arguments]
-        self.calls = 0
+        self.requests: list[dict[str, Any]] = []
 
-    async def chat_completions(self, **_: Any) -> Any:
+    @property
+    def calls(self) -> int:
+        return len(self.requests)
+
+    async def chat_completions(self, **request: Any) -> Any:
         response = self._responses[min(self.calls, len(self._responses) - 1)]
-        self.calls += 1
+        self.requests.append(request)
         return response
+
+
+@pytest.fixture(autouse=True)
+def _capture_judge_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    # CLI setup can leave the parent uipath logger set not to propagate.
+    # Capture this logger directly, with propagation off to avoid duplicates.
+    logger = legacy_llm_helpers.logger
+    level, propagate = logger.level, logger.propagate
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(level)
+        logger.propagate = propagate
 
 
 def _base_params(category: LegacyEvaluatorCategory) -> dict[str, Any]:
@@ -111,20 +138,6 @@ EVALUATORS = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def _capture_helper_logs(caplog: pytest.LogCaptureFixture):
-    # setup_logging() in other tests stops uipath propagation, so capture directly.
-    log = logging.getLogger("uipath.eval.evaluators.legacy_llm_helpers")
-    level, propagate = log.level, log.propagate
-    log.setLevel(logging.DEBUG)
-    log.propagate = False
-    log.addHandler(caplog.handler)
-    yield
-    log.removeHandler(caplog.handler)
-    log.setLevel(level)
-    log.propagate = propagate
-
-
 @pytest.mark.parametrize("make", EVALUATORS)
 async def test_missing_score_once_is_retried_and_scored(make: Any) -> None:
     llm = _ScriptedLlm(MISSING_SCORE, WELL_FORMED)
@@ -134,6 +147,11 @@ async def test_missing_score_once_is_retried_and_scored(make: Any) -> None:
     assert isinstance(result, NumericEvaluationResult), result.details
     assert result.score == 78.0
     assert llm.calls == 2
+    initial, retry = llm.requests
+    assert len(initial["messages"]) == 1
+    assert retry["messages"][:-1] == initial["messages"]
+    assert retry["messages"][-1]["role"] == "user"
+    assert "submit_evaluation" in retry["messages"][-1]["content"]
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
@@ -163,7 +181,6 @@ _PAYLOAD = "DONOTLOG_fake_synthetic_payload"
 _ZERO = {"score": 0, "justification": "Valid zero"}
 _INVALID = [
     pytest.param({"justification": _PAYLOAD}, id="missing-score"),
-    pytest.param({"score": 10}, id="missing-justification"),
     pytest.param({"score": True, "justification": _PAYLOAD}, id="boolean"),
     pytest.param({"score": float("nan"), "justification": _PAYLOAD}, id="nan"),
     pytest.param({"score": float("inf"), "justification": _PAYLOAD}, id="positive-inf"),
@@ -173,9 +190,6 @@ _INVALID = [
     pytest.param({"score": 101, "justification": _PAYLOAD}, id="above-range"),
     pytest.param({"score": -1, "justification": _PAYLOAD}, id="below-range"),
     pytest.param({"score": _PAYLOAD, "justification": _PAYLOAD}, id="nonnumeric"),
-    pytest.param(
-        {"score": 10, "justification": {"field": _PAYLOAD}}, id="invalid-justification"
-    ),
     pytest.param([_PAYLOAD], id="non-object"),
 ]
 
@@ -192,6 +206,29 @@ async def test_invalid_is_retried_and_preserves_a_valid_zero(
     assert isinstance(result, NumericEvaluationResult)
     assert result.score == 0.0
     assert llm.calls == 2
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+@pytest.mark.parametrize(
+    ("arguments", "justification"),
+    [
+        ({"score": 78}, ""),
+        ({"score": 78, "justification": None}, "None"),
+        ({"score": "78", "justification": ["part"]}, "['part']"),
+        ({"score": 78, "justification": {"part": "a"}}, "{'part': 'a'}"),
+    ],
+)
+async def test_numeric_score_survives_an_absent_or_nonstring_explanation(
+    make: Any, arguments: dict[str, Any], justification: str
+) -> None:
+    llm = _ScriptedLlm(arguments)
+
+    result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, NumericEvaluationResult)
+    assert result.score == 78.0
+    assert result.details == justification
+    assert llm.calls == 1
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
@@ -232,16 +269,24 @@ async def test_transport_failure_is_not_retried_or_exposed(
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
-async def test_transport_failure_keeps_type_and_status(make: Any) -> None:
-    error = RuntimeError(_PAYLOAD)
-    error.status_code = 429  # type: ignore[attr-defined]
+@pytest.mark.parametrize("status", [401, 403, 404, 429])
+async def test_gateway_http_failure_exposes_only_the_numeric_status(
+    make: Any, status: int, caplog: pytest.LogCaptureFixture
+) -> None:
     llm = _ScriptedLlm()
-    with patch.object(llm, "chat_completions", side_effect=error):
+    request = httpx.Request("POST", f"https://example.invalid/{_PAYLOAD}")
+    response = httpx.Response(status, request=request, text=_PAYLOAD)
+    error = EnrichedException(
+        httpx.HTTPStatusError(_PAYLOAD, request=request, response=response)
+    )
+    with patch.object(llm, "chat_completions", side_effect=error) as call:
         result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
 
     assert isinstance(result, ErrorEvaluationResult)
-    assert "(RuntimeError, status=429)" in str(result.details)
+    assert f"Legacy judge request failed (HTTP {status})" in str(result.details)
     assert _PAYLOAD not in str(result.details)
+    assert _PAYLOAD not in caplog.text
+    assert call.await_count == 1
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
@@ -297,19 +342,132 @@ async def test_gateway_schema_rejects_non_object_before_helper_and_retries(
     )
 
 
-async def test_finish_reason_does_not_conflate_truncation_with_normal_stop(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("recovered", [False, True])
+async def test_normalized_gateway_rejecting_truncated_json_gets_one_larger_retry(
+    recovered: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    llm = _ScriptedLlm(MISSING_SCORE, MISSING_SCORE, WELL_FORMED)
-    llm._responses[0].choices[0].finish_reason = "length"
-    llm._responses[1].choices[0].finish_reason = "stop"
-    result = await _judge(llm).evaluate(_EXECUTION, _CRITERIA)
+    def wire_response(finish_reason: str, arguments: Any) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "synthetic",
+                "object": "chat.completion",
+                "created": 0,
+                "model": MODEL,
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "id": "t1",
+                                    "name": "submit_evaluation",
+                                    "arguments": arguments,
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+
+    rejected = wire_response("length", '{"justification":"' + _PAYLOAD)
+    second = wire_response("tool_calls", {"score": 0}) if recovered else rejected
+    service = UiPathLlmChatService(
+        config=UiPathApiConfig(base_url="https://example.invalid", secret="synthetic"),
+        execution_context=UiPathExecutionContext(),
+    )
+    judge = _judge(_ScriptedLlm())
+    judge.llm = service
+
+    # Exercise the actual SDK serialization and response validation, while
+    # stubbing discovery and every HTTP request.
+    with (
+        patch(
+            "uipath.platform.chat._llm_gateway_service.EndpointManager.get_normalized_endpoint",
+            return_value="orchestrator_/llm/api/chat/completions",
+        ),
+        patch(
+            "uipath.platform.chat._llm_gateway_service.should_skip_temperature",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch.object(
+            service,
+            "request_async",
+            new_callable=AsyncMock,
+            side_effect=[rejected, second],
+        ) as transport,
+    ):
+        result = await judge.evaluate(_EXECUTION, _CRITERIA)
+
+    requests = [call.kwargs["json"] for call in transport.await_args_list]
+    assert [body["max_tokens"] for body in requests] == [4096, 8000]
+    assert [len(body["messages"]) for body in requests] == [1, 2]
+    if recovered:
+        assert isinstance(result, NumericEvaluationResult)
+        assert result.score == 0.0
+    else:
+        assert isinstance(result, ErrorEvaluationResult)
+        assert "Gateway rejected the judge tool argument object" in str(result.details)
+        assert "finish_reason=unavailable" in str(result.details)
+    assert _PAYLOAD not in str(result.details)
+    assert _PAYLOAD not in caplog.text
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+@pytest.mark.parametrize("finish_reason", ["length", "max_tokens"])
+async def test_truncated_response_retries_once_with_more_tokens(
+    make: Any, finish_reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    llm = _ScriptedLlm(MISSING_SCORE, WELL_FORMED)
+    llm._responses[0].choices[0].finish_reason = finish_reason
+
+    result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
     assert isinstance(result, NumericEvaluationResult)
+    assert result.score == 78.0
+    initial, retry = llm.requests
+    assert "max_tokens" not in initial
+    assert retry["max_tokens"] == 8000
+    assert retry["messages"][:-1] == initial["messages"]
     assert [
-        vars(r)["judge_finish_reason"]
+        r.judge_finish_reason
         for r in caplog.records
         if hasattr(r, "judge_finish_reason")
-    ] == ["length", "stop"]
+    ] == [finish_reason]
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+async def test_persistent_truncation_does_not_repeat_the_same_cap(make: Any) -> None:
+    llm = _ScriptedLlm(MISSING_SCORE, MISSING_SCORE, WELL_FORMED)
+    llm._responses[0].choices[0].finish_reason = "length"
+    llm._responses[1].choices[0].finish_reason = "max_tokens"
+
+    result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "finish_reason=max_tokens" in str(result.details)
+    assert llm.calls == 2
+    assert llm.requests[1]["max_tokens"] == 8000
+
+
+@pytest.mark.parametrize("make", EVALUATORS)
+async def test_content_filter_is_not_retried(make: Any) -> None:
+    llm = _ScriptedLlm(MISSING_SCORE, WELL_FORMED)
+    llm._responses[0].choices[0].finish_reason = "content_filter"
+
+    result = await make(llm).evaluate(_EXECUTION, _CRITERIA)
+
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "finish_reason=content_filter" in str(result.details)
+    assert llm.calls == 1
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
