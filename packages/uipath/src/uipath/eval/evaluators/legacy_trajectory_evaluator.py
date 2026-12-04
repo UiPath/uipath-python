@@ -26,7 +26,7 @@ from .base_legacy_evaluator import (
     LegacyEvaluationCriteria,
     LegacyEvaluatorConfig,
 )
-from .legacy_llm_helpers import create_evaluation_tool, extract_tool_call_response
+from .legacy_llm_helpers import create_evaluation_tool, request_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -117,10 +117,7 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
         """Create the evaluation prompt for the LLM."""
         # Validate that expected agent behavior is not empty
         if is_empty_value(expected_agent_behavior):
-            logger.error(
-                "❌ EMPTY_EXPECTED_AGENT_BEHAVIOR: Expected agent behavior is empty or contains only empty values. "
-                f"Received: {repr(expected_agent_behavior)}"
-            )
+            logger.error("EMPTY_EXPECTED_AGENT_BEHAVIOR")
             raise UiPathEvaluationError(
                 code="EMPTY_EXPECTED_AGENT_BEHAVIOR",
                 title="Expected agent behavior cannot be empty",
@@ -175,5 +172,4 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
             "tool_choice": tool_choice,
         }
 
-        response = await self.llm.chat_completions(**request_data)
-        return extract_tool_call_response(response, model)
+        return await request_evaluation(self.llm, request_data, model)
