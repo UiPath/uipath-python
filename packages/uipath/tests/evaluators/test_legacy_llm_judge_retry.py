@@ -6,6 +6,7 @@ legacy evaluators made a single attempt, so one malformed response became an
 ``error`` result scored 0.0 and dragged the run-level aggregate down.
 """
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -108,6 +109,20 @@ EVALUATORS = [
     pytest.param(_judge, id="llm-as-judge"),
     pytest.param(_trajectory, id="trajectory"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _capture_helper_logs(caplog: pytest.LogCaptureFixture):
+    # setup_logging() in other tests stops uipath propagation, so capture directly.
+    log = logging.getLogger("uipath.eval.evaluators.legacy_llm_helpers")
+    level, propagate = log.level, log.propagate
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+    log.addHandler(caplog.handler)
+    yield
+    log.removeHandler(caplog.handler)
+    log.setLevel(level)
+    log.propagate = propagate
 
 
 @pytest.mark.parametrize("make", EVALUATORS)
