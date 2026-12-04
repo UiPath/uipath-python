@@ -58,7 +58,6 @@ async def wrap_with_managed_workspace(
 
     managed = ManagedWorkspace(
         services=UiPath,
-        runtime_id=runtime_id,
         job_key=job_id,
         folder_key=UiPathConfig.folder_key,
         registry_store=WorkspaceRegistryStore(storage, runtime_id),
