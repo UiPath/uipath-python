@@ -77,6 +77,20 @@ class TestNew:
             assert not os.path.exists("pyproject.toml")
             assert not os.path.exists("uipath.json")
 
+    def test_new_project_replaces_bare_pyproject_from_uv_init(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """A folder with only pyproject.toml (after `uv init`) is scaffolded."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("pyproject.toml", "w") as f:
+                f.write("# from uv init")
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 0, result.output
+            assert os.path.exists("main.py")
+            with open("pyproject.toml") as f:
+                assert 'name = "my_project"' in f.read()
+
     def test_new_project_with_existing_files_force_overwrites(
         self, runner: CliRunner, temp_dir: str
     ) -> None:

@@ -180,8 +180,7 @@ def _scaffold_agent(name: str, agent_framework: str | None) -> MiddlewareResult:
     "--force",
     is_flag=True,
     default=False,
-    help="Overwrite main.py, pyproject.toml and uipath.json when they already "
-    "exist. Applies to function projects; agent framework scaffolds decide "
+    help="Overwrite main.py and uipath.json when they already exist. Applies to function projects; agent framework scaffolds decide "
     "for themselves.",
 )
 @track_command("new")
@@ -240,7 +239,7 @@ def new(
 
     existing = [
         f
-        for f in ("main.py", PYTHON_CONFIGURATION_FILE, UIPATH_CONFIG_FILE)
+        for f in ("main.py", UIPATH_CONFIG_FILE)
         if os.path.exists(os.path.join(directory, f))
     ]
     if existing and not force:
