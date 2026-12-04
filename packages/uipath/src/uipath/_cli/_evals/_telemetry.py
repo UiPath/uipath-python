@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from uipath._cli._utils._common import get_claim_from_token
+from uipath.core.errors import UiPathFaultedTriggerError
 from uipath.core.events import EventBus
 from uipath.eval.runtime.events import (
     EvalRunCreatedEvent,
@@ -248,6 +249,8 @@ class EvalTelemetrySubscriber:
                 if isinstance(exception, UiPathBaseRuntimeError):
                     properties["ErrorCode"] = exception.error_info.code
                     properties["ErrorCategory"] = exception.error_info.category.value
+                elif isinstance(exception, UiPathFaultedTriggerError):
+                    properties["ErrorCategory"] = exception.category.value
 
             self._enrich_properties(properties)
 
