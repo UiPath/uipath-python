@@ -1,13 +1,16 @@
 import json
+from collections.abc import Iterator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import unquote_plus
 
+import httpx
 import pytest
 from pydantic import ValidationError
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
-from uipath.platform.common import jsonschema_to_pydantic
+from uipath.platform.common import UiPathConfig, jsonschema_to_pydantic
 from uipath.platform.connections import (
     ActivityMetadata,
     ActivityParameterLocationInfo,
@@ -18,6 +21,8 @@ from uipath.platform.connections import (
 )
 from uipath.platform.connections._connections_service import (
     HEADER_ACTIVITY_JOB_ID,
+    HEADER_IS_EXECUTABLE_ID,
+    HEADER_IS_EXECUTABLE_TYPE,
     ConnectionsService,
 )
 from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_USER_AGENT
@@ -2438,3 +2443,190 @@ class TestMultipartFileUpload:
         flag_part = _multipart_part(sent_request.content, boundary, "flag")
 
         assert flag_part.rstrip().endswith("true")
+
+
+PROCESS_KEY = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+
+
+@pytest.fixture
+def deployed_job(monkeypatch: pytest.MonkeyPatch, tmp_path) -> Iterator[None]:
+    """A deployed Orchestrator job: a job key, a process key and no debug signal."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("UIPATH_JOB_KEY", "job-key-abc")
+    monkeypatch.setenv("UIPATH_PROCESS_UUID", PROCESS_KEY)
+    monkeypatch.delenv("UIPATH_IS_DEBUG", raising=False)
+    UiPathConfig.reset()
+    yield
+    UiPathConfig.reset()
+
+
+class TestExecutableHeaders:
+    """The access policy headers on an activity call: the automation that makes the call."""
+
+    @staticmethod
+    def _invoke(
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        metadata: ActivityMetadata,
+        activity_input: dict[str, Any],
+    ) -> httpx.Request:
+        connection_id = "test-connection-123"
+        httpx_mock.add_response(
+            method="GET",
+            status_code=200,
+            json={"id": connection_id, "name": "Test", "elementInstanceId": 1},
+        )
+        httpx_mock.add_response(method="POST", status_code=200, json={})
+        service.invoke_activity(
+            activity_metadata=metadata,
+            connection_id=connection_id,
+            activity_input=activity_input,
+        )
+        return httpx_mock.get_requests()[1]
+
+    def test_deployed_job_sends_agent_and_process_key(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        simple_activity_metadata: ActivityMetadata,
+        deployed_job: None,
+    ) -> None:
+        sent = self._invoke(
+            httpx_mock, service, simple_activity_metadata, {"body_field1": "x"}
+        )
+
+        assert sent.headers[HEADER_IS_EXECUTABLE_TYPE] == "Agent"
+        assert sent.headers[HEADER_IS_EXECUTABLE_ID] == PROCESS_KEY
+
+    async def test_async_invoke_sends_the_same_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        simple_activity_metadata: ActivityMetadata,
+        deployed_job: None,
+    ) -> None:
+        connection_id = "test-connection-123"
+        httpx_mock.add_response(
+            method="GET",
+            status_code=200,
+            json={"id": connection_id, "name": "Test", "elementInstanceId": 1},
+        )
+        httpx_mock.add_response(method="POST", status_code=200, json={})
+
+        await service.invoke_activity_async(
+            activity_metadata=simple_activity_metadata,
+            connection_id=connection_id,
+            activity_input={"body_field1": "x"},
+        )
+
+        sent = httpx_mock.get_requests()[1]
+        assert sent.headers[HEADER_IS_EXECUTABLE_TYPE] == "Agent"
+        assert sent.headers[HEADER_IS_EXECUTABLE_ID] == PROCESS_KEY
+
+    def test_process_key_is_sent_in_canonical_form(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        simple_activity_metadata: ActivityMetadata,
+        deployed_job: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("UIPATH_PROCESS_UUID", "{" + PROCESS_KEY.upper() + "}")
+
+        sent = self._invoke(
+            httpx_mock, service, simple_activity_metadata, {"body_field1": "x"}
+        )
+
+        assert sent.headers[HEADER_IS_EXECUTABLE_ID] == PROCESS_KEY
+
+    @pytest.mark.parametrize(
+        ("env", "value"),
+        [
+            ("UIPATH_JOB_KEY", None),
+            ("UIPATH_PROCESS_UUID", None),
+            ("UIPATH_PROCESS_UUID", "not-a-guid"),
+            ("UIPATH_IS_DEBUG", "true"),
+        ],
+        ids=["local-run", "no-process-key", "bad-process-key", "debug-run"],
+    )
+    def test_no_headers_outside_a_deployed_job(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        simple_activity_metadata: ActivityMetadata,
+        deployed_job: None,
+        monkeypatch: pytest.MonkeyPatch,
+        env: str,
+        value: str | None,
+    ) -> None:
+        if value is None:
+            monkeypatch.delenv(env, raising=False)
+        else:
+            monkeypatch.setenv(env, value)
+
+        sent = self._invoke(
+            httpx_mock, service, simple_activity_metadata, {"body_field1": "x"}
+        )
+
+        assert HEADER_IS_EXECUTABLE_TYPE not in sent.headers
+        assert HEADER_IS_EXECUTABLE_ID not in sent.headers
+
+    def test_orchestrator_debug_job_sends_no_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        simple_activity_metadata: ActivityMetadata,
+        deployed_job: None,
+        tmp_path,
+    ) -> None:
+        # A Maestro solution debug runs a deployed process under a debug job.
+        (tmp_path / "uipath.json").write_text(
+            '{"runtime": {"internalArguments": {"isDebug": true}}}'
+        )
+        UiPathConfig.reset()
+
+        sent = self._invoke(
+            httpx_mock, service, simple_activity_metadata, {"body_field1": "x"}
+        )
+
+        assert HEADER_IS_EXECUTABLE_TYPE not in sent.headers
+
+    @pytest.mark.parametrize(
+        "name", ["x-uipath-is-executable-type", "X-UiPath-Is-Executable-Id"]
+    )
+    @pytest.mark.parametrize("in_job", [True, False], ids=["job", "local-run"])
+    def test_activity_input_cannot_set_the_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        deployed_job: None,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        in_job: bool,
+    ) -> None:
+        if not in_job:
+            monkeypatch.delenv("UIPATH_JOB_KEY", raising=False)
+        metadata = ActivityMetadata(
+            object_path="/elements/test-connector/test-activity",
+            method_name="POST",
+            content_type="application/json",
+            parameter_location_info=ActivityParameterLocationInfo(
+                header_params=[name, "custom_header"],
+                body_fields=["body_field1"],
+            ),
+        )
+
+        sent = self._invoke(
+            httpx_mock,
+            service,
+            metadata,
+            {name: "AgenticProcess", "custom_header": "kept", "body_field1": "x"},
+        )
+
+        assert sent.headers["custom_header"] == "kept"
+        values = [v for k, v in sent.headers.multi_items() if k.lower() == name.lower()]
+        if in_job:
+            expected = "Agent" if name.lower().endswith("type") else PROCESS_KEY
+            assert values == [expected]
+        else:
+            assert values == []
