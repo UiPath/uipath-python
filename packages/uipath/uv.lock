@@ -2883,7 +2883,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.23"
+version = "0.3.24"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },
@@ -2912,6 +2912,7 @@ requires-dist = [
 dev = [
     { name = "bandit", specifier = ">=1.8.2" },
     { name = "mypy", specifier = ">=1.19.0" },
+    { name = "opentelemetry-instrumentation-httpx", specifier = ">=0.60b0" },
     { name = "pre-commit", specifier = ">=4.1.0" },
     { name = "pytest", specifier = ">=7.4.0" },
     { name = "pytest-asyncio", specifier = ">=1.0.0" },
