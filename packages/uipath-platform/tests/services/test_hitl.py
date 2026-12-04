@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 from uipath.core.errors import ErrorCategory, UiPathFaultedTriggerError
@@ -72,7 +73,10 @@ from uipath.platform.documents import (
     ValidateExtractionAction,
 )
 from uipath.platform.documents.documents import DocumentsApiVersion
-from uipath.platform.errors import ContextGroundingIndexNotFoundError
+from uipath.platform.errors import (
+    ContextGroundingIndexNotFoundError,
+    EnrichedException,
+)
 from uipath.platform.orchestrator import Job, JobErrorInfo
 from uipath.platform.orchestrator.job import JobState
 from uipath.platform.resume_triggers import (
@@ -95,6 +99,23 @@ def setup_test_env(
     """Setup test environment variables."""
     for key, value in mock_env_vars.items():
         monkeypatch.setenv(key, value)
+
+
+def _http_error(status_code: int, url: str, message: str) -> EnrichedException:
+    request = httpx.Request("POST", url)
+    response = httpx.Response(status_code, request=request, json={"message": message})
+    return EnrichedException(
+        httpx.HTTPStatusError("http error", request=request, response=response)
+    )
+
+
+def _ecs_create_deep_rag_error(status_code: int) -> EnrichedException:
+    return _http_error(
+        status_code,
+        "https://cloud.uipath.com/org/tenant/ecs_/v2/indexes/idx/createDeepRag",
+        "No valid files to use for Summarization. Please update and resync your "
+        "index, or use a different matching pattern.",
+    )
 
 
 class TestHitlReader:
@@ -1842,6 +1863,119 @@ class TestHitlProcessor:
         )
         assert error.detail == "ContextGroundingIndex 'Files' not found"
         assert error.__cause__ is missing_index
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("status_code", "expected_category"),
+        [
+            (400, ErrorCategory.USER),
+            (401, ErrorCategory.SYSTEM),
+            (403, ErrorCategory.USER),
+            (404, ErrorCategory.USER),
+            (408, ErrorCategory.SYSTEM),
+            (409, ErrorCategory.SYSTEM),
+            (429, ErrorCategory.SYSTEM),
+            (500, ErrorCategory.SYSTEM),
+        ],
+    )
+    async def test_deep_rag_http_failure_category_follows_status(
+        self,
+        setup_test_env: None,
+        status_code: int,
+        expected_category: ErrorCategory,
+    ) -> None:
+        create_deep_rag = CreateDeepRag(
+            name="test-deep-rag",
+            index_name="Files",
+            prompt="test prompt",
+            glob_pattern="**/*.pdf",
+            citation_mode=CitationMode.INLINE,
+            index_folder_path="/test/path",
+        )
+        ecs_error = _ecs_create_deep_rag_error(status_code)
+
+        with patch(
+            "uipath.platform.context_grounding._context_grounding_service.ContextGroundingService.start_deep_rag_async",
+            new=AsyncMock(side_effect=ecs_error),
+        ):
+            with pytest.raises(UiPathFaultedTriggerError) as exc_info:
+                await UiPathResumeTriggerCreator().create_trigger(create_deep_rag)
+
+        error = exc_info.value
+        assert (error.category, error.message) == (
+            expected_category,
+            "Failed to create resume trigger of type DeepRag",
+        )
+        assert "HITL" not in str(error)
+        assert "No valid files to use for Summarization" in error.detail
+        assert error.__cause__ is ecs_error
+
+    @pytest.mark.anyio
+    async def test_external_trigger_registration_client_error_stays_system(
+        self,
+        setup_test_env: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("UIPATH_JOB_KEY", "test-job-key")
+        wait_deep_rag = WaitDeepRag(
+            deep_rag=DeepRagCreationResponse(
+                id="test-deep-rag-id",
+                last_deep_rag_status=DeepRagStatus.IN_PROGRESS,
+                created_date="2024-01-01",
+            ),
+            index_folder_path="/test/path",
+        )
+        registration_error = _http_error(
+            400,
+            "https://cloud.uipath.com/org/tenant/orchestrator_/api/JobTriggers/"
+            "SaveExternalTrigger",
+            "Invalid external trigger.",
+        )
+
+        with patch(
+            "uipath.platform.common._api_client.ApiClient.request_async",
+            new=AsyncMock(side_effect=registration_error),
+        ):
+            with pytest.raises(UiPathFaultedTriggerError) as exc_info:
+                await UiPathResumeTriggerCreator().create_trigger(wait_deep_rag)
+
+        error = exc_info.value
+        assert (error.category, error.message) == (
+            ErrorCategory.SYSTEM,
+            "Failed to register the resume trigger with Orchestrator",
+        )
+        assert "SaveExternalTrigger" in error.detail
+
+    @pytest.mark.anyio
+    async def test_invoke_process_client_error_is_user_error(
+        self,
+        setup_test_env: None,
+    ) -> None:
+        invoke_process = InvokeProcess(
+            name="TestProcess",
+            process_folder_path="/missing/folder",
+            input_arguments={},
+        )
+        start_jobs_error = _http_error(
+            400,
+            "https://cloud.uipath.com/org/tenant/orchestrator_/odata/Jobs/"
+            "UiPath.Server.Configuration.OData.StartJobs",
+            "Folder does not exist or the user does not have access to the folder.",
+        )
+
+        with patch(
+            "uipath.platform.orchestrator._processes_service.ProcessesService.invoke_async",
+            new=AsyncMock(side_effect=start_jobs_error),
+        ):
+            with pytest.raises(UiPathFaultedTriggerError) as exc_info:
+                await UiPathResumeTriggerCreator().create_trigger(invoke_process)
+
+        error = exc_info.value
+        assert (error.category, error.message) == (
+            ErrorCategory.USER,
+            "Failed to create resume trigger of type Job",
+        )
+        assert "Folder does not exist" in error.detail
 
     @pytest.mark.anyio
     async def test_create_resume_trigger_wait_deep_rag(
