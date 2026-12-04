@@ -15,10 +15,14 @@ from ..common._models import Endpoint, RequestSpec
 from ..orchestrator._folder_service import FolderService
 from ._execution_service import (
     _ORIGINATOR_VALUE,
+    EXECUTABLE_HEADERS,
     HEADER_ACTIVITY_JOB_ID,
+    HEADER_IS_EXECUTABLE_ID,
+    HEADER_IS_EXECUTABLE_TYPE,
     HEADER_ORIGINATOR,
     HEADER_SOURCE,
     ConnectionExecutionMixin,
+    executable_headers,
 )
 from .connections import (
     ActivityMetadata,
@@ -33,6 +37,8 @@ logger: logging.Logger = logging.getLogger("uipath")
 
 __all__ = [
     "HEADER_ACTIVITY_JOB_ID",
+    "HEADER_IS_EXECUTABLE_ID",
+    "HEADER_IS_EXECUTABLE_TYPE",
     "HEADER_ORIGINATOR",
     "HEADER_SOURCE",
     "ConnectionsService",
@@ -779,7 +785,9 @@ class ConnectionsService(ConnectionExecutionMixin, BaseService):
             elif param_name in activity_metadata.parameter_location_info.path_params:
                 path_params[param_name] = value_str
             elif param_name in activity_metadata.parameter_location_info.header_params:
-                header_params[param_name] = value_str
+                # Only the job's environment sets the executable headers, never an input.
+                if param_name.lower() not in EXECUTABLE_HEADERS:
+                    header_params[param_name] = value_str
             elif (
                 param_name in activity_metadata.parameter_location_info.multipart_params
             ):
@@ -800,6 +808,7 @@ class ConnectionsService(ConnectionExecutionMixin, BaseService):
         }
         if job_key := UiPathConfig.job_key:
             headers[HEADER_ACTIVITY_JOB_ID] = job_key
+        headers.update(executable_headers())
 
         # body and files handling
         json_data: Dict[str, Any] | None = None
