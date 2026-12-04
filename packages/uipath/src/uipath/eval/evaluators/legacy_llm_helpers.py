@@ -147,15 +147,9 @@ async def request_evaluation(
     llm: Any,
     request_data: dict[str, Any],
     model: str,
-    max_attempts: int = MAX_EVALUATION_ATTEMPTS,
 ) -> LLMResponse:
     """Retry malformed tool-call responses, not failed gateway requests."""
-    if not 1 <= max_attempts <= MAX_EVALUATION_ATTEMPTS:
-        raise ValueError(
-            f"max_attempts must be between 1 and {MAX_EVALUATION_ATTEMPTS}"
-        )
-
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, MAX_EVALUATION_ATTEMPTS + 1):
         try:
             response = await llm.chat_completions(**request_data)
         except ValidationError as error:
@@ -185,16 +179,14 @@ async def request_evaluation(
             "Malformed legacy judge response: %s (attempt %d/%d, shape=%s, finish_reason=%s)",
             reason,
             attempt,
-            max_attempts,
+            MAX_EVALUATION_ATTEMPTS,
             argument_shape,
             finish_reason,
             extra={
                 "judge_response_shape": argument_shape,
                 "judge_finish_reason": finish_reason,
                 "judge_attempt": attempt,
-                "judge_max_attempts": max_attempts,
+                "judge_max_attempts": MAX_EVALUATION_ATTEMPTS,
             },
         )
-        if attempt == max_attempts:
-            raise ValueError(f"{reason} after {attempt} attempt(s)")
-    raise AssertionError("validated judge retry loop did not run")
+    raise ValueError(f"{reason} after {MAX_EVALUATION_ATTEMPTS} attempt(s)")
