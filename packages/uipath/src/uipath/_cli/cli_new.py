@@ -240,7 +240,7 @@ def new(
     existing = [
         f
         for f in ("main.py", UIPATH_CONFIG_FILE)
-        if os.path.exists(os.path.join(directory, f))
+        if os.path.lexists(os.path.join(directory, f))
     ]
     if existing and not force:
         console.error(

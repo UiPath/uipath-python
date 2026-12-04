@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -76,6 +77,21 @@ class TestNew:
                 assert f.read() == "print('Existing file')"
             assert not os.path.exists("pyproject.toml")
             assert not os.path.exists("uipath.json")
+
+    def test_new_project_refuses_dangling_symlink(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """A dangling main.py symlink still counts as existing."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            try:
+                os.symlink("missing.py", "main.py")
+            except OSError:
+                pytest.skip("symlinks need privileges on this platform")
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 1
+            assert "Refusing to overwrite existing 'main.py'" in result.output
+            assert not os.path.exists("missing.py")
 
     def test_new_project_replaces_bare_pyproject_from_uv_init(
         self, runner: CliRunner, temp_dir: str
