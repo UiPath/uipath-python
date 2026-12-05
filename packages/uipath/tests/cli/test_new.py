@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -16,6 +17,47 @@ from uipath._cli._utils._constants import AGENT_FRAMEWORKS_DOCS_URL
 from uipath._cli.cli_new import installed_agent_frameworks
 from uipath._cli.middlewares import MiddlewareResult
 from uipath._cli.models.agent_frameworks import AgentFramework
+
+# `uv init . --python 3.11` (uv 0.9.30 and 0.11.0) followed by `uv add uipath`.
+UV_STARTER_PYPROJECT = """[project]
+name = "my-function"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "uipath>=2.15.0",
+]
+"""
+# `uv init . --python 3.11` (uv 0.13.4) followed by `uv add uipath`. It writes
+# src/my_fn/__init__.py and no main.py.
+UV_BUILD_STARTER_PYPROJECT = """[project]
+name = "my-fn"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jane Doe", email = "jane.doe@example.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "uipath",
+]
+
+[project.scripts]
+my-fn = "my_fn:main"
+
+[build-system]
+requires = ["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
+"""
+UV_STARTER_MAIN_PY = """def main():
+    print("Hello from my-function!")
+
+
+if __name__ == "__main__":
+    main()
+"""
 
 
 def _framework(package: str) -> AgentFramework:
@@ -63,15 +105,161 @@ class TestNew:
     def test_new_project_with_existing_files(
         self, runner: CliRunner, temp_dir: str
     ) -> None:
-        """Test creating a new project when files already exist."""
+        """An existing project is refused and left untouched."""
         with runner.isolated_filesystem(temp_dir=temp_dir):
-            # Create existing files
             with open("main.py", "w") as f:
                 f.write("print('Existing file')")
 
-            result = runner.invoke(cli, ["new", "my_project"])
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 1
+            assert "Refusing to overwrite existing 'main.py'" in result.output
+            assert "--force" in result.output
+            with open("main.py") as f:
+                assert f.read() == "print('Existing file')"
+            assert not os.path.exists("pyproject.toml")
+            assert not os.path.exists("uipath.json")
+
+    def test_new_project_refuses_dangling_symlink(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """A dangling main.py symlink still counts as existing."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            try:
+                os.symlink("missing.py", "main.py")
+            except OSError:
+                pytest.skip("symlinks need privileges on this platform")
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 1
+            assert "Refusing to overwrite existing 'main.py'" in result.output
+            assert not os.path.exists("missing.py")
+
+    @pytest.mark.parametrize(
+        "pyproject", [UV_STARTER_PYPROJECT, UV_BUILD_STARTER_PYPROJECT]
+    )
+    @pytest.mark.parametrize("with_main", [True, False])
+    def test_new_project_replaces_uv_init_starter(
+        self, runner: CliRunner, temp_dir: str, with_main: bool, pyproject: str
+    ) -> None:
+        """The quickstart: `uv init` (main.py up to uv 0.11) then `uv add uipath`."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("pyproject.toml", "w") as f:
+                f.write(pyproject)
+            if with_main:
+                with open("main.py", "w") as f:
+                    f.write(UV_STARTER_MAIN_PY)
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 0, result.output
+            with open("main.py") as f:
+                assert f.read() != UV_STARTER_MAIN_PY
+            with open("pyproject.toml") as f:
+                assert 'name = "my_project"' in f.read()
+
+    @pytest.mark.parametrize(
+        "pyproject",
+        [
+            UV_STARTER_PYPROJECT.replace('"uipath>=2.15.0"', '"requests"'),
+            UV_STARTER_PYPROJECT + "\n[tool.ruff]\nline-length = 100\n",
+            UV_STARTER_PYPROJECT.replace("[project]", "[project]\nkeywords = []"),
+            UV_STARTER_PYPROJECT.replace("uipath>=2.15.0", "uipath[ipc]==2.14.0"),
+            UV_STARTER_PYPROJECT.replace("uipath>=2.15.0", "uipath==2.14.0"),
+            UV_STARTER_PYPROJECT.replace(">=3.11", ">=3.11,<3.13"),
+            UV_BUILD_STARTER_PYPROJECT.replace("my_fn:main", "my_fn.cli:run"),
+            UV_BUILD_STARTER_PYPROJECT + 'serve = "my_fn:serve"\n',
+            UV_BUILD_STARTER_PYPROJECT.replace("uv_build", "hatchling"),
+            UV_STARTER_PYPROJECT.replace('"0.1.0"', '"1.4.0"'),
+            UV_STARTER_PYPROJECT.replace("Add your description here", "Billing sync"),
+            UV_STARTER_PYPROJECT.replace('"README.md"', '"docs/intro.md"'),
+            "not toml [",
+        ],
+        ids=[
+            "other-dependency",
+            "tool-config",
+            "extra-key",
+            "uipath-extra",
+            "uipath-pin",
+            "edited-requires-python",
+            "edited-script",
+            "edited-build-system",
+            "other-build-backend",
+            "edited-version",
+            "edited-description",
+            "edited-readme",
+            "invalid",
+        ],
+    )
+    def test_new_project_refuses_configured_pyproject(
+        self, runner: CliRunner, temp_dir: str, pyproject: str
+    ) -> None:
+        """A pyproject.toml with more than a uv starter is kept."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("pyproject.toml", "w") as f:
+                f.write(pyproject)
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 1
+            assert "Refusing to overwrite existing 'pyproject.toml'" in result.output
+            with open("pyproject.toml") as f:
+                assert f.read() == pyproject
+            assert not os.path.exists("main.py")
+
+    def test_new_project_refuses_edited_uv_main(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """An edited uv main.py is the author's code, so it is kept."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            edited = UV_STARTER_MAIN_PY.replace("main()\n", "main()\n    run()\n")
+            with open("main.py", "w") as f:
+                f.write(edited)
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 1
+            assert "Refusing to overwrite existing 'main.py'" in result.output
+            with open("main.py") as f:
+                assert f.read() == edited
+
+    def test_new_project_refuses_empty_uipath_json(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """uv never writes uipath.json, so any uipath.json is kept."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            open("uipath.json", "w").close()
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 1
+            assert "Refusing to overwrite existing 'uipath.json'" in result.output
+
+    def test_new_project_with_existing_files_force_overwrites(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """--force keeps the in-place overwrite, pyproject.toml included."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("main.py", "w") as f:
+                f.write("print('Existing file')")
+            with open("pyproject.toml", "w") as f:
+                f.write("[tool.ruff]\nline-length = 100\n")
+
+            result = runner.invoke(
+                cli, ["new", "my_project", "--type", "function", "--force"]
+            )
             assert result.exit_code == 0
             assert "Created 'main.py' file." in result.output
+            with open("pyproject.toml") as f:
+                assert 'name = "my_project"' in f.read()
+            assert os.path.exists("uipath.json")
+
+    def test_new_project_force_overwrites_uipath_json(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            open("uipath.json", "w").close()
+
+            result = runner.invoke(
+                cli, ["new", "my_project", "--type", "function", "--force"]
+            )
+            assert result.exit_code == 0, result.output
+            assert os.path.getsize("uipath.json") > 0
 
     def test_new_dir_scaffolds_into_that_directory(
         self, runner: CliRunner, temp_dir: str
