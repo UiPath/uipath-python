@@ -1,16 +1,16 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 
 [options]
-exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer = "2026-11-24T09:19:03.0927496Z"
 exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
-uipath-core = false
 uipath-ipc = false
-uipath-platform = false
 uipath-runtime = false
+uipath-platform = false
+uipath-core = false
 
 [[package]]
 name = "aiohappyeyeballs"

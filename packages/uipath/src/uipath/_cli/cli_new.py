@@ -73,14 +73,20 @@ UV_STARTER_PROJECT_KEYS = {
     "readme",
     "requires-python",
     "dependencies",
+    # uv 0.12 and later: the starter is a package built with uv_build.
+    "authors",
+    "scripts",
 }
 # name and requires-python come from the folder and --python, so they vary.
+UV_STARTER_REQUIRES_PYTHON = re.compile(r">=\d+(\.\d+)*")
 UV_STARTER_DEFAULTS = {
     "version": "0.1.0",
     "description": "Add your description here",
     "readme": "README.md",
 }
-UIPATH_REQUIREMENT = re.compile(r"uipath(?![\w.-])", re.IGNORECASE)
+# What `uv add uipath` writes. An extra or a pin is the author's choice.
+UIPATH_REQUIREMENT = re.compile(r"uipath(>=\d+(\.\d+)*)?")
+UV_BUILD_REQUIREMENT = re.compile(r"uv_build>=[\d.]+,<[\d.]+")
 
 
 def _read_text(path: str) -> str | None:
@@ -107,17 +113,56 @@ def _is_uv_starter(path: str) -> bool:
     if not data:
         return True
     project = data.get("project")
-    if set(data) != {"project"} or not isinstance(project, dict):
+    if not set(data) <= {"project", "build-system"} or not isinstance(project, dict):
         return False
+    script = project.get("name")
+    authors = project.get("authors", [])
     dependencies = project.get("dependencies", [])
     return (
         set(project) <= UV_STARTER_PROJECT_KEYS
         and all(project.get(k, v) == v for k, v in UV_STARTER_DEFAULTS.items())
+        and UV_STARTER_REQUIRES_PYTHON.fullmatch(
+            str(project.get("requires-python", ">=3"))
+        )
+        is not None
+        and isinstance(authors, list)
+        and all(_is_uv_author(a) for a in authors)
         and isinstance(dependencies, list)
         and all(
-            isinstance(d, str) and UIPATH_REQUIREMENT.match(d.strip())
-            for d in dependencies
+            isinstance(d, str) and UIPATH_REQUIREMENT.fullmatch(d) for d in dependencies
         )
+        and (
+            "scripts" not in project
+            or isinstance(script, str)
+            and project["scripts"] == {script: f"{re.sub('[-.]', '_', script)}:main"}
+        )
+        and _is_uv_build_system(data.get("build-system"))
+    )
+
+
+def _is_uv_author(author: object) -> bool:
+    return (
+        isinstance(author, dict)
+        and set(author) <= {"name", "email"}
+        and all(isinstance(v, str) for v in author.values())
+    )
+
+
+def _is_uv_build_system(build_system: object) -> bool:
+    if build_system is None:
+        return True
+    if not isinstance(build_system, dict) or set(build_system) != {
+        "requires",
+        "build-backend",
+    }:
+        return False
+    requires = build_system["requires"]
+    return (
+        build_system["build-backend"] == "uv_build"
+        and isinstance(requires, list)
+        and len(requires) == 1
+        and isinstance(requires[0], str)
+        and UV_BUILD_REQUIREMENT.fullmatch(requires[0]) is not None
     )
 
 

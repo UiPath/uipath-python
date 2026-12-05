@@ -29,6 +29,28 @@ dependencies = [
     "uipath>=2.15.0",
 ]
 """
+# `uv init . --python 3.11` (uv 0.13.4) followed by `uv add uipath`. It writes
+# src/my_fn/__init__.py and no main.py.
+UV_BUILD_STARTER_PYPROJECT = """[project]
+name = "my-fn"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jane Doe", email = "jane.doe@example.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "uipath",
+]
+
+[project.scripts]
+my-fn = "my_fn:main"
+
+[build-system]
+requires = ["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
+"""
 UV_STARTER_MAIN_PY = """def main():
     print("Hello from my-function!")
 
@@ -112,14 +134,17 @@ class TestNew:
             assert "Refusing to overwrite existing 'main.py'" in result.output
             assert not os.path.exists("missing.py")
 
+    @pytest.mark.parametrize(
+        "pyproject", [UV_STARTER_PYPROJECT, UV_BUILD_STARTER_PYPROJECT]
+    )
     @pytest.mark.parametrize("with_main", [True, False])
     def test_new_project_replaces_uv_init_starter(
-        self, runner: CliRunner, temp_dir: str, with_main: bool
+        self, runner: CliRunner, temp_dir: str, with_main: bool, pyproject: str
     ) -> None:
         """The quickstart: `uv init` (main.py up to uv 0.11) then `uv add uipath`."""
         with runner.isolated_filesystem(temp_dir=temp_dir):
             with open("pyproject.toml", "w") as f:
-                f.write(UV_STARTER_PYPROJECT)
+                f.write(pyproject)
             if with_main:
                 with open("main.py", "w") as f:
                     f.write(UV_STARTER_MAIN_PY)
@@ -136,7 +161,13 @@ class TestNew:
         [
             UV_STARTER_PYPROJECT.replace('"uipath>=2.15.0"', '"requests"'),
             UV_STARTER_PYPROJECT + "\n[tool.ruff]\nline-length = 100\n",
-            UV_STARTER_PYPROJECT.replace("[project]", "[project]\nauthors = []"),
+            UV_STARTER_PYPROJECT.replace("[project]", "[project]\nkeywords = []"),
+            UV_STARTER_PYPROJECT.replace("uipath>=2.15.0", "uipath[ipc]==2.14.0"),
+            UV_STARTER_PYPROJECT.replace("uipath>=2.15.0", "uipath==2.14.0"),
+            UV_STARTER_PYPROJECT.replace(">=3.11", ">=3.11,<3.13"),
+            UV_BUILD_STARTER_PYPROJECT.replace("my_fn:main", "my_fn.cli:run"),
+            UV_BUILD_STARTER_PYPROJECT + 'serve = "my_fn:serve"\n',
+            UV_BUILD_STARTER_PYPROJECT.replace("uv_build", "hatchling"),
             UV_STARTER_PYPROJECT.replace('"0.1.0"', '"1.4.0"'),
             UV_STARTER_PYPROJECT.replace("Add your description here", "Billing sync"),
             UV_STARTER_PYPROJECT.replace('"README.md"', '"docs/intro.md"'),
@@ -146,6 +177,12 @@ class TestNew:
             "other-dependency",
             "tool-config",
             "extra-key",
+            "uipath-extra",
+            "uipath-pin",
+            "edited-requires-python",
+            "edited-script",
+            "edited-build-system",
+            "other-build-backend",
             "edited-version",
             "edited-description",
             "edited-readme",
@@ -211,6 +248,18 @@ class TestNew:
             with open("pyproject.toml") as f:
                 assert 'name = "my_project"' in f.read()
             assert os.path.exists("uipath.json")
+
+    def test_new_project_force_overwrites_uipath_json(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            open("uipath.json", "w").close()
+
+            result = runner.invoke(
+                cli, ["new", "my_project", "--type", "function", "--force"]
+            )
+            assert result.exit_code == 0, result.output
+            assert os.path.getsize("uipath.json") > 0
 
     def test_new_dir_scaffolds_into_that_directory(
         self, runner: CliRunner, temp_dir: str
