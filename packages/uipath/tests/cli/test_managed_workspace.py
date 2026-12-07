@@ -111,14 +111,24 @@ async def test_runtime_is_left_unwrapped(
     assert wrapped is runtime
 
 
+@pytest.mark.parametrize("flag", [None, "false", "0", "off"])
 async def test_runtime_is_left_unwrapped_while_the_flag_is_off(
+    flag: str | None,
+    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def no_sdk() -> FakeSdk:
         raise AssertionError("the SDK must not be built while the flag is off")
 
-    monkeypatch.delenv("UIPATH_FEATURE_EnableManagedWorkspace")
+    if flag is None:
+        monkeypatch.delenv("UIPATH_FEATURE_EnableManagedWorkspace")
+    else:
+        monkeypatch.setenv("UIPATH_FEATURE_EnableManagedWorkspace", flag)
     monkeypatch.setattr("uipath._utils._managed_workspace.UiPath", no_sdk)
+    logger = logging.getLogger("uipath._utils._managed_workspace")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "level", logging.DEBUG)
     runtime = FileRuntime()
 
     wrapped = await wrap_with_managed_workspace(
@@ -130,6 +140,8 @@ async def test_runtime_is_left_unwrapped_while_the_flag_is_off(
     )
 
     assert wrapped is runtime
+    assert [record.levelno for record in caplog.records] == [logging.DEBUG]
+    assert JOB_ID in caplog.text
 
 
 async def test_opted_in_job_without_storage_logs_why_files_are_not_kept(

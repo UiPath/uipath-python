@@ -60,7 +60,13 @@ async def wrap_with_managed_workspace(
     """
     if settings is None or not settings.managed_workspace or not job_id:
         return runtime
-    if not FeatureFlags.is_flag_enabled(MANAGED_WORKSPACE_FEATURE_FLAG, default=False):
+    if FeatureFlags.get_flag(MANAGED_WORKSPACE_FEATURE_FLAG, default=False) is not True:
+        logger.debug(
+            "Job %s: workspace files will not be kept across suspend and resume, "
+            "because the %s feature flag is off.",
+            job_id,
+            MANAGED_WORKSPACE_FEATURE_FLAG,
+        )
         return runtime
 
     storage = await factory.get_storage()

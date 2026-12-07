@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Awaitable, Callable
 
 import pytest
 
@@ -18,7 +18,7 @@ from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
 from uipath.eval.helpers import EvalHelpers
 from uipath.eval.runtime import UiPathEvalContext, UiPathEvalRuntime, evaluate
-from uipath.eval.runtime.events import EvaluationEvents
+from uipath.eval.runtime.events import EvalSetRunCreatedEvent, EvaluationEvents
 from uipath.runtime import UiPathRuntimeFactorySettings, UiPathRuntimeStatus
 
 JOB_ID = str(uuid.uuid4())
@@ -89,9 +89,9 @@ async def test_eval_set_run_carries_the_factory_agent_type(
     run: Callable[[WorkspaceFactory, UiPathEvalContext, EventBus], Awaitable[None]],
     sdk: FakeSdk,
 ) -> None:
-    created: list[Any] = []
+    created: list[EvalSetRunCreatedEvent] = []
 
-    async def on_created(event: Any) -> None:
+    async def on_created(event: EvalSetRunCreatedEvent) -> None:
         created.append(event)
 
     event_bus = EventBus()

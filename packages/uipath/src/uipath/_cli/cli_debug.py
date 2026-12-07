@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from contextlib import AsyncExitStack
 from typing import Any, cast, get_args
 
 import click
@@ -219,11 +220,12 @@ def debug(
                                 new_runtime_kwargs["evaluator"] = (
                                     governance_bootstrap.evaluator
                                 )
-                            runtime = await factory.new_runtime(
+                            factory_runtime = await factory.new_runtime(
                                 entrypoint,
                                 governance_runtime_id,
                                 **new_runtime_kwargs,
                             )
+                            runtime: UiPathRuntimeProtocol = factory_runtime
 
                             debug_runtime: UiPathDebugRuntime | None = None
                             delegate_runtime: (
@@ -296,16 +298,30 @@ def debug(
                                     options=UiPathExecuteOptions(resume=resume),
                                 )
                             finally:
-                                if (
-                                    delegate_runtime is not None
-                                    and delegate_runtime is not debug_runtime
-                                ):
-                                    await delegate_runtime.dispose()
-                                if debug_runtime is not None:
-                                    await debug_runtime.dispose()
-                                if chat_runtime:
-                                    await chat_runtime.dispose()
-                                await runtime.dispose()
+                                async with AsyncExitStack() as cleanup:
+                                    if (
+                                        governance_bootstrap is not None
+                                        and runtime is not factory_runtime
+                                    ):
+                                        cleanup.push_async_callback(
+                                            factory_runtime.dispose
+                                        )
+                                    cleanup.push_async_callback(runtime.dispose)
+                                    if chat_runtime:
+                                        cleanup.push_async_callback(
+                                            chat_runtime.dispose
+                                        )
+                                    if debug_runtime is not None:
+                                        cleanup.push_async_callback(
+                                            debug_runtime.dispose
+                                        )
+                                    if (
+                                        delegate_runtime is not None
+                                        and delegate_runtime is not debug_runtime
+                                    ):
+                                        cleanup.push_async_callback(
+                                            delegate_runtime.dispose
+                                        )
 
                         if project_id := UiPathConfig.project_id:
                             # The overrides Studio Web returns are keyed by the

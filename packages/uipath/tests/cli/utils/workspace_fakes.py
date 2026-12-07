@@ -116,6 +116,8 @@ class FileRuntime:
         self.write = write
         self.status = status
         self.workspace_path: Path | None = None
+        self.resumed: bool | None = None
+        self.disposed = False
 
     async def execute(
         self,
@@ -123,6 +125,7 @@ class FileRuntime:
         options: UiPathExecuteOptions | None = None,
     ) -> UiPathRuntimeResult:
         self.workspace_path = get_workspace_path()
+        self.resumed = options.resume if options else None
         report = self.workspace_path / "report.md"
         if self.write is not None:
             report.write_text(self.write)
@@ -146,7 +149,7 @@ class FileRuntime:
         )
 
     async def dispose(self) -> None:
-        pass
+        self.disposed = True
 
 
 class WorkspaceFactory:

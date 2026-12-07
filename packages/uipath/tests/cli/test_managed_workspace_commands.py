@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import uuid
@@ -19,9 +20,13 @@ from tests.cli.utils.workspace_fakes import (
     WorkspaceFactory,
 )
 from uipath._cli import cli
+from uipath._cli._governance_bootstrap import GovernanceBootstrap
 from uipath._cli.middlewares import MiddlewareResult
+from uipath.core.governance import EnforcementMode
 from uipath.runtime import UiPathRuntimeStatus
 from uipath.runtime.debug.detached import DetachedDebugBridge
+from uipath.runtime.governance.native import GovernanceEvaluator
+from uipath.runtime.governance.native.models import PolicyIndex
 
 JOB_ID = str(uuid.uuid4())
 
@@ -33,6 +38,7 @@ def job_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("UIPATH_JOB_KEY", JOB_ID)
     monkeypatch.setenv("UIPATH_TRACING_ENABLED", "false")
     monkeypatch.setenv("UIPATH_FEATURE_EnablePythonGovernanceChecker", "false")
+    monkeypatch.delenv("UIPATH_PROJECT_ID", raising=False)
 
 
 @asynccontextmanager
@@ -52,20 +58,36 @@ def _suspending_factory(storage: MemoryStorage) -> WorkspaceFactory:
 
 
 class SchemaFailingRuntime(FileRuntime):
-    def __init__(self) -> None:
-        super().__init__()
-        self.disposed = False
-
     async def get_schema(self) -> Any:
         raise RuntimeError("schema unavailable")
-
-    async def dispose(self) -> None:
-        self.disposed = True
 
 
 class StorageFailingFactory(WorkspaceFactory):
     async def get_storage(self) -> MemoryStorage | None:
         raise RuntimeError("storage unavailable")
+
+
+class CancelledDisconnectBridge(DetachedDebugBridge):
+    async def disconnect(self) -> None:
+        raise asyncio.CancelledError()
+
+
+async def _governance_without_policies(**kwargs: Any) -> GovernanceBootstrap:
+    policy_index = PolicyIndex()
+    return GovernanceBootstrap(
+        evaluator=GovernanceEvaluator(policy_index),
+        policy_index=policy_index,
+        enforcement_mode=EnforcementMode.AUDIT,
+        dispose=lambda: None,
+    )
+
+
+@pytest.fixture
+def workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    folder = tmp_path / "workspaces"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
 
 
 def _uploaded(sdk: FakeSdk) -> list[bytes]:
@@ -95,6 +117,44 @@ def test_run_uploads_the_workspace_when_a_job_suspends(
     assert result.exit_code == 0, result.output
     assert _uploaded(sdk) == [b"draft"]
     assert (JOB_ID, *REGISTRY) in storage.values
+
+
+def _invoke_run(runner: CliRunner, factory: WorkspaceFactory, *args: str) -> Any:
+    with (
+        patch("uipath._cli.cli_run.Middlewares.next", return_value=_continue()),
+        patch(
+            "uipath._cli.cli_run.UiPathRuntimeFactoryRegistry.get",
+            return_value=factory,
+        ),
+        patch(
+            "uipath._cli.cli_run.ResourceOverwritesContext",
+            side_effect=_no_resource_overwrites,
+        ),
+    ):
+        return runner.invoke(cli, ["run", "main", *args])
+
+
+def test_run_resume_gets_the_suspended_jobs_files_back(
+    runner: CliRunner, temp_dir: str, sdk: FakeSdk, job_env: None
+) -> None:
+    storage = MemoryStorage()
+    resumed = FileRuntime()
+
+    with runner.isolated_filesystem(temp_dir=temp_dir):
+        suspended = _invoke_run(runner, _suspending_factory(storage), "{}")
+        result = _invoke_run(
+            runner,
+            WorkspaceFactory(resumed, storage=storage),
+            "--resume",
+            "--output-file",
+            "output.json",
+        )
+        output = json.loads(Path("output.json").read_text())
+
+    assert suspended.exit_code == 0, suspended.output
+    assert result.exit_code == 0, result.output
+    assert resumed.resumed is True
+    assert output == {"report": "draft"}
 
 
 @pytest.mark.parametrize("command", ["run", "debug"])
@@ -185,7 +245,14 @@ def test_debug_uploads_the_workspace_when_a_job_suspends(
     assert (JOB_ID, *REGISTRY) in storage.values
 
 
-def _invoke_debug(runner: CliRunner, temp_dir: str, factory: WorkspaceFactory) -> Any:
+def _invoke_debug(
+    runner: CliRunner,
+    temp_dir: str,
+    factory: WorkspaceFactory,
+    *,
+    bridge: DetachedDebugBridge | None = None,
+    governed: bool = False,
+) -> Any:
     with runner.isolated_filesystem(temp_dir=temp_dir):
         with (
             patch("uipath._cli.cli_debug.Middlewares.next", return_value=_continue()),
@@ -195,23 +262,25 @@ def _invoke_debug(runner: CliRunner, temp_dir: str, factory: WorkspaceFactory) -
             ),
             patch(
                 "uipath._cli.cli_debug.get_debug_bridge",
-                return_value=DetachedDebugBridge(),
+                return_value=bridge or DetachedDebugBridge(),
             ),
         ):
+            if governed:
+                with patch(
+                    "uipath._cli.cli_debug.resolve_governance",
+                    side_effect=_governance_without_policies,
+                ):
+                    return runner.invoke(cli, ["debug", "main", "{}"])
             return runner.invoke(cli, ["debug", "main", "{}"])
 
 
 def test_debug_cleans_up_the_workspace_when_the_schema_fails(
     runner: CliRunner,
     temp_dir: str,
-    tmp_path: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    workspaces = tmp_path / "workspaces"
-    workspaces.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(workspaces))
     runtime = SchemaFailingRuntime()
 
     result = _invoke_debug(
@@ -234,3 +303,40 @@ def test_debug_disposes_the_runtime_when_storage_setup_fails(
 
     assert "storage unavailable" in result.output
     assert runtime.disposed
+
+
+def test_debug_disposes_the_governed_runtime_when_storage_setup_fails(
+    runner: CliRunner, temp_dir: str, sdk: FakeSdk, job_env: None
+) -> None:
+    runtime = SchemaFailingRuntime()
+
+    result = _invoke_debug(
+        runner,
+        temp_dir,
+        StorageFailingFactory(runtime, storage=MemoryStorage()),
+        governed=True,
+    )
+
+    assert "storage unavailable" in result.output
+    assert runtime.disposed
+
+
+def test_debug_finishes_cleanup_when_the_debugger_disconnect_is_cancelled(
+    runner: CliRunner,
+    temp_dir: str,
+    workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+) -> None:
+    runtime = FileRuntime(write="draft", status=UiPathRuntimeStatus.SUSPENDED)
+
+    with pytest.raises(asyncio.CancelledError):
+        _invoke_debug(
+            runner,
+            temp_dir,
+            WorkspaceFactory(runtime, storage=MemoryStorage()),
+            bridge=CancelledDisconnectBridge(),
+        )
+
+    assert runtime.disposed
+    assert list(workspaces.glob("uipath-workspace-*")) == []
