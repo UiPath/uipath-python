@@ -126,6 +126,7 @@ class AgentToolType(str, CaseInsensitiveEnum):
     INTERNAL = "Internal"
     IXP = "Ixp"
     CLIENT_SIDE = "ClientSide"
+    BUSINESS_RULE = "BusinessRule"
     UNKNOWN = "Unknown"  # fallback branch discriminator
 
 
@@ -1416,6 +1417,37 @@ class AgentClientSideToolResourceConfig(BaseAgentToolResourceConfig):
     arguments: Optional[Dict[str, Any]] = Field(default_factory=dict)
 
 
+class AgentBusinessRuleToolProperties(BaseResourceProperties):
+    """Agent business rule tool properties model.
+
+    ``entry_point_path`` names a decision by id and is design-time only; ``decision_names`` is
+    what the evaluate call sends. Absent ``version`` means the rule's default version.
+    """
+
+    business_rule_name: Optional[str] = Field(None, alias="businessRuleName")
+    folder_path: Optional[str] = Field(None, alias="folderPath")
+    entry_point_path: Optional[str] = Field(None, alias="entryPointPath")
+    decision_names: Optional[List[str]] = Field(None, alias="decisionNames")
+    version: Optional[str] = Field(None, alias="version")
+
+
+class AgentBusinessRuleToolResourceConfig(BaseAgentToolResourceConfig):
+    """Agent business rule tool resource configuration model.
+
+    Standalone, not part of ``AgentProcessToolResourceConfig``: the runtime evaluates the rule
+    through the Business Rules API rather than starting a job, so it has no job-retry settings.
+    """
+
+    type: Literal[AgentToolType.BUSINESS_RULE] = AgentToolType.BUSINESS_RULE
+    output_schema: Dict[str, Any] = Field(EMPTY_SCHEMA, alias="outputSchema")
+    properties: AgentBusinessRuleToolProperties
+    settings: AgentToolSettings = Field(default_factory=AgentToolSettings)
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+    argument_properties: Dict[str, AgentToolArgumentProperties] = Field(
+        {}, alias="argumentProperties"
+    )
+
+
 class AgentUnknownToolResourceConfig(BaseAgentToolResourceConfig):
     """Fallback for unknown tool types (parent normalizer sets type='Unknown')."""
 
@@ -1431,6 +1463,7 @@ ToolResourceConfig = Annotated[
         AgentInternalToolResourceConfig,
         AgentIxpExtractionResourceConfig,
         AgentClientSideToolResourceConfig,
+        AgentBusinessRuleToolResourceConfig,
         AgentUnknownToolResourceConfig,  # when parent sets type="Unknown"
     ],
     Field(discriminator="type"),
@@ -1950,6 +1983,7 @@ class AgentDefinition(BaseModel):
             "internal": "Internal",
             "ixp": "Ixp",
             "clientside": "ClientSide",
+            "businessrule": "BusinessRule",
             "unknown": "Unknown",
         }
         CONTEXT_MODE_MAP = {
