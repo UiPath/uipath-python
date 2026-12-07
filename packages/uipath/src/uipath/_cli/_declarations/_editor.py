@@ -17,7 +17,12 @@ from ._model import (
     SDK_IMPORT_LINE,
     Declaration,
 )
-from ._parser import ParsedDeclaration, ParsedDeclarations, parse_declarations
+from ._parser import (
+    ClassInfo,
+    ParsedDeclaration,
+    ParsedDeclarations,
+    parse_declarations,
+)
 
 _DEFAULT_INDENT = "    "
 _FALLBACK_IDENTIFIER = "resource"
@@ -159,6 +164,29 @@ def _line_end(lines: list[str], index: int) -> str:
     return "\r" if 0 <= index < len(lines) and lines[index].endswith("\r") else ""
 
 
+def _editable_class(parsed: ParsedDeclarations, file_name: str) -> ClassInfo:
+    """The ``ProjectResources`` class a declaration can be added to, or why it cannot."""
+    info = parsed.project_resources
+    if info is None:
+        raise DeclarationsFileError(
+            f"{file_name} exists but has no `class {CLASS_NAME}:` at module level. "
+            f"Add the declaration by hand, or move your declarations into that class."
+        )
+    if info.inline:
+        raise DeclarationsFileError(
+            f"{file_name}:{info.lineno}: the body of `class {CLASS_NAME}` starts on the "
+            f"class header's line; put its members on their own indented lines, then run the command again."
+        )
+    return info
+
+
+def _with_sdk_import(lines: list[str]) -> list[str]:
+    """``lines`` with the SDK import added where Python allows it."""
+    at = _import_insertion_index("\n".join(lines), lines)
+    lines.insert(at, SDK_IMPORT_LINE + _line_end(lines, at - 1))
+    return lines
+
+
 def insert_declaration(
     source: str, declaration: Declaration, file_name: str
 ) -> InsertResult:
@@ -179,18 +207,7 @@ def insert_declaration(
     if parsed.find(declaration.kind, declaration.key) is not None:
         return InsertResult(source=source, added=False, attribute=None)
 
-    info = parsed.project_resources
-    if info is None:
-        raise DeclarationsFileError(
-            f"{file_name} exists but has no `class {CLASS_NAME}:` at module level. "
-            f"Add the declaration by hand, or move your declarations into that class."
-        )
-
-    if info.inline:
-        raise DeclarationsFileError(
-            f"{file_name}:{info.lineno}: the body of `class {CLASS_NAME}` starts on the "
-            f"class header's line; put its members on their own indented lines, then run the command again."
-        )
+    info = _editable_class(parsed, file_name)
     attribute = to_python_identifier(_identifier_source(declaration), info.taken)
     lines = source.split("\n")
     body_start, body_end = info.body_lines
@@ -201,18 +218,15 @@ def insert_declaration(
         lines[body_start - 1 : body_end] = [line]
     else:
         lines.insert(body_end, line)
-
     if not parsed.imports_helper:
-        updated = "\n".join(lines)
-        at = _import_insertion_index(updated, lines)
-        lines.insert(at, SDK_IMPORT_LINE + _line_end(lines, at - 1))
+        lines = _with_sdk_import(lines)
     return InsertResult(source="\n".join(lines), added=True, attribute=attribute)
 
 
 def remove_declaration(
-    source: str, parsed: ParsedDeclarations, target: ParsedDeclaration, file_name: str
+    source: str, target: ParsedDeclaration, file_name: str
 ) -> RemoveResult:
-    """Removes ``target``, one of ``parsed.declarations``: the whole statement that holds it.
+    """Removes ``target``, a declaration read from ``source``: the whole statement that holds it.
 
     Raises:
         DeclarationsFileError: The declaration is nested in a larger

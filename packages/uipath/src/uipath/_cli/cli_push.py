@@ -50,6 +50,11 @@ def get_org_scoped_url(base_url: str) -> str:
     return org_scoped_url
 
 
+def _read_bindings(root: str) -> Bindings:
+    with open(Path(root) / UiPathConfig.bindings_file_path, "r") as f:
+        return Bindings.model_validate_json(f.read())
+
+
 async def create_resources(studio_client: StudioClient, root: str = ".") -> None:
     """Imports the resources ``root``'s ``bindings.json`` names into the Studio Web project's solution."""
     console.info("\nImporting referenced resources to Studio Web project...")
@@ -58,8 +63,7 @@ async def create_resources(studio_client: StudioClient, root: str = ".") -> None
 
     uipath = UiPath()
 
-    with open(Path(root) / UiPathConfig.bindings_file_path, "r") as f:
-        bindings = Bindings.model_validate_json(f.read())
+    bindings = await asyncio.to_thread(_read_bindings, root)
 
     supported_virtual_kinds = await fetch_supported_virtual_kinds(studio_client)
 

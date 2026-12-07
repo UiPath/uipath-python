@@ -140,6 +140,49 @@ def _checked_type(kind: str, type_: str | None) -> str | None:
     return type_.lower() if kind in ("asset", "bucket") else type_
 
 
+def _connection_from_options(
+    name: str | None,
+    connection_id: str | None,
+    connector: str | None,
+    other_options_given: bool,
+) -> Any:
+    from ._declarations._model import (
+        CONNECTION_ID_PATTERN,
+        CONNECTION_KIND,
+        Declaration,
+    )
+
+    if not (connection_id or "").strip() or not (connector or "").strip():
+        _fail(
+            "A connection is declared by its id and connector key: pass --id and "
+            "--connector (uip codedagent resources add looks them up by name)."
+        )
+    assert connection_id is not None
+    if not CONNECTION_ID_PATTERN.match(connection_id):
+        _fail(f'"{connection_id}" is not a connection id (a GUID).')
+    if other_options_given:
+        _fail("--folder-path, --type and --version do not apply to a connection.")
+    return Declaration(
+        kind=CONNECTION_KIND,
+        name=name or "",
+        folder_path="",
+        type=connector,
+        id=connection_id,
+    )
+
+
+def _declared_folder(kind: str, name: str, folder_path: str | None) -> str:
+    """The folder a declaration gets; an entity never has one, as in `uip`."""
+    from ._declarations._model import ENTITY_KIND, normalize_folder_path
+
+    if kind == ENTITY_KIND and folder_path is not None:
+        _warn(
+            f"--folder-path is ignored for an entity: {name} is declared without a folder."
+        )
+        return ""
+    return normalize_folder_path(folder_path) or ""
+
+
 def _declaration_from_options(
     name: str | None,
     kind: str,
@@ -149,28 +192,14 @@ def _declaration_from_options(
     connector: str | None,
     version: str | None,
 ) -> Any:
-    from ._declarations._model import (
-        CONNECTION_ID_PATTERN,
-        CONNECTION_KIND,
-        ENTITY_KIND,
-        SKILL_BUNDLE_KIND,
-        Declaration,
-        normalize_folder_path,
-    )
+    from ._declarations._model import CONNECTION_KIND, SKILL_BUNDLE_KIND, Declaration
 
     if kind == CONNECTION_KIND:
-        if not (connection_id or "").strip() or not (connector or "").strip():
-            _fail(
-                "A connection is declared by its id and connector key: pass --id and "
-                "--connector (uip codedagent resources add looks them up by name)."
-            )
-        assert connection_id is not None
-        if not CONNECTION_ID_PATTERN.match(connection_id):
-            _fail(f'"{connection_id}" is not a connection id (a GUID).')
-        if folder_path is not None or type_ is not None or version is not None:
-            _fail("--folder-path, --type and --version do not apply to a connection.")
-        return Declaration(
-            kind=kind, name=name or "", folder_path="", type=connector, id=connection_id
+        return _connection_from_options(
+            name,
+            connection_id,
+            connector,
+            folder_path is not None or type_ is not None or version is not None,
         )
     if not name or not name.strip():
         _fail("Pass the resource name, as Orchestrator shows it.")
@@ -181,19 +210,22 @@ def _declaration_from_options(
     assert name is not None
     if version is not None and version.strip().lower() in ("", "latest"):
         version = None
-    if kind == ENTITY_KIND and folder_path is not None:
-        # Same as `uip`: an entity is found by name across the tenant and never declares a folder.
-        _warn(
-            f"--folder-path is ignored for an entity: {name} is declared without a folder."
-        )
-        folder_path = None
     return Declaration(
         kind=kind,
         name=name,
-        folder_path=normalize_folder_path(folder_path) or "",
+        folder_path=_declared_folder(kind, name, folder_path),
         type=_checked_type(kind, type_),
         version=version,
     )
+
+
+def _saved_field(field_name: str, value: str | None) -> str:
+    """How the file's declaration reads for a field: ``with type text``, ``as latest``, ``without a type``."""
+    if value:
+        return f"with {field_name} {value}"
+    if field_name == "version":
+        return "as latest"
+    return f"without a {field_name}"
 
 
 def _check_saved_declaration(
@@ -231,18 +263,9 @@ def _check_saved_declaration(
         wanted = getattr(declaration, field_name)
         has = getattr(current, field_name)
         if has != wanted:
-            described = (
-                f"with {field_name} {has}"
-                if has
-                else (
-                    "as latest"
-                    if field_name == "version"
-                    else f"without a {field_name}"
-                )
-            )
             _fail(
                 f"{declaration.label} is already declared in {file.relative_path}:"
-                f"{saved.lineno} {described}. Edit or remove that line to change the "
+                f"{saved.lineno} {_saved_field(field_name, has)}. Edit or remove that line to change the "
                 f"{field_name}, then run the command again."
             )
 
@@ -388,7 +411,10 @@ def add(
         return
     if result.added:
         write_declarations_file(file, result.source)
+    _report_added(file, declaration, result)
 
+
+def _report_added(file: Any, declaration: Any, result: Any) -> None:
     if _wants_json():
         _emit(
             {
@@ -399,20 +425,20 @@ def add(
             }
         )
         return
-    if result.added:
-        verb = "Created" if not file.exists else "Updated"
-        console.success(
-            f"{verb} {click.style(file.relative_path, fg='cyan')}: "
-            f"{click.style(result.attribute or '', fg='cyan')} = {_describe(declaration)}"
-        )
-        console.hint(
-            f"Run {click.style('uipath resources generate-bindings', fg='cyan')} to regenerate "
-            f"bindings.json now; pack and push do it for you."
-        )
-    else:
+    if not result.added:
         console.info(
             f"{_describe(declaration)} is already declared in {file.relative_path}."
         )
+        return
+    verb = "Created" if not file.exists else "Updated"
+    console.success(
+        f"{verb} {click.style(file.relative_path, fg='cyan')}: "
+        f"{click.style(result.attribute or '', fg='cyan')} = {_describe(declaration)}"
+    )
+    console.hint(
+        f"Run {click.style('uipath resources generate-bindings', fg='cyan')} to regenerate "
+        f"bindings.json now; pack and push do it for you."
+    )
 
 
 @resources.command(name="list")
@@ -540,44 +566,14 @@ def remove(
     for diagnostic in parsed.diagnostics:
         _warn(diagnostic)
 
-    matches = [
-        candidate
-        for candidate in parsed.declarations
-        if (wanted_kind is None or candidate.declaration.kind == wanted_kind)
-        and (not name or candidate.declaration.name == name)
-        and (connection_id is None or candidate.declaration.id == connection_id)
-        and (
-            wanted_folder is None or candidate.declaration.folder_path == wanted_folder
-        )
-    ]
-    asked = " ".join(
-        part
-        for part in [
-            wanted_kind or "resource",
-            f'"{name}"' if name else "",
-            f"with id {connection_id}" if connection_id else "",
-            f'in folder "{wanted_folder}"'
-            if wanted_folder
-            else ("without a folder" if wanted_folder == "" else ""),
-        ]
-        if part
+    asked = _describe_request(wanted_kind, name, connection_id, wanted_folder)
+    target = _the_one_match(
+        _matching_declarations(parsed, wanted_kind, name, connection_id, wanted_folder),
+        asked,
+        file.relative_path,
     )
-    if not matches:
-        _fail(
-            f"No {asked} is declared in {file.relative_path}. "
-            f"Run `uipath resources list` to see the declarations."
-        )
-    if len(matches) > 1:
-        listed = "; ".join(
-            f"line {m.lineno}: {_describe(m.declaration)}" for m in matches
-        )
-        _fail(
-            f"{asked} matches {len(matches)} declarations in {file.relative_path}: {listed}. "
-            f"Pass --kind, --folder-path or --id to pick one."
-        )
-    target = matches[0]
     try:
-        result = remove_declaration(file.content, parsed, target, file.relative_path)
+        result = remove_declaration(file.content, target, file.relative_path)
     except DeclarationsFileError as error:
         _fail(str(error))
         return
@@ -603,6 +599,58 @@ def remove(
             f"Code that still uses ProjectResources.{result.attribute} needs updating; "
             f"the binding leaves bindings.json at the next `uipath resources generate-bindings`, pack or push."
         )
+
+
+def _matching_declarations(
+    parsed: Any,
+    kind: str | None,
+    name: str | None,
+    connection_id: str | None,
+    folder: str | None,
+) -> list[Any]:
+    """The declarations that match every option given; an option left out matches anything."""
+    return [
+        candidate
+        for candidate in parsed.declarations
+        if (kind is None or candidate.declaration.kind == kind)
+        and (not name or candidate.declaration.name == name)
+        and (connection_id is None or candidate.declaration.id == connection_id)
+        and (folder is None or candidate.declaration.folder_path == folder)
+    ]
+
+
+def _describe_request(
+    kind: str | None, name: str | None, connection_id: str | None, folder: str | None
+) -> str:
+    """What the user asked to remove, for the messages: ``asset "Review" in folder "Shared"``."""
+    parts = [kind or "resource"]
+    if name:
+        parts.append(f'"{name}"')
+    if connection_id:
+        parts.append(f"with id {connection_id}")
+    if folder:
+        parts.append(f'in folder "{folder}"')
+    elif folder == "":
+        parts.append("without a folder")
+    return " ".join(parts)
+
+
+def _the_one_match(matches: list[Any], asked: str, file_name: str) -> Any:
+    """The single matching declaration; none or several is an error that names them."""
+    if not matches:
+        _fail(
+            f"No {asked} is declared in {file_name}. "
+            f"Run `uipath resources list` to see the declarations."
+        )
+    if len(matches) > 1:
+        listed = "; ".join(
+            f"line {m.lineno}: {_describe(m.declaration)}" for m in matches
+        )
+        _fail(
+            f"{asked} matches {len(matches)} declarations in {file_name}: {listed}. "
+            f"Pass --kind, --folder-path or --id to pick one."
+        )
+    return matches[0]
 
 
 @resources.command(name="generate-bindings")

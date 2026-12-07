@@ -776,7 +776,8 @@ class TestBindingsRegeneration:
                 )
             result = runner.invoke(cli, ["pack", "./", "--nolock"], env={})
             assert result.exit_code == 0, result.output
-            assert "Updated" in result.output and "bindings.json" in result.output
+            assert "Updated" in result.output
+            assert "bindings.json" in result.output
             assert [
                 (r["resource"], r["key"]) for r in read_bindings()["resources"]
             ] == [

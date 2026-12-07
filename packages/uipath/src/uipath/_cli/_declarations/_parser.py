@@ -146,31 +146,32 @@ def _literal_keywords(call: ast.Call) -> dict[str, str] | str:
     return values
 
 
-def _to_declaration(method: str, values: dict[str, str]) -> Declaration | str:
-    """The declaration a call makes, or why it is not one."""
-    kind = KIND_METHODS[method]
-    if kind == CONNECTION_KIND:
-        unknown = set(values) - _CONNECTION_KEYWORDS
-        if unknown:
-            return f"has an argument a connection does not take: {', '.join(sorted(unknown))}"
-        connection_id = values.get("id")
-        if connection_id is None:
-            return "is missing an id"
-        if not CONNECTION_ID_PATTERN.match(connection_id):
-            return "has an id that is not a connection id (a GUID)"
-        connector = values.get("connector")
-        if connector is None:
-            return "is missing a connector"
-        if not connector.strip():
-            return "has an empty connector"
-        return Declaration(
-            kind=kind,
-            name=values.get("name", ""),
-            folder_path="",
-            type=connector,
-            id=connection_id,
+def _connection_declaration(values: dict[str, str]) -> Declaration | str:
+    unknown = set(values) - _CONNECTION_KEYWORDS
+    if unknown:
+        return (
+            f"has an argument a connection does not take: {', '.join(sorted(unknown))}"
         )
+    connection_id = values.get("id")
+    if connection_id is None:
+        return "is missing an id"
+    if not CONNECTION_ID_PATTERN.match(connection_id):
+        return "has an id that is not a connection id (a GUID)"
+    connector = values.get("connector")
+    if connector is None:
+        return "is missing a connector"
+    if not connector.strip():
+        return "has an empty connector"
+    return Declaration(
+        kind=CONNECTION_KIND,
+        name=values.get("name", ""),
+        folder_path="",
+        type=connector,
+        id=connection_id,
+    )
 
+
+def _allowed_keywords(kind: str) -> set[str]:
     allowed = set(_COMMON_KEYWORDS)
     if kind == ENTITY_KIND:
         # An entity is found by name across the tenant; it never names a folder.
@@ -179,7 +180,11 @@ def _to_declaration(method: str, values: dict[str, str]) -> Declaration | str:
         allowed.add("type")
     if kind == SKILL_BUNDLE_KIND:
         allowed.add("version")
-    unknown = set(values) - allowed
+    return allowed
+
+
+def _resource_declaration(kind: str, values: dict[str, str]) -> Declaration | str:
+    unknown = set(values) - _allowed_keywords(kind)
     if unknown:
         article = "an" if kind[0] in "aeiou" else "a"
         return f"has an argument {article} {kind} does not take: {', '.join(sorted(unknown))}"
@@ -201,6 +206,14 @@ def _to_declaration(method: str, values: dict[str, str]) -> Declaration | str:
         type=type_,
         version=version,
     )
+
+
+def _to_declaration(method: str, values: dict[str, str]) -> Declaration | str:
+    """The declaration a call makes, or why it is not one."""
+    kind = KIND_METHODS[method]
+    if kind == CONNECTION_KIND:
+        return _connection_declaration(values)
+    return _resource_declaration(kind, values)
 
 
 def _bound_name(statement: ast.stmt) -> str | None:
@@ -316,6 +329,34 @@ def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
     return None
 
 
+_StatementFacts = tuple[str | None, tuple[int, int] | None, bool]
+
+
+def _statement_facts(tree: ast.Module) -> dict[int, _StatementFacts]:
+    """For each declaring call that is a statement's whole value, keyed by the call node: the name it binds, its removable line span, and whether it is alone in its block."""
+    facts: dict[int, _StatementFacts] = {}
+    for parent, body in _statement_lists(tree):
+        for index, node in enumerate(body):
+            value = _statement_value(node)
+            if not (isinstance(value, ast.Call) and _declared_method(value)):
+                continue
+            span = (node.lineno, node.end_lineno or node.lineno)
+            facts[id(value)] = (
+                _bound_name(node),
+                span if _owns_its_lines(parent, body, index) else None,
+                len(body) == 1,
+            )
+    return facts
+
+
+def _read_call(call: ast.Call, method: str) -> Declaration | str:
+    """The declaration a ``resource.<method>(...)`` call makes, or why it is skipped."""
+    values = _literal_keywords(call)
+    if isinstance(values, str):
+        return values
+    return _to_declaration(method, values)
+
+
 def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
     """Reads the declarations in ``source``, the text of ``file_name``.
 
@@ -327,38 +368,22 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
     except SyntaxError as error:
         raise DeclarationsSyntaxError(file_name, error) from error
 
-    lines = source.split("\n")
+    facts = _statement_facts(tree)
     declarations: list[ParsedDeclaration] = []
     diagnostics: list[str] = []
-    # A call that is the whole value of a statement, keyed by its node, so the
-    # walk below knows which calls can be removed as one statement.
-    statements: dict[int, tuple[str | None, tuple[int, int] | None, bool]] = {}
-    for parent, body in _statement_lists(tree):
-        for index, node in enumerate(body):
-            value = _statement_value(node)
-            if not (isinstance(value, ast.Call) and _declared_method(value)):
-                continue
-            span = (node.lineno, node.end_lineno or node.lineno)
-            statements[id(value)] = (
-                _bound_name(node),
-                span if _owns_its_lines(parent, body, index) else None,
-                len(body) == 1,
-            )
-
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
         method = _declared_method(call)
         if method is None:
             continue
-        values = _literal_keywords(call)
-        result = values if isinstance(values, str) else _to_declaration(method, values)
+        result = _read_call(call, method)
         if isinstance(result, str):
             diagnostics.append(
                 f"{file_name}:{call.lineno}: resource.{method}() {result}; skipped"
             )
             continue
-        attribute, statement_lines, sole = statements.get(id(call), (None, None, False))
+        attribute, statement_lines, sole = facts.get(id(call), (None, None, False))
         declarations.append(
             ParsedDeclaration(
                 declaration=result,
@@ -373,6 +398,6 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
     return ParsedDeclarations(
         declarations=declarations,
         diagnostics=diagnostics,
-        project_resources=_class_info(tree, lines) if tree.body else None,
+        project_resources=_class_info(tree, source.split("\n")) if tree.body else None,
         imports_helper=_imports_helper(tree),
     )

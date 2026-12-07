@@ -231,7 +231,8 @@ class TestParse:
             'class ProjectResources: a = resource.queue(name="A")\n', FILE
         )
         assert parsed.resources == [Declaration(kind="queue", name="A")]
-        assert parsed.project_resources is not None and parsed.project_resources.inline
+        assert parsed.project_resources is not None
+        assert parsed.project_resources.inline
         assert parsed.declarations[0].statement_lines is None
 
     def test_every_bound_name_in_the_class_is_taken(self) -> None:
@@ -260,7 +261,8 @@ class TestParse:
             'class ProjectResources(\n    object\n): a = resource.queue(name="A")\n'
         )
         parsed = parse_declarations(source, FILE)
-        assert parsed.project_resources is not None and parsed.project_resources.inline
+        assert parsed.project_resources is not None
+        assert parsed.project_resources.inline
 
     def test_sole_statement_in_a_block_is_marked(self) -> None:
         source = src(
@@ -361,7 +363,8 @@ class TestInsert:
         result = insert_declaration(
             source, Declaration(kind="queue", name="Review 2"), FILE
         )
-        assert result.added and result.attribute == "review_2"
+        assert result.added
+        assert result.attribute == "review_2"
         assert result.source.endswith(
             '      return 1\n  review_2 = resource.queue(name="Review 2")\n'
         )
@@ -495,9 +498,7 @@ class TestRemove:
 
     def test_removes_the_whole_statement(self) -> None:
         parsed = parse_declarations(self.SOURCE, FILE)
-        result = remove_declaration(
-            self.SOURCE, parsed, self._target(parsed, "B"), FILE
-        )
+        result = remove_declaration(self.SOURCE, self._target(parsed, "B"), FILE)
         assert result.attribute == "b"
         assert (
             result.source
@@ -506,11 +507,9 @@ class TestRemove:
 
     def test_the_last_member_leaves_a_pass(self) -> None:
         parsed = parse_declarations(self.SOURCE, FILE)
-        once = remove_declaration(
-            self.SOURCE, parsed, self._target(parsed, "A"), FILE
-        ).source
+        once = remove_declaration(self.SOURCE, self._target(parsed, "A"), FILE).source
         parsed = parse_declarations(once, FILE)
-        twice = remove_declaration(once, parsed, self._target(parsed, "B"), FILE)
+        twice = remove_declaration(once, self._target(parsed, "B"), FILE)
         assert twice.source.endswith("class ProjectResources:\n    pass\n")
 
     @pytest.mark.parametrize(
@@ -526,10 +525,11 @@ class TestRemove:
     ) -> None:
         source = f"from uipath.resources import resource\n\n\nclass ProjectResources:\n{body}\n"
         parsed = parse_declarations(source, FILE)
+        target = self._target(parsed, "N")
         with pytest.raises(
             DeclarationsFileError, match=f"{FILE}:5: .*remove it by hand"
         ):
-            remove_declaration(source, parsed, self._target(parsed, "N"), FILE)
+            remove_declaration(source, target, FILE)
 
     def test_the_only_declaration_in_a_nested_block_leaves_a_pass(self) -> None:
         source = (
@@ -537,7 +537,7 @@ class TestRemove:
             '    a = resource.queue(name="A")\n    if os.name == "nt":\n        b = resource.queue(name="B")\n'
         )
         parsed = parse_declarations(source, FILE)
-        result = remove_declaration(source, parsed, self._target(parsed, "B"), FILE)
+        result = remove_declaration(source, self._target(parsed, "B"), FILE)
         assert result.source.endswith('    if os.name == "nt":\n        pass\n')
         compile(result.source, FILE, "exec")
 
@@ -783,7 +783,8 @@ class TestSyncBindings:
             ("asset", "A"),
         ]
         again = sync_bindings(str(tmp_path))
-        assert again is not None and not again.changed
+        assert again is not None
+        assert not again.changed
         assert not [name for name in os.listdir(tmp_path) if name.endswith(".tmp")]
 
     def test_an_unreadable_declaration_keeps_the_previous_bindings(
@@ -817,9 +818,8 @@ class TestSyncBindings:
             'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n'
         )
         sync = sync_bindings(str(tmp_path))
-        assert sync is not None and sync.declarations_file == os.path.join(
-            "src", "uipath_resources.py"
-        )
+        assert sync is not None
+        assert sync.declarations_file == os.path.join("src", "uipath_resources.py")
         assert (tmp_path / "bindings.json").exists()
 
     def test_a_broken_bindings_file_stops_the_sync(self, tmp_path) -> None:
