@@ -225,76 +225,84 @@ def debug(
                                 **new_runtime_kwargs,
                             )
 
-                            if governance_bootstrap is not None:
-                                runtime = governance_bootstrap.wrap_runtime(
+                            debug_runtime: UiPathDebugRuntime | None = None
+                            delegate_runtime: (
+                                UiPathDebugRuntime | UiPathMockRuntime | None
+                            ) = None
+                            try:
+                                if governance_bootstrap is not None:
+                                    runtime = governance_bootstrap.wrap_runtime(
+                                        runtime,
+                                        agent_name=entrypoint,
+                                        runtime_id=governance_runtime_id,
+                                    )
+
+                                runtime = await wrap_with_managed_workspace(
                                     runtime,
-                                    agent_name=entrypoint,
+                                    factory=factory,
+                                    settings=factory_settings,
                                     runtime_id=governance_runtime_id,
+                                    job_id=ctx.job_id,
+                                    conversation_id=ctx.conversation_id,
                                 )
 
-                            runtime = await wrap_with_managed_workspace(
-                                runtime,
-                                factory=factory,
-                                settings=factory_settings,
-                                runtime_id=governance_runtime_id,
-                                job_id=ctx.job_id,
-                                conversation_id=ctx.conversation_id,
-                            )
+                                delegate = runtime
+                                if ctx.conversation_id and ctx.exchange_id:
+                                    chat_bridge: UiPathChatProtocol = get_chat_bridge(
+                                        context=ctx
+                                    )
+                                    chat_runtime = UiPathChatRuntime(
+                                        delegate=delegate, chat_bridge=chat_bridge
+                                    )
+                                    delegate = chat_runtime
 
-                            delegate = runtime
-                            if ctx.conversation_id and ctx.exchange_id:
-                                chat_bridge: UiPathChatProtocol = get_chat_bridge(
-                                    context=ctx
+                                debug_runtime = UiPathDebugRuntime(
+                                    delegate=delegate,
+                                    debug_bridge=debug_bridge,
+                                    trigger_poll_interval=trigger_poll_interval,
                                 )
-                                chat_runtime = UiPathChatRuntime(
-                                    delegate=delegate, chat_bridge=chat_bridge
-                                )
-                                delegate = chat_runtime
 
-                            debug_runtime = UiPathDebugRuntime(
-                                delegate=delegate,
-                                debug_bridge=debug_bridge,
-                                trigger_poll_interval=trigger_poll_interval,
-                            )
+                                # Build mocking context with agent model for simulations
+                                schema = await runtime.get_schema()
+                                agent_model = None
+                                if schema.metadata and "settings" in schema.metadata:
+                                    agent_model = schema.metadata["settings"].get(
+                                        "model"
+                                    )
+                                agent_max_tokens = get_agent_max_tokens(schema)
 
-                            # Build mocking context with agent model for simulations
-                            schema = await runtime.get_schema()
-                            agent_model = None
-                            if schema.metadata and "settings" in schema.metadata:
-                                agent_model = schema.metadata["settings"].get("model")
-                            agent_max_tokens = get_agent_max_tokens(schema)
-
-                            delegate_runtime: UiPathDebugRuntime | UiPathMockRuntime = (
-                                debug_runtime
-                            )
-                            if simulation_config:
-                                mocking_context = build_mocking_context(
-                                    simulation_config, agent_model, agent_max_tokens
-                                )
-                                if mocking_context:
+                                delegate_runtime = debug_runtime
+                                if simulation_config:
+                                    mocking_context = build_mocking_context(
+                                        simulation_config, agent_model, agent_max_tokens
+                                    )
+                                    if mocking_context:
+                                        delegate_runtime = UiPathMockRuntime(
+                                            delegate=debug_runtime,
+                                            mocking_context=mocking_context,
+                                        )
+                                else:
+                                    mocking_context = load_simulation_config(
+                                        agent_model=agent_model,
+                                        agent_max_tokens=agent_max_tokens,
+                                    )
                                     delegate_runtime = UiPathMockRuntime(
                                         delegate=debug_runtime,
                                         mocking_context=mocking_context,
                                     )
-                            else:
-                                mocking_context = load_simulation_config(
-                                    agent_model=agent_model,
-                                    agent_max_tokens=agent_max_tokens,
-                                )
-                                delegate_runtime = UiPathMockRuntime(
-                                    delegate=debug_runtime,
-                                    mocking_context=mocking_context,
-                                )
 
-                            try:
                                 ctx.result = await delegate_runtime.execute(
                                     ctx.get_input(),
                                     options=UiPathExecuteOptions(resume=resume),
                                 )
                             finally:
-                                if delegate_runtime is not debug_runtime:
+                                if (
+                                    delegate_runtime is not None
+                                    and delegate_runtime is not debug_runtime
+                                ):
                                     await delegate_runtime.dispose()
-                                await debug_runtime.dispose()
+                                if debug_runtime is not None:
+                                    await debug_runtime.dispose()
                                 if chat_runtime:
                                     await chat_runtime.dispose()
                                 await runtime.dispose()

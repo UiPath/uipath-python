@@ -37,3 +37,8 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> FakeSdk:
     fake = FakeSdk()
     monkeypatch.setattr("uipath._utils._managed_workspace.UiPath", lambda: fake)
     return fake
+
+
+@pytest.fixture
+def managed_workspace_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UIPATH_FEATURE_EnableManagedWorkspace", "true")

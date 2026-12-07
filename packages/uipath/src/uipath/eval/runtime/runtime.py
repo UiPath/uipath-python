@@ -355,13 +355,13 @@ class UiPathEvalRuntime:
 
         self._storage: UiPathRuntimeStorageProtocol | None = None
         self._factory_settings: UiPathRuntimeFactorySettings | None = None
+        self._factory_settings_loaded = False
 
     async def __aenter__(self) -> UiPathEvalRuntime:
         """Async context manager entry - initialize storage and start coverage if enabled."""
         if self.context.report_coverage:
             self.coverage.start()
         self._storage = await self.factory.get_storage()
-        self._factory_settings = await self.factory.get_settings()
 
         return self
 
@@ -374,6 +374,12 @@ class UiPathEvalRuntime:
     async def get_schema(self) -> UiPathRuntimeSchema:
         """Get the runtime schema from context."""
         return self.context.runtime_schema
+
+    async def _get_factory_settings(self) -> UiPathRuntimeFactorySettings | None:
+        if not self._factory_settings_loaded:
+            self._factory_settings = await self.factory.get_settings()
+            self._factory_settings_loaded = True
+        return self._factory_settings
 
     @contextmanager
     def _mocker_cache(self) -> Iterator[None]:
@@ -407,7 +413,7 @@ class UiPathEvalRuntime:
                 f"Please run with a single evaluation using --eval-ids to specify one evaluation."
             )
 
-        factory_settings = self._factory_settings
+        factory_settings = await self._get_factory_settings()
         agent_type = factory_settings.agent_type if factory_settings else None
 
         await self.event_bus.publish(
@@ -1041,7 +1047,7 @@ class UiPathEvalRuntime:
             eval_runtime = await wrap_with_managed_workspace(
                 eval_runtime,
                 factory=self.factory,
-                settings=self._factory_settings,
+                settings=await self._get_factory_settings(),
                 runtime_id=runtime_id,
                 job_id=self.context.job_id,
             )

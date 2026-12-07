@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
+
+import pytest
 
 from tests.cli.utils.workspace_fakes import (
     OPTED_IN,
@@ -15,12 +17,14 @@ from tests.cli.utils.workspace_fakes import (
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
 from uipath.eval.helpers import EvalHelpers
-from uipath.eval.runtime import UiPathEvalContext, evaluate
+from uipath.eval.runtime import UiPathEvalContext, UiPathEvalRuntime, evaluate
 from uipath.eval.runtime.events import EvaluationEvents
 from uipath.runtime import UiPathRuntimeFactorySettings, UiPathRuntimeStatus
 
 JOB_ID = str(uuid.uuid4())
 EVAL_SET = Path(__file__).parent / "evals" / "eval-sets" / "default.json"
+
+pytestmark = pytest.mark.usefixtures("managed_workspace_enabled")
 
 
 async def _eval_context(items: int = 1) -> UiPathEvalContext:
@@ -64,17 +68,40 @@ async def test_eval_uploads_each_suspended_item_workspace(sdk: FakeSdk) -> None:
     assert {key[0] for key in storage.values if key[1:] == REGISTRY} == set(item_ids)
 
 
-async def test_eval_set_run_carries_the_factory_agent_type(sdk: FakeSdk) -> None:
+async def _run_with_evaluate(
+    factory: WorkspaceFactory, context: UiPathEvalContext, event_bus: EventBus
+) -> None:
+    await evaluate(factory, UiPathTraceManager(), context, event_bus)
+
+
+async def _run_without_context_manager(
+    factory: WorkspaceFactory, context: UiPathEvalContext, event_bus: EventBus
+) -> None:
+    await UiPathEvalRuntime(context, factory, UiPathTraceManager(), event_bus).execute()
+
+
+@pytest.mark.parametrize(
+    "run",
+    [_run_with_evaluate, _run_without_context_manager],
+    ids=["evaluate", "direct"],
+)
+async def test_eval_set_run_carries_the_factory_agent_type(
+    run: Callable[[WorkspaceFactory, UiPathEvalContext, EventBus], Awaitable[None]],
+    sdk: FakeSdk,
+) -> None:
     created: list[Any] = []
+
+    async def on_created(event: Any) -> None:
+        created.append(event)
+
     event_bus = EventBus()
-    event_bus.subscribe(EvaluationEvents.CREATE_EVAL_SET_RUN, created.append)
+    event_bus.subscribe(EvaluationEvents.CREATE_EVAL_SET_RUN, on_created)
     settings = UiPathRuntimeFactorySettings(
         managed_workspace=True, agent_type="uipath_coded"
     )
 
-    await evaluate(
+    await run(
         _suspending_factory(MemoryStorage(), settings),
-        UiPathTraceManager(),
         await _eval_context(),
         event_bus,
     )
