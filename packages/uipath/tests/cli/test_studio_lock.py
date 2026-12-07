@@ -430,15 +430,18 @@ class TestWritesOutsideASession:
         (write,) = requests_to(httpx_mock, "DELETE", DELETE_ITEM_URL)
         assert HEADER_SW_LOCK_KEY not in write.headers
 
-    async def test_write_rejected_with_423_raises_lock_unavailable(
-        self, httpx_mock: HTTPXMock
+    @pytest.mark.parametrize("status_code", [409, 423])
+    async def test_write_rejected_as_lock_conflict_raises_lock_unavailable(
+        self, httpx_mock: HTTPXMock, status_code: int
     ):
         httpx_mock.add_response(
             method="GET",
             url=LEGACY_LOCK_URL,
             json={"projectLockKey": None, "solutionLockKey": None},
         )
-        httpx_mock.add_response(method="DELETE", url=DELETE_ITEM_URL, status_code=423)
+        httpx_mock.add_response(
+            method="DELETE", url=DELETE_ITEM_URL, status_code=status_code
+        )
 
         with pytest.raises(ProjectLockUnavailableError):
             await StudioClient(PROJECT_ID).delete_item_async("item-1")
@@ -475,3 +478,38 @@ async def test_resource_writes_carry_the_session_lock(httpx_mock: HTTPXMock):
     client = StudioClient(PROJECT_ID)
     async with client.lock_session():
         await client.create_referenced_resource(request)
+
+
+@pytest.mark.parametrize("status_code", [409, 423])
+async def test_resource_write_lock_conflict_aborts_instead_of_counting_as_failure(
+    httpx_mock: HTTPXMock, status_code: int
+):
+    """_execute_action swallows EnrichedException for virtual resources; a lock conflict must not be one."""
+    from uipath._cli._utils._studio_project import VirtualResourceRequest
+
+    httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+    httpx_mock.add_response(
+        method="GET",
+        url=LEGACY_LOCK_URL,
+        json={"projectLockKey": "held-key", "solutionLockKey": None},
+    )
+    httpx_mock.add_response(
+        url=PROJECT_URL, json={"solutionId": SOLUTION_ID, "projectType": "Agent"}
+    )
+    httpx_mock.add_response(
+        url=f"{BASE_URL}/studio_/backend/api/resourcebuilder/solutions/{SOLUTION_ID}/entities",
+        json={"resources": []},
+    )
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE_URL}/studio_/backend/api/resourcebuilder/solutions/{SOLUTION_ID}/resources/virtual",
+        match_headers={HEADER_SW_LOCK_KEY: "held-key"},
+        status_code=status_code,
+    )
+
+    client = StudioClient(PROJECT_ID)
+    with pytest.raises(ProjectLockUnavailableError):
+        async with client.lock_session():
+            await client.create_virtual_resource(
+                VirtualResourceRequest(name="n", kind="asset")
+            )

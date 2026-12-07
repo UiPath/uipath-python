@@ -30,6 +30,7 @@ from ._studio_lock import (
     LockInfo,
     ProjectLockUnavailableError,
     create_lock_provider,
+    raise_if_lock_conflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -508,10 +509,7 @@ def with_lock_retry(func: Callable[..., Any]) -> Callable[..., Any]:
 
             return await func(self, *args, **kwargs)
         except EnrichedException as e:
-            if e.status_code == 423:
-                raise ProjectLockUnavailableError(
-                    "Project is locked by another operation. Please try again later."
-                ) from e
+            raise_if_lock_conflict(e)
             raise
 
     return wrapper
@@ -595,6 +593,16 @@ class StudioClient:
     def _lock_headers(self) -> dict[str, str]:
         lock_key = self._session_lock_key()
         return {HEADER_SW_LOCK_KEY: lock_key} if lock_key else {}
+
+    async def _request_resource_write(self, method: str, **kwargs: Any) -> Any:
+        """A resource-builder write; a lock conflict aborts the push instead of counting as a failed resource."""
+        try:
+            return await self.uipath.api_client.request_async(
+                method, scoped="org", **kwargs
+            )
+        except EnrichedException as e:
+            raise_if_lock_conflict(e)
+            raise
 
     @asynccontextmanager
     async def lock_session(self) -> AsyncIterator[LockInfo]:
@@ -897,10 +905,9 @@ class StudioClient:
             return VirtualResourceResult(status=Status.UNCHANGED)
 
         solution_id = await self._get_solution_id()
-        response = await self.uipath.api_client.request_async(
+        response = await self._request_resource_write(
             "POST",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/virtual",
-            scoped="org",
             json=virtual_resource_request.model_dump(exclude_none=True),
             headers=self._lock_headers(),
         )
@@ -926,10 +933,9 @@ class StudioClient:
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
         solution_id = await self._get_solution_id()
-        response = await self.uipath.api_client.request_async(
+        response = await self._request_resource_write(
             "POST",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/reference",
-            scoped="org",
             json=referenced_resource_request.model_dump(
                 by_alias=True, exclude_none=True
             ),
@@ -944,10 +950,9 @@ class StudioClient:
         solution_id = await self._get_solution_id()
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
-        await self.uipath.api_client.request_async(
+        await self._request_resource_write(
             "PATCH",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/{resource_key}/configuration",
-            scoped="org",
             json=new_specs,
             headers={HEADER_TENANT_ID: tenant_id, **self._lock_headers()},
         )
