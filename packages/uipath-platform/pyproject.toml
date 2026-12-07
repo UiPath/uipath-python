@@ -136,9 +136,6 @@ exclude-newer = "2 days"
 [tool.uv.exclude-newer-package]
 uipath-core = false
 
-[tool.uv.sources]
-uipath-core = { path = "../uipath-core", editable = true }
-
 [[tool.uv.index]]
 name = "testpypi"
 url = "https://test.pypi.org/simple/"

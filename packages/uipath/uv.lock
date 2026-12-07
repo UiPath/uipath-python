@@ -3,7 +3,7 @@ revision = 3
 requires-python = ">=3.11"
 
 [options]
-exclude-newer = "2026-11-24T09:19:03.0927496Z"
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
@@ -2801,7 +2801,7 @@ requires-dist = [
     { name = "rich", specifier = ">=14.2.0" },
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "truststore", specifier = ">=0.10.1" },
-    { name = "uipath-core", editable = "../uipath-core" },
+    { name = "uipath-core", specifier = ">=0.5.35,<0.6.0" },
     { name = "uipath-ipc", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-ipc", marker = "extra == 'ipc'", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-platform", editable = "../uipath-platform" },
@@ -2843,33 +2843,15 @@ dev = [
 [[package]]
 name = "uipath-core"
 version = "0.5.36"
-source = { editable = "../uipath-core" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
     { name = "opentelemetry-sdk" },
     { name = "pydantic" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "opentelemetry-instrumentation", specifier = ">=0.60b0,<1.0.0" },
-    { name = "opentelemetry-sdk", specifier = ">=1.45.2,<1.46" },
-    { name = "pydantic", specifier = ">=2.12.5,<3.0.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "bandit", specifier = ">=1.8.2" },
-    { name = "mypy", specifier = ">=1.14.1" },
-    { name = "pre-commit", specifier = ">=4.1.0" },
-    { name = "pytest", specifier = ">=7.4.0" },
-    { name = "pytest-asyncio", specifier = ">=1.0.0" },
-    { name = "pytest-cov", specifier = ">=4.1.0" },
-    { name = "pytest-httpx", specifier = ">=0.35.0" },
-    { name = "pytest-mock", specifier = ">=3.11.1" },
-    { name = "pytest-trio", specifier = ">=0.8.0" },
-    { name = "ruff", specifier = ">=0.9.4" },
-    { name = "rust-just", specifier = ">=1.39.0" },
+sdist = { url = "https://files.pythonhosted.org/packages/32/82/31a9adddbdf67984e556a0b3d5513885a07eae76484d59a114e972c3d02d/uipath_core-0.5.36.tar.gz", hash = "sha256:76b47c3e0810fe92a09a29dcc75bd6256918060ddecbbd793baa91b03a607440", size = 131461, upload-time = "2026-12-04T17:56:16.041Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ed/2a/2cc334d50fa256b7887d584b12dac538aed09bb536a9151448495253ffcf/uipath_core-0.5.36-py3-none-any.whl", hash = "sha256:c0adbe62d070923ff62d5012d5744ae22128d3dd763ec1d8f500b2767017a57c", size = 55396, upload-time = "2026-12-04T17:56:14.672Z" },
 ]
 
 [[package]]
@@ -2905,7 +2887,7 @@ requires-dist = [
     { name = "sqlparse", specifier = ">=0.6.1,<0.7.0" },
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "truststore", specifier = ">=0.10.1" },
-    { name = "uipath-core", editable = "../uipath-core" },
+    { name = "uipath-core", specifier = ">=0.5.35,<0.6.0" },
 ]
 
 [package.metadata.requires-dev]
