@@ -5605,6 +5605,21 @@ class TestBusinessRuleTool:
         assert resource.properties.decision_names is None
         assert resource.properties.version is None
 
+    def test_settings_expose_a_timeout_only(self):
+        """The storage schema drops job-retry settings; the typed model must not offer them."""
+        record = {
+            **_BUSINESS_RULE_TOOL,
+            "settings": {"timeout": 60, "maxAttempts": 3, "retryDelay": 5},
+        }
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert set(type(resource.settings).model_fields) == {"timeout"}
+        assert resource.settings.timeout == 60
+
     def test_round_trip_by_alias(self):
         config = AgentDefinition.model_validate(
             _business_rule_json(_BUSINESS_RULE_TOOL)

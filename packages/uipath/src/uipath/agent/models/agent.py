@@ -1431,6 +1431,12 @@ class AgentBusinessRuleToolProperties(BaseResourceProperties):
     version: Optional[str] = Field(None, alias="version")
 
 
+class AgentBusinessRuleToolSettings(BaseCfg):
+    """Business rule tool settings: a timeout only, as there is no job to retry."""
+
+    timeout: Optional[int] = Field(None)
+
+
 class AgentBusinessRuleToolResourceConfig(BaseAgentToolResourceConfig):
     """Agent business rule tool resource configuration model.
 
@@ -1441,7 +1447,9 @@ class AgentBusinessRuleToolResourceConfig(BaseAgentToolResourceConfig):
     type: Literal[AgentToolType.BUSINESS_RULE] = AgentToolType.BUSINESS_RULE
     output_schema: Dict[str, Any] = Field(EMPTY_SCHEMA, alias="outputSchema")
     properties: AgentBusinessRuleToolProperties
-    settings: AgentToolSettings = Field(default_factory=AgentToolSettings)
+    settings: AgentBusinessRuleToolSettings = Field(
+        default_factory=AgentBusinessRuleToolSettings
+    )
     arguments: Dict[str, Any] = Field(default_factory=dict)
     argument_properties: Dict[str, AgentToolArgumentProperties] = Field(
         {}, alias="argumentProperties"
