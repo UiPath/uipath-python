@@ -13,6 +13,7 @@ so Solutions and Orchestrator read them as they read theirs.
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,21 +34,37 @@ class BindingsFileError(Exception):
     """The existing ``bindings.json`` cannot be read, so nothing is derived over it."""
 
 
+class BindingsDerivationError(Exception):
+    """Some declarations cannot become bindings, so none are written.
+
+    A declaration the parser cannot read, or two declarations that collide on
+    one binding key, would leave the package without a binding the code
+    relies on; the previous ``bindings.json`` is kept until the file is fixed.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = problems
+        super().__init__("\n".join(problems))
+
+
 @dataclass(frozen=True)
 class DerivedBindings:
     """The bindings document derived from a set of declarations.
 
     Attributes:
-        document: The ``bindings.json`` content.
+        document: The ``bindings.json`` content: the base document with its
+            ``resources`` replaced, so other top-level fields (``$schema``) stay.
         derived: Entries written from declarations.
         kept: Entries kept from the base document.
-        diagnostics: Declarations that collide with an earlier one of the same kind and key.
+        warnings: Repeated declarations of one resource with different types or versions; the first is used.
+        errors: Distinct declarations that collide on one binding key; no document should be written.
     """
 
     document: dict[str, Any]
     derived: int
     kept: int
-    diagnostics: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -56,21 +73,23 @@ class BindingsSync:
 
     Attributes:
         path: The bindings file.
-        declarations_file: The declarations file, relative to the project root.
+        declarations_file: The declarations file, relative to the project root;
+            ``None`` when the project has none and only stale generated entries
+            were dropped.
         declared: Declarations read.
         derived: Entries written from them.
         kept: Hand-written entries kept.
         changed: Whether the file's content changed.
-        diagnostics: Declarations skipped (unreadable) or colliding, one line each.
+        warnings: Repeated declarations with different types or versions, one line each.
     """
 
     path: str
-    declarations_file: str
+    declarations_file: str | None
     declared: int
     derived: int
     kept: int
     changed: bool
-    diagnostics: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _value(default: str, display_name: str) -> dict[str, Any]:
@@ -127,23 +146,40 @@ def is_derived_binding(entry: dict[str, Any]) -> bool:
 def derive_bindings(
     declarations: list[Declaration], base: dict[str, Any] | None
 ) -> DerivedBindings:
-    """One entry per declared kind and key, after the base entries the declarations leave in place."""
+    """One entry per declared kind and key, after the base entries the declarations leave in place.
+
+    Two declarations of the same resource (same kind, name and folder) are one
+    binding, with a warning when their type or version differ. Two different
+    resources that share a key, ``asset(name="Review.Shared")`` and
+    ``asset(name="Review", folder_path="Shared")``, cannot both be bound and are
+    reported in ``errors``.
+    """
     derived: dict[str, dict[str, Any]] = {}
-    declared_details: dict[str, tuple[str | None, str | None]] = {}
-    diagnostics: list[str] = []
+    first_declared: dict[str, Declaration] = {}
+    warnings: list[str] = []
+    errors: list[str] = []
     for declaration in declarations:
         identity = declaration.identity
-        details = (declaration.type, declaration.version)
-        if identity in derived:
-            if declared_details[identity] != details:
+        first = first_declared.get(identity)
+        if first is not None:
+            if (first.name, first.folder_path) != (
+                declaration.name,
+                declaration.folder_path,
+            ):
+                errors.append(
+                    f"{_describe(declaration)} and {_describe(first)} would share the "
+                    f'binding key "{declaration.key}", so the SDK could not tell their '
+                    f"overrides apart; rename one of them."
+                )
+            elif (first.type, first.version) != (declaration.type, declaration.version):
                 what = "versions" if declaration.kind == SKILL_BUNDLE_KIND else "types"
-                diagnostics.append(
+                warnings.append(
                     f'{declaration.kind} "{declaration.key}" is declared more than once '
                     f"with different {what}; the first declaration is used."
                 )
             continue
         derived[identity] = binding_entry(declaration)
-        declared_details[identity] = details
+        first_declared[identity] = declaration
 
     kept = [
         entry
@@ -153,16 +189,27 @@ def derive_bindings(
         and binding_identity(str(entry.get("resource", "")), str(entry.get("key", "")))
         not in derived
     ]
-    version = (base or {}).get("version")
+    # The base document is kept whole; only what the declarations own changes.
+    document: dict[str, Any] = dict(base) if base else {}
+    if not isinstance(document.get("version"), str):
+        document["version"] = BINDINGS_FILE_VERSION
+    document["resources"] = [*kept, *derived.values()]
     return DerivedBindings(
-        document={
-            "version": version if isinstance(version, str) else BINDINGS_FILE_VERSION,
-            "resources": [*kept, *derived.values()],
-        },
+        document=document,
         derived=len(derived),
         kept=len(kept),
-        diagnostics=diagnostics,
+        warnings=warnings,
+        errors=errors,
     )
+
+
+def _describe(declaration: Declaration) -> str:
+    folder = (
+        f' in folder "{declaration.folder_path}"'
+        if declaration.folder_path
+        else " without a folder"
+    )
+    return f'{declaration.kind} "{declaration.name}"{folder}'
 
 
 def read_bindings_document(path: str) -> dict[str, Any] | None:
@@ -193,36 +240,76 @@ def serialize_bindings(document: dict[str, Any]) -> str:
     return json.dumps(document, indent=4)
 
 
+def write_bindings_file(path: str, content: str) -> None:
+    """Writes ``content`` to ``path`` through a temporary file beside it, so a failed write never leaves a truncated file."""
+    folder = os.path.dirname(path) or "."
+    handle, temporary = tempfile.mkstemp(
+        prefix=".bindings-", suffix=".json.tmp", dir=folder
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
+
+
 def sync_bindings(root: str) -> BindingsSync | None:
     """Regenerates ``bindings.json`` from the project's declarations file.
 
-    Returns ``None`` when the project has no declarations file, in which case
-    the bindings file is left as it is.
+    Without a declarations file, entries an earlier derivation wrote are
+    dropped and the hand-written ones kept; ``None`` is returned when the
+    project has neither file. Nothing is written while a declaration cannot
+    be read or two collide: the previous bindings stay in place.
 
     Raises:
         DeclarationsSyntaxError: The declarations file is not valid Python.
         BindingsFileError: The existing bindings file cannot be read.
+        BindingsDerivationError: A declaration cannot be read, or two collide.
     """
     declarations = read_declarations_file(root)
-    if not declarations.exists:
-        return None
-    parsed = parse_declarations(declarations.content, declarations.relative_path)
     path = bindings_path(root)
-    derived = derive_bindings(parsed.resources, read_bindings_document(path))
+    if not declarations.exists:
+        # Only stale generated entries are this function's business here; a
+        # hand-written bindings.json, readable or not, is left exactly as it is.
+        try:
+            base = read_bindings_document(path)
+        except BindingsFileError:
+            return None
+        if base is None or not any(
+            isinstance(entry, dict) and is_derived_binding(entry)
+            for entry in base.get("resources", [])
+        ):
+            return None
+    else:
+        base = read_bindings_document(path)
+    unreadable: list[str] = []
+    resources: list[Declaration] = []
+    declarations_file: str | None = None
+    if declarations.exists:
+        parsed = parse_declarations(declarations.content, declarations.relative_path)
+        unreadable = parsed.diagnostics
+        resources = parsed.resources
+        declarations_file = declarations.relative_path
+    derived = derive_bindings(resources, base)
+    problems = [*unreadable, *derived.errors]
+    if problems:
+        raise BindingsDerivationError(problems)
     content = serialize_bindings(derived.document)
     changed = True
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
             changed = f.read() != content
     if changed:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        write_bindings_file(path, content)
     return BindingsSync(
         path=path,
-        declarations_file=declarations.relative_path,
-        declared=len(parsed.resources),
+        declarations_file=declarations_file,
+        declared=len(resources),
         derived=derived.derived,
         kept=derived.kept,
         changed=changed,
-        diagnostics=[*parsed.diagnostics, *derived.diagnostics],
+        warnings=derived.warnings,
     )

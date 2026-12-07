@@ -53,12 +53,15 @@ class ParsedDeclaration:
             expression statement and no other statement shares those lines;
             ``None`` when it is nested in something else or shares a line
             (``a = resource.queue(...); b = ...``), so it cannot be cut out alone.
+        sole_in_block: Whether that statement is the only one in its block (the
+            class body, an ``if`` suite), which needs a ``pass`` once it is removed.
     """
 
     declaration: Declaration
     attribute: str | None
     lineno: int
     statement_lines: tuple[int, int] | None
+    sole_in_block: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,27 @@ def _bound_name(statement: ast.stmt) -> str | None:
     return None
 
 
+def _names_in_target(target: ast.expr) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_names_in_target(item) for item in target.elts))
+    if isinstance(target, ast.Starred):
+        return _names_in_target(target.value)
+    return set()
+
+
+def _bound_names(statement: ast.stmt) -> set[str]:
+    """Every name a statement binds: each target of a chained or unpacking assignment, a def, a class."""
+    if isinstance(statement, ast.Assign):
+        return set().union(*(_names_in_target(target) for target in statement.targets))
+    if isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
+        return _names_in_target(statement.target)
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {statement.name}
+    return set()
+
+
 def _statement_value(statement: ast.stmt) -> ast.expr | None:
     if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)):
         return statement.value
@@ -266,16 +290,10 @@ def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
     for statement in tree.body:
         if isinstance(statement, ast.ClassDef) and statement.name == CLASS_NAME:
             first, last = statement.body[0], statement.body[-1]
-            indent = lines[first.lineno - 1][: first.col_offset]
+            before_first = lines[first.lineno - 1][: first.col_offset]
             taken: set[str] = set()
             for member in statement.body:
-                bound = _bound_name(member)
-                if bound:
-                    taken.add(bound)
-                elif isinstance(
-                    member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-                ):
-                    taken.add(member.name)
+                taken |= _bound_names(member)
             only_placeholder = len(statement.body) == 1 and (
                 isinstance(first, ast.Pass)
                 or (
@@ -288,10 +306,12 @@ def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
                 lineno=statement.lineno,
                 end_lineno=statement.end_lineno or statement.lineno,
                 body_lines=(first.lineno, last.end_lineno or last.lineno),
-                indent=indent,
+                indent=before_first,
                 taken=frozenset(taken),
                 only_placeholder=only_placeholder,
-                inline=first.lineno == statement.lineno,
+                # Code before the first body statement on its line is the
+                # class header's end, whether the header is one line or several.
+                inline=bool(before_first.strip()),
             )
     return None
 
@@ -312,7 +332,7 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
     diagnostics: list[str] = []
     # A call that is the whole value of a statement, keyed by its node, so the
     # walk below knows which calls can be removed as one statement.
-    statements: dict[int, tuple[str | None, tuple[int, int] | None]] = {}
+    statements: dict[int, tuple[str | None, tuple[int, int] | None, bool]] = {}
     for parent, body in _statement_lists(tree):
         for index, node in enumerate(body):
             value = _statement_value(node)
@@ -322,6 +342,7 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
             statements[id(value)] = (
                 _bound_name(node),
                 span if _owns_its_lines(parent, body, index) else None,
+                len(body) == 1,
             )
 
     for call in ast.walk(tree):
@@ -337,13 +358,14 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
                 f"{file_name}:{call.lineno}: resource.{method}() {result}; skipped"
             )
             continue
-        attribute, statement_lines = statements.get(id(call), (None, None))
+        attribute, statement_lines, sole = statements.get(id(call), (None, None, False))
         declarations.append(
             ParsedDeclaration(
                 declaration=result,
                 attribute=attribute,
                 lineno=call.lineno,
                 statement_lines=statement_lines,
+                sole_in_block=sole,
             )
         )
 

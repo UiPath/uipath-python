@@ -340,6 +340,64 @@ async def test_entity_binding_catalog_hit_creates_reference(
     studio_client.create_virtual_resource.assert_not_awaited()
 
 
+async def test_entity_binding_without_a_folder_is_looked_up_across_the_tenant(
+    bindings_file, mock_uipath, studio_client
+):
+    """A declared entity's binding says folder ".", which is no folder: the
+    catalog is searched tenant-wide, not in a folder named "."."""
+    entity_binding = {
+        "resource": "entity",
+        "key": "Invoices",
+        "value": {
+            "name": {
+                "defaultValue": "Invoices",
+                "isExpression": False,
+                "displayName": "Name",
+            },
+            "folderPath": {
+                "defaultValue": ".",
+                "isExpression": False,
+                "displayName": "Folder Path",
+            },
+        },
+        "metadata": {"BindingsVersion": "2.2", "Source": "code"},
+    }
+    bindings_file(_make_bindings([entity_binding]))
+    mock_uipath.resource_catalog.list_by_type_async.return_value = _AsyncIterator(
+        [_found_resource(resource_type="entity", resource_sub_type="Native")]
+    )
+    studio_client.create_referenced_resource.return_value = SimpleNamespace(
+        status=Status.ADDED
+    )
+
+    await _run_create_resources(studio_client)
+
+    mock_uipath.resource_catalog.list_by_type_async.assert_called_once_with(
+        resource_type=ResourceType.ENTITY,
+        name="Invoices",
+        folder_path=None,
+    )
+    studio_client.create_referenced_resource.assert_awaited_once()
+    studio_client.create_virtual_resource.assert_not_awaited()
+
+
+async def test_create_resources_reads_the_bindings_of_the_given_root(
+    tmp_path, monkeypatch, mock_uipath, studio_client
+):
+    """`uipath push child` imports child/bindings.json, not the working directory's."""
+    from uipath._cli.cli_push import create_resources
+
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "bindings.json").write_text(_make_bindings([]), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    await create_resources(studio_client, str(child))
+
+    mock_uipath.resource_catalog.list_by_type_async.assert_not_called()
+    studio_client.create_referenced_resource.assert_not_awaited()
+
+
 async def test_folder_not_found_falls_back_to_virtual(
     bindings_file, mock_uipath, studio_client
 ):

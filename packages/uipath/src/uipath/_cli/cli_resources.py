@@ -196,8 +196,18 @@ def _declaration_from_options(
     )
 
 
-def _check_saved_declaration(file: Any, declaration: Any) -> None:
-    """Fails when the same resource is already declared with another type or version: the file is the source of truth, so the line is edited, not overwritten."""
+def _check_saved_declaration(
+    file: Any, declaration: Any, explicit: frozenset[str]
+) -> None:
+    """Fails when the file already has a declaration this one would clash with.
+
+    The same resource declared with another type or version (``explicit`` names
+    the options the user passed, so ``--version latest`` against a pin counts):
+    the file is the source of truth, so its line is edited, not overwritten.
+    A different resource with the same binding key (``asset(name="Review.Shared")``
+    against ``asset(name="Review", folder_path="Shared")``): the SDK could not
+    tell their overrides apart.
+    """
     from ._declarations._parser import parse_declarations
 
     if not file.exists:
@@ -207,16 +217,32 @@ def _check_saved_declaration(file: Any, declaration: Any) -> None:
     )
     if saved is None:
         return
-    for field_name in ("type", "version"):
+    current = saved.declaration
+    if (current.name, current.folder_path) != (
+        declaration.name,
+        declaration.folder_path,
+    ):
+        _fail(
+            f'{declaration.label} would share the binding key "{declaration.key}" with '
+            f"{_describe(current)} at {file.relative_path}:{saved.lineno}, so the SDK "
+            f"could not tell their overrides apart. Rename one of them."
+        )
+    for field_name in explicit:
         wanted = getattr(declaration, field_name)
-        current = getattr(saved.declaration, field_name)
-        if wanted is not None and current != wanted:
-            has = (
-                f"with {field_name} {current}" if current else f"without a {field_name}"
+        has = getattr(current, field_name)
+        if has != wanted:
+            described = (
+                f"with {field_name} {has}"
+                if has
+                else (
+                    "as latest"
+                    if field_name == "version"
+                    else f"without a {field_name}"
+                )
             )
             _fail(
                 f"{declaration.label} is already declared in {file.relative_path}:"
-                f"{saved.lineno} {has}. Edit or remove that line to change the "
+                f"{saved.lineno} {described}. Edit or remove that line to change the "
                 f"{field_name}, then run the command again."
             )
 
@@ -236,15 +262,27 @@ def _resolved_kind(kind: str | None) -> str:
     return resolved
 
 
+def _sync_summary(sync: Any) -> str:
+    """One line on what a regeneration did, for the console or the log."""
+    state = "Updated" if sync.changed else "Unchanged"
+    if sync.declarations_file is None:
+        return (
+            f"{state} {sync.path}: no uipath_resources.py in the project, so its "
+            f"generated bindings were dropped; {sync.kept} hand-written kept."
+        )
+    return (
+        f"{state} {sync.path} from {sync.declarations_file}: "
+        f"{sync.derived} declared, {sync.kept} hand-written kept."
+    )
+
+
 def _report_sync(sync: Any, quiet: bool = False) -> None:
-    for diagnostic in sync.diagnostics:
-        _warn(diagnostic)
+    for warning in sync.warnings:
+        _warn(warning)
     if quiet:
         return
-    state = "Updated" if sync.changed else "Unchanged"
     console.success(
-        f"{state} {click.style(sync.path, fg='cyan')} from {sync.declarations_file}: "
-        f"{sync.derived} declared, {sync.kept} hand-written kept."
+        _sync_summary(sync).replace(sync.path, click.style(sync.path, fg="cyan"), 1)
     )
 
 
@@ -336,9 +374,14 @@ def add(
         name, resolved_kind, folder_path, type_, connection_id, connector, version
     )
 
+    explicit = frozenset(
+        name
+        for name, value in (("type", type_), ("version", version))
+        if value is not None
+    )
     file = read_declarations_file(root)
     try:
-        _check_saved_declaration(file, declaration)
+        _check_saved_declaration(file, declaration, explicit)
         result = insert_declaration(file.content, declaration, file.relative_path)
     except (DeclarationsSyntaxError, DeclarationsFileError) as error:
         _fail(str(error))
@@ -578,17 +621,27 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
     Examples:
         uipath resources generate-bindings
     """  # noqa: D301
-    from ._declarations._bindings import BindingsFileError, sync_bindings
+    from ._declarations._bindings import (
+        BindingsDerivationError,
+        BindingsFileError,
+        sync_bindings,
+    )
     from ._declarations._parser import DeclarationsSyntaxError
     from ._declarations._project import read_declarations_file
 
     root = _resolve_root(project_path)
     try:
         sync = sync_bindings(root)
+    except BindingsDerivationError as error:
+        _fail(
+            "bindings.json was not written; fix these declarations first:\n  "
+            + "\n  ".join(error.problems)
+        )
+        return
     except (DeclarationsSyntaxError, BindingsFileError) as error:
         _fail(str(error))
         return
-    if sync is None:
+    if sync is None or (sync.declarations_file is None and not sync.changed):
         file = read_declarations_file(root)
         _fail(
             f"No {file.relative_path} in the project; "
@@ -604,7 +657,7 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
                 "derived": sync.derived,
                 "kept": sync.kept,
                 "changed": sync.changed,
-                "diagnostics": sync.diagnostics,
+                "warnings": sync.warnings,
             }
         )
         return
@@ -612,11 +665,12 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
 
 
 def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
-    """Regenerates ``bindings.json`` before a pack, push, debug or eval, when the project declares resources.
+    """Regenerates ``bindings.json`` before a pack, push, debug or eval.
 
-    A project without ``uipath_resources.py`` keeps its ``bindings.json`` as it
-    is. Errors in either file stop the command: a package built on stale
-    bindings would deploy wrong.
+    A project with neither ``uipath_resources.py`` nor ``bindings.json`` is left
+    alone. A declaration that cannot be read, or two that collide, stop the
+    command before anything is written: a package built on bindings that miss
+    one would deploy wrong.
 
     Args:
         root: The project folder.
@@ -626,11 +680,23 @@ def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
             An error is then raised as a ``click.ClickException`` for the
             command's own handler to report.
     """
-    from ._declarations._bindings import BindingsFileError, sync_bindings
+    from ._declarations._bindings import (
+        BindingsDerivationError,
+        BindingsFileError,
+        sync_bindings,
+    )
     from ._declarations._parser import DeclarationsSyntaxError
 
     try:
         sync = sync_bindings(root)
+    except BindingsDerivationError as error:
+        message = (
+            "bindings.json was not regenerated; fix these declarations in "
+            "uipath_resources.py first:\n  " + "\n  ".join(error.problems)
+        )
+        if via_logger:
+            raise click.ClickException(message) from error
+        console.error(message)
     except (DeclarationsSyntaxError, BindingsFileError) as error:
         if via_logger:
             raise click.ClickException(str(error)) from error
@@ -640,13 +706,7 @@ def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
     if not via_logger:
         _report_sync(sync, quiet=not sync.changed)
         return
-    for diagnostic in sync.diagnostics:
-        logger.warning(diagnostic)
+    for warning in sync.warnings:
+        logger.warning(warning)
     if sync.changed:
-        logger.info(
-            "Updated %s from %s: %d declared, %d hand-written kept.",
-            sync.path,
-            sync.declarations_file,
-            sync.derived,
-            sync.kept,
-        )
+        logger.info(_sync_summary(sync))

@@ -188,8 +188,8 @@ def insert_declaration(
 
     if info.inline:
         raise DeclarationsFileError(
-            f"{file_name}:{info.lineno}: the body of `class {CLASS_NAME}` is on the "
-            f"class line itself; put its members on their own indented lines, then run the command again."
+            f"{file_name}:{info.lineno}: the body of `class {CLASS_NAME}` starts on the "
+            f"class header's line; put its members on their own indented lines, then run the command again."
         )
     attribute = to_python_identifier(_identifier_source(declaration), info.taken)
     lines = source.split("\n")
@@ -227,11 +227,12 @@ def remove_declaration(
         )
     start, end = target.statement_lines
     lines = source.split("\n")
+    first_line = lines[start - 1]
     del lines[start - 1 : end]
-    info = parsed.project_resources
-    if info is not None and info.body_lines == target.statement_lines:
-        # The class body would be empty, which is not valid Python.
-        lines.insert(start - 1, f"{info.indent}pass" + _line_end(lines, start - 2))
+    if target.sole_in_block:
+        # The block (the class body, an `if` suite) would be empty, which is not valid Python.
+        indent = first_line[: len(first_line) - len(first_line.lstrip())]
+        lines.insert(start - 1, f"{indent}pass" + _line_end(lines, start - 2))
     return RemoveResult(source="\n".join(lines), attribute=target.attribute)
 
 

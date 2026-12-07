@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from typing import AsyncIterator
 from urllib.parse import urlparse
 
@@ -49,14 +50,15 @@ def get_org_scoped_url(base_url: str) -> str:
     return org_scoped_url
 
 
-async def create_resources(studio_client: StudioClient) -> None:
+async def create_resources(studio_client: StudioClient, root: str = ".") -> None:
+    """Imports the resources ``root``'s ``bindings.json`` names into the Studio Web project's solution."""
     console.info("\nImporting referenced resources to Studio Web project...")
 
     from uipath.platform import UiPath
 
     uipath = UiPath()
 
-    with open(UiPathConfig.bindings_file_path, "r") as f:
+    with open(Path(root) / UiPathConfig.bindings_file_path, "r") as f:
         bindings = Bindings.model_validate_json(f.read())
 
     supported_virtual_kinds = await fetch_supported_virtual_kinds(studio_client)
@@ -272,7 +274,7 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
                     console.info(update.message)
 
         if not ignore_resources:
-            await create_resources(studio_client)
+            await create_resources(studio_client, root)
 
     console.log("Pushing UiPath project to Studio Web...")
     try:

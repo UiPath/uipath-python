@@ -7,6 +7,7 @@ import textwrap
 import pytest
 
 from uipath._cli._declarations._bindings import (
+    BindingsDerivationError,
     BindingsFileError,
     binding_entry,
     derive_bindings,
@@ -233,6 +234,53 @@ class TestParse:
         assert parsed.project_resources is not None and parsed.project_resources.inline
         assert parsed.declarations[0].statement_lines is None
 
+    def test_every_bound_name_in_the_class_is_taken(self) -> None:
+        source = src(
+            """
+            class ProjectResources:
+                review = alias = 42
+                first, second = 1, 2
+                total: int = 0
+                def helper(self): ...
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.project_resources is not None
+        assert parsed.project_resources.taken == {
+            "review",
+            "alias",
+            "first",
+            "second",
+            "total",
+            "helper",
+        }
+
+    def test_a_multi_line_header_with_an_inline_body_is_flagged(self) -> None:
+        source = (
+            'class ProjectResources(\n    object\n): a = resource.queue(name="A")\n'
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.project_resources is not None and parsed.project_resources.inline
+
+    def test_sole_statement_in_a_block_is_marked(self) -> None:
+        source = src(
+            """
+            import os
+            from uipath.resources import resource
+
+
+            class ProjectResources:
+                a = resource.queue(name="A")
+                if os.name == "nt":
+                    b = resource.queue(name="B")
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert [(p.attribute, p.sole_in_block) for p in parsed.declarations] == [
+            ("a", False),
+            ("b", True),
+        ]
+
 
 class TestResolveKind:
     @pytest.mark.parametrize(
@@ -375,6 +423,20 @@ class TestInsert:
         ):
             insert_declaration(source, Declaration(kind="queue", name="B"), FILE)
 
+    def test_a_chained_assignment_counts_as_a_taken_name(self) -> None:
+        source = "from uipath.resources import resource\n\n\nclass ProjectResources:\n    review = alias = 42\n"
+        result = insert_declaration(
+            source, Declaration(kind="queue", name="Review"), FILE
+        )
+        assert result.attribute == "review_2"
+
+    def test_a_multi_line_header_with_an_inline_body_is_refused(self) -> None:
+        source = 'from uipath.resources import resource\n\n\nclass ProjectResources(\n    object\n): a = resource.queue(name="A")\n'
+        with pytest.raises(
+            DeclarationsFileError, match=rf"{FILE}:4: .*own indented lines"
+        ):
+            insert_declaration(source, Declaration(kind="queue", name="B"), FILE)
+
     def test_renders_a_connection_by_id_and_connector(self) -> None:
         line = render_declaration(
             "slack",
@@ -468,6 +530,16 @@ class TestRemove:
             DeclarationsFileError, match=f"{FILE}:5: .*remove it by hand"
         ):
             remove_declaration(source, parsed, self._target(parsed, "N"), FILE)
+
+    def test_the_only_declaration_in_a_nested_block_leaves_a_pass(self) -> None:
+        source = (
+            "import os\nfrom uipath.resources import resource\n\n\nclass ProjectResources:\n"
+            '    a = resource.queue(name="A")\n    if os.name == "nt":\n        b = resource.queue(name="B")\n'
+        )
+        parsed = parse_declarations(source, FILE)
+        result = remove_declaration(source, parsed, self._target(parsed, "B"), FILE)
+        assert result.source.endswith('    if os.name == "nt":\n        pass\n')
+        compile(result.source, FILE, "exec")
 
 
 class TestDeriveBindings:
@@ -593,9 +665,10 @@ class TestDeriveBindings:
         derived = derive_bindings(declared, None)
         assert derived.document["version"] == "2.0"
         assert derived.derived == 1
-        assert derived.diagnostics == [
+        assert derived.warnings == [
             'asset "A" is declared more than once with different types; the first declaration is used.'
         ]
+        assert derived.errors == []
 
     def test_skill_bundles_pinned_to_different_versions_are_reported(self) -> None:
         declared = [
@@ -608,32 +681,135 @@ class TestDeriveBindings:
         assert (
             derived.document["resources"][0]["value"]["version"]["defaultValue"] == "7"
         )
-        assert derived.diagnostics == [
+        assert derived.warnings == [
             'skillBundle "finance" is declared more than once with different versions; the first declaration is used.'
         ]
 
+    def test_distinct_declarations_sharing_a_key_are_an_error(self) -> None:
+        declared = [
+            Declaration(kind="asset", name="Review", folder_path="Shared"),
+            Declaration(kind="asset", name="Review.Shared"),
+        ]
+        derived = derive_bindings(declared, None)
+        assert derived.derived == 1
+        assert derived.warnings == []
+        assert derived.errors == [
+            'asset "Review.Shared" without a folder and asset "Review" in folder "Shared" '
+            'would share the binding key "Review.Shared", so the SDK could not tell their '
+            "overrides apart; rename one of them."
+        ]
+
+    def test_other_top_level_fields_of_the_base_document_are_kept(self) -> None:
+        base = {
+            "$schema": "https://example/bindings",
+            "version": "2.1",
+            "resources": [],
+            "custom": True,
+        }
+        derived = derive_bindings([Declaration(kind="queue", name="Q")], base)
+        assert derived.document["$schema"] == "https://example/bindings"
+        assert derived.document["custom"] is True
+        assert derived.document["version"] == "2.1"
+        assert [r["key"] for r in derived.document["resources"]] == ["Q"]
+        assert base["resources"] == []
+
 
 class TestSyncBindings:
-    def test_without_a_declarations_file_nothing_happens(self, tmp_path) -> None:
+    def test_without_any_file_nothing_happens(self, tmp_path) -> None:
         assert sync_bindings(str(tmp_path)) is None
         assert not os.path.exists(tmp_path / "bindings.json")
+
+    def test_without_a_declarations_file_generated_entries_are_dropped(
+        self, tmp_path
+    ) -> None:
+        document = {
+            "version": "2.0",
+            "resources": [
+                {
+                    "resource": "queue",
+                    "key": "Stale",
+                    "value": {},
+                    "metadata": {"Source": "code"},
+                },
+                {
+                    "resource": "mcpServer",
+                    "key": "Hand",
+                    "value": {},
+                    "metadata": {"BindingsVersion": "2.2"},
+                },
+            ],
+        }
+        (tmp_path / "bindings.json").write_text(json.dumps(document))
+        sync = sync_bindings(str(tmp_path))
+        assert sync is not None
+        assert (sync.declarations_file, sync.declared, sync.kept, sync.changed) == (
+            None,
+            0,
+            1,
+            True,
+        )
+        assert [
+            r["key"]
+            for r in json.loads((tmp_path / "bindings.json").read_text())["resources"]
+        ] == ["Hand"]
+        # Nothing generated is left, so a hand-written file is not touched again.
+        assert sync_bindings(str(tmp_path)) is None
+
+    def test_a_hand_written_bindings_file_is_left_alone_without_declarations(
+        self, tmp_path
+    ) -> None:
+        content = '{"version": "2.0",\n  "resources": [{"resource": "queue", "key": "Hand", "value": {}}]}'
+        (tmp_path / "bindings.json").write_text(content)
+        assert sync_bindings(str(tmp_path)) is None
+        assert (tmp_path / "bindings.json").read_text() == content
+        (tmp_path / "bindings.json").write_text("{}")
+        assert sync_bindings(str(tmp_path)) is None
 
     def test_writes_bindings_json_and_reports_unchanged_on_a_rerun(
         self, tmp_path
     ) -> None:
         (tmp_path / "uipath_resources.py").write_text(
-            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n    bad = resource.queue(name=NAME)\n'
+            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n    b = resource.asset(name="A", type="text")\n    c = resource.asset(name="A", type="json")\n'
         )
         sync = sync_bindings(str(tmp_path))
         assert sync is not None
-        assert (sync.declared, sync.derived, sync.kept, sync.changed) == (1, 1, 0, True)
-        assert sync.diagnostics == [
-            "uipath_resources.py:6: resource.queue() has a non-literal name; skipped"
+        assert (sync.declared, sync.derived, sync.kept, sync.changed) == (3, 2, 0, True)
+        assert sync.warnings == [
+            'asset "A" is declared more than once with different types; the first declaration is used.'
         ]
         document = json.loads((tmp_path / "bindings.json").read_text())
-        assert [r["key"] for r in document["resources"]] == ["A"]
+        assert [(r["resource"], r["key"]) for r in document["resources"]] == [
+            ("queue", "A"),
+            ("asset", "A"),
+        ]
         again = sync_bindings(str(tmp_path))
         assert again is not None and not again.changed
+        assert not [name for name in os.listdir(tmp_path) if name.endswith(".tmp")]
+
+    def test_an_unreadable_declaration_keeps_the_previous_bindings(
+        self, tmp_path
+    ) -> None:
+        previous = '{"version": "2.0", "resources": [{"resource": "queue", "key": "Old", "value": {}, "metadata": {"Source": "code"}}]}'
+        (tmp_path / "bindings.json").write_text(previous)
+        (tmp_path / "uipath_resources.py").write_text(
+            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name="A")\n    bad = resource.queue(name=NAME)\n'
+        )
+        with pytest.raises(BindingsDerivationError) as error:
+            sync_bindings(str(tmp_path))
+        assert error.value.problems == [
+            "uipath_resources.py:6: resource.queue() has a non-literal name; skipped"
+        ]
+        assert (tmp_path / "bindings.json").read_text() == previous
+
+    def test_colliding_declarations_keep_the_previous_bindings(self, tmp_path) -> None:
+        (tmp_path / "uipath_resources.py").write_text(
+            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.asset(name="Review", folder_path="Shared")\n    b = resource.asset(name="Review.Shared")\n'
+        )
+        with pytest.raises(
+            BindingsDerivationError, match="would share the binding key"
+        ):
+            sync_bindings(str(tmp_path))
+        assert not (tmp_path / "bindings.json").exists()
 
     def test_reads_src_uipath_resources_py_too(self, tmp_path) -> None:
         (tmp_path / "src").mkdir()

@@ -1,13 +1,13 @@
-# type: ignore
 """Tests for ``uipath resources`` and the bindings regeneration in ``pack`` and ``push``."""
 
 import json
 import os
 import zipfile
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
-from utils.project_details import ProjectDetails
+from utils.project_details import ProjectDetails  # type: ignore[import-not-found]
 
 from tests.cli.utils.common import configure_env_vars
 from uipath._cli import cli
@@ -26,7 +26,7 @@ def read_file(path: str = FILE) -> str:
         return f.read()
 
 
-def read_bindings() -> dict:
+def read_bindings() -> dict[str, Any]:
     with open("bindings.json") as f:
         return json.load(f)
 
@@ -292,6 +292,63 @@ class TestResourcesAdd:
             in result.output
         )
         assert 'type="text"' in read_file()
+
+    def test_an_explicit_latest_against_a_pinned_bundle_fails(
+        self, runner: CliRunner
+    ) -> None:
+        runner.invoke(
+            cli,
+            ["resources", "add", "finance", "--kind", "skillBundle", "--version", "7"],
+        )
+        result = runner.invoke(
+            cli,
+            [
+                "resources",
+                "add",
+                "finance",
+                "--kind",
+                "skillBundle",
+                "--version",
+                "latest",
+            ],
+        )
+        assert result.exit_code == 1
+        assert (
+            'skillBundle "finance" is already declared in uipath_resources.py:5 with version 7'
+            in result.output
+        )
+        assert 'version="7"' in read_file()
+        # Without --version the pin is simply already declared.
+        assert (
+            runner.invoke(
+                cli, ["resources", "add", "finance", "--kind", "skillBundle"]
+            ).exit_code
+            == 0
+        )
+
+    def test_a_different_resource_with_the_same_key_is_refused(
+        self, runner: CliRunner
+    ) -> None:
+        runner.invoke(
+            cli,
+            [
+                "resources",
+                "add",
+                "Review",
+                "--kind",
+                "asset",
+                "--folder-path",
+                "Shared",
+            ],
+        )
+        result = runner.invoke(
+            cli, ["resources", "add", "Review.Shared", "--kind", "asset"]
+        )
+        assert result.exit_code == 1
+        assert 'would share the binding key "Review.Shared"' in result.output
+        assert "Review.Shared" not in read_file().replace(
+            '"Review", folder_path="Shared"', ""
+        )
 
     def test_a_file_without_the_class_fails(self, runner: CliRunner) -> None:
         with open(FILE, "w") as f:
@@ -764,6 +821,72 @@ class TestBindingsRegeneration:
             assert "uipath_resources.py:2:" in result.output
             assert not os.path.exists(".uipath")
 
+    def test_pack_stops_on_an_unreadable_declaration_and_keeps_the_bindings(
+        self, runner: CliRunner, temp_dir: str, project_details: ProjectDetails
+    ) -> None:
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            _write_packable_project(project_details)
+            previous = {
+                "version": "2.0",
+                "resources": [
+                    {
+                        "resource": "queue",
+                        "key": "Old",
+                        "value": {},
+                        "metadata": {"Source": "code"},
+                    }
+                ],
+            }
+            with open("bindings.json", "w") as f:
+                json.dump(previous, f)
+            with open(FILE, "w") as f:
+                f.write(
+                    "from uipath.resources import resource\n\n\nclass ProjectResources:\n    a = resource.queue(name=NAME)\n"
+                )
+            result = runner.invoke(cli, ["pack", "./", "--nolock"], env={})
+            assert result.exit_code == 1, result.output
+            assert "bindings.json was not regenerated" in result.output
+            assert (
+                "uipath_resources.py:5: resource.queue() has a non-literal name"
+                in result.output
+            )
+            assert read_bindings() == previous
+            assert not os.path.exists(".uipath")
+
+    def test_pack_drops_generated_bindings_once_the_declarations_file_is_gone(
+        self, runner: CliRunner, temp_dir: str, project_details: ProjectDetails
+    ) -> None:
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            _write_packable_project(project_details)
+            with open("bindings.json", "w") as f:
+                json.dump(
+                    {
+                        "$schema": "https://example/bindings",
+                        "version": "2.0",
+                        "resources": [
+                            {
+                                "resource": "queue",
+                                "key": "Stale",
+                                "value": {},
+                                "metadata": {"Source": "code"},
+                            },
+                            {
+                                "resource": "mcpServer",
+                                "key": "Hand",
+                                "value": {},
+                                "metadata": {"BindingsVersion": "2.2"},
+                            },
+                        ],
+                    },
+                    f,
+                )
+            result = runner.invoke(cli, ["pack", "./", "--nolock"], env={})
+            assert result.exit_code == 0, result.output
+            assert "generated bindings were dropped" in result.output
+            document = read_bindings()
+            assert [r["key"] for r in document["resources"]] == ["Hand"]
+            assert document["$schema"] == "https://example/bindings"
+
     def test_push_regenerates_bindings_before_anything_else(
         self,
         runner: CliRunner,
@@ -801,7 +924,7 @@ def _recording_studio_client(seen: list[list[str]]):
     """A Studio client whose override fetch records the bindings file as it is at that moment."""
     from unittest.mock import AsyncMock, Mock
 
-    async def get_resource_overwrites() -> dict:
+    async def get_resource_overwrites() -> dict[str, Any]:
         seen.append([r["key"] for r in read_bindings()["resources"]])
         return {}
 

@@ -104,8 +104,16 @@ async def _resolve_regular(
     folder_path: str = folder_path_value.default_value
     resource_type: str = binding.resource
 
+    # An entity declared in uipath_resources.py names no folder (the binding
+    # says "."): the catalog finds it by name across the tenant. A binding that
+    # names a folder (written by Studio Web) is still looked up there.
+    lookup_folder = (
+        None
+        if resource_type.lower() == "entity" and folder_path == "."
+        else folder_path
+    )
     found = await _find_in_resource_catalog(
-        resource_catalog, resource_type, resource_name, folder_path
+        resource_catalog, resource_type, resource_name, lookup_folder
     )
     if found is not None:
         return _build_create_reference(found, resource_name)
@@ -132,12 +140,13 @@ async def _find_in_resource_catalog(
     resource_catalog: ResourceCatalogService,
     resource_type: str,
     name: str,
-    folder_path: str,
+    folder_path: str | None,
 ) -> Resource | None:
     """Look up a single resource in the Resource Catalog.
 
     Returns the first match or None if the catalog can't search this kind, the
-    folder is unknown, or no resource matches.
+    folder is unknown, or no resource matches. Without a folder the search is
+    tenant-wide.
     """
     catalog_type = next(
         (m for m in ResourceType if m.value == resource_type.lower()), None
