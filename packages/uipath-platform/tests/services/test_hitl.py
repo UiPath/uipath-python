@@ -745,7 +745,8 @@ class TestHitlReader:
             with pytest.raises(UiPathFaultedTriggerError) as exc_info:
                 reader = UiPathResumeTriggerReader()
                 await reader.read_trigger(resume_trigger)
-            assert exc_info.value.category == ErrorCategory.USER
+            assert exc_info.value.category == ErrorCategory.SYSTEM
+            assert exc_info.value.detail == mock_deep_rag.failure_reason
 
     @pytest.mark.anyio
     async def test_read_deep_rag_trigger_empty_response(
@@ -1050,7 +1051,7 @@ class TestHitlReader:
             with pytest.raises(UiPathFaultedTriggerError) as exc_info:
                 reader = UiPathResumeTriggerReader()
                 await reader.read_trigger(resume_trigger)
-            assert exc_info.value.category == ErrorCategory.USER
+            assert exc_info.value.category == ErrorCategory.SYSTEM
 
     @pytest.mark.anyio
     async def test_read_ephemeral_index_raw_trigger_pending(

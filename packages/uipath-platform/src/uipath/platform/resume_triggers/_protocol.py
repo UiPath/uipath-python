@@ -305,8 +305,9 @@ class UiPathResumeTriggerReader:
 
                     if deep_rag_status != DeepRagStatus.SUCCESSFUL:
                         raise UiPathFaultedTriggerError(
-                            ErrorCategory.USER,
+                            ErrorCategory.SYSTEM,
                             f"DeepRag '{deep_rag.name}' did not finish successfully.",
+                            deep_rag.failure_reason or "",
                         )
 
                     trigger_response = deep_rag.content
@@ -350,7 +351,7 @@ class UiPathResumeTriggerReader:
 
                     if ephemeral_index_status != IndexStatus.SUCCESSFUL:
                         raise UiPathFaultedTriggerError(
-                            ErrorCategory.USER,
+                            ErrorCategory.SYSTEM,
                             f"Index ingestion '{ephemeral_index.name}' did not finish successfully.",
                         )
 
