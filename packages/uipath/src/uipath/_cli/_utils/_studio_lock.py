@@ -110,7 +110,8 @@ def _tenant_headers() -> dict[str, str]:
     return {HEADER_TENANT_ID: tenant_id} if tenant_id else {}
 
 
-def _raise_if_lock_conflict(error: EnrichedException) -> None:
+def raise_if_lock_conflict(error: EnrichedException) -> None:
+    """Turn a 409/423 from Studio Web into ``ProjectLockUnavailableError``; other errors pass."""
     if error.status_code in LOCK_CONFLICT_STATUS_CODES:
         raise ProjectLockUnavailableError(LOCK_UNAVAILABLE_MESSAGE) from error
 
@@ -201,7 +202,7 @@ class ServerDrivenLockProvider:
                 json={"sharedOnly": self._shared_only},
             )
         except EnrichedException as e:
-            _raise_if_lock_conflict(e)
+            raise_if_lock_conflict(e)
             raise
 
         locks = [LockDto.model_validate(item) for item in response.json()]
@@ -267,7 +268,7 @@ class ClientDrivenLockProvider:
                 params={"api-version": LEGACY_LOCK_API_VERSION},
             )
         except EnrichedException as e:
-            _raise_if_lock_conflict(e)
+            raise_if_lock_conflict(e)
             raise
         return await self._get()
 
