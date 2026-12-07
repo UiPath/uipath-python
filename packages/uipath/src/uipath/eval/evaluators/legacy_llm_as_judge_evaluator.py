@@ -25,7 +25,7 @@ from .base_legacy_evaluator import (
     LegacyEvaluationCriteria,
     LegacyEvaluatorConfig,
 )
-from .legacy_llm_helpers import create_evaluation_tool, extract_tool_call_response
+from .legacy_llm_helpers import create_evaluation_tool, request_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -161,10 +161,7 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
         """Create the evaluation prompt for the LLM."""
         # Validate that expected output is not empty
         if is_empty_value(expected_output):
-            logger.error(
-                "❌ EMPTY_EXPECTED_OUTPUT: Expected output is empty or contains only empty values. "
-                f"Received: {repr(expected_output)}"
-            )
+            logger.error("EMPTY_EXPECTED_OUTPUT")
             raise UiPathEvaluationError(
                 code="EMPTY_EXPECTED_OUTPUT",
                 title="Expected output cannot be empty",
@@ -207,5 +204,4 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
         }
 
         assert self.llm, "LLM should be initialized before calling this method."
-        response = await self.llm.chat_completions(**request_data)
-        return extract_tool_call_response(response, model)
+        return await request_evaluation(self.llm, request_data, model)
