@@ -3,7 +3,7 @@ revision = 3
 requires-python = ">=3.11"
 
 [options]
-exclude-newer = "2026-11-24T09:19:03.0927496Z"
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
@@ -1671,6 +1671,20 @@ wheels = [
 ]
 
 [[package]]
+name = "opentelemetry-instrumentation-logging"
+version = "0.66b2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-semantic-conventions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/23/2f/900c10a10c780f06c0e90e885e5fdcb95f93a91efbd73d3b87d11c6ac72a/opentelemetry_instrumentation_logging-0.66b2.tar.gz", hash = "sha256:a94210291ae10395ad617c2b69bd7c2e10f77818b8beac11368460f47c370eb1", size = 20350, upload-time = "2026-10-29T17:38:34.161Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6d/52/1f18b14487fa599f96537b2550c7096f824216fedeeb03fdb7f0f67db847/opentelemetry_instrumentation_logging-0.66b2-py3-none-any.whl", hash = "sha256:6141bc09a7868235172748e8a2cd9806549d742b4f5019ce2a571e8c157e5e7d", size = 15926, upload-time = "2026-10-29T17:37:36.938Z" },
+]
+
+[[package]]
 name = "opentelemetry-sdk"
 version = "1.45.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2730,6 +2744,7 @@ dependencies = [
     { name = "httpx" },
     { name = "mermaid-builder" },
     { name = "mockito" },
+    { name = "opentelemetry-instrumentation-logging" },
     { name = "pathlib" },
     { name = "pydantic-function-models" },
     { name = "pyjwt" },
@@ -2791,6 +2806,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mermaid-builder", specifier = "==0.0.3" },
     { name = "mockito", specifier = ">=1.5.4" },
+    { name = "opentelemetry-instrumentation-logging", specifier = ">=0.66b2,<1.0.0" },
     { name = "pathlib", specifier = ">=1.0.1" },
     { name = "pydantic-function-models", specifier = ">=0.1.11" },
     { name = "pyjwt", specifier = ">=2.15.0,<3.0.0" },
@@ -2842,7 +2858,7 @@ dev = [
 
 [[package]]
 name = "uipath-core"
-version = "0.5.36"
+version = "0.6.0"
 source = { editable = "../uipath-core" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
@@ -2853,7 +2869,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "opentelemetry-instrumentation", specifier = ">=0.60b0,<1.0.0" },
-    { name = "opentelemetry-sdk", specifier = ">=1.45.2,<1.46" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45.2,<2.0.0" },
     { name = "pydantic", specifier = ">=2.12.5,<3.0.0" },
 ]
 
@@ -2883,7 +2899,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.25"
+version = "0.3.26"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },
@@ -2927,16 +2943,16 @@ dev = [
 
 [[package]]
 name = "uipath-runtime"
-version = "0.13.7"
+version = "0.13.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "chardet" },
     { name = "uipath-core" },
     { name = "vadersentiment" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/15/df/1d4134ed12459b3ad78626901044a191e377050a98de2535a21d591a571b/uipath_runtime-0.13.7.tar.gz", hash = "sha256:d7a65f72dcb5cede4f9d6fce9a639be8ce8cbfb1785046b6c9518b7a4179e46c", size = 256483, upload-time = "2026-11-26T09:18:16.87Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/29/f1/e6d58ef49971dfe818869838b666da32c61b89142df64b56e7f96cdc826a/uipath_runtime-0.13.9.tar.gz", hash = "sha256:ea73c5bb89b1df3d8196a072e5db71a3842ac9b449ef01aac1090a4c924eee8c", size = 259624, upload-time = "2026-12-07T16:16:20.046Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/db/138573ca0f1b58084d5c82ac9a8280d37227f70d8e779454129ab676f67f/uipath_runtime-0.13.7-py3-none-any.whl", hash = "sha256:7ff61c6d1a879c970916307be6de983f341dbe45d44688cafa8685bdc4e8c6a5", size = 100415, upload-time = "2026-11-26T09:18:15.374Z" },
+    { url = "https://files.pythonhosted.org/packages/80/a2/8992bff202fe266af442d18471f8eb59b97b84fb48d4712e7a988091236e/uipath_runtime-0.13.9-py3-none-any.whl", hash = "sha256:53ee25592d44af2bafc47ca39e42a566f9f8d635e91ad3b58c829cdadd978659", size = 102239, upload-time = "2026-12-07T16:16:17.991Z" },
 ]
 
 [[package]]
