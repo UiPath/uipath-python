@@ -28,8 +28,8 @@ from ._utils._project_files import (
     validate_config,
     validate_project_files,
 )
+from ._utils._studio_lock import ProjectLockUnavailableError
 from ._utils._studio_project import (
-    ProjectLockUnavailableError,
     Status,
     StudioClient,
     VirtualResourceRequest,
@@ -252,22 +252,23 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
             return
 
     async def push_with_updates():
-        """Wrapper to handle async iteration and display updates."""
-        async for update in upload_source_files_to_project(
-            project_id,
-            config.get("packOptions", {}),
-            root,
-            studio_client,
-            include_uv_lock=not nolock,
-        ):
-            match update.severity:
-                case Severity.WARNING:
-                    console.warning(update.message)
-                case _:
-                    console.info(update.message)
+        """Hold the project lock across the file push and the resource import."""
+        async with studio_client.lock_session():
+            async for update in upload_source_files_to_project(
+                project_id,
+                config.get("packOptions", {}),
+                root,
+                studio_client,
+                include_uv_lock=not nolock,
+            ):
+                match update.severity:
+                    case Severity.WARNING:
+                        console.warning(update.message)
+                    case _:
+                        console.info(update.message)
 
-        if not ignore_resources:
-            await create_resources(studio_client)
+            if not ignore_resources:
+                await create_resources(studio_client)
 
     console.log("Pushing UiPath project to Studio Web...")
     try:
@@ -278,7 +279,7 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
 
     except ProjectLockUnavailableError:
         console.error(
-            "The project is temporarily locked. This could be due to modifications or active processes. Please wait a moment and try again."
+            "The project is locked by another user or session (for example an open Studio Web tab of another user). Wait for that session to finish, then try again."
         )
     except Exception as e:
         console.error(
