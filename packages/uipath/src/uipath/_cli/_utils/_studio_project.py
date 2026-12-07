@@ -1,10 +1,11 @@
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from enum import Enum
 from functools import wraps
 from pathlib import PurePath
-from typing import Any, Callable, List, Optional, Union
+from typing import Any, AsyncIterator, Callable, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -24,6 +25,12 @@ from uipath.platform.constants import (
 )
 from uipath.platform.errors import EnrichedException
 from uipath.tracing import traced
+
+from ._studio_lock import (
+    LockInfo,
+    ProjectLockUnavailableError,
+    create_lock_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -226,18 +233,6 @@ class ProjectStructure(ProjectFolder):
         files: List of files at the root level
         folder_type: The type of the root folder (optional)
     """
-
-
-class LockInfo(BaseModel):
-    model_config = ConfigDict(
-        validate_by_name=True,
-        validate_by_alias=True,
-        use_enum_values=True,
-        arbitrary_types_allowed=True,
-        extra="allow",
-    )
-    project_lock_key: Optional[str] = Field(alias="projectLockKey")
-    solution_lock_key: Optional[str] = Field(alias="solutionLockKey")
 
 
 class ResourceBuilderMetadataVersion(BaseModel):
@@ -456,12 +451,6 @@ class StructuralMigration(BaseModel):
     modified_resources: List[ModifiedResource]
 
 
-class ProjectLockUnavailableError(RuntimeError):
-    """Raised when a project lock prevents execution."""
-
-    pass
-
-
 class ReferencedResourceResponse(BaseModel):
     """Response from creating a referenced resource.
 
@@ -498,13 +487,23 @@ class ReferencedResourceResponse(BaseModel):
 
 
 def with_lock_retry(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Send the project lock key with a Studio Web write.
+
+    Inside ``StudioClient.lock_session()`` the key held for the whole push is
+    used. Outside one, the legacy per-call lookup forwards whatever lock the
+    project already reports, as before.
+    """
+
     @wraps(func)
     async def wrapper(self: "StudioClient", *args, **kwargs):
         try:
-            lock_info: LockInfo = await self._retrieve_lock()
-            if lock_info is not None and lock_info.project_lock_key is not None:
+            lock_key = self._session_lock_key()
+            if lock_key is None:
+                lock_info: LockInfo = await self._retrieve_lock()
+                lock_key = lock_info.header_key
+            if lock_key is not None:
                 headers = kwargs.get("headers", {}) or {}
-                headers[HEADER_SW_LOCK_KEY] = lock_info.project_lock_key
+                headers[HEADER_SW_LOCK_KEY] = lock_key
                 kwargs["headers"] = headers
 
             return await func(self, *args, **kwargs)
@@ -588,6 +587,47 @@ class StudioClient:
         self._resources_cache: Optional[List[dict[str, Any]]] = None
         self._project_structure_cache: Optional[ProjectStructure] = None
         self._project_details_cache: Optional[dict[str, Any]] = None
+        self._session_lock: Optional[LockInfo] = None
+
+    def _session_lock_key(self) -> Optional[str]:
+        return self._session_lock.header_key if self._session_lock else None
+
+    def _lock_headers(self) -> dict[str, str]:
+        lock_key = self._session_lock_key()
+        return {HEADER_SW_LOCK_KEY: lock_key} if lock_key else {}
+
+    @asynccontextmanager
+    async def lock_session(self) -> AsyncIterator[LockInfo]:
+        """Hold the project lock for every write made inside the block.
+
+        Picks server-driven or client-driven locking from the tenant's
+        configuration, acquires once, and releases in ``finally`` unless the
+        lock was borrowed from another session of the same user. A release
+        failure is logged, never raised: the push itself already succeeded.
+
+        Raises:
+            ProjectLockUnavailableError: another user or session holds the lock.
+        """
+        provider = await create_lock_provider(
+            self.uipath, self._project_id, self._get_solution_id
+        )
+        lock_info = await provider.acquire()
+        if lock_info.header_key is None:
+            raise ProjectLockUnavailableError(
+                "Studio Web did not return a lock key for the project."
+            )
+        self._session_lock = lock_info
+        try:
+            yield lock_info
+        finally:
+            self._session_lock = None
+            try:
+                await provider.release(lock_info)
+            except Exception as e:
+                logger.warning(
+                    "Could not release the Studio Web project lock; it expires on its own: %s",
+                    e,
+                )
 
     async def _get_project_details(self) -> dict[str, Any]:
         if self._project_details_cache is None:
@@ -862,6 +902,7 @@ class StudioClient:
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/virtual",
             scoped="org",
             json=virtual_resource_request.model_dump(exclude_none=True),
+            headers=self._lock_headers(),
         )
         resource_key = response.json()["key"]
         await self._update_resource_specs(resource_key, new_specs={"name": name})
@@ -892,7 +933,7 @@ class StudioClient:
             json=referenced_resource_request.model_dump(
                 by_alias=True, exclude_none=True
             ),
-            headers={HEADER_TENANT_ID: tenant_id},
+            headers={HEADER_TENANT_ID: tenant_id, **self._lock_headers()},
         )
 
         return ReferencedResourceResponse.model_validate(response.json())
@@ -908,7 +949,7 @@ class StudioClient:
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/{resource_key}/configuration",
             scoped="org",
             json=new_specs,
-            headers={HEADER_TENANT_ID: tenant_id},
+            headers={HEADER_TENANT_ID: tenant_id, **self._lock_headers()},
         )
 
     @traced(name="get_project_structure", run_type="uipath")
@@ -1166,10 +1207,3 @@ class StudioClient:
             scoped="org",
         )
         return LockInfo.model_validate(response.json())
-
-    async def _put_lock(self):
-        await self.uipath.api_client.request_async(
-            "PUT",
-            url=f"{self._lock_operations_base_url}/dummy-uuid-Shared?api-version=2",
-            scoped="org",
-        )

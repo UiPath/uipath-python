@@ -15,6 +15,7 @@ from tests.cli.utils.common import configure_env_vars
 from uipath._cli import cli
 from uipath._cli._utils._common import may_override_files
 from uipath._cli._utils._studio_project import StudioProjectMetadata
+from uipath.platform.common import UiPathConfig
 from uipath.platform.errors import EnrichedException
 
 
@@ -30,6 +31,28 @@ def create_uipath_json(
         config["packOptions"] = pack_options
 
     return config
+
+
+def mock_legacy_lock(
+    httpx_mock: HTTPXMock, base_url: str, project_id: str, times: int = 1
+) -> None:
+    """Mock a client-driven tenant whose project already reports a lock.
+
+    The locking configuration endpoint is missing (404), so the push falls
+    back to the legacy ``/Project/{id}/Lock`` flow and reuses the reported key.
+    """
+    httpx_mock.add_response(
+        url=f"{base_url}/studio_/backend/api/Locks/Configuration",
+        status_code=404,
+    )
+    for _ in range(times):
+        httpx_mock.add_response(
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}/Lock",
+            json={
+                "projectLockKey": "test-lock-key",
+                "solutionLockKey": "test-solution-lock-key",
+            },
+        )
 
 
 def extract_metadata_json_from_modified_resources(
@@ -988,17 +1011,162 @@ class TestPush:
             assert "Updating 'uipath.json'" in result.output
             assert "uv.lock" not in result.output
 
+    def _mock_server_driven_lock_acquire(
+        self, httpx_mock: HTTPXMock, base_url: str, project_id: str
+    ) -> None:
+        # The solution id is cached on a class attribute; drop what an earlier test left.
+        UiPathConfig.studio_solution_id = None
+        httpx_mock.add_response(
+            url=f"{base_url}/studio_/backend/api/Locks/Configuration",
+            json={"serverDrivesLockingStrategies": True},
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}",
+            json={"solutionId": "sol-1", "projectType": "Function"},
+        )
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{base_url}/studio_/backend/api/Locks?pId={project_id}&sId=sol-1",
+            status_code=204,
+        )
+
+    def test_push_on_server_driven_tenant_locks_the_whole_push(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+        mock_env_vars: dict[str, str],
+        httpx_mock: HTTPXMock,
+    ) -> None:
+        """The key the server hands out is sent on the file write and both keys are released afterwards."""
+        base_url = "https://cloud.uipath.com/organization"
+        project_id = "test-project-id"
+        mock_structure = {
+            "id": "root",
+            "name": "root",
+            "folders": [],
+            "files": [
+                {
+                    "id": "123",
+                    "name": "main.py",
+                    "isMain": True,
+                    "fileType": "1",
+                    "isEntryPoint": True,
+                    "ignoredFromPublish": False,
+                },
+            ],
+            "folderType": "0",
+        }
+        httpx_mock.add_response(
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/Structure",
+            json=mock_structure,
+            is_reusable=True,
+        )
+        self._mock_server_driven_lock_acquire(httpx_mock, base_url, project_id)
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(
+                rf"{base_url}/studio_/backend/api/Locks/[0-9a-f-]{{36}}\?pId={project_id}&sId=sol-1$"
+            ),
+            json=[
+                {"lockKey": "srv-project-key", "resourceType": "Project"},
+                {"lockKey": "srv-solution-key", "resourceType": "Solution"},
+            ],
+        )
+        self._mock_file_download(httpx_mock, "123")
+        httpx_mock.add_response(
+            method="POST",
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/StructuralMigration",
+            match_headers={"x-uipath-sw-lockkey": "srv-project-key"},
+            json={"success": True},
+        )
+        for key in ("srv-project-key", "srv-solution-key"):
+            httpx_mock.add_response(
+                method="DELETE",
+                url=f"{base_url}/studio_/backend/api/Locks/{key}?pId={project_id}&sId=sol-1&sharedOnly=true",
+                status_code=204,
+            )
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            self._create_required_files()
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            with open("main.py", "w") as f:
+                f.write("print('Hello World')")
+            configure_env_vars(mock_env_vars)
+            os.environ["UIPATH_PROJECT_ID"] = project_id
+
+            result = runner.invoke(
+                cli, ["push", "./", "--ignore-resources", "--nolock"]
+            )
+            assert result.exit_code == 0, result.output
+            assert "Updating 'main.py'" in result.output
+
+        requests = httpx_mock.get_requests()
+        write_index = next(
+            i
+            for i, r in enumerate(requests)
+            if r.url.path.endswith("/StructuralMigration")
+        )
+        release_indexes = [
+            i
+            for i, r in enumerate(requests)
+            if r.method == "DELETE" and "/api/Locks/" in r.url.path
+        ]
+        assert len(release_indexes) == 2
+        assert all(i > write_index for i in release_indexes)
+
+    def test_push_on_server_driven_tenant_stops_when_another_session_holds_the_lock(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+        mock_env_vars: dict[str, str],
+        httpx_mock: HTTPXMock,
+    ) -> None:
+        base_url = "https://cloud.uipath.com/organization"
+        project_id = "test-project-id"
+        httpx_mock.add_response(
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/Structure",
+            json={
+                "id": "root",
+                "name": "root",
+                "folders": [],
+                "files": [],
+                "folderType": "0",
+            },
+        )
+        self._mock_server_driven_lock_acquire(httpx_mock, base_url, project_id)
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{base_url}/studio_/backend/api/Locks/.*"),
+            status_code=409,
+        )
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            self._create_required_files()
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            with open("main.py", "w") as f:
+                f.write("print('Hello World')")
+            configure_env_vars(mock_env_vars)
+            os.environ["UIPATH_PROJECT_ID"] = project_id
+
+            result = runner.invoke(
+                cli, ["push", "./", "--ignore-resources", "--nolock"]
+            )
+            assert result.exit_code == 1
+            assert "locked by another user or session" in result.output
+
+        assert not any(
+            r.url.path.endswith("/StructuralMigration")
+            for r in httpx_mock.get_requests()
+        )
+
     def _mock_lock_retrieval(
         self, httpx_mock: HTTPXMock, base_url: str, project_id: str, times: int
     ):
-        for _ in range(times):
-            httpx_mock.add_response(
-                url=f"{base_url}/studio_/backend/api/Project/{project_id}/Lock",
-                json={
-                    "projectLockKey": "test-lock-key",
-                    "solutionLockKey": "test-solution-lock-key",
-                },
-            )
+        mock_legacy_lock(httpx_mock, base_url, project_id, times=times)
 
     def test_push_files_excluded(
         self,
@@ -2093,13 +2261,7 @@ class TestResourceCreation:
         )
         self._mock_file_download(httpx_mock, "123")
 
-        httpx_mock.add_response(
-            url=f"{base_url}/studio_/backend/api/Project/{project_id}/Lock",
-            json={
-                "projectLockKey": "test-lock-key",
-                "solutionLockKey": "test-solution-lock-key",
-            },
-        )
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         httpx_mock.add_response(
             method="POST",
@@ -2287,13 +2449,7 @@ class TestResourceCreation:
         )
         self._mock_file_download(httpx_mock, "123")
 
-        httpx_mock.add_response(
-            url=f"{base_url}/studio_/backend/api/Project/{project_id}/Lock",
-            json={
-                "projectLockKey": "test-lock-key",
-                "solutionLockKey": "test-solution-lock-key",
-            },
-        )
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         httpx_mock.add_response(
             method="POST",
@@ -2401,13 +2557,7 @@ class TestResourceCreation:
         )
         self._mock_file_download(httpx_mock, "123")
 
-        httpx_mock.add_response(
-            url=f"{base_url}/studio_/backend/api/Project/{project_id}/Lock",
-            json={
-                "projectLockKey": "test-lock-key",
-                "solutionLockKey": "test-solution-lock-key",
-            },
-        )
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         httpx_mock.add_response(
             method="POST",
@@ -2570,13 +2720,7 @@ class TestResourceCreation:
             json=mock_structure,
         )
 
-        httpx_mock.add_response(
-            url=f"{base_url}/studio_/backend/api/Project/{project_id}/Lock",
-            json={
-                "projectLockKey": "test-lock-key",
-                "solutionLockKey": "test-solution-lock-key",
-            },
-        )
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         self._mock_file_download(httpx_mock, "123")
         httpx_mock.add_response(
