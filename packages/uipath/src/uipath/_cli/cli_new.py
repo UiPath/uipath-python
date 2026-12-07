@@ -45,6 +45,7 @@ def generate_pyproject(target_directory, project_name):
     project_toml_path = os.path.join(target_directory, PYTHON_CONFIGURATION_FILE)
     major, minor = (int(part) for part in UIPATH_SCAFFOLD_MINOR.split("."))
     floor = importlib.metadata.version("uipath")
+    python = _python_floor(project_toml_path)
     toml_content = f"""[project]
 name = "{project_name}"
 version = "0.0.1"
@@ -53,7 +54,7 @@ authors = [{{ name = "John Doe", email = "john.doe@myemail.com" }}]
 dependencies = [
     "uipath>={floor}, <{major}.{minor + 1}.0"
 ]
-requires-python = ">=3.11"
+requires-python = "{python}"
 """
 
     with open(project_toml_path, "w") as f:
@@ -164,6 +165,20 @@ def _is_uv_build_system(build_system: object) -> bool:
         and isinstance(requires[0], str)
         and UV_BUILD_REQUIREMENT.fullmatch(requires[0]) is not None
     )
+
+
+def _python_floor(path: str) -> str:
+    """Keep a higher minimum that `uv init --python` wrote, never go below 3.11."""
+    default = ">=3.11"
+    if not _is_uv_starter(path):
+        return default
+    found = (
+        tomllib.loads(_read_text(path) or "")
+        .get("project", {})
+        .get("requires-python", default)
+    )
+    version = tuple(int(part) for part in found[2:].split("."))
+    return found if version > (3, 11) else default
 
 
 def existing_project_files(directory: str) -> list[str]:

@@ -157,6 +157,38 @@ class TestNew:
                 assert 'name = "my_project"' in f.read()
 
     @pytest.mark.parametrize(
+        ("minimum", "written"),
+        [(">=3.13", ">=3.13"), (">=3.12.4", ">=3.12.4"), (">=3.10", ">=3.11")],
+    )
+    def test_new_project_keeps_a_higher_python_minimum_of_the_starter(
+        self, runner: CliRunner, temp_dir: str, minimum: str, written: str
+    ) -> None:
+        """`uv init --python 3.13` writes >=3.13, and the scaffold keeps it."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("pyproject.toml", "w") as f:
+                f.write(UV_BUILD_STARTER_PYPROJECT.replace(">=3.11", minimum))
+
+            result = runner.invoke(cli, ["new", "my_project", "--type", "function"])
+            assert result.exit_code == 0, result.output
+            with open("pyproject.toml") as f:
+                assert f'requires-python = "{written}"' in f.read()
+
+    def test_new_project_force_writes_the_default_python_minimum(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """A configured pyproject.toml is not a starter, so --force does not read it."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("pyproject.toml", "w") as f:
+                f.write('[project]\nrequires-python = ">=3.13"\n[tool.ruff]\n')
+
+            result = runner.invoke(
+                cli, ["new", "my_project", "--type", "function", "--force"]
+            )
+            assert result.exit_code == 0, result.output
+            with open("pyproject.toml") as f:
+                assert 'requires-python = ">=3.11"' in f.read()
+
+    @pytest.mark.parametrize(
         "pyproject",
         [
             UV_STARTER_PYPROJECT.replace('"uipath>=2.15.0"', '"requests"'),
