@@ -17,3 +17,6 @@ export const UIPATH_REPRODUCTION_INSTRUCTIONS = [
   "A refused request returns a message that names the rule. Report a refusal as could-not-run, with the refused path in notes.",
   "Keep real runs few: one on the head, and one with the finding's fix if the run's output must differ.",
 ].join(" ");
+
+export const NO_UIPATH_INSTRUCTIONS =
+  "A real uipath run is not available for this pull request: write and run unit tests only. A finding that needs a real run gets verdict could-not-run, with that reason in notes.";

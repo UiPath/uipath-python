@@ -13,7 +13,7 @@ import {
   type WorkflowStepDetails,
 } from "@ctrlaltship/sdk";
 import { github, type GitHubReviewResult } from "@ctrlaltship/sdk/github";
-import { investigator, reproducer, reviewers, securityReviewer } from "../../agents.js";
+import { investigator, questionInvestigator, reproducer, reviewers, securityReviewer } from "../../agents.js";
 import { UIPATH_ENVIRONMENT } from "../../reproduction.js";
 import { inStage } from "../../shared/declared-stage.js";
 import { participantTitle } from "../../shared/participant-title.js";
@@ -22,6 +22,8 @@ import { collectRawSuggestionCandidates, deduplicateFindings } from "./deduplica
 import { ReviewSchema, VerdictPolicySchema, type CombinedFinding, type TitledReview } from "./model.js";
 import { verifySuggestions } from "./operations.js";
 import { reproduceFindings } from "./reproducer.js";
+import { readPullRequestAuthorAssociation } from "./reproduction-operations.js";
+import { mayUseUipath } from "../../shared/reproduction-trust.js";
 import { postedReview, selectThreadsToAutoResolve, type BuiltPostedReview } from "./posted-review.js";
 import { describePublishedReview, describeReviewSnapshot, presentReviews } from "./presentation.js";
 import { buildReviewAssignments, collapseShardedReviews, type ReviewerSpecialist, type ReviewPassAssignment } from "./sharding.js";
@@ -99,6 +101,7 @@ export const reviewPullRequest = defineWorkflow({
       ...reviewers.map((reviewer) => reviewer.profile),
       when(equals(input("includeSecurityReviewer"), true), securityReviewer),
       when(equals(input("reproduce"), true), reproducer),
+      when(equals(input("reproduce"), true), questionInvestigator),
     ],
     environments: [when(equals(input("reproduce"), true), UIPATH_ENVIRONMENT)],
   },
@@ -118,8 +121,9 @@ export const reviewPullRequest = defineWorkflow({
     const team = configuredReviewers(input.includeSecurityReviewer);
     const reviewed = await runReviewersStage(ctx, snapshot, source, team);
     const { titled, completeCoverage } = reviewed;
+    const uipath = input.reproduce && (await mayReproduceWithUipath(ctx, input.connection, source));
     const verifiedFindings = input.reproduce
-      ? await reproduceFindings(ctx, snapshot, source.trustedGuidance, reviewed.verifiedFindings)
+      ? await reproduceFindings(ctx, snapshot, source.trustedGuidance, reviewed.verifiedFindings, uipath)
       : reviewed.verifiedFindings;
     const summary = postedReview(snapshot.commit, titled, {
       baseCommit: source.mergeBaseCommit,
@@ -301,4 +305,18 @@ function describeReviewers(reviews: readonly TitledReview[], combined: readonly 
     transition: { label: "reviews ready to post", tone: "on" },
     sections: presentReviews({ reviews, revision, combined }).sections,
   };
+}
+
+async function mayReproduceWithUipath(ctx: WorkflowContext, connection: string, source: ReviewSourceContext): Promise<boolean> {
+  const read = await ctx.settle(
+    "author-association",
+    readPullRequestAuthorAssociation({ connection, repository: source.repositorySlug, pullRequest: source.pullRequest.number }),
+    { hidden: true },
+  );
+  if (read.status === "failed") return false;
+  return mayUseUipath({
+    baseRepository: source.pullRequest.base.repository,
+    headRepository: source.pullRequest.head.repository,
+    authorAssociation: read.value.association,
+  });
 }
