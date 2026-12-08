@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import importlib
 import io
 import logging
@@ -689,17 +690,17 @@ async def test_an_error_while_serving_is_not_reported_as_an_unservable_pipe(
     assert str(result.exception) == "serving failed"
 
 
-@pytest.fixture
-def clean_supervisor_logger() -> Iterator[logging.Logger]:
-    logger = logging.getLogger(_SUPERVISOR_LOGGER)
-    handlers, level = list(logger.handlers), logger.level
-    logger.handlers.clear()
-    logger.setLevel(logging.NOTSET)
-    ancestors = [logging.getLogger(name) for name in ("uipath._cli", "uipath")]
-    ancestor_state = [(a.handlers[:], a.level, a.propagate) for a in ancestors]
-    for ancestor in ancestors:
-        ancestor.handlers.clear()
-        ancestor.setLevel(logging.NOTSET)
+_CHAIN = (_SUPERVISOR_LOGGER, "uipath._cli", "uipath")
+
+
+@contextlib.contextmanager
+def _fresh_logger_chain() -> Iterator[logging.Logger]:
+    chain = [logging.getLogger(name) for name in _CHAIN]
+    saved = [(item.handlers[:], item.level, item.propagate) for item in chain]
+    for item in chain:
+        item.handlers.clear()
+        item.setLevel(logging.NOTSET)
+        item.propagate = True
     children = [
         child
         for name, child in logging.root.manager.loggerDict.items()
@@ -709,17 +710,44 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
     propagation = [child.propagate for child in children]
     for child in children:
         child.propagate = True
-    yield logger
-    for child, propagates in zip(children, propagation, strict=True):
-        child.propagate = propagates
-    logger.handlers[:] = handlers
-    logger.setLevel(level)
-    for ancestor, (kept, kept_level, propagates) in zip(
-        ancestors, ancestor_state, strict=True
-    ):
-        ancestor.handlers[:] = kept
-        ancestor.setLevel(kept_level)
-        ancestor.propagate = propagates
+    try:
+        yield chain[0]
+    finally:
+        for child, propagates in zip(children, propagation, strict=True):
+            child.propagate = propagates
+        for item, (kept, kept_level, propagates) in zip(chain, saved, strict=True):
+            item.handlers[:] = kept
+            item.setLevel(kept_level)
+            item.propagate = propagates
+
+
+@pytest.fixture
+def clean_supervisor_logger() -> Iterator[logging.Logger]:
+    with _fresh_logger_chain() as logger:
+        yield logger
+
+
+def test_the_fresh_logger_chain_propagates_whatever_ran_before() -> None:
+    chain = [logging.getLogger(name) for name in _CHAIN]
+    for item in chain:
+        item.propagate = False
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    try:
+        with _fresh_logger_chain():
+            logging.getLogger("uipath").addHandler(handler)
+            logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").warning("a pool message")
+            inside = [item.propagate for item in chain]
+        after = [item.propagate for item in chain]
+    finally:
+        for item in chain:
+            item.propagate = True
+        logging.getLogger("uipath").removeHandler(handler)
+
+    assert "a pool message" in stream.getvalue()
+    assert inside == [True, True, True]
+    assert after == [False, False, False]
+    assert handler not in logging.getLogger("uipath").handlers
 
 
 async def _run_with_idle_supervisor(
