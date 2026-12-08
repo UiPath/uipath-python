@@ -120,3 +120,25 @@ def test_server_command_runs_the_cli() -> None:
         command, env=env, capture_output=True, text=True, check=True
     )
     assert "--ipc-pipe" in result.stdout
+
+
+@pytest.mark.timeout(120)
+async def test_unread_output_holds_the_writer_back_and_arrives_whole() -> None:
+    total = 16 * 1024 * 1024
+    code = (
+        "import sys\n"
+        "chunk = b'x' * 65536\n"
+        f"for _ in range({total} // len(chunk)):\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    tree = await spawn_tree([sys.executable, "-c", code])
+    try:
+        assert await tree.wait(2.0) is None
+        received = 0
+        while chunk := await tree.output.read(1024 * 1024):
+            received += len(chunk)
+        assert received == total
+        assert await tree.wait(30) == 0
+    finally:
+        await _end(tree)
