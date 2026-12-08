@@ -159,6 +159,16 @@ class FakeTree:
         self.closed = True
 
 
+class ScanClock:
+    """A clock a test moves by hand, in place of the one that ages the kept scan."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 def end_group(pid: int) -> None:
     if sys.platform == "win32":
         raise RuntimeError("process groups are a Linux matter here")

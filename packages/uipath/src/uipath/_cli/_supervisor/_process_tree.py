@@ -12,7 +12,6 @@ from typing import Any, Protocol, cast
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
 _KILLED_EXIT_CODE = 137
 _SCAN_MAX_AGE_SECONDS = 0.25
-_STAT_FIELDS_BEFORE_STATE = 2
 _ENDED_STATES = "ZX"
 
 
@@ -70,6 +69,7 @@ def normalize_exit_code(code: int | None) -> int:
     return code
 
 
+_monotonic = time.monotonic
 _scan_lock = threading.Lock()
 _scan: tuple[float, dict[int, list[int]]] | None = None
 
@@ -98,27 +98,31 @@ def forget_process_scan() -> None:
         _scan = None
 
 
-def process_group_members(group: int) -> list[int]:
-    """The live processes of a process group, from a scan shared by every tree.
+def process_group_members(leader: int) -> list[int]:
+    """The live processes of the group a live leader heads, leader included.
 
     The scan is reused while it is younger than a fraction of the memory poll
-    interval, so sampling many trees reads `/proc` once, not once per tree.
+    interval, so sampling many trees reads `/proc` once, not once per tree. A leader
+    younger than the scan is not in it, so it is added.
 
     Args:
-        group: The process group id.
+        leader: The pid of the process that is also the process group id.
 
     Returns:
-        The pids, or just the group id on a system without `/proc`.
+        The pids, the leader first when the scan does not list it.
     """
     global _scan
     with _scan_lock:
-        now = time.monotonic()
+        now = _monotonic()
         if _scan is None or now - _scan[0] >= _SCAN_MAX_AGE_SECONDS:
             try:
                 _scan = (now, _scan_process_groups())
             except OSError:
-                return [group]
-        return list(_scan[1].get(group, []))
+                return [leader]
+        members = list(_scan[1].get(leader, []))
+    if leader not in members:
+        members.insert(0, leader)
+    return members
 
 
 class ProcessTree(Protocol):
