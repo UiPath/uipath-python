@@ -45,7 +45,8 @@ class BaseEvaluatorJustification(BaseModel):
     """Base class for all evaluator justifications.
 
     ``expected`` and ``actual`` hold JSON values (objects, arrays, numbers,
-    booleans, null or strings), never a Python ``str()`` printout.
+    booleans, null or strings). The output evaluators store the compared
+    values as JSON; the tool-call evaluators still store ``str()`` text.
     """
 
     expected: JsonValue
