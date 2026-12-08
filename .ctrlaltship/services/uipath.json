@@ -1,0 +1,11 @@
+{
+  "id": "uipath",
+  "name": "UiPath Cloud, model calls only",
+  "connection": "uipath",
+  "hosts": ["cloud.uipath.com"],
+  "allow": [
+    { "methods": ["GET"], "path": "/{org}/{tenant}/agenthub_/llm/api/discovery" },
+    { "methods": ["POST"], "path": "/{org}/{tenant}/agenthub_/llm/api/chat/completions" },
+    { "methods": ["POST"], "path": "/{org}/{tenant}/agenthub_/llm/raw/vendor/{vendor}/model/{model}/completions" }
+  ]
+}
