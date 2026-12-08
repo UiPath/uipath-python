@@ -3,6 +3,7 @@ import contextlib
 import logging
 import subprocess
 import sys
+import time
 import types
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
@@ -254,6 +255,22 @@ async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
     assert await worker.tree.wait(10) == 137
     assert worker.tree.alive() is False
     assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_wait_returns_when_the_worker_exits_while_the_template_runs(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+    started = time.monotonic()
+
+    worker.tree.kill()
+    code = await worker.tree.wait(10)
+
+    assert code == 137
+    assert time.monotonic() - started < 5
 
 
 @linux_only
