@@ -138,6 +138,57 @@ def normalize_exit_code(code: int | None) -> int:
     return code
 
 
+_scan_lock = threading.Lock()
+_scan: tuple[float, dict[int, list[int]]] | None = None
+
+
+def _scan_process_groups() -> dict[int, list[int]]:
+    groups: dict[int, list[int]] = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as stat:
+                content = stat.read()
+            state, _parent, group = content[content.rindex(")") + 2 :].split()[:3]
+            if state in _ENDED_STATES:
+                continue
+            groups.setdefault(int(group), []).append(int(name))
+        except (OSError, ValueError):
+            continue
+    return groups
+
+
+def forget_process_scan() -> None:
+    """Drop the kept scan of `/proc`, so the next `pids()` reads it afresh."""
+    global _scan
+    with _scan_lock:
+        _scan = None
+
+
+def process_group_members(group: int) -> list[int]:
+    """The live processes of a process group, from a scan shared by every tree.
+
+    The scan is reused while it is younger than a fraction of the memory poll
+    interval, so sampling many trees reads `/proc` once, not once per tree.
+
+    Args:
+        group: The process group id.
+
+    Returns:
+        The pids, or just the group id on a system without `/proc`.
+    """
+    global _scan
+    with _scan_lock:
+        now = time.monotonic()
+        if _scan is None or now - _scan[0] >= _SCAN_MAX_AGE_SECONDS:
+            try:
+                _scan = (now, _scan_process_groups())
+            except OSError:
+                return [group]
+        return list(_scan[1].get(group, []))
+
+
 class ProcessTree(Protocol):
     """A process together with everything it started."""
 
@@ -145,6 +196,10 @@ class ProcessTree(Protocol):
 
     def alive(self) -> bool:
         """Whether the first process of the tree is still running."""
+        ...
+
+    def pids(self) -> list[int]:
+        """The processes of the tree that are alive; empty once it has exited."""
         ...
 
     def kill(self) -> None:
@@ -236,6 +291,9 @@ if sys.platform == "win32":  # pragma: no cover
     _STILL_ACTIVE = 259
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _ERROR_MORE_DATA = 234
+    _INITIAL_JOB_PIDS = 64
 
     class _IoCounters(ctypes.Structure):
         _fields_ = [
@@ -273,6 +331,16 @@ if sys.platform == "win32":  # pragma: no cover
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    def _job_pid_list(capacity: int) -> Any:
+        class JobPidList(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * capacity),
+            ]
+
+        return JobPidList()
+
     def _load_kernel32() -> ctypes.WinDLL:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -285,6 +353,13 @@ if sys.platform == "win32":  # pragma: no cover
         ]
         kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.GetExitCodeProcess.argtypes = [
@@ -357,6 +432,30 @@ if sys.platform == "win32":  # pragma: no cover
                 self._process = None
                 kernel32.CloseHandle(handle)
                 raise
+
+        def pids(self) -> list[int]:
+            if not self._job or not self.alive():
+                return []
+            capacity = _INITIAL_JOB_PIDS
+            while True:
+                listing = _job_pid_list(capacity)
+                if self._kernel32.QueryInformationJobObject(
+                    self._job,
+                    _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    ctypes.byref(listing),
+                    ctypes.sizeof(listing),
+                    None,
+                ):
+                    return [
+                        int(listing.ProcessIdList[index])
+                        for index in range(listing.NumberOfProcessIdsInList)
+                    ]
+                if (
+                    ctypes.get_last_error() != _ERROR_MORE_DATA
+                    and listing.NumberOfAssignedProcesses <= capacity
+                ):
+                    return []
+                capacity = max(listing.NumberOfAssignedProcesses, capacity * 2)
 
         def kill(self) -> None:
             if self._job:
@@ -431,6 +530,11 @@ else:
 
         def _on_exit(self) -> None:
             self._signal_group()
+
+        def pids(self) -> list[int]:
+            if not self.alive():
+                return []
+            return process_group_members(self.pid)
 
         def kill(self) -> None:
             # The group id is the leader's pid, which may be reused once the leader

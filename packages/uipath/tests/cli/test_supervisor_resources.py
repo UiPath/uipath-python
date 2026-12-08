@@ -1,0 +1,254 @@
+import asyncio
+import os
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+
+import pytest
+
+from uipath._cli._supervisor import _process_tree, _resources
+from uipath._cli._supervisor._process_tree import (
+    SpawnedTree,
+    forget_process_scan,
+    spawn_tree,
+)
+from uipath._cli._supervisor._resources import (
+    MEMORY_POLL_SECONDS,
+    memory_supported,
+    private_bytes,
+)
+
+needs_memory = pytest.mark.skipif(
+    not memory_supported(), reason="memory is measured on Linux and Windows only"
+)
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="the scan of /proc is Linux only"
+)
+
+ALLOCATING_CHILD = """
+import os, sys, time
+
+directory = sys.argv[1]
+open(os.path.join(directory, "ready"), "w").close()
+while not os.path.exists(os.path.join(directory, "trigger")):
+    time.sleep(0.02)
+size = 200 * 1024 * 1024
+block = bytearray(size)
+for offset in range(0, size, 4096):
+    block[offset] = 1
+open(os.path.join(directory, "done"), "w").close()
+time.sleep(600)
+"""
+
+PARENT_WITH_CHILD = """
+import os, subprocess, sys, time
+
+directory = sys.argv[1]
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import os, sys, time\\n"
+        "while not os.path.exists(os.path.join(sys.argv[1], 'end-child')):\\n"
+        "    time.sleep(0.02)",
+        directory,
+    ]
+)
+open(os.path.join(directory, "ready"), "w").close()
+child.wait()
+time.sleep(600)
+"""
+
+
+def python_command(script: str, directory: Path) -> tuple[list[str], dict[str, str]]:
+    env = dict(os.environ)
+    executable = sys.executable
+    base = getattr(sys, "_base_executable", None)
+    if sys.platform == "win32" and base:
+        executable = base
+        env.pop("__PYVENV_LAUNCHER__", None)
+    return [executable, "-c", script, str(directory)], env
+
+
+async def start(script: str, directory: Path) -> SpawnedTree:
+    command, env = python_command(script, directory)
+    return await spawn_tree(command, env)
+
+
+async def until(condition: Callable[[], bool], timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the condition did not hold in time")
+        await asyncio.sleep(0.05)
+
+
+async def until_exists(path: Path) -> None:
+    await until(path.exists)
+
+
+async def finish(tree: SpawnedTree) -> None:
+    tree.kill()
+    await tree.wait(10)
+    tree.close()
+
+
+@pytest.fixture
+async def trees() -> AsyncIterator[list[SpawnedTree]]:
+    started: list[SpawnedTree] = []
+    yield started
+    for tree in started:
+        await finish(tree)
+    forget_process_scan()
+
+
+@needs_memory
+@pytest.mark.timeout(120)
+async def test_private_bytes_follows_an_allocation(
+    tmp_path: Path, trees: list[SpawnedTree]
+) -> None:
+    tree = await start(ALLOCATING_CHILD, tmp_path)
+    trees.append(tree)
+    await until_exists(tmp_path / "ready")
+    forget_process_scan()
+    before = private_bytes(tree.pids())
+    assert before is not None
+
+    (tmp_path / "trigger").touch()
+    await until_exists(tmp_path / "done")
+    forget_process_scan()
+    after = private_bytes(tree.pids())
+
+    assert after is not None
+    assert after - before > 150 * 1024 * 1024
+
+
+@needs_memory
+@pytest.mark.timeout(120)
+async def test_the_tree_includes_a_child_process(
+    tmp_path: Path, trees: list[SpawnedTree]
+) -> None:
+    tree = await start(PARENT_WITH_CHILD, tmp_path)
+    trees.append(tree)
+    await until_exists(tmp_path / "ready")
+    forget_process_scan()
+
+    pids = tree.pids()
+
+    assert len(pids) == 2
+    assert tree.pid in pids
+
+
+@needs_memory
+def test_a_pid_that_is_gone_counts_nothing() -> None:
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+
+    assert private_bytes([process.pid]) == 0
+
+
+@needs_memory
+@pytest.mark.timeout(120)
+async def test_a_tree_that_has_exited_has_no_processes(
+    tmp_path: Path, trees: list[SpawnedTree]
+) -> None:
+    tree = await start(PARENT_WITH_CHILD, tmp_path)
+    trees.append(tree)
+    await until_exists(tmp_path / "ready")
+
+    tree.kill()
+    assert await tree.wait(10) is not None
+    forget_process_scan()
+
+    assert tree.pids() == []
+
+
+@needs_memory
+@pytest.mark.timeout(120)
+async def test_a_child_that_ends_leaves_the_list(
+    tmp_path: Path, trees: list[SpawnedTree]
+) -> None:
+    tree = await start(PARENT_WITH_CHILD, tmp_path)
+    trees.append(tree)
+    await until_exists(tmp_path / "ready")
+    forget_process_scan()
+    assert len(tree.pids()) == 2
+
+    (tmp_path / "end-child").touch()
+
+    def only_the_leader() -> bool:
+        forget_process_scan()
+        return tree.pids() == [tree.pid]
+
+    await until(only_the_leader, timeout=15.0)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_one_scan_serves_every_tree_within_the_interval(
+    tmp_path: Path, trees: list[SpawnedTree], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("one", "two"):
+        directory = tmp_path / name
+        directory.mkdir()
+        tree = await start(PARENT_WITH_CHILD, directory)
+        trees.append(tree)
+        await until_exists(directory / "ready")
+    scans: list[int] = []
+    real_scan = _process_tree._scan_process_groups
+
+    def counting_scan() -> dict[int, list[int]]:
+        scans.append(1)
+        return real_scan()
+
+    monkeypatch.setattr(_process_tree, "_scan_process_groups", counting_scan)
+    forget_process_scan()
+
+    first = trees[0].pids()
+    second = trees[1].pids()
+
+    assert len(scans) == 1
+    assert len(first) == 2
+    assert len(second) == 2
+    forget_process_scan()
+    trees[0].pids()
+    assert len(scans) == 2
+
+
+@linux_only
+def test_a_process_without_smaps_rollup_is_measured_from_its_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    block = bytearray(64 * 1024 * 1024)
+    for offset in range(0, len(block), 4096):
+        block[offset] = 1
+    real_read = _resources._read_proc
+    reads: list[str] = []
+
+    def without_smaps_rollup(pid: int, name: str) -> str:
+        reads.append(name)
+        if name == "smaps_rollup":
+            raise PermissionError(name)
+        return real_read(pid, name)
+
+    monkeypatch.setattr(_resources, "_read_proc", without_smaps_rollup)
+
+    measured = private_bytes([os.getpid()])
+
+    assert reads == ["smaps_rollup", "status"]
+    assert measured is not None
+    assert measured > 60 * 1024 * 1024
+
+
+def test_private_bytes_is_none_where_memory_is_not_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_resources, "memory_supported", lambda: False)
+
+    assert private_bytes([os.getpid()]) is None
+
+
+def test_the_poll_interval_is_half_a_second() -> None:
+    assert MEMORY_POLL_SECONDS == 0.5
