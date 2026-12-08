@@ -2,7 +2,7 @@
 
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Literal, Mapping, Optional, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import Required, TypedDict
@@ -150,6 +150,36 @@ class ChecklistKeyFact(BaseModel):
         alias="summarySection",
         description="The prompt section it belongs under. The judge ignores it.",
     )
+    item: Optional[str] = Field(
+        default=None,
+        description="The prompt checklist item (`Checklist.items`) it fills. The judge ignores it.",
+    )
+
+
+class ChecklistItem(BaseModel):
+    """One item of a prompt checklist: something every summary written to the prompt reports.
+
+    Every document's checklist fills the same items, so documents can be
+    compared item by item. Pass a draft's `items` to the next
+    `draft_checklist(items=...)` to keep them.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    text: str
+    summary_section: Optional[SectionPath] = Field(default=None, alias="summarySection")
+    new: Optional[bool] = Field(
+        default=None,
+        description="The draft proposed it: none of the items it was given covered it.",
+    )
+    required: Optional[bool] = Field(
+        default=None,
+        description=(
+            "For a new item: whether the prompt asks for it in every summary, or only"
+            " when the document has it. Must-have stays on each key fact."
+        ),
+    )
 
 
 class ChecklistForbiddenClaim(BaseModel):
@@ -185,6 +215,10 @@ class Checklist(BaseModel):
         default_factory=list, alias="forbiddenClaims"
     )
     rubric: List[ChecklistRubricRule] = Field(default_factory=list)
+    items: Optional[List[ChecklistItem]] = Field(
+        default=None,
+        description="The prompt checklist a draft filled, each key fact naming its item. The judge ignores it.",
+    )
 
 
 class JudgementScores(BaseModel):
@@ -292,5 +326,6 @@ class DraftChecklistArguments(TypedDict, total=False):
 
     prompt: Optional[str]
     model: Optional[str]
+    items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]]
     folder_key: Optional[str]
     folder_path: Optional[str]

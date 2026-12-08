@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -33,6 +33,7 @@ from ._evals import (
     JUDGE_REQUEST_TYPE,
     checklist_body,
     drafting_run_ids,
+    items_body,
     sections_body,
     sections_from_prompt,
     summary_bucket,
@@ -42,6 +43,7 @@ from ._evals import (
 from .summarization import (
     Checklist,
     ChecklistDraft,
+    ChecklistItem,
     DraftChecklistArguments,
     JudgeArguments,
     Judgement,
@@ -901,13 +903,19 @@ class SummarizationService(FolderContext, BaseService):
 
     @staticmethod
     def _draft_body(
-        run_ids: List[str], bucket: str, prompt: Optional[str], model: Optional[str]
+        run_ids: List[str],
+        bucket: str,
+        prompt: Optional[str],
+        model: Optional[str],
+        items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         processor: Dict[str, Any] = {
             "@odata.type": DRAFT_REQUEST_TYPE,
             "model": model or DEFAULT_DRAFTING_MODEL,
             "runIds": run_ids,
         }
+        if items:
+            processor["items"] = items_body(items)
         if prompt is not None:
             processor["prompt"] = prompt
             sections = sections_from_prompt(prompt)
@@ -1198,6 +1206,7 @@ class SummarizationService(FolderContext, BaseService):
         *,
         prompt: Optional[str] = None,
         model: Optional[str] = None,
+        items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]] = None,
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> SummarizationRun:
@@ -1214,6 +1223,11 @@ class SummarizationService(FolderContext, BaseService):
                 The drafter takes its rubric from it and places each fact
                 under one of its Markdown headings.
             model (Optional[str]): A model to draft with. Defaults to Summarize's own.
+            items (Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]]): A
+                prompt checklist: items every document's checklist fills, each
+                with an `id` and `text`, such as an earlier draft's
+                `checklist.items`. The drafter fills them by id and returns what
+                the prompt asks for that they don't cover as new items.
             folder_key (Optional[str]): The key of the folder the runs are in.
             folder_path (Optional[str]): The path of the folder the runs are in.
 
@@ -1222,7 +1236,8 @@ class SummarizationService(FolderContext, BaseService):
 
         Raises:
             ValueError: If there are no runs or more than five, or one is not a
-                successful Summarize run.
+                successful Summarize run, or an item has no id or text, repeats
+                an id, or there are more than 60.
             SummarizationNotEnabledError: If Summarize is not turned on for the tenant.
         """
         unique_run_ids = drafting_run_ids(run_ids)
@@ -1231,7 +1246,7 @@ class SummarizationService(FolderContext, BaseService):
             summary_bucket(self.retrieve(run_id, folder_key=resolved_folder_key))
             for run_id in unique_run_ids
         ]
-        body = self._draft_body(unique_run_ids, buckets[0], prompt, model)
+        body = self._draft_body(unique_run_ids, buckets[0], prompt, model, items)
         return self._start_run_once(body, resolved_folder_key)
 
     @traced(name="summarization_start_checklist_draft_async", run_type="uipath")
@@ -1241,6 +1256,7 @@ class SummarizationService(FolderContext, BaseService):
         *,
         prompt: Optional[str] = None,
         model: Optional[str] = None,
+        items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]] = None,
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> SummarizationRun:
@@ -1259,7 +1275,7 @@ class SummarizationService(FolderContext, BaseService):
             )
         )
         buckets = [summary_bucket(run) for run in runs]
-        body = self._draft_body(unique_run_ids, buckets[0], prompt, model)
+        body = self._draft_body(unique_run_ids, buckets[0], prompt, model, items)
         return await self._start_run_once_async(body, resolved_folder_key)
 
     @traced(name="summarization_retrieve_checklist_draft", run_type="uipath")
@@ -1381,7 +1397,7 @@ class SummarizationService(FolderContext, BaseService):
             run_ids (List[str]): One to five successful Summarize runs of the same document.
             timeout (float): Seconds to wait for the drafting run. Defaults to 600.
             **arguments (Unpack[DraftChecklistArguments]): `start_checklist_draft`'s
-                arguments: `prompt`, `model`, and `folder_key` or `folder_path`.
+                arguments: `prompt`, `model`, `items`, and `folder_key` or `folder_path`.
 
         Returns:
             ChecklistDraft: The drafted checklist, for a person to review.

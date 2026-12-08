@@ -5,12 +5,13 @@ They follow `uip documents summarize judge` and `checklist draft`
 """
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from .summarization import (
     Checklist,
     ChecklistCut,
     ChecklistDraft,
+    ChecklistItem,
     Judgement,
     JudgementScores,
     SectionPath,
@@ -27,6 +28,8 @@ SUMMARY_RUN_TYPE = f"{V20}.SummarizationPipelineRun"
 DEFAULT_DRAFTING_MODEL = "gemini-3.8-flash"
 # ECS and the drafter refuse more runs than this.
 MAX_DRAFTING_RUNS = 5
+# ECS and the drafter refuse more prompt checklist items than this.
+MAX_CHECKLIST_ITEMS = 60
 
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _FENCE = re.compile(r"^[ \t]*(```|~~~)")
@@ -137,6 +140,36 @@ def drafting_run_ids(run_ids: List[str]) -> List[str]:
     return unique
 
 
+def items_body(
+    items: Sequence[Union[ChecklistItem, Mapping[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Prompt checklist items as the drafter takes them (vdbs `Items`), or ValueError.
+
+    Each needs an id and text, ids unique; at most 60.
+    """
+    if len(items) > MAX_CHECKLIST_ITEMS:
+        raise ValueError(
+            f"Pass at most {MAX_CHECKLIST_ITEMS} checklist items; got {len(items)}."
+        )
+    body: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in items:
+        item = (
+            raw if isinstance(raw, ChecklistItem) else ChecklistItem.model_validate(raw)
+        )
+        item_id, text = item.id.strip(), item.text.strip()
+        if not item_id or not text:
+            raise ValueError("Every checklist item needs an id and text.")
+        if item_id in seen:
+            raise ValueError(f"Checklist item id '{item_id}' is given twice.")
+        seen.add(item_id)
+        entry: Dict[str, Any] = {"id": item_id, "text": text}
+        if item.summary_section:
+            entry["summarySection"] = list(item.summary_section)
+        body.append(entry)
+    return body
+
+
 def summary_bucket(run: SummarizationRun) -> str:
     """The digitization of a finished Summarize run, which the judge and drafter read.
 
@@ -222,13 +255,36 @@ def _pages(raw: Mapping[str, Any]) -> Optional[List[int]]:
 def checklist_from_draft(output: Any) -> Checklist:
     """The drafter's output as a checklist the judge reads.
 
-    Flow's evals and the CLI map it the same way: the drafter's own ids,
-    slots and drafter block are dropped, an item with no text or an unknown
-    importance or kind is skipped, and items get fresh ids (`f1`, `r1`) in
-    the drafter's order. The drafter writes no forbidden claims; that list is
-    left empty for the reviewer.
+    Flow's evals and the CLI map it the same way: the drafter's own ids and
+    drafter block are dropped, an item with no text or an unknown importance
+    or kind is skipped, and items get fresh ids (`f1`, `r1`) in the drafter's
+    order. The drafter writes no forbidden claims; that list is left empty
+    for the reviewer. Its slots become `items`, each by the id of the item it
+    was given (`itemId`) or a new one marked `new`, and each fact names the
+    item it fills.
     """
     body = output if isinstance(output, dict) else {}
+    slot_items: Dict[str, Dict[str, Any]] = {}
+    for raw in body.get("slots") or []:
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("id"), str)
+            or not raw["id"]
+        ):
+            continue
+        text = _text(raw.get("text"))
+        if not text:
+            continue
+        item_id = _text(raw.get("itemId"))
+        entry: Dict[str, Any] = {"id": item_id or f"item-{raw['id']}", "text": text}
+        section = _section(raw.get("summarySection"))
+        if section:
+            entry["summarySection"] = section
+        if not item_id:
+            entry["new"] = True
+            if isinstance(raw.get("required"), bool):
+                entry["required"] = raw["required"]
+        slot_items[raw["id"]] = entry
     key_facts: List[Dict[str, Any]] = []
     for raw in body.get("keyFacts") or []:
         if not isinstance(raw, dict):
@@ -246,6 +302,9 @@ def checklist_from_draft(output: Any) -> Checklist:
             fact["pages"] = pages
         if section:
             fact["summarySection"] = section
+        slot = raw.get("slot")
+        if isinstance(slot, str) and slot in slot_items:
+            fact["item"] = slot_items[slot]["id"]
         key_facts.append(fact)
     rubric: List[Dict[str, Any]] = []
     for raw in body.get("rubric") or []:
@@ -259,9 +318,14 @@ def checklist_from_draft(output: Any) -> Checklist:
         if section:
             rule["summarySection"] = section
         rubric.append(rule)
-    return Checklist.model_validate(
-        {"keyFacts": key_facts, "forbiddenClaims": [], "rubric": rubric}
-    )
+    checklist: Dict[str, Any] = {
+        "keyFacts": key_facts,
+        "forbiddenClaims": [],
+        "rubric": rubric,
+    }
+    if slot_items:
+        checklist["items"] = list(slot_items.values())
+    return Checklist.model_validate(checklist)
 
 
 def _count(value: Any) -> int:

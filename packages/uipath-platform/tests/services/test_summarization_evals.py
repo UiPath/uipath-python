@@ -14,6 +14,7 @@ from uipath.platform.orchestrator import AttachmentsService, FolderService
 from uipath.platform.summarization import (
     Checklist,
     ChecklistDraft,
+    ChecklistItem,
     ChecklistKeyFact,
     Judgement,
     SummarizationService,
@@ -542,6 +543,96 @@ class TestDraftChecklist:
                 {"id": "r2", "text": "No speculation.", "kind": "mustNot"},
             ],
         }
+
+    def test_sends_the_prompt_checklist_items_and_reads_them_back_on_the_slots(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    ) -> None:
+        _add_run(httpx_mock, ecs, _summary_run())
+        httpx_mock.add_response(
+            url=f"{ecs}/processors/runonce",
+            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
+        )
+        _add_run(httpx_mock, ecs, {"runId": DRAFT_RUN_ID, "status": "Successful"})
+        _add_output(
+            httpx_mock,
+            ecs,
+            DRAFT_RUN_ID,
+            {
+                "keyFacts": [
+                    {
+                        "text": "Parties: ACME and FIS",
+                        "importance": "mustHave",
+                        "slot": "s1",
+                    },
+                    {
+                        "text": "Total: 1,250.00 EUR",
+                        "importance": "mustHave",
+                        "slot": "s2",
+                    },
+                ],
+                "slots": [
+                    {"id": "s1", "text": "The parties", "itemId": "parties"},
+                    {
+                        "id": "s2",
+                        "text": "The total",
+                        "summarySection": ["Amounts"],
+                        "required": False,
+                    },
+                ],
+            },
+        )
+
+        draft = service.draft_checklist(
+            [SUMMARY_RUN_ID],
+            items=[
+                ChecklistItem(
+                    id="parties", text=" The parties ", summary_section=["Parties"]
+                ),
+                {"id": "law", "text": "The governing law"},
+            ],
+            folder_key=FOLDER_KEY,
+        )
+
+        assert _run_once_body(httpx_mock)["processor"]["items"] == [
+            {"id": "parties", "text": "The parties", "summarySection": ["Parties"]},
+            {"id": "law", "text": "The governing law"},
+        ]
+        dumped = draft.checklist.model_dump(by_alias=True, exclude_none=True)
+        assert [fact["item"] for fact in dumped["keyFacts"]] == ["parties", "item-s2"]
+        assert dumped["items"] == [
+            {"id": "parties", "text": "The parties"},
+            {
+                "id": "item-s2",
+                "text": "The total",
+                "summarySection": ["Amounts"],
+                "new": True,
+                "required": False,
+            },
+        ]
+
+    @pytest.mark.parametrize(
+        "items, message",
+        [
+            ([{"id": "a", "text": "A"}, {"id": "a", "text": "B"}], "given twice"),
+            ([{"id": " ", "text": "A"}], "needs an id and text"),
+            ([{"id": f"i{n}", "text": "A"} for n in range(61)], "at most 60"),
+        ],
+    )
+    def test_refuses_bad_prompt_checklist_items(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        ecs: str,
+        items: list[dict[str, str]],
+        message: str,
+    ) -> None:
+        _add_run(httpx_mock, ecs, _summary_run())
+
+        with pytest.raises(ValueError, match=message):
+            service.start_checklist_draft(
+                [SUMMARY_RUN_ID], items=items, folder_key=FOLDER_KEY
+            )
+        assert all(r.method == "GET" for r in httpx_mock.get_requests())
 
     def test_a_draft_with_nothing_cut_has_no_cut(
         self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
