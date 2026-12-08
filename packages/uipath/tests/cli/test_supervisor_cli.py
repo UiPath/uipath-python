@@ -1,0 +1,666 @@
+import asyncio
+import logging
+import queue
+import subprocess
+import sys
+import threading
+from typing import Any, Iterator
+
+import pytest
+from click.testing import CliRunner, Result
+
+from tests.cli.utils.supervisor import HEAVY, unique_pipe, with_proxy
+from uipath._cli import _telemetry, cli_server
+from uipath._cli._server_contract import Capability
+from uipath._cli._supervisor import _app, _worker
+from uipath._cli._supervisor._config import (
+    COOPERATIVE_STOP_TIMEOUT_SECONDS,
+    SUPERVISOR_ENV,
+    SupervisorConfig,
+)
+from uipath._cli._supervisor._pool import WorkerUnavailable
+from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
+
+_SUPERVISOR_LOGGER = "uipath._cli._supervisor"
+_real_run_supervisor = _app.run_supervisor
+
+
+def test_resolve_reads_defaults_arguments_and_environment() -> None:
+    assert SupervisorConfig.resolve("p", None, None, {}) == SupervisorConfig(
+        "p", 8, 1, "auto", 50
+    )
+    assert (
+        SupervisorConfig.resolve(
+            "p", 3, 9, {"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+        ).spares
+        == 3
+    )
+
+
+def test_resolve_defaults_the_stop_timeout_to_the_cooperative_one() -> None:
+    config = SupervisorConfig.resolve("p", None, None, {})
+
+    assert config.stop_timeout == COOPERATIVE_STOP_TIMEOUT_SECONDS
+
+
+def test_resolve_reads_every_environment_variable() -> None:
+    config = SupervisorConfig.resolve(
+        "p",
+        None,
+        None,
+        {
+            "UIPATH_SERVER_MAX_JOBS": "4",
+            "UIPATH_SERVER_SPARES": "2",
+            "UIPATH_SERVER_WORKER_MODEL": "fork",
+            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "7",
+            "UIPATH_SERVER_STOP_TIMEOUT_SECONDS": "1.5",
+        },
+    )
+
+    assert config == SupervisorConfig("p", 4, 2, "fork", 7, 1.5)
+
+
+def test_resolve_prefers_arguments_over_the_environment() -> None:
+    environ = {"UIPATH_SERVER_MAX_JOBS": "4", "UIPATH_SERVER_SPARES": "3"}
+
+    config = SupervisorConfig.resolve("p", 6, 0, environ)
+
+    assert (config.max_jobs, config.spares) == (6, 0)
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ((0, None), "max_jobs"),
+        ((None, -1), "spares"),
+    ],
+)
+def test_resolve_rejects_impossible_values(
+    args: tuple[int | None, int | None], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        SupervisorConfig.resolve("p", args[0], args[1], {})
+
+
+@pytest.mark.parametrize(
+    "variable, value",
+    [
+        ("UIPATH_SERVER_WORKER_REUSE_LIMIT", "0"),
+        ("UIPATH_SERVER_STOP_TIMEOUT_SECONDS", "0"),
+        ("UIPATH_SERVER_WORKER_MODEL", "threads"),
+    ],
+)
+def test_resolve_rejects_impossible_environment_values(
+    variable: str, value: str
+) -> None:
+    with pytest.raises(ValueError):
+        SupervisorConfig.resolve("p", None, None, {variable: value})
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "UIPATH_SERVER_MAX_JOBS",
+        "UIPATH_SERVER_SPARES",
+        "UIPATH_SERVER_WORKER_REUSE_LIMIT",
+        "UIPATH_SERVER_STOP_TIMEOUT_SECONDS",
+    ],
+)
+def test_resolve_names_the_variable_that_is_not_a_number(variable: str) -> None:
+    with pytest.raises(ValueError, match=variable):
+        SupervisorConfig.resolve("p", None, None, {variable: "many"})
+
+
+class _Calls:
+    def __init__(self) -> None:
+        self.supervisor: list[SupervisorConfig] = []
+        self.classic: list[tuple[Any, ...]] = []
+        self.worker: list[str] = []
+        self.preload = 0
+        self.runtime_initialised = 0
+
+
+@pytest.fixture
+def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
+    recorded = _Calls()
+    monkeypatch.delenv(SUPERVISOR_ENV, raising=False)
+    monkeypatch.setattr(_telemetry, "is_telemetry_enabled", lambda: False)
+
+    def preload() -> None:
+        recorded.preload += 1
+
+    def initialise() -> None:
+        recorded.runtime_initialised += 1
+
+    monkeypatch.setattr(cli_server, "preload_modules", preload)
+    monkeypatch.setattr("uipath._cli._ensure_runtime_initialized", initialise)
+    monkeypatch.setattr(
+        cli_server, "_run_server", lambda *args: recorded.classic.append(args)
+    )
+    monkeypatch.setattr(_app, "run_supervisor", recorded.supervisor.append)
+    monkeypatch.setattr(_worker, "run_worker", recorded.worker.append)
+    return recorded
+
+
+def invoke(args: list[str], env: dict[str, str] | None = None) -> Result:
+    return CliRunner().invoke(cli_server.server, args, env=env)
+
+
+def test_supervisor_needs_a_pipe(calls: _Calls) -> None:
+    result = invoke(["--supervisor"])
+
+    assert result.exit_code == 2
+    assert "--supervisor needs --ipc-pipe" in result.output
+    assert calls.supervisor == []
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--client-socket", "/tmp/c"],
+        ["--server-socket", "/tmp/s"],
+        ["--port", "1234"],
+        ["--tcp"],
+    ],
+)
+def test_supervisor_flag_with_an_http_option_is_a_usage_error(
+    calls: _Calls, option: list[str]
+) -> None:
+    result = invoke(["--supervisor", "--ipc-pipe", "p", *option])
+
+    assert result.exit_code == 2
+    assert "--supervisor serves the IPC channel only" in result.output
+    assert calls.supervisor == []
+    assert calls.classic == []
+
+
+def test_the_environment_switch_gives_way_to_http_options(calls: _Calls) -> None:
+    result = invoke(
+        ["--ipc-pipe", "p", "--server-socket", "/tmp/s"], env={SUPERVISOR_ENV: "1"}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(calls.classic) == 1
+    assert calls.supervisor == []
+    assert "IPC channel only" in result.output
+
+
+def test_the_environment_switch_gives_way_to_a_missing_pipe(calls: _Calls) -> None:
+    result = invoke([], env={SUPERVISOR_ENV: "1"})
+
+    assert result.exit_code == 0, result.output
+    assert len(calls.classic) == 1
+    assert calls.supervisor == []
+    assert "--ipc-pipe" in result.output
+
+
+def test_the_environment_switch_starts_the_supervisor_with_a_pipe(
+    calls: _Calls,
+) -> None:
+    result = invoke(["--ipc-pipe", "p"], env={SUPERVISOR_ENV: "1"})
+
+    assert result.exit_code == 0, result.output
+    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+    assert calls.classic == []
+
+
+def test_the_supervisor_mode_does_not_preload(calls: _Calls) -> None:
+    result = invoke(["--supervisor", "--ipc-pipe", "p"])
+
+    assert result.exit_code == 0, result.output
+    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+    assert calls.preload == 0
+    assert calls.runtime_initialised == 0
+    assert calls.classic == []
+
+
+def test_the_supervisor_gets_the_limits_from_the_command_line(calls: _Calls) -> None:
+    result = invoke(
+        ["--supervisor", "--ipc-pipe", "p", "--max-jobs", "3", "--spares", "2"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls.supervisor == [SupervisorConfig("p", 3, 2, "auto", 50)]
+
+
+@pytest.mark.parametrize(
+    "option, message",
+    [
+        (["--max-jobs", "0"], "max_jobs"),
+        (["--spares", "-1"], "spares"),
+    ],
+)
+def test_a_bad_limit_is_a_usage_error_with_the_reason(
+    calls: _Calls, option: list[str], message: str
+) -> None:
+    result = invoke(["--supervisor", "--ipc-pipe", "p", *option])
+
+    assert result.exit_code == 2
+    assert message in result.output
+    assert calls.supervisor == []
+
+
+def test_a_variable_that_is_not_a_number_is_a_usage_error(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UIPATH_SERVER_MAX_JOBS", "many")
+
+    result = invoke(["--supervisor", "--ipc-pipe", "p"])
+
+    assert result.exit_code == 2
+    assert "UIPATH_SERVER_MAX_JOBS" in result.output
+
+
+@pytest.mark.parametrize("option", [["--max-jobs", "2"], ["--spares", "0"]])
+def test_limits_without_the_supervisor_are_ignored_with_a_warning(
+    calls: _Calls, option: list[str]
+) -> None:
+    result = invoke(["--ipc-pipe", "p", *option])
+
+    assert result.exit_code == 0, result.output
+    assert "ignored" in result.output
+    assert "--supervisor" in result.output
+    assert len(calls.classic) == 1
+    assert calls.supervisor == []
+
+
+def test_no_warning_without_limits(calls: _Calls) -> None:
+    result = invoke(["--ipc-pipe", "p"])
+
+    assert "ignored" not in result.output
+    assert len(calls.classic) == 1
+
+
+def test_a_worker_ignores_the_supervisor_environment_switch(calls: _Calls) -> None:
+    result = invoke(["--ipc-pipe", "X", "--worker"], env={SUPERVISOR_ENV: "1"})
+
+    assert result.exit_code == 0, result.output
+    assert calls.worker == ["X"]
+    assert calls.supervisor == []
+    assert calls.classic == []
+
+
+def test_a_worker_with_the_supervisor_flag_is_a_usage_error(calls: _Calls) -> None:
+    result = invoke(["--ipc-pipe", "X", "--worker", "--supervisor"])
+
+    assert result.exit_code == 2
+    assert "--worker" in result.output
+    assert "--supervisor" in result.output
+    assert calls.worker == []
+    assert calls.supervisor == []
+
+
+def test_the_help_lists_the_supervisor_options() -> None:
+    output = CliRunner().invoke(cli_server.server, ["--help"]).output
+
+    assert "--supervisor" in output
+    assert "--max-jobs" in output
+    assert "--spares" in output
+
+
+class _Events:
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+
+class _FakePool:
+    def __init__(self, events: _Events, start_error: Exception | None = None) -> None:
+        self._events = events
+        self._start_error = start_error
+        self.model = "spawn"
+        self.ready_count = 0
+
+    async def start(self) -> None:
+        self._events.names.append("pool.start")
+        if self._start_error is not None:
+            raise self._start_error
+
+    async def aclose(self) -> None:
+        self._events.names.append("pool.aclose")
+
+
+class _FakeHub:
+    events: _Events
+
+    async def aclose(self) -> None:
+        self.events.names.append("hub.aclose")
+
+
+class _FakeService:
+    events: _Events
+    failing = False
+
+    def __init__(self, source: Any, max_jobs: int, *, stop_timeout: float) -> None:
+        self.arguments = (source, max_jobs, stop_timeout)
+
+    async def aclose(self) -> None:
+        self.events.names.append("service.aclose")
+        if self.failing:
+            raise RuntimeError("service close failed")
+
+
+class _FakeServer:
+    events: _Events
+    failing = False
+
+    def __init__(self, pipe_name: str, service: Any) -> None:
+        self.pipe_name = pipe_name
+        self.service = service
+
+    async def start(self) -> None:
+        self.events.names.append("server.start")
+
+    async def serve_forever(self) -> None:
+        self.events.names.append("server.serve")
+        if self.failing:
+            raise RuntimeError("serving failed")
+
+    async def aclose(self) -> None:
+        self.events.names.append("server.aclose")
+
+
+def _install_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    events: _Events,
+    pool: _FakePool,
+    *,
+    service_fails: bool = False,
+    server_fails: bool = False,
+) -> list[_FakeServer]:
+    servers: list[_FakeServer] = []
+
+    class Hub(_FakeHub):
+        pass
+
+    class Service(_FakeService):
+        pass
+
+    class Server(_FakeServer):
+        def __init__(self, pipe_name: str, service: Any) -> None:
+            super().__init__(pipe_name, service)
+            servers.append(self)
+
+    Hub.events = Service.events = Server.events = events
+    Service.failing = service_fails
+    Server.failing = server_fails
+
+    async def create_source(config: SupervisorConfig, output: Any) -> _FakePool:
+        events.names.append("create_source")
+        return pool
+
+    monkeypatch.setattr(_app, "OutputHub", Hub)
+    monkeypatch.setattr(_app, "SupervisorService", Service)
+    monkeypatch.setattr(_app, "_new_pipe_server", Server)
+    monkeypatch.setattr(_app, "create_source", create_source)
+    return servers
+
+
+@pytest.mark.parametrize(
+    "service_fails, server_fails",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+async def test_shutdown_closes_the_service_then_the_pool_then_the_hub(
+    monkeypatch: pytest.MonkeyPatch,
+    service_fails: bool,
+    server_fails: bool,
+) -> None:
+    events = _Events()
+    _install_fakes(
+        monkeypatch,
+        events,
+        _FakePool(events),
+        service_fails=service_fails,
+        server_fails=server_fails,
+    )
+
+    if service_fails or server_fails:
+        with pytest.raises(RuntimeError):
+            await _app.start_supervisor(SupervisorConfig("p"))
+    else:
+        await _app.start_supervisor(SupervisorConfig("p"))
+
+    closing = events.names[events.names.index("server.serve") + 1 :]
+    assert closing == ["server.aclose", "service.aclose", "pool.aclose", "hub.aclose"]
+
+
+async def test_the_pool_starts_before_the_pipe_is_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = _Events()
+    servers = _install_fakes(monkeypatch, events, _FakePool(events))
+    config = SupervisorConfig("pipe-name", 3, 1, "auto", 50, 12.5)
+
+    await _app.start_supervisor(config)
+
+    assert events.names[:4] == [
+        "create_source",
+        "pool.start",
+        "server.start",
+        "server.serve",
+    ]
+    assert servers[0].pipe_name == "pipe-name"
+    assert servers[0].service.arguments[1:] == (3, 12.5)
+
+
+async def test_the_listening_line_is_printed_once_the_pipe_is_served(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events = _Events()
+    _install_fakes(monkeypatch, events, _FakePool(events))
+
+    await _app.start_supervisor(SupervisorConfig("pipe-name", 3, 1, "auto", 50))
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Supervisor listening on pipe 'pipe-name' (spawn workers, up to 3 jobs at once)"
+    ]
+
+
+async def test_a_failed_pool_start_still_closes_the_hub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = _Events()
+    _install_fakes(
+        monkeypatch, events, _FakePool(events, WorkerUnavailable("no worker"))
+    )
+
+    with pytest.raises(WorkerUnavailable):
+        await _app.start_supervisor(SupervisorConfig("p"))
+
+    assert "server.start" not in events.names
+    assert events.names[-1] == "hub.aclose"
+
+
+async def test_a_pool_that_cannot_start_ends_the_command_with_the_error(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _Events()
+    _install_fakes(
+        monkeypatch,
+        events,
+        _FakePool(events, WorkerUnavailable("no worker could be started")),
+    )
+    monkeypatch.setattr(_app, "run_supervisor", _real_run_supervisor)
+
+    result = await asyncio.to_thread(invoke, ["--supervisor", "--ipc-pipe", "p"])
+
+    assert result.exit_code == 1
+    assert "no worker could be started" in result.output
+    assert "Traceback" not in result.output
+    assert events.names[-1] == "hub.aclose"
+
+
+@pytest.fixture
+def clean_supervisor_logger() -> Iterator[logging.Logger]:
+    logger = logging.getLogger(_SUPERVISOR_LOGGER)
+    handlers, level = list(logger.handlers), logger.level
+    logger.handlers.clear()
+    yield logger
+    logger.handlers[:] = handlers
+    logger.setLevel(level)
+
+
+async def _run_with_idle_supervisor(
+    monkeypatch: pytest.MonkeyPatch,
+    root_handlers: list[logging.Handler] | None = None,
+) -> None:
+    monkeypatch.setattr(logging.getLogger(), "handlers", root_handlers or [])
+
+    async def idle(config: SupervisorConfig) -> None:
+        return None
+
+    monkeypatch.setattr(_app, "start_supervisor", idle)
+    await asyncio.to_thread(_real_run_supervisor, SupervisorConfig("p"))
+
+
+async def test_the_supervisor_logs_are_shown_on_stderr_at_info(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_supervisor_logger: logging.Logger,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    await _run_with_idle_supervisor(monkeypatch)
+
+    logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").info("a pool message")
+
+    assert "a pool message" in capsys.readouterr().err
+
+
+async def test_the_log_handler_is_added_once(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_supervisor_logger: logging.Logger,
+) -> None:
+    await _run_with_idle_supervisor(monkeypatch)
+    await _run_with_idle_supervisor(monkeypatch)
+
+    assert len(clean_supervisor_logger.handlers) == 1
+
+
+async def test_no_log_handler_is_added_when_the_root_logger_has_one(
+    monkeypatch: pytest.MonkeyPatch, clean_supervisor_logger: logging.Logger
+) -> None:
+    await _run_with_idle_supervisor(monkeypatch, [logging.NullHandler()])
+
+    assert clean_supervisor_logger.handlers == []
+
+
+async def test_no_log_handler_is_added_when_the_logger_has_one(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_supervisor_logger: logging.Logger,
+) -> None:
+    own = logging.NullHandler()
+    clean_supervisor_logger.addHandler(own)
+
+    await _run_with_idle_supervisor(monkeypatch)
+
+    assert clean_supervisor_logger.handlers == [own]
+
+
+async def test_an_interrupt_is_a_clean_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def interrupted(config: SupervisorConfig) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_app, "start_supervisor", interrupted)
+
+    await asyncio.to_thread(_real_run_supervisor, SupervisorConfig("p"))
+
+
+async def test_create_source_builds_a_pool_of_spawned_workers() -> None:
+    from uipath._cli._supervisor._output import OutputHub
+    from uipath._cli._supervisor._spawn import SpawnFactory
+
+    pool = await _app.create_source(SupervisorConfig("p", 4, 2, "fork", 9), OutputHub())
+
+    assert pool.model == SpawnFactory.model
+    assert pool.ready_count == 0
+
+
+def test_the_supervisor_process_imports_nothing_heavy() -> None:
+    code = (
+        "import sys, uipath._cli.cli_server, uipath._cli._supervisor._app;"
+        f"print([m for m in {HEAVY!r} if m in sys.modules])"
+    )
+
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+
+    assert out.stdout.strip() == "[]"
+
+
+@pytest.mark.timeout(120)
+def test_the_supervisor_path_imports_nothing_heavy_when_it_runs() -> None:
+    code = (
+        "import sys\n"
+        "from click.testing import CliRunner\n"
+        "from uipath._cli import cli_server\n"
+        "from uipath._cli._supervisor import _app\n"
+        "_app.run_supervisor = lambda config: None\n"
+        "result = CliRunner().invoke("
+        "cli_server.server, ['--supervisor', '--ipc-pipe', 'p'])\n"
+        "assert result.exit_code == 0, result.output\n"
+        f"print([m for m in {HEAVY!r} if m in sys.modules])"
+    )
+
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+
+    assert out.stdout.strip() == "[]"
+
+
+@pytest.mark.timeout(120)
+async def test_the_supervisor_serves_server_info() -> None:
+    pipe = unique_pipe("uipath-supervisor-test")
+    command, env = server_command(
+        "--ipc-pipe", pipe, "--supervisor", "--max-jobs", "2", "--spares", "1"
+    )
+    lines: queue.Queue[str | None] = queue.Queue()
+    process = subprocess.Popen(
+        command,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    def read_output() -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            lines.put(line.rstrip("\r\n"))
+        lines.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    try:
+        seen: list[str] = []
+        while True:
+            line = await asyncio.to_thread(lines.get, True, 100)
+            assert line is not None, f"the supervisor ended: {seen}"
+            seen.append(line)
+            if line.startswith("Supervisor listening on pipe"):
+                break
+
+        async def ask(proxy: Any) -> Any:
+            return await proxy.GetServerInfo()
+
+        info = await with_proxy(pipe, ask)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        reader.join(10)
+        if process.stdout is not None:
+            process.stdout.close()
+        remove_stale_pipe(pipe)
+
+    assert line == (
+        f"Supervisor listening on pipe '{pipe}' (spawn workers, up to 2 jobs at once)"
+    )
+    assert (info.workerModel, info.maxConcurrentJobs, info.readyWorkers) == (
+        "spawn",
+        2,
+        1,
+    )
+    assert Capability.CONCURRENT_JOBS in info.capabilities
+    assert Capability.FORCE_STOP in info.capabilities

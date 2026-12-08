@@ -12,6 +12,16 @@ from uipath._cli._server_contract import IPythonRuntimeServer
 
 T = TypeVar("T")
 
+HEAVY = (
+    "aiohttp",
+    "uipath._cli._server_core",
+    "uipath._cli.cli_server_ipc",
+    "uipath._cli._telemetry",
+    "uipath._cli.cli_run",
+    "uipath._cli.cli_debug",
+    "uipath._cli.cli_eval",
+)
+
 _pipe_counter = itertools.count(1)
 
 
