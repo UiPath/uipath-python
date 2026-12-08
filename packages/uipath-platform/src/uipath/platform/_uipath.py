@@ -44,6 +44,7 @@ from .pii_detection import PiiDetectionService
 from .resource_catalog import ResourceCatalogService
 from .semantic_proxy import SemanticProxyService
 from .skills import SkillsService
+from .summarization import SummarizationService
 
 
 def _has_valid_client_credentials(
@@ -149,6 +150,15 @@ class UiPath:
     def documents_v2(self) -> DocumentsServiceV2:
         return DocumentsServiceV2(
             self._config, self._execution_context, folders_service=self.folders
+        )
+
+    @property
+    def summarization(self) -> SummarizationService:
+        return SummarizationService(
+            self._config,
+            self._execution_context,
+            folders_service=self.folders,
+            attachments_service=self.attachments,
         )
 
     @property

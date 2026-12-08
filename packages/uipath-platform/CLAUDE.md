@@ -40,6 +40,7 @@ sdk.connections         # ConnectionsService
 sdk.context_grounding   # ContextGroundingService
 sdk.documents           # DocumentsService (DU Framework API v1.1)
 sdk.documents_v2        # DocumentsServiceV2 (DU Framework API v2)
+sdk.summarization       # SummarizationService (Summarize on ECS, preview)
 sdk.entities            # EntitiesService
 sdk.llm                 # UiPathLlmChatService
 sdk.llm_openai          # UiPathOpenAIService
@@ -104,6 +105,7 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `connections/` | External connection management, plus running calls through a connection: `execute_activity()` on a connector object and `execute_http()` to the vendor, neither raising on a non-2xx (`_execution_service.py`, pure request/response helpers in the private `_execution/`) |
 | `context_grounding/` | RAG services (DeepRAG, batch RAG, ephemeral indexes) |
 | `documents/` | Document Understanding (IXP) |
+| `summarization/` | Summarize on ECS (preview): one-off summarization runs on an attachment or local file, with citations; `start`, `retrieve`, `retrieve_result`, `wait`, `summarize` |
 | `entities/` | Data Service entity management |
 | `ontology/` | Ontology service: an ontology by id, its artifact files, its graph, SQL over its objects |
 | `guardrails/` | LLM output guardrails |
