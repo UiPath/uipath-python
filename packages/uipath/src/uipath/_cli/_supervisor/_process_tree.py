@@ -107,6 +107,9 @@ class _Protocol(asyncio.SubprocessProtocol):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = cast(asyncio.SubprocessTransport, transport)
+        pipe = self.transport.get_pipe_transport(1)
+        if pipe is not None:
+            self.output.set_transport(cast(asyncio.ReadTransport, pipe))
 
     def pipe_data_received(self, fd: int, data: bytes) -> None:
         self.output.feed_data(data)
