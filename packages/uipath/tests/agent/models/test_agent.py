@@ -5620,6 +5620,19 @@ class TestBusinessRuleTool:
         assert set(type(resource.settings).model_fields) == {"timeout"}
         assert resource.settings.timeout == 60
 
+    @pytest.mark.parametrize("timeout", [1, 0.5, 30, 2.75])
+    def test_settings_accept_a_fractional_timeout(self, timeout):
+        """Storage declares the timeout as a number, so an int here would reject 0.5 and fail
+        validation for the whole agent."""
+        record = {**_BUSINESS_RULE_TOOL, "settings": {"timeout": timeout}}
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.settings.timeout == timeout
+
     def test_round_trip_by_alias(self):
         config = AgentDefinition.model_validate(
             _business_rule_json(_BUSINESS_RULE_TOOL)

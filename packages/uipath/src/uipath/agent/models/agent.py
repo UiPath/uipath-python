@@ -1432,9 +1432,13 @@ class AgentBusinessRuleToolProperties(BaseResourceProperties):
 
 
 class AgentBusinessRuleToolSettings(BaseCfg):
-    """Business rule tool settings: a timeout only, as there is no job to retry."""
+    """Business rule tool settings: a timeout only, as there is no job to retry.
 
-    timeout: Optional[int] = Field(None)
+    Fractional, because the storage contract declares the timeout as a number: an int here
+    rejects ``0.5`` and fails validation for the whole agent, not just the tool.
+    """
+
+    timeout: Optional[float] = Field(None)
 
 
 class AgentBusinessRuleToolResourceConfig(BaseAgentToolResourceConfig):
