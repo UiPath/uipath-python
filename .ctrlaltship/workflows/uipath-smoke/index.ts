@@ -26,7 +26,7 @@ export const uipathSmoke = defineWorkflow({
       [
         "python3",
         "-c",
-        "import os,urllib.request as u\nfor k in ('HTTPS_PROXY','https_proxy','SSL_CERT_FILE','REQUESTS_CA_BUNDLE'):print(k,'set' if os.environ.get(k) else 'unset')\nr=u.Request(os.environ['UIPATH_URL'].rsplit('/',0)[0]+'/agenthub_/llm/api/discovery',headers={'Authorization':'Bearer '+os.environ.get('UIPATH_ACCESS_TOKEN','')})\ntry:\n print(u.urlopen(r,timeout=30).status)\nexcept Exception as e:\n print('ERR',type(e).__name__,getattr(e,'code',''),str(e)[:300])",
+        "import os,urllib.request as u\nfor k in ('HTTPS_PROXY','https_proxy','SSL_CERT_FILE','REQUESTS_CA_BUNDLE'):print(k,'set' if os.environ.get(k) else 'unset')\nr=u.Request(os.environ['UIPATH_URL'].rsplit('/',0)[0]+'/agenthub_/llm/api/discovery',headers={'Authorization':'Bearer '+os.environ.get('UIPATH_ACCESS_TOKEN','')})\ntry:\n print(u.urlopen(r,timeout=30).status)\nexcept Exception as e:\n print('ERR',type(e).__name__,getattr(e,'code',''),dict(getattr(e,'headers',{}) or {}).get('server'),(e.read()[:400] if hasattr(e,'read') else str(e)[:300]))",
       ],
       UIPATH_ENV,
     );
@@ -36,6 +36,19 @@ export const uipathSmoke = defineWorkflow({
       ["uv", "run", "--directory", "examples/calculator", "uipath", "run", "agent.json", '{"a":5,"b":3,"operator":"+"}'],
       UIPATH_ENV,
     );
-    return { probe: probe.status, tokenShape: tokenShape.status, sync: sync.status, agent: agent.status };
+    const debug = await run(
+      "run-agent-debug",
+      [
+        "uv",
+        "run",
+        "--directory",
+        "examples/calculator",
+        "python",
+        "-c",
+        "import logging,sys;logging.basicConfig(level=logging.DEBUG);sys.argv=['uipath','run','agent.json','{\\"a\\":5,\\"b\\":3,\\"operator\\":\\"+\\"}'];from uipath._cli import cli;cli()",
+      ],
+      UIPATH_ENV,
+    );
+    return { debug: debug.status, probe: probe.status, tokenShape: tokenShape.status, sync: sync.status, agent: agent.status };
   },
 });
