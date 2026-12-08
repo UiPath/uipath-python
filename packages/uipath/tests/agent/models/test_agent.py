@@ -5446,8 +5446,14 @@ class TestAdvancedSubagents:
                     "mode": "advanced",
                     "subagents": [
                         {"name": "no-description"},
-                        {"name": "future", "description": "d", "mode": "async"},
-                        {"name": "kept", "description": "d"},
+                        {
+                            "id": "s1",
+                            "name": "future",
+                            "description": "d",
+                            "mode": "async",
+                        },
+                        {"name": "no-id", "description": "d"},
+                        {"id": "s2", "name": "kept", "description": "d"},
                         "not-an-object",
                     ],
                 }
@@ -5456,6 +5462,7 @@ class TestAdvancedSubagents:
         assert [subagent.name for subagent in settings.subagents] == ["kept"]
         assert "no-description" in caplog.text
         assert "future" in caplog.text
+        assert "no-id" in caplog.text
 
     @pytest.mark.parametrize("subagents", ["x", {"name": "x"}, 5])
     def test_malformed_subagents_is_ignored(
@@ -5471,5 +5478,5 @@ class TestAdvancedSubagents:
     def test_rejects_an_unknown_mode(self):
         with pytest.raises(ValidationError):
             AdvancedSubagent.model_validate(
-                {"name": "x", "description": "y", "mode": "handoff"}
+                {"id": "s1", "name": "x", "description": "y", "mode": "handoff"}
             )

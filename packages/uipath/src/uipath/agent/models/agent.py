@@ -1787,7 +1787,7 @@ class AdvancedSubagent(BaseCfg):
     fails parsing of the agent definition.
     """
 
-    id: str | None = None
+    id: str
     name: str
     description: str
     system_prompt: str | None = Field(None, alias="systemPrompt")
