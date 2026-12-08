@@ -3,7 +3,6 @@ import contextlib
 import itertools
 import json
 import os
-import signal
 import stat
 import subprocess
 import sys
@@ -17,11 +16,16 @@ from typing import Any
 import pytest
 
 from tests.cli.utils.supervisor import (
+    FAIL_ONE_FORK_MODULE,
+    THREAD_MODULE,
     FakeTree,
     RecordingClient,
     TemplateProcess,
+    connect,
+    end_process,
     fake_distribution,
     gone,
+    group_of,
     job_key,
     make_project,
     names_returning,
@@ -49,48 +53,6 @@ from uipath._cli._supervisor._template import (
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="the fork template runs on Linux only"
 )
-
-THREAD_MODULE = """
-import threading
-import time
-
-threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
-"""
-
-FAIL_ONE_FORK_MODULE = """
-import os
-
-_real_fork = os.fork
-_failed = []
-
-
-def _fork():
-    if not _failed:
-        _failed.append(True)
-        raise OSError(11, "Resource temporarily unavailable")
-    return _real_fork()
-
-
-os.fork = _fork
-"""
-
-
-def end_process(pid: int) -> None:
-    if sys.platform == "win32":
-        raise RuntimeError("signals are a Linux matter here")
-    os.kill(pid, signal.SIGKILL)
-
-
-def group_of(pid: int) -> int:
-    if sys.platform == "win32":
-        raise RuntimeError("process groups are a Linux matter here")
-    return os.getpgid(pid)
-
-
-async def connect(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    if sys.platform == "win32":
-        raise RuntimeError("Unix sockets are a Linux matter here")
-    return await asyncio.open_unix_connection(path)
 
 
 StartTemplate = Callable[..., TemplateProcess]

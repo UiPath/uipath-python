@@ -13,18 +13,65 @@ from uipath._cli._server_contract import IPythonRuntimeServer
 from uipath._cli._utils._console import ConsoleLogger
 
 from ._config import SupervisorConfig
+from ._fork import ForkFactory, TemplateGone, TemplateNotForkSafe
 from ._output import OutputHub
-from ._pool import WorkerPool
+from ._pool import Worker, WorkerFactory, WorkerPool
 from ._service import SupervisorService
 from ._spawn import SpawnFactory
 
 console = ConsoleLogger()
+logger = logging.getLogger(__name__)
 
 _LOGGER_NAME = "uipath._cli._supervisor"
 
 
 class PipeUnavailable(RuntimeError):
     """The pipe could not be served."""
+
+
+def fork_supported() -> bool:
+    """Whether this platform can fork workers from a template."""
+    return sys.platform == "linux"
+
+
+class _ForkOrSpawnFactory:
+    """Forks workers from a template, and spawns them once the template is unusable."""
+
+    def __init__(self, output: OutputHub) -> None:
+        self._fork = ForkFactory(output)
+        self._spawn = SpawnFactory(output)
+        self._active: WorkerFactory = self._fork
+        self.model = self._fork.model
+        self.reusable = self._fork.reusable
+
+    async def start(self) -> None:
+        try:
+            await self._fork.start()
+        except (TemplateNotForkSafe, TemplateGone) as error:
+            await self._fall_back(str(error))
+        await self._active.start()
+
+    async def create(self) -> Worker:
+        if self._active is self._fork:
+            try:
+                return await self._fork.create()
+            except TemplateGone as error:
+                await self._fall_back(str(error))
+        return await self._spawn.create()
+
+    async def aclose(self) -> None:
+        await _close_all(self._fork.aclose, self._spawn.aclose)
+
+    async def _fall_back(self, reason: str) -> None:
+        if self._active is self._spawn:
+            return
+        self._active = self._spawn
+        self.model = self._spawn.model
+        self.reusable = self._spawn.reusable
+        logger.warning(
+            "Forked workers are unavailable (%s); using spare workers", reason
+        )
+        await self._fork.aclose()
 
 
 async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPool:
@@ -35,9 +82,19 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
         output: Where the workers' output goes.
 
     Returns:
-        A pool of spawned workers, not yet started.
+        A pool whose workers are forked from a template or spawned, according to the
+        platform and `config.worker_model`; not yet started.
     """
-    return WorkerPool(SpawnFactory(output), config.spares, config.reuse_limit)
+    factory: WorkerFactory
+    if fork_supported() and config.worker_model in ("auto", "fork"):
+        factory = _ForkOrSpawnFactory(output)
+    else:
+        if config.worker_model == "fork":
+            console.warning(
+                "Forked workers need Linux, so the server is using spare workers."
+            )
+        factory = SpawnFactory(output)
+    return WorkerPool(factory, config.spares, config.reuse_limit)
 
 
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:

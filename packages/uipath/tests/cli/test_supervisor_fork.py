@@ -1,0 +1,793 @@
+import asyncio
+import contextlib
+import logging
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.cli.utils.supervisor import (
+    FAIL_ONE_FORK_MODULE,
+    HANG_MODULE,
+    THREAD_MODULE,
+    FakeTree,
+    end_process,
+    fake_distribution,
+    gone,
+    group_of,
+    names_returning,
+    pid_alive,
+    settle,
+    write_module,
+)
+from uipath._cli._supervisor import _app, _fork
+from uipath._cli._supervisor._config import SupervisorConfig
+from uipath._cli._supervisor._fork import (
+    ForkFactory,
+    TemplateGone,
+    TemplateNotForkSafe,
+    parse_start_ticks,
+)
+from uipath._cli._supervisor._output import OutputHub
+from uipath._cli._supervisor._pool import Worker, WorkerUnavailable, detach
+from uipath._cli._supervisor._process_tree import (
+    SpawnedTree,
+    remove_stale_pipe,
+    spawn_tree,
+)
+
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="the fork template runs on Linux only"
+)
+
+BLOCK_FORK_MODULE = """
+import os
+import time
+
+os.fork = lambda: time.sleep(3600)
+"""
+
+FAKE_TEMPLATE = """
+import json
+import os
+import socket
+import sys
+import time
+
+control = socket.socket(fileno=int(sys.argv[1]))
+ready = {"event": "ready", "pid": os.getpid(), "threads": 1, "sockets": 0}
+control.sendall(json.dumps(ready).encode() + b"\\n")
+control.sendall(b"x" * 200000 if sys.argv[2] == "long" else b"not json")
+control.sendall(b"\\n")
+time.sleep(3600)
+"""
+
+FORK_ENV = {"UIPATH_SERVER_WORKER_MODEL": "fork"}
+
+
+class LogCapture:
+    def __init__(self) -> None:
+        self.records: list[logging.LogRecord] = []
+
+    @contextlib.contextmanager
+    def at_level(self, level: int, logger: str) -> Iterator[None]:
+        records = self.records
+
+        class Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        target = logging.getLogger(logger)
+        handler = Collect(level)
+        previous = target.level
+        target.addHandler(handler)
+        target.setLevel(level)
+        try:
+            yield
+        finally:
+            target.removeHandler(handler)
+            target.setLevel(previous)
+
+
+@pytest.fixture
+def logs() -> LogCapture:
+    return LogCapture()
+
+
+class RecordingHub(OutputHub):
+    def __init__(self, emit: Callable[[str], None]) -> None:
+        super().__init__(emit)
+        self.forgotten: list[Worker] = []
+
+    def forget(self, worker: Worker) -> None:
+        self.forgotten.append(worker)
+        super().forget(worker)
+
+
+class Spawns:
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict[str, str] | None, tuple[int, ...]]] = []
+        self.trees: list[SpawnedTree] = []
+
+
+@pytest.fixture
+def emitted() -> list[str]:
+    return []
+
+
+@pytest.fixture
+async def hub(emitted: list[str]) -> AsyncIterator[RecordingHub]:
+    hub = RecordingHub(emitted.append)
+    yield hub
+    await hub.aclose()
+
+
+@pytest.fixture
+def spawns(monkeypatch: pytest.MonkeyPatch) -> Any:
+    spawns = Spawns()
+
+    async def recording_spawn(
+        command: list[str],
+        env: dict[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> SpawnedTree:
+        spawns.calls.append((command, env, pass_fds))
+        tree = await spawn_tree(command, env, pass_fds)
+        spawns.trees.append(tree)
+        return tree
+
+    monkeypatch.setattr(_fork, "spawn_tree", recording_spawn)
+    yield spawns
+    for tree in spawns.trees:
+        tree.kill()
+        tree.close()
+
+
+@pytest.fixture
+async def workers() -> AsyncIterator[list[Worker]]:
+    created: list[Worker] = []
+    yield created
+    for worker in created:
+        await detach(worker)
+        worker.tree.kill()
+        await worker.tree.wait(10)
+        worker.tree.close()
+        remove_stale_pipe(worker.pipe_name)
+
+
+@pytest.fixture
+async def factory(hub: RecordingHub, spawns: Spawns) -> AsyncIterator[ForkFactory]:
+    factory = ForkFactory(hub)
+    yield factory
+    await factory.aclose()
+
+
+@pytest.fixture
+def preload_in_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    def install(module_name: str, source: str) -> None:
+        directory = tmp_path / "mods"
+        directory.mkdir(exist_ok=True)
+        write_module(directory, module_name, source)
+        fake_distribution(
+            directory,
+            "uipath.preload",
+            f"{module_name}_loader",
+            names_returning(module_name),
+        )
+        monkeypatch.setenv("PYTHONPATH", str(directory))
+
+    return install
+
+
+async def new_worker(factory: ForkFactory, workers: list[Worker]) -> Worker:
+    worker = await factory.create()
+    workers.append(worker)
+    return worker
+
+
+async def start_unix_process() -> subprocess.Popen[bytes]:
+    return subprocess.Popen(["sleep", "60"], start_new_session=True)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_forked_worker_serves_and_is_single_use(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+
+    assert await worker.proxy.Register() is True
+    assert factory.reusable is False
+    assert factory.model == "fork"
+    assert worker.single_use is True
+    assert worker.label == f"worker {worker.worker_id}"
+    assert group_of(worker.tree.pid) == worker.tree.pid
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+
+    worker.tree.kill()
+
+    assert await worker.tree.wait(10) == 137
+    assert worker.tree.alive() is False
+    assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_wait_gives_up_while_the_worker_runs(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+
+    assert await worker.tree.wait(0.2) is None
+    assert worker.tree.alive() is True
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_kill_leaves_a_recycled_pid_alone(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+    await detach(worker)
+    assert await worker.tree.wait(30) is not None
+    unrelated = await start_unix_process()
+    try:
+        worker.tree.pid = unrelated.pid
+
+        worker.tree.kill()
+        worker.tree.close()
+        await asyncio.sleep(0.3)
+
+        assert unrelated.poll() is None
+        assert pid_alive(unrelated.pid)
+    finally:
+        unrelated.kill()
+        unrelated.wait()
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_kill_leaves_a_process_with_other_start_ticks_alone(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+    real_pid = worker.tree.pid
+    unrelated = await start_unix_process()
+    try:
+        worker.tree.pid = unrelated.pid
+
+        worker.tree.kill()
+        await asyncio.sleep(0.3)
+
+        assert unrelated.poll() is None
+        worker.tree.pid = real_pid
+        assert worker.tree.alive() is True
+    finally:
+        unrelated.kill()
+        unrelated.wait()
+
+
+def test_start_ticks_are_read_after_the_last_parenthesis() -> None:
+    stat = "7 (we ) ird) S " + " ".join(str(field) for field in range(4, 40))
+
+    assert parse_start_ticks(stat) == 22
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_an_unsafe_preload_is_refused(
+    factory: ForkFactory, spawns: Spawns, preload_in_template: Any
+) -> None:
+    preload_in_template("fork_thread_module", THREAD_MODULE)
+
+    with pytest.raises(TemplateNotForkSafe, match="2 threads") as refused:
+        await factory.start()
+
+    assert "0 open sockets" in str(refused.value)
+    assert await spawns.trees[0].wait(30) is not None
+    assert await gone(spawns.trees[0].pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    "inherited,expected", [(None, "1"), ("4", "4")], ids=["unset", "set"]
+)
+async def test_the_template_starts_with_one_blas_thread_unless_told_otherwise(
+    inherited: str | None,
+    expected: str,
+    factory: ForkFactory,
+    spawns: Spawns,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if inherited is None:
+        monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", inherited)
+
+    await factory.start()
+
+    env = spawns.calls[0][1]
+    assert env is not None
+    assert env["OPENBLAS_NUM_THREADS"] == expected
+    assert len(spawns.calls[0][2]) == 1
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_ready_template_is_logged_with_its_pid(
+    factory: ForkFactory, logs: LogCapture
+) -> None:
+    with logs.at_level(logging.INFO, logger=_fork.__name__):
+        await factory.start()
+
+    messages = [
+        record.getMessage()
+        for record in logs.records
+        if record.levelno == logging.INFO and record.name == _fork.__name__
+    ]
+    assert any(
+        message.startswith(f"fork template ready: pid={factory.template_pid}")
+        for message in messages
+    ), messages
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_the_templates_own_output_is_labelled(
+    factory: ForkFactory, emitted: list[str]
+) -> None:
+    await factory.start()
+
+    for _ in range(200):
+        if any(line.startswith("[fork template] ") for line in emitted):
+            break
+        await asyncio.sleep(0.05)
+    assert any(line.startswith("[fork template] ") for line in emitted), emitted
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_template_that_died_is_restarted_for_the_next_worker(
+    factory: ForkFactory, workers: list[Worker], spawns: Spawns
+) -> None:
+    await factory.start()
+    first_template = factory.template_pid
+    end_process(first_template)
+
+    worker = await new_worker(factory, workers)
+
+    assert await worker.proxy.Register() is True
+    assert factory.template_pid != first_template
+    assert len(spawns.calls) == 2
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_concurrent_creates_share_one_restart(
+    factory: ForkFactory, workers: list[Worker], spawns: Spawns
+) -> None:
+    await factory.start()
+    end_process(factory.template_pid)
+
+    created = await asyncio.gather(factory.create(), factory.create())
+    workers.extend(created)
+
+    assert len(spawns.calls) == 2
+    assert created[0].tree.pid != created[1].tree.pid
+    for worker in created:
+        assert await worker.proxy.Register() is True
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_survives_its_template_and_its_exit_is_still_seen(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+    end_process(factory.template_pid)
+    for _ in range(100):
+        if worker.tree.alive() and await worker.tree.wait(0.05) is None:
+            break
+
+    assert worker.tree.alive() is True
+    assert await worker.proxy.Register() is True
+
+    await detach(worker)
+
+    assert await worker.tree.wait(30) == 1
+    assert worker.tree.alive() is False
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_whose_template_is_gone_can_still_be_killed(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+    end_process(factory.template_pid)
+    await settle()
+
+    worker.tree.kill()
+
+    assert await worker.tree.wait(30) == 1
+    assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_fork_that_fails_is_reported_as_unavailable(
+    factory: ForkFactory,
+    workers: list[Worker],
+    hub: RecordingHub,
+    preload_in_template: Any,
+) -> None:
+    preload_in_template("fork_fail_one", FAIL_ONE_FORK_MODULE)
+    await factory.start()
+
+    with pytest.raises(WorkerUnavailable, match="Resource temporarily unavailable"):
+        await factory.create()
+    worker = await new_worker(factory, workers)
+
+    assert len(hub.forgotten) == 1
+    assert await worker.proxy.Register() is True
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_fork_the_template_never_answers_is_unavailable_not_gone(
+    factory: ForkFactory,
+    hub: RecordingHub,
+    spawns: Spawns,
+    preload_in_template: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preload_in_template("fork_block", BLOCK_FORK_MODULE)
+    monkeypatch.setattr(_fork, "FORK_TIMEOUT_SECONDS", 0.5)
+    await factory.start()
+
+    with pytest.raises(WorkerUnavailable):
+        await factory.create()
+
+    assert len(spawns.calls) == 1
+    assert len(hub.forgotten) == 1
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_start_ends_the_template_when_it_is_cancelled(
+    factory: ForkFactory, spawns: Spawns
+) -> None:
+    task = asyncio.ensure_future(factory.start())
+    while not spawns.trees:
+        await asyncio.sleep(0.01)
+    pid = spawns.trees[0].pid
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await spawns.trees[0].wait(30) is not None
+    assert await gone(pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_template_that_never_reports_is_gone_and_is_ended(
+    factory: ForkFactory,
+    spawns: Spawns,
+    preload_in_template: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preload_in_template("fork_hang", HANG_MODULE)
+    monkeypatch.setattr(_fork, "TEMPLATE_START_TIMEOUT_SECONDS", 1.0)
+
+    with pytest.raises(TemplateGone):
+        await factory.start()
+
+    assert await gone(spawns.trees[0].pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_template_that_cannot_be_started_is_gone_with_its_cause(
+    factory: ForkFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failing_spawn(*args: Any, **kwargs: Any) -> SpawnedTree:
+        raise OSError("no such interpreter")
+
+    monkeypatch.setattr(_fork, "spawn_tree", failing_spawn)
+
+    with pytest.raises(TemplateGone) as gone_error:
+        await factory.start()
+
+    assert isinstance(gone_error.value.__cause__, OSError)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("kind", ["garbage", "long"])
+async def test_an_unreadable_event_is_treated_as_the_template_being_gone(
+    kind: str,
+    factory: ForkFactory,
+    spawns: Spawns,
+    monkeypatch: pytest.MonkeyPatch,
+    logs: LogCapture,
+) -> None:
+    def fake_command(*args: str) -> tuple[list[str], None]:
+        fd = args[args.index("--control-fd") + 1]
+        return [sys.executable, "-c", FAKE_TEMPLATE, fd, kind], None
+
+    monkeypatch.setattr(_fork, "server_command", fake_command)
+    with logs.at_level(logging.WARNING, logger=_fork.__name__):
+        await factory.start()
+        with pytest.raises(TemplateGone):
+            await factory.create()
+
+    assert len(spawns.calls) == 2
+    assert any(record.levelno == logging.WARNING for record in logs.records)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_aclose_is_idempotent_and_ends_the_template(
+    factory: ForkFactory, spawns: Spawns
+) -> None:
+    await factory.start()
+    pid = factory.template_pid
+
+    await factory.aclose()
+    await factory.aclose()
+
+    assert await gone(pid, 30)
+
+
+async def test_aclose_is_safe_before_start(hub: OutputHub) -> None:
+    factory = ForkFactory(hub)
+
+    await factory.aclose()
+    await factory.aclose()
+
+
+class FakeFork:
+    model = "fork"
+    reusable = False
+    start_error: Exception | None = None
+    create_error: Exception | None = None
+
+    def __init__(self, output: OutputHub) -> None:
+        self.started = 0
+        self.closed = 0
+        self.created = 0
+
+    async def start(self) -> None:
+        self.started += 1
+        if self.start_error is not None:
+            raise self.start_error
+
+    async def create(self) -> Worker:
+        self.created += 1
+        await asyncio.sleep(0)
+        if self.create_error is not None:
+            raise self.create_error
+        raise AssertionError("the fake fork factory makes no workers")
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+class FakeSpawn:
+    model = "spawn"
+    reusable = True
+
+    def __init__(self, output: OutputHub) -> None:
+        self.started = 0
+        self.closed = 0
+        self.created = 0
+
+    async def start(self) -> None:
+        self.started += 1
+
+    async def create(self) -> Worker:
+        self.created += 1
+        return Worker(f"s{self.created}", f"pipe-s{self.created}", FakeTree())
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+class RecordingConsole:
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+
+@pytest.fixture
+def fakes(monkeypatch: pytest.MonkeyPatch) -> Any:
+    class Fakes:
+        console = RecordingConsole()
+        fork: FakeFork
+        spawn: FakeSpawn
+
+    def make_fork(output: OutputHub) -> FakeFork:
+        Fakes.fork = FakeFork(output)
+        return Fakes.fork
+
+    def make_spawn(output: OutputHub) -> FakeSpawn:
+        Fakes.spawn = FakeSpawn(output)
+        return Fakes.spawn
+
+    monkeypatch.setattr(_app, "ForkFactory", make_fork)
+    monkeypatch.setattr(_app, "SpawnFactory", make_spawn)
+    monkeypatch.setattr(_app, "console", Fakes.console)
+    monkeypatch.setattr(FakeFork, "start_error", None)
+    monkeypatch.setattr(FakeFork, "create_error", None)
+    return Fakes
+
+
+def serving_on(monkeypatch: pytest.MonkeyPatch, linux: bool) -> None:
+    monkeypatch.setattr(_app, "fork_supported", lambda: linux)
+
+
+@pytest.mark.parametrize(
+    "linux,model,expected,warned",
+    [
+        (True, "auto", "fork", False),
+        (True, "fork", "fork", False),
+        (True, "spawn", "spawn", False),
+        (False, "auto", "spawn", False),
+        (False, "spawn", "spawn", False),
+        (False, "fork", "spawn", True),
+    ],
+)
+async def test_the_worker_model_follows_the_platform_and_the_setting(
+    linux: bool,
+    model: str,
+    expected: str,
+    warned: bool,
+    fakes: Any,
+    hub: OutputHub,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serving_on(monkeypatch, linux)
+
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, model, 9), hub)
+    await pool.start()
+    try:
+        assert pool.model == expected
+    finally:
+        await pool.aclose()
+
+    assert len(fakes.console.warnings) == int(warned)
+    if warned:
+        assert "Linux" in fakes.console.warnings[0]
+        assert "using spare workers" in fakes.console.warnings[0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TemplateNotForkSafe("the fork template holds 2 threads and 1 open sockets"),
+        TemplateGone("the fork template exited"),
+    ],
+)
+async def test_an_unsafe_template_falls_back_to_spares(
+    error: Exception,
+    fakes: Any,
+    hub: OutputHub,
+    monkeypatch: pytest.MonkeyPatch,
+    logs: LogCapture,
+) -> None:
+    serving_on(monkeypatch, True)
+    monkeypatch.setattr(FakeFork, "start_error", error)
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
+
+    with logs.at_level(logging.WARNING, logger=_app.__name__):
+        await pool.start()
+    try:
+        assert pool.model == "spawn"
+        assert (await pool.acquire()).worker_id == "s1"
+    finally:
+        await pool.aclose()
+
+    warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "using spare workers" in warnings[0]
+    assert str(error) in warnings[0]
+    assert fakes.fork.closed >= 1
+    assert fakes.spawn.closed == 1
+
+
+async def test_a_template_that_cannot_come_back_switches_to_spares(
+    fakes: Any,
+    hub: OutputHub,
+    monkeypatch: pytest.MonkeyPatch,
+    logs: LogCapture,
+) -> None:
+    serving_on(monkeypatch, True)
+    monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
+    await pool.start()
+    assert pool.model == "fork"
+
+    with logs.at_level(logging.WARNING, logger=_app.__name__):
+        worker = await pool.acquire()
+    try:
+        assert worker.worker_id == "s1"
+        assert pool.model == "spawn"
+        assert (await pool.acquire()).worker_id == "s2"
+    finally:
+        await pool.aclose()
+
+    warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "using spare workers" in warnings[0]
+    assert "cannot restart" in warnings[0]
+    assert fakes.fork.closed >= 1
+
+
+async def test_concurrent_creates_that_hit_a_gone_template_switch_once(
+    fakes: Any,
+    hub: OutputHub,
+    monkeypatch: pytest.MonkeyPatch,
+    logs: LogCapture,
+) -> None:
+    serving_on(monkeypatch, True)
+    monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
+    await pool.start()
+
+    with logs.at_level(logging.WARNING, logger=_app.__name__):
+        created = await asyncio.gather(*(pool.acquire() for _ in range(3)))
+    try:
+        assert len({worker.worker_id for worker in created}) == 3
+        assert pool.model == "spawn"
+    finally:
+        await pool.aclose()
+
+    warnings = [r for r in logs.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_template_that_never_comes_up_falls_back_to_spares(
+    hub: OutputHub,
+    spawns: Spawns,
+    preload_in_template: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    logs: LogCapture,
+) -> None:
+    preload_in_template("fork_hang", HANG_MODULE)
+    monkeypatch.setattr(_fork, "TEMPLATE_START_TIMEOUT_SECONDS", 1.0)
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
+
+    with logs.at_level(logging.WARNING, logger=_app.__name__):
+        await pool.start()
+    try:
+        assert pool.model == "spawn"
+        assert await gone(spawns.trees[0].pid, 30)
+    finally:
+        await pool.aclose()
+
+    warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+    assert any("using spare workers" in message for message in warnings)

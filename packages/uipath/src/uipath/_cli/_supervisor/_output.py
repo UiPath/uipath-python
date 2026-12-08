@@ -64,6 +64,15 @@ class OutputHub:
         """
         self._expected[worker.worker_id] = worker
 
+    def forget(self, worker: Worker) -> None:
+        """Drop the expectation `expect` registered for this worker, if any.
+
+        Args:
+            worker: The worker that will not connect its output.
+        """
+        if self._expected.get(worker.worker_id) is worker:
+            del self._expected[worker.worker_id]
+
     async def listen(self) -> str:
         """Accept connections whose first line is a worker id and the rest its output.
 

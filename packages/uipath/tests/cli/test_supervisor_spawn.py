@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import FakeTree, gone, settle
+from tests.cli.utils.supervisor import FakeTree, connect, gone, settle
 from uipath._cli._supervisor import _output, _spawn
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, detach
@@ -59,6 +59,33 @@ async def test_the_hub_follows_a_label_change(
     reader.feed_eof()
     await settle()
     assert emitted == ["[worker w1] first", "[job abc] second"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the output socket is a Unix socket"
+)
+async def test_a_forgotten_worker_is_not_expected_any_more(
+    hub: OutputHub, emitted: list[str]
+) -> None:
+    path = await hub.listen()
+    forgotten = Worker("x1", "pipe-x1", FakeTree(), label="job x")
+    kept = Worker("x2", "pipe-x2", FakeTree(), label="job y")
+    hub.expect(forgotten)
+    hub.expect(kept)
+
+    hub.forget(forgotten)
+    hub.forget(forgotten)
+    for worker_id in ("x1", "x2"):
+        _, writer = await connect(path)
+        writer.write(f"{worker_id}\nhello\n".encode())
+        await writer.drain()
+        writer.close()
+    for _ in range(200):
+        if len(emitted) == 2:
+            break
+        await asyncio.sleep(0.02)
+
+    assert sorted(emitted) == ["[job y] hello", "[worker x1] hello"]
 
 
 async def test_the_hub_keeps_undecodable_bytes(

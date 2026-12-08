@@ -256,7 +256,12 @@ async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
 ) -> None:
     key = job_key(71)
     with running_supervisor(
-        max_jobs=2, spares=1, env={"UIPATH_SERVER_STOP_TIMEOUT_SECONDS": "2"}
+        max_jobs=2,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+            "UIPATH_SERVER_STOP_TIMEOUT_SECONDS": "2",
+        },
     ) as own:
         first = RecordingClient(own.pipe_name)
         await first.__aenter__()
@@ -488,7 +493,9 @@ async def test_a_client_that_ignores_the_new_fields_still_works(
 @pytest.mark.timeout(120)
 async def test_workers_do_not_outlive_a_killed_supervisor(folder: Folders) -> None:
     key = job_key(151)
-    with running_supervisor(max_jobs=2, spares=1) as own:
+    with running_supervisor(
+        max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
         async with RecordingClient(own.pipe_name) as client:
             running = asyncio.ensure_future(
                 client.proxy.RunJob(run_request(folder(key), key, "block"))
@@ -506,7 +513,9 @@ async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
     project: Path,
 ) -> None:
     key = job_key(171)
-    with running_supervisor(max_jobs=2, spares=1) as own:
+    with running_supervisor(
+        max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
         async with RecordingClient(own.pipe_name) as client:
             running = asyncio.ensure_future(
                 client.proxy.RunJob(run_request(project, key, "block"))
@@ -527,7 +536,12 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
 ) -> None:
     key = job_key(161)
     with running_supervisor(
-        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_REUSE_LIMIT": "1"}
+        max_jobs=1,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "1",
+        },
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(

@@ -1,3 +1,4 @@
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -201,3 +202,49 @@ async def test_a_process_is_ended_when_job_setup_fails_unexpectedly(
         assert await gone(tree.pid, 10)
     finally:
         tree.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="descriptor inheritance is POSIX")
+@pytest.mark.timeout(120)
+async def test_a_descriptor_in_pass_fds_is_inherited(tmp_path: Path) -> None:
+    ours, theirs = socket.socketpair()
+    script = (
+        "import socket, sys; "
+        "s = socket.socket(fileno=int(sys.argv[1])); "
+        "s.sendall(b'hello'); s.close()"
+    )
+    tree = await spawn_tree(
+        [sys.executable, "-c", script, str(theirs.fileno())],
+        pass_fds=(theirs.fileno(),),
+    )
+    try:
+        theirs.close()
+        ours.settimeout(30)
+        assert ours.recv(5) == b"hello"
+        assert await tree.wait(30) == 0
+    finally:
+        ours.close()
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="descriptor inheritance is POSIX")
+@pytest.mark.timeout(120)
+async def test_a_descriptor_outside_pass_fds_is_not_inherited() -> None:
+    ours, theirs = socket.socketpair()
+    script = (
+        "import os, sys; "
+        "sys.exit(9 if os.path.exists('/proc/self/fd/' + sys.argv[1]) else 0)"
+    )
+    tree = await spawn_tree([sys.executable, "-c", script, str(theirs.fileno())])
+    try:
+        assert await tree.wait(30) == 0
+    finally:
+        ours.close()
+        theirs.close()
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows refuses descriptors")
+async def test_pass_fds_is_refused_on_windows() -> None:
+    with pytest.raises(ValueError, match="pass_fds"):
+        await spawn_tree([sys.executable, "-c", "pass"], pass_fds=(3,))

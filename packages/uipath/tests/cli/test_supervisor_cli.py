@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import logging
+import os
 import queue
 import signal
 import subprocess
@@ -875,7 +876,9 @@ async def test_create_source_builds_a_pool_of_spawned_workers() -> None:
     from uipath._cli._supervisor._output import OutputHub
     from uipath._cli._supervisor._spawn import SpawnFactory
 
-    pool = await _app.create_source(SupervisorConfig("p", 4, 2, "fork", 9), OutputHub())
+    pool = await _app.create_source(
+        SupervisorConfig("p", 4, 2, "spawn", 9), OutputHub()
+    )
 
     assert pool.model == SpawnFactory.model
     assert pool.ready_count == 0
@@ -924,7 +927,10 @@ async def test_the_supervisor_serves_server_info() -> None:
     lines: queue.Queue[str | None] = queue.Queue()
     process = subprocess.Popen(
         command,
-        env=env,
+        env={
+            **(os.environ if env is None else env),
+            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
