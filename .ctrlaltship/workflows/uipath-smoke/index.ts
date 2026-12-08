@@ -15,6 +15,11 @@ export const uipathSmoke = defineWorkflow({
     const { workspace } = await ctx.step("source", checkout);
     const run = (name: string, argv: string[], env: Record<string, string> = {}) =>
       ctx.settle(name, commands.run({ workspace, argv, environment: UIPATH_ENVIRONMENT, env, timeoutSeconds: 900 }));
+    await run("open-sandbox", ["true"]);
+    await ctx.approval("allow-uipath", {
+      title: "Allow the uipath service in the Inbox, then continue",
+      output: z.object({ action: z.literal("continue") }).meta({ title: "Continue" }),
+    });
     const tokenShape = await run("token-shape", [
       "python3",
       "-c",
