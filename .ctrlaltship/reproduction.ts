@@ -1,9 +1,9 @@
 export const UIPATH_ENVIRONMENT = "uipath";
 
 export const UIPATH_ENV: Record<string, string> = {
-  UIPATH_URL: "https://cloud.uipath.com/ORG/TENANT",
-  UIPATH_ORGANIZATION_ID: "00000000-0000-0000-0000-000000000000",
-  UIPATH_TENANT_ID: "00000000-0000-0000-0000-000000000000",
+  UIPATH_URL: "https://alpha.uipath.com/unifiedruntimedogfooding/DefaultTenant",
+  UIPATH_ORGANIZATION_ID: "cd76b364-4e42-4f47-97c2-1223ae385b5b",
+  UIPATH_TENANT_ID: "7aad01bf-02cb-4e32-9d2e-3ce6b7b7f3e9",
 };
 
 const ENV_ASSIGNMENTS = Object.entries(UIPATH_ENV)
