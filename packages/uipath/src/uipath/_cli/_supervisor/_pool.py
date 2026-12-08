@@ -237,7 +237,7 @@ class WorkerPool:
                     and not waiter.cancelled()
                     and waiter.exception() is None
                 ):
-                    self._offer(waiter.result())
+                    self._give_back(waiter.result())
                 raise
         worker.jobs_run += 1
         self._balance()
@@ -282,7 +282,8 @@ class WorkerPool:
         await asyncio.gather(*creating, return_exceptions=True)
         while self._ready:
             self._retire(self._ready.popleft())
-        await asyncio.gather(*list(self._retiring), return_exceptions=True)
+        while self._retiring:
+            await asyncio.gather(*list(self._retiring), return_exceptions=True)
         await self._factory.aclose()
 
     def _take_ready(self) -> Worker | None:
@@ -292,6 +293,12 @@ class WorkerPool:
                 return worker
             self._retire(worker)
         return None
+
+    def _give_back(self, worker: Worker) -> None:
+        if self._closed:
+            self._retire(worker)
+        else:
+            self._offer(worker)
 
     def _offer(self, worker: Worker) -> None:
         while self._waiters:
@@ -334,10 +341,13 @@ class WorkerPool:
         if self._closed:
             self._retire(worker)
             return
-        if worker.tree.alive():
-            self._offer(worker)
-        else:
+        if not worker.tree.alive():
             self._retire(worker)
+            self._creation_failed(
+                RuntimeError(f"Worker {worker.worker_id} exited right after it started")
+            )
+            return
+        self._offer(worker)
         self._balance()
 
     def _creation_failed(self, error: Exception) -> None:
