@@ -6,6 +6,7 @@ import { PULL_REQUEST_REPRODUCER_INSTRUCTIONS } from "../../shared/review-instru
 import type { CombinedFinding, TrustedGuidanceFile } from "./model.js";
 import { ReproducerOutputSchema, type FindingReproduction } from "./reproduction-model.js";
 import { applyReproductions, judgeReproduction, readTestRun, selectForReproduction } from "./reproduction-judge.js";
+import { readReproducerTest } from "./reproduction-operations.js";
 import { describeReproductions } from "./reproduction-presentation.js";
 import { postableTestCode } from "./reproduction-words.js";
 
@@ -78,7 +79,7 @@ async function reproduceOne(
 
 async function readTestCode(ctx: WorkflowContext, workspace: Workspace, testFile: string | null): Promise<string | null> {
   if (testFile === null) return null;
-  const read = await ctx.settle("read-test", commands.run({ workspace, argv: ["cat", "--", testFile], timeoutSeconds: 30 }), { hidden: true });
-  if (read.status === "failed" || read.value.execution.exit.code !== 0) return null;
-  return postableTestCode(read.value.output, read.value.logFileLength ?? read.value.output.length);
+  const read = await ctx.settle("read-test", readReproducerTest({ workspace, path: testFile }), { hidden: true });
+  if (read.status === "failed" || read.value.code === null) return null;
+  return postableTestCode(read.value.code, read.value.length);
 }
