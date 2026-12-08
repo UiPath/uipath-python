@@ -580,7 +580,18 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
     logger = logging.getLogger(_SUPERVISOR_LOGGER)
     handlers, level = list(logger.handlers), logger.level
     logger.handlers.clear()
+    children = [
+        child
+        for name, child in logging.root.manager.loggerDict.items()
+        if name.startswith(f"{_SUPERVISOR_LOGGER}.")
+        and isinstance(child, logging.Logger)
+    ]
+    propagation = [child.propagate for child in children]
+    for child in children:
+        child.propagate = True
     yield logger
+    for child, propagates in zip(children, propagation, strict=True):
+        child.propagate = propagates
     logger.handlers[:] = handlers
     logger.setLevel(level)
 
