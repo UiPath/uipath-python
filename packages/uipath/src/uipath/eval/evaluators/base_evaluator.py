@@ -4,7 +4,7 @@ import json
 from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar, Union, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from pydantic.alias_generators import to_camel
 
 from .._helpers.helpers import track_evaluation_metrics
@@ -42,10 +42,14 @@ class BaseEvaluatorConfig(BaseModel, Generic[T]):
 
 
 class BaseEvaluatorJustification(BaseModel):
-    """Base class for all evaluator justifications."""
+    """Base class for all evaluator justifications.
 
-    expected: str
-    actual: str
+    ``expected`` and ``actual`` hold JSON values (objects, arrays, numbers,
+    booleans, null or strings), never a Python ``str()`` printout.
+    """
+
+    expected: JsonValue
+    actual: JsonValue
 
     @classmethod
     def try_from(cls, details: object) -> "BaseEvaluatorJustification | None":

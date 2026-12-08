@@ -444,10 +444,10 @@ async def evaluate(
         score = self._compute_score(workload_execution)
         return NumericEvaluationResult(score=score)
     except Exception as e:
-        return ErrorEvaluationResult(
-            error=f"Evaluation failed: {str(e)}"
-        )
+        return ErrorEvaluationResult.from_exception(e)
 ```
+
+`from_exception` keeps the code, title and detail of a `UiPathEvaluationError` in `error_info`; any other exception gets the code `Python.UNEXPECTED_EVALUATOR_ERROR`. Exceptions that escape `evaluate()` are turned into the same result for you.
 
 ### 3. Reusable Helper Methods
 

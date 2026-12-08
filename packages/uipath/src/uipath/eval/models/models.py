@@ -1,6 +1,5 @@
 """Models for evaluation framework including execution data and evaluation results."""
 
-import traceback
 import warnings
 from dataclasses import dataclass
 from enum import Enum, IntEnum
@@ -39,6 +38,36 @@ class ScoreType(IntEnum):
     ERROR = 2
 
 
+class UiPathEvaluationErrorCategory(str, Enum):
+    """Categories of evaluation errors."""
+
+    SYSTEM = "System"
+    USER = "User"
+    UNKNOWN = "Unknown"
+
+
+class UiPathEvaluationErrorContract(BaseModel):
+    """Standard error contract used across the runtime."""
+
+    code: str  # Human-readable code uniquely identifying this error type across the platform.
+    # Format: <Component>.<PascalCaseErrorCode> (e.g. LangGraph.InvaliGraphReference)
+    # Only use alphanumeric characters [A-Za-z0-9] and periods. No whitespace allowed.
+
+    title: str  # Short, human-readable summary of the problem that should remain consistent
+    # across occurrences.
+
+    detail: (
+        str  # Human-readable explanation specific to this occurrence of the problem.
+    )
+    # May include context, recommended actions, or technical details like call stacks
+    # for technical users.
+
+    category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN
+
+
+UNEXPECTED_EVALUATOR_ERROR_CODE = "Python.UNEXPECTED_EVALUATOR_ERROR"
+
+
 class BaseEvaluationResult(BaseModel):
     """Base class for evaluation results."""
 
@@ -62,10 +91,35 @@ class NumericEvaluationResult(BaseEvaluationResult):
 
 
 class ErrorEvaluationResult(BaseEvaluationResult):
-    """Result of an error evaluation."""
+    """Result of an evaluator that raised instead of returning a score.
+
+    ``details`` keeps the legacy "Exception thrown by evaluator: ..." text;
+    ``error_info`` carries the structured code, title and message.
+    """
 
     score: float = 0.0
     score_type: Literal[ScoreType.ERROR] = ScoreType.ERROR
+    error_info: UiPathEvaluationErrorContract | None = None
+
+    @classmethod
+    def from_exception(
+        cls, exception: Exception, evaluation_time: float | None = None
+    ) -> "ErrorEvaluationResult":
+        """Build an error result that keeps the exception's error code."""
+        if isinstance(exception, UiPathEvaluationError):
+            error_info = exception.error_info.model_copy()
+        else:
+            error_info = UiPathEvaluationErrorContract(
+                code=UNEXPECTED_EVALUATOR_ERROR_CODE,
+                title="The evaluator raised an unexpected error",
+                detail=f"{type(exception).__name__}: {exception}",
+                category=UiPathEvaluationErrorCategory.UNKNOWN,
+            )
+        return cls(
+            details=f"Exception thrown by evaluator: {exception}",
+            evaluation_time=evaluation_time,
+            error_info=error_info,
+        )
 
 
 EvaluationResult = Annotated[
@@ -329,33 +383,6 @@ class ToolOutput(BaseModel):
     id: str | None = None
 
 
-class UiPathEvaluationErrorCategory(str, Enum):
-    """Categories of evaluation errors."""
-
-    SYSTEM = "System"
-    USER = "User"
-    UNKNOWN = "Unknown"
-
-
-class UiPathEvaluationErrorContract(BaseModel):
-    """Standard error contract used across the runtime."""
-
-    code: str  # Human-readable code uniquely identifying this error type across the platform.
-    # Format: <Component>.<PascalCaseErrorCode> (e.g. LangGraph.InvaliGraphReference)
-    # Only use alphanumeric characters [A-Za-z0-9] and periods. No whitespace allowed.
-
-    title: str  # Short, human-readable summary of the problem that should remain consistent
-    # across occurrences.
-
-    detail: (
-        str  # Human-readable explanation specific to this occurrence of the problem.
-    )
-    # May include context, recommended actions, or technical details like call stacks
-    # for technical users.
-
-    category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN
-
-
 class UiPathEvaluationError(Exception):
     """Base exception class for UiPath evaluation errors with structured error information."""
 
@@ -368,15 +395,12 @@ class UiPathEvaluationError(Exception):
         prefix: str = "Python",
         include_traceback: bool = True,
     ):
-        """Initialize the UiPathEvaluationError."""
-        # Get the current traceback as a string
-        if include_traceback:
-            tb = traceback.format_exc()
-            if (
-                tb and tb.strip() != "NoneType: None"
-            ):  # Ensure there's an actual traceback
-                detail = f"{detail}\n\n{tb}"
+        """Initialize the UiPathEvaluationError.
 
+        ``detail`` is stored as given. ``include_traceback`` is kept for
+        backward compatibility and has no effect: the traceback stays on the
+        exception (``__traceback__``, ``__cause__``) for logging.
+        """
         self.error_info = UiPathEvaluationErrorContract(
             code=f"{prefix}.{code}",
             title=title,
