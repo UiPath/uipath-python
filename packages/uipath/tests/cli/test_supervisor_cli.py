@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import logging
 import queue
 import signal
@@ -13,7 +14,7 @@ from click.testing import CliRunner, Result
 from tests.cli.utils.supervisor import HEAVY, unique_pipe, with_proxy
 from uipath._cli import _telemetry, cli_server
 from uipath._cli._server_contract import Capability
-from uipath._cli._supervisor import _app, _worker
+from uipath._cli._supervisor import _app, _template, _worker
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     SUPERVISOR_ENV,
@@ -163,6 +164,7 @@ class _Calls:
         self.supervisor: list[SupervisorConfig] = []
         self.classic: list[tuple[Any, ...]] = []
         self.worker: list[tuple[str, int | None]] = []
+        self.template: list[tuple[int, str | None]] = []
         self.preload = 0
         self.runtime_initialised = 0
 
@@ -190,6 +192,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
         recorded.worker.append((pipe_name, parent_pid))
 
     monkeypatch.setattr(_worker, "run_worker", run_worker)
+
+    def run_template(control_fd: int, output_socket: str | None) -> None:
+        recorded.template.append((control_fd, output_socket))
+
+    monkeypatch.setattr(_template, "run_template", run_template)
+    monkeypatch.setattr(cli_server, "_fork_template_supported", lambda: True)
     return recorded
 
 
@@ -347,6 +355,97 @@ def test_a_worker_with_the_supervisor_flag_is_a_usage_error(calls: _Calls) -> No
     assert "--supervisor" in result.output
     assert calls.worker == []
     assert calls.supervisor == []
+
+
+def test_the_fork_template_option_runs_the_template(calls: _Calls) -> None:
+    result = invoke(["--fork-template", "--control-fd", "7", "--output-socket", "/s"])
+    bare = invoke(["--fork-template", "--control-fd", "8"])
+
+    assert (result.exit_code, bare.exit_code) == (0, 0)
+    assert calls.template == [(7, "/s"), (8, None)]
+    assert calls.runtime_initialised == 2
+    assert calls.preload == 0
+    assert calls.supervisor == []
+    assert calls.classic == []
+    assert calls.worker == []
+
+
+def test_the_fork_template_ignores_the_supervisor_environment_switch(
+    calls: _Calls,
+) -> None:
+    result = invoke(
+        ["--fork-template", "--control-fd", "7", "--ipc-pipe", "p"],
+        env={SUPERVISOR_ENV: "1"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls.template == [(7, None)]
+    assert calls.supervisor == []
+    assert calls.classic == []
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--fork-template"], "--fork-template needs --control-fd"),
+        (
+            ["--fork-template", "--control-fd", "7", "--worker", "--ipc-pipe", "p"],
+            "--fork-template cannot be combined with --worker",
+        ),
+        (
+            ["--fork-template", "--control-fd", "7", "--supervisor"],
+            "--fork-template cannot be combined with --supervisor",
+        ),
+        (["--fork-template", "--control-fd", "7", "--port", "1"], "--port"),
+        (["--fork-template", "--control-fd", "7", "--tcp"], "--tcp"),
+        (["--fork-template", "--control-fd", "7", "--client-socket", "x"], "--client"),
+        (["--fork-template", "--control-fd", "7", "--server-socket", "x"], "--server"),
+    ],
+)
+def test_the_fork_template_usage_errors(
+    calls: _Calls, args: list[str], message: str
+) -> None:
+    result = invoke(args)
+
+    assert result.exit_code == 2
+    assert message in result.output
+    assert calls.template == []
+    assert calls.runtime_initialised == 0
+
+
+def test_the_fork_template_is_refused_off_linux(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_server, "_fork_template_supported", lambda: False)
+
+    result = invoke(["--fork-template", "--control-fd", "7"])
+
+    assert result.exit_code == 2
+    assert "--fork-template is supported on Linux only" in result.output
+    assert calls.template == []
+
+
+def test_the_fork_template_is_supported_only_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert cli_server._fork_template_supported() is False
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert cli_server._fork_template_supported() is True
+
+
+def test_preloading_leaves_out_the_skipped_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    imported: list[str] = []
+    monkeypatch.setattr(cli_server, "DEFAULT_PRELOAD_MODULES", ["mod_a", "mod_b"])
+    monkeypatch.setattr(cli_server, "entry_points", lambda group: [])
+    monkeypatch.setattr(cli_server, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib, "import_module", imported.append)
+
+    cli_server.preload_modules(skip=frozenset({"mod_b"}))
+
+    assert imported == ["mod_a"]
 
 
 def test_the_help_lists_the_supervisor_options() -> None:
