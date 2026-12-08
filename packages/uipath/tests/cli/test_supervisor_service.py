@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -659,6 +660,7 @@ async def test_server_info_describes_the_pool_and_the_table(
         "concurrent-jobs",
         "force-stop",
         "typed-job",
+        "usage",
     ]
     run, worker = await start_job(service, source)
     busy = await service.GetServerInfo()
@@ -854,3 +856,247 @@ async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
     text = collector.records[0].getMessage()
     assert "b-4" in text and "tenant_mismatch" in text
     assert "TOKEN-VALUE" not in text
+
+
+MIB = 1024 * 1024
+
+
+class Probe:
+    def __init__(self, *values: int | None, gate: threading.Event | None = None):
+        self.values = list(values)
+        self.gate = gate
+        self.error: Exception | None = None
+        self.calls: list[list[int]] = []
+
+    def __call__(self, pids: Any) -> int | None:
+        self.calls.append(list(pids))
+        if self.error is not None:
+            raise self.error
+        if self.gate is not None:
+            self.gate.wait(WAIT)
+        index = min(len(self.calls), len(self.values)) - 1
+        return self.values[index]
+
+
+def sampled(source: FakeSource, probe: Probe, kill_confirm: float = 0.2) -> Any:
+    return SupervisorService(
+        source,
+        max_jobs=2,
+        stop_timeout=0.2,
+        kill_confirm=kill_confirm,
+        memory=probe,
+        memory_poll_seconds=0.01,
+    )
+
+
+def limited(limit: int | None, key: str = "a") -> PythonServerRunRequest:
+    return PythonServerRunRequest(
+        jobKey=key, job=PythonJobSettings(memoryLimitMb=limit)
+    )
+
+
+async def start_request(
+    service: Any, source: FakeSource, run_request: PythonServerRunRequest
+) -> tuple["asyncio.Future[PythonServerRunJobResult]", Worker]:
+    run = asyncio.ensure_future(service.RunJob(run_request))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    return run, worker
+
+
+async def test_a_job_over_its_limit_is_ended_with_its_own_reason(
+    source: FakeSource,
+) -> None:
+    service = sampled(source, Probe(300 * MIB))
+    run, worker = await start_request(service, source, limited(256))
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (137, "memory_limit")
+    assert cast(FakeTree, worker.tree).killed is True
+    assert result.error is not None
+    assert "256" in result.error and "300" in result.error and "a" in result.error
+    assert result.usage is not None and result.usage.peakMemoryMb == 300
+    assert source.released == [(worker, False)]
+    assert await running_jobs(service) == 0
+
+
+async def test_a_job_under_its_limit_completes_and_reports_its_peak(
+    source: FakeSource,
+) -> None:
+    probe = Probe(50 * MIB, 100 * MIB, 80 * MIB)
+    service = sampled(source, probe)
+    run, worker = await start_request(service, source, limited(256))
+    while len(probe.calls) < 3:
+        await asyncio.sleep(0.01)
+    worker.proxy.finish()
+    result = await outcome(run)
+    assert result.reason == "completed"
+    assert result.usage is not None
+    assert result.usage.peakMemoryMb == 100
+    assert result.usage.durationSeconds > 0
+    assert cast(FakeTree, worker.tree).killed is False
+
+
+async def test_a_peak_is_rounded_up_to_whole_mebibytes(source: FakeSource) -> None:
+    service = sampled(source, Probe(100 * MIB + 1))
+    run, worker = await start_request(service, source, limited(None))
+    worker.proxy.finish()
+    result = await outcome(run)
+    assert result.usage is not None and result.usage.peakMemoryMb == 101
+
+
+async def test_without_a_probe_the_limit_is_not_enforced_and_not_advertised(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
+    run, worker = await start_request(service, source, limited(1))
+    await asyncio.sleep(0.05)
+    worker.proxy.finish()
+    result = await outcome(run)
+    info = await service.GetServerInfo()
+    assert result.reason == "completed"
+    assert result.usage is not None and result.usage.peakMemoryMb is None
+    assert result.usage.durationSeconds > 0
+    assert "memory-limit" not in info.capabilities
+    assert "usage" in info.capabilities
+
+
+async def test_a_probe_adds_the_memory_limit_capability_before_usage(
+    source: FakeSource,
+) -> None:
+    info = await sampled(source, Probe(0)).GetServerInfo()
+    assert info.capabilities == [
+        "completion-reason",
+        "concurrent-jobs",
+        "force-stop",
+        "typed-job",
+        "memory-limit",
+        "usage",
+    ]
+
+
+async def test_a_refused_job_carries_no_usage(source: FakeSource) -> None:
+    service = SupervisorService(source, max_jobs=1, stop_timeout=0.2, kill_confirm=0.2)
+    first, worker = await start_job(service, source, "a")
+    busy = await service.RunJob(request("b"))
+    assert busy.reason == "busy"
+    assert busy.usage is None
+    worker.proxy.finish()
+    await outcome(first)
+
+
+@pytest.mark.parametrize("limit", [None, 0])
+async def test_a_limit_that_is_not_set_is_not_enforced(
+    source: FakeSource, limit: int | None
+) -> None:
+    probe = Probe(300 * MIB)
+    service = sampled(source, probe)
+    run, worker = await start_request(service, source, limited(limit))
+    while len(probe.calls) < 3:
+        await asyncio.sleep(0.01)
+    worker.proxy.finish()
+    result = await outcome(run)
+    assert result.reason == "completed"
+    assert cast(FakeTree, worker.tree).killed is False
+
+
+async def test_a_job_killed_on_request_is_not_reported_as_over_its_limit(
+    source: FakeSource,
+) -> None:
+    gate = threading.Event()
+    service = sampled(source, Probe(300 * MIB, gate=gate), kill_confirm=WAIT)
+    run, worker = await start_request(service, source, limited(256))
+    stopping = asyncio.ensure_future(service.StopJob(stop("a", force=True)))
+    try:
+        while not cast(FakeTree, worker.tree).killed:
+            await asyncio.sleep(0.01)
+    finally:
+        gate.set()
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (143, "killed")
+    assert await asyncio.wait_for(stopping, WAIT) is True
+
+
+async def test_a_result_that_arrived_before_the_sample_is_kept(
+    source: FakeSource,
+) -> None:
+    gate = threading.Event()
+    service = sampled(source, Probe(300 * MIB, gate=gate))
+    run, worker = await start_request(service, source, limited(256))
+    worker.proxy.finish()
+    await settle()
+    gate.set()
+    result = await outcome(run)
+    assert result.reason == "completed"
+    assert cast(FakeTree, worker.tree).killed is False
+    assert source.released == [(worker, True)]
+
+
+async def test_sampling_has_stopped_when_the_job_has_ended(
+    source: FakeSource,
+) -> None:
+    probe = Probe(10 * MIB)
+    service = sampled(source, probe)
+    run, worker = await start_request(service, source, limited(256))
+    while len(probe.calls) < 2:
+        await asyncio.sleep(0.01)
+    worker.proxy.finish()
+    await outcome(run)
+    count = len(probe.calls)
+    await asyncio.sleep(0.1)
+    assert len(probe.calls) == count
+
+
+class Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+async def test_a_probe_that_fails_does_not_fail_the_job(
+    source: FakeSource,
+) -> None:
+    probe = Probe(0)
+    probe.error = RuntimeError("cannot read")
+    service = sampled(source, probe)
+    records = Records()
+    _service.logger.addHandler(records)
+    try:
+        run, worker = await start_request(service, source, limited(256))
+        await asyncio.sleep(0.1)
+        worker.proxy.finish()
+        result = await outcome(run)
+    finally:
+        _service.logger.removeHandler(records)
+    assert result.reason == "completed"
+    assert result.usage is not None and result.usage.peakMemoryMb is None
+    assert len(probe.calls) == 1
+    assert len(records.records) == 1
+
+
+async def test_a_probe_without_an_answer_is_ignored(source: FakeSource) -> None:
+    service = sampled(source, Probe(None))
+    run, worker = await start_request(service, source, limited(1))
+    await asyncio.sleep(0.05)
+    worker.proxy.finish()
+    result = await outcome(run)
+    assert result.reason == "completed"
+    assert result.usage is not None and result.usage.peakMemoryMb is None
+
+
+async def test_a_crashed_job_still_reports_its_duration(
+    source: FakeSource,
+) -> None:
+    service = sampled(source, Probe(10 * MIB))
+    run, worker = await start_request(service, source, limited(None))
+    await asyncio.sleep(0.05)
+    cast(FakeTree, worker.tree).exit(9)
+    worker.proxy.run_error = EOFError("pipe")
+    worker.proxy.run_gate.set()
+    result = await outcome(run)
+    assert result.reason == "crashed"
+    assert result.usage is not None
+    assert result.usage.durationSeconds > 0
+    assert result.usage.peakMemoryMb == 10

@@ -38,6 +38,7 @@ from uipath._cli._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from uipath._cli._supervisor._resources import memory_supported
 
 on_linux = sys.platform == "linux"
 
@@ -787,3 +788,41 @@ async def test_an_unsafe_preload_makes_the_server_use_spares(
     assert info.workerModel == "spawn"
     assert "using spare workers" in own.output()
     assert template_pids(own) == []
+
+
+@pytest.mark.skipif(not memory_supported(), reason="memory is not measured here")
+@pytest.mark.timeout(120)
+async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
+    client: RecordingClient, folder: Folders
+) -> None:
+    baseline = await client.proxy.RunJob(
+        run_request(folder(job_key(171)), job_key(171), "sleep", seconds=0.2)
+    )
+    assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
+    start = baseline.usage.peakMemoryMb
+    a_key, b_key = job_key(172), job_key(173)
+    started = time.monotonic()
+    a, b = await asyncio.gather(
+        client.proxy.RunJob(
+            run_request(
+                folder(a_key),
+                a_key,
+                "alloc",
+                seconds=30,
+                mib=400,
+                job=PythonJobSettings(memoryLimitMb=start + 200),
+            )
+        ),
+        client.proxy.RunJob(run_request(folder(b_key), b_key, "sleep", seconds=3)),
+    )
+    a_elapsed = time.monotonic() - started
+    info = await client.proxy.GetServerInfo()
+    assert (a.exitCode, a.reason) == (137, "memory_limit")
+    assert b.reason == "completed"
+    assert b.usage is not None and b.usage.peakMemoryMb is not None
+    assert b.usage.peakMemoryMb > 0
+    assert a_elapsed < 20
+    assert a.usage is not None and a.usage.peakMemoryMb is not None
+    assert a.usage.peakMemoryMb > start + 200
+    assert "memory-limit" in info.capabilities and "usage" in info.capabilities
+    assert info.runningJobs == 0

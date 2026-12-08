@@ -516,10 +516,17 @@ class _FakeService:
     failing = False
 
     def __init__(
-        self, source: Any, max_jobs: int, *, stop_timeout: float, admission: Any = None
+        self,
+        source: Any,
+        max_jobs: int,
+        *,
+        stop_timeout: float,
+        admission: Any = None,
+        memory: Any = None,
     ) -> None:
         self.arguments = (source, max_jobs, stop_timeout)
         self.admission = admission
+        self.memory = memory
 
     async def aclose(self) -> None:
         self.events.names.append("service.aclose")

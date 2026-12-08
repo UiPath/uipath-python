@@ -418,6 +418,12 @@ def main(input: Input) -> dict:
         }
     if input.mode == "envs":
         return {"variables": {n: os.environ.get(n) for n in input.names.split(",")}}
+    if input.mode == "alloc":
+        block = bytearray(input.mib * 1024 * 1024)
+        for offset in range(0, len(block), 4096):
+            block[offset] = 1
+        time.sleep(input.seconds)
+        return {"size": len(block)}
     if input.mode == "big":
         return {"data": "x" * (input.mib * 1024 * 1024)}
     if input.mode == "token":
