@@ -2,7 +2,10 @@
 
 import json
 import os
+import stat
+import tempfile
 import textwrap
+import time
 
 import pytest
 
@@ -28,6 +31,8 @@ from uipath._cli._declarations._parser import (
 from uipath._cli._declarations._project import (
     DeclarationsChangedError,
     DeclarationsFile,
+    DeclarationsLockedError,
+    _exclusive_lock,
     write_declarations_file,
 )
 
@@ -701,6 +706,28 @@ class TestRemove:
 
 
 class TestWriteDeclarationsFile:
+    def test_a_held_lock_makes_the_next_writer_give_up_in_time(self, tmp_path) -> None:
+        path = tmp_path / "uipath_resources.py"
+        with _exclusive_lock(str(path)):
+            started = time.monotonic()
+            with pytest.raises(
+                DeclarationsLockedError, match="Another command is editing"
+            ):
+                with _exclusive_lock(str(path), timeout=0.2):
+                    pass
+            assert time.monotonic() - started < 2
+
+    def test_the_lock_file_is_private_and_outside_the_project(self, tmp_path) -> None:
+        path = tmp_path / "uipath_resources.py"
+        with _exclusive_lock(str(path)):
+            pass
+        assert [name for name in os.listdir(tmp_path) if "lock" in name] == []
+        if hasattr(os, "getuid"):
+            folder = os.path.join(
+                tempfile.gettempdir(), f"uipath-resources-{os.getuid()}"
+            )
+            assert stat.S_IMODE(os.stat(folder).st_mode) == 0o700
+
     def test_concurrent_writers_never_lose_a_line(self, tmp_path) -> None:
         import threading
 

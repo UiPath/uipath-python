@@ -2,8 +2,10 @@
 
 import hashlib
 import os
+import stat
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator
@@ -93,30 +95,111 @@ def read_declarations_file(root: str) -> DeclarationsFile:
     )
 
 
+class DeclarationsLockedError(Exception):
+    """Another command is editing the declarations file and did not finish in time."""
+
+
+_LOCK_TIMEOUT_SECONDS = 10.0
+_LOCK_POLL_SECONDS = 0.05
+
+
+def _lock_directory() -> str:
+    """A directory only this user can write, for lock files: ``<tmp>/uipath-resources-<user>`` with mode 0700, checked to be ours and not a symlink."""
+    owner = (
+        str(os.getuid())
+        if hasattr(os, "getuid")
+        else os.environ.get("USERNAME", "user")
+    )
+    folder = os.path.join(tempfile.gettempdir(), f"uipath-resources-{owner}")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise DeclarationsLockedError(
+            f"{folder} is not a directory; remove it and run the command again."
+        )
+    if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise DeclarationsLockedError(
+            f"{folder} is not owned by you alone; remove it and run the command again."
+        )
+    return folder
+
+
+def _open_lock_file(path: str) -> int:
+    """Opens (creating if needed) the lock file for ``path`` without following a symlink planted in its place."""
+    digest = hashlib.sha256(os.path.abspath(path).encode("utf-8")).hexdigest()[:32]
+    lock_path = os.path.join(_lock_directory(), f"{digest}.lock")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    handle = os.open(lock_path, flags, 0o600)
+    if hasattr(os, "getuid") and os.fstat(handle).st_uid != os.getuid():
+        os.close(handle)
+        raise DeclarationsLockedError(
+            f"{lock_path} is not owned by you; remove it and run the command again."
+        )
+    return handle
+
+
+def _try_lock(handle: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(handle: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(handle, 0, os.SEEK_SET)
+        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 @contextmanager
-def _exclusive_lock(path: str) -> Iterator[None]:
-    """An exclusive, machine-wide lock for editing ``path``, held on a lock file in the temp directory so nothing lands in the project."""
-    digest = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()
-    lock_path = os.path.join(tempfile.gettempdir(), f"uipath-resources-{digest}.lock")
-    with open(lock_path, "a+") as lock:
-        if sys.platform == "win32":
-            import msvcrt
+def _exclusive_lock(
+    path: str, timeout: float = _LOCK_TIMEOUT_SECONDS
+) -> Iterator[None]:
+    """An exclusive, machine-wide lock for editing ``path``.
 
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
+    The lock file lives in a per-user 0700 directory under the temp folder,
+    is opened without following symlinks and checked to be ours, and the lock
+    is taken without blocking, polling up to ``timeout`` seconds, so a stuck
+    or hostile holder cannot hang the command.
 
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    Raises:
+        DeclarationsLockedError: The lock could not be taken in time, or the
+            lock location is not safely ours.
+    """
+    handle = _open_lock_file(path)
+    try:
+        deadline = time.monotonic() + timeout
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                raise DeclarationsLockedError(
+                    f"Another command is editing {os.path.basename(path)}; wait for it "
+                    f"to finish and run the command again."
+                )
+            time.sleep(_LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            _unlock(handle)
+    finally:
+        os.close(handle)
 
 
 def write_declarations_file(file: DeclarationsFile, content: str) -> None:
@@ -131,6 +214,8 @@ def write_declarations_file(file: DeclarationsFile, content: str) -> None:
     Raises:
         DeclarationsChangedError: The file no longer reads as it did when the
             command started.
+        DeclarationsLockedError: Another command holds the file's lock for
+            longer than the wait allows.
     """
     with _exclusive_lock(file.path):
         current = ""

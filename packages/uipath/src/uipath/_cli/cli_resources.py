@@ -394,6 +394,7 @@ def add(
     from ._declarations._parser import DeclarationsSyntaxError
     from ._declarations._project import (
         DeclarationsChangedError,
+        DeclarationsLockedError,
         read_declarations_file,
         write_declarations_file,
     )
@@ -423,6 +424,7 @@ def add(
         DeclarationsSyntaxError,
         DeclarationsFileError,
         DeclarationsChangedError,
+        DeclarationsLockedError,
     ) as error:
         _fail(str(error))
         return
@@ -562,6 +564,7 @@ def remove(
     from ._declarations._parser import DeclarationsSyntaxError, parse_declarations
     from ._declarations._project import (
         DeclarationsChangedError,
+        DeclarationsLockedError,
         read_declarations_file,
         write_declarations_file,
     )
@@ -594,7 +597,11 @@ def remove(
     try:
         result = remove_declaration(file.content, target, file.relative_path)
         write_declarations_file(file, result.source)
-    except (DeclarationsFileError, DeclarationsChangedError) as error:
+    except (
+        DeclarationsFileError,
+        DeclarationsChangedError,
+        DeclarationsLockedError,
+    ) as error:
         _fail(str(error))
         return
 
