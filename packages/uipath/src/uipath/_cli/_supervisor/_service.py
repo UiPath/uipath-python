@@ -67,6 +67,7 @@ class _Job:
     stop_requested: bool = False
     killed: bool = False
     released: bool = False
+    ending: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -157,11 +158,14 @@ class SupervisorService(IPythonRuntimeServer):
         job = _Job(request, table_key)
         self._jobs[table_key] = job
         try:
-            acquired = await self._acquire(job, name)
-            if isinstance(acquired, PythonServerRunJobResult):
-                self._finish(job, clean=True)
-                return acquired
-            return await self._run(job, acquired, name, message)
+            try:
+                acquired = await self._acquire(job, name)
+                if isinstance(acquired, PythonServerRunJobResult):
+                    self._finish(job, clean=True)
+                    return acquired
+                return await self._run(job, acquired, name, message)
+            except Exception as error:
+                return await self._fail_unexpectedly(job, name, error)
         except asyncio.CancelledError:
             if job.worker is None:
                 self._finish(job, clean=True)
@@ -190,6 +194,8 @@ class SupervisorService(IPythonRuntimeServer):
         if worker is None:
             return True
         if not request.forceStop and await self._stop_gracefully(job, worker):
+            return True
+        if job.finished.is_set():
             return True
         return await self._kill(job, worker)
 
@@ -272,6 +278,8 @@ class SupervisorService(IPythonRuntimeServer):
             return _killed(), False
         if isinstance(error, (OSError, EOFError)):
             code = await worker.tree.wait(CRASH_EXIT_WAIT_SECONDS)
+            if code is None:
+                await self._end_worker(worker, name)
             return (
                 PythonServerRunJobResult(
                     code or 1,
@@ -282,12 +290,31 @@ class SupervisorService(IPythonRuntimeServer):
                 False,
             )
         logger.warning("Job %s failed on its worker: %r", name, error)
+        await self._end_worker(worker, name)
         return (
             _failed(
                 f"Job {name} failed on its worker: {type(error).__name__}: {error}"
             ),
             False,
         )
+
+    async def _end_worker(self, worker: Worker, name: str) -> None:
+        if worker.tree.alive():
+            worker.tree.kill()
+        await self._confirm_exit(worker, name)
+
+    async def _fail_unexpectedly(
+        self, job: _Job, name: str, error: Exception
+    ) -> PythonServerRunJobResult:
+        logger.exception("Job %s failed in the supervisor", name)
+        try:
+            if job.worker is not None and not job.released:
+                await self._end_worker(job.worker, name)
+        except Exception:
+            logger.exception("Ending the worker of job %s failed", name)
+        finally:
+            self._finish(job, clean=False)
+        return _failed(f"Job {name} failed: {type(error).__name__}: {error}")
 
     async def _confirm_exit(self, worker: Worker, name: str) -> None:
         if await worker.tree.wait(self._kill_confirm) is None:
@@ -307,6 +334,7 @@ class SupervisorService(IPythonRuntimeServer):
             worker.relay.target = None
             worker.label = f"worker {worker.worker_id}"
             self._source.release(worker, clean)
+        job.ending.set()
         job.finished.set()
 
     async def _stop_gracefully(self, job: _Job, worker: Worker) -> bool:
@@ -317,16 +345,29 @@ class SupervisorService(IPythonRuntimeServer):
             resumeVersion=job.request.resumeVersion,
             forceStop=False,
         )
+        answer = asyncio.ensure_future(
+            asyncio.wait_for(worker.proxy.StopJob(stop), self._stop_timeout)
+        )
+        ended = asyncio.ensure_future(job.ending.wait())
         try:
-            return bool(
-                await asyncio.wait_for(worker.proxy.StopJob(stop), self._stop_timeout)
-            )
-        except Exception as error:
+            await asyncio.wait({answer, ended}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ended.cancel()
+            if not answer.done():
+                answer.cancel()
+        if not answer.done() or answer.cancelled():
+            return False
+        error = answer.exception()
+        if error is not None:
             logger.info("Worker %s did not stop its job: %r", worker.worker_id, error)
             return False
+        return bool(answer.result())
 
     def _kill_now(self, job: _Job, worker: Worker) -> None:
+        if job.finished.is_set():
+            return
         job.killed = True
+        job.ending.set()
         worker.tree.kill()
         if job.call is not None:
             job.call.cancel()

@@ -532,17 +532,111 @@ async def test_a_job_labels_its_worker_while_it_runs_and_restores_the_label_afte
 
 
 async def test_a_worker_failing_with_an_exception_ends_the_job_failed_and_names_it(
-    service: SupervisorService, source: FakeSource
+    source: FakeSource,
 ) -> None:
+    source.survives_kill = True
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
     run, worker = await start_job(service, source)
     worker.proxy.run_error = ValueError("bad request")
     worker.proxy.run_gate.set()
+    await settle()
+    assert cast(FakeTree, worker.tree).killed is True
+    assert await running_jobs(service) == 1
+    assert source.released == []
     result = await outcome(run)
     assert (result.exitCode, result.reason) == (1, "failed")
     assert result.error is not None
     assert "ValueError" in result.error and "bad request" in result.error
     assert source.released == [(worker, False)]
     assert await running_jobs(service) == 0
+
+
+async def test_an_unexpected_error_while_running_a_job_frees_the_key_and_the_worker(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    def refuse(api: object) -> object:
+        raise RuntimeError("no callback")
+
+    message = SimpleNamespace(client=SimpleNamespace(get_callback=refuse))
+    result = await service.RunJob(request("a"), message=message)
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None
+    assert "RuntimeError" in result.error and "no callback" in result.error
+    worker = source.workers[0]
+    assert source.released == [(worker, False)]
+    assert cast(FakeTree, worker.tree).killed is True
+    assert await running_jobs(service) == 0
+    source.handed_out.get_nowait()
+    run, again = await start_job(service, source, "a")
+    again.proxy.finish()
+    assert (await outcome(run)).reason == "completed"
+
+
+async def test_a_broken_pipe_with_a_live_worker_ends_the_worker_before_the_key_is_free(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_service, "CRASH_EXIT_WAIT_SECONDS", 0.05)
+    source.survives_kill = True
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.5)
+    run, worker = await start_job(service, source)
+    worker.proxy.run_error = ConnectionError("pipe")
+    worker.proxy.run_gate.set()
+    await asyncio.sleep(0.2)
+    assert cast(FakeTree, worker.tree).killed is True
+    assert await running_jobs(service) == 1
+    assert run.done() is False
+    duplicate = await service.RunJob(request("a"))
+    assert duplicate.error is not None and "already running" in duplicate.error
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (1, "crashed")
+    assert source.released == [(worker, False)]
+    assert await running_jobs(service) == 0
+
+
+async def test_a_graceful_stop_that_fails_after_the_job_ended_kills_nothing(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source)
+    worker.proxy.stop_gate = asyncio.Event()
+    worker.proxy.stop_answer = False
+    stopping = asyncio.ensure_future(service.StopJob(stop("a")))
+    await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+    worker.proxy.finish()
+    assert (await outcome(run)).reason == "completed"
+    assert source.released == [(worker, True)]
+    worker.proxy.stop_gate.set()
+    assert await asyncio.wait_for(stopping, WAIT) is True
+    assert cast(FakeTree, worker.tree).killed is False
+
+
+async def test_closing_ends_a_vanished_client_sequence_that_waits_on_a_graceful_stop(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=2, stop_timeout=30.0, kill_confirm=5.0)
+    run, worker = await start_job(service, source)
+    worker.proxy.stop_hangs = True
+    run.cancel()
+    await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+    await asyncio.wait_for(service.aclose(), 2.0)
+    assert cast(FakeTree, worker.tree).killed is True
+    assert source.released == [(worker, False)]
+    assert await running_jobs(service) == 0
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+
+async def test_a_force_stop_ends_a_pending_graceful_stop(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=2, stop_timeout=30.0, kill_confirm=5.0)
+    run, worker = await start_job(service, source)
+    worker.proxy.stop_hangs = True
+    graceful = asyncio.ensure_future(service.StopJob(stop("a")))
+    await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+    assert await asyncio.wait_for(service.StopJob(stop("a", force=True)), 2.0) is True
+    assert await asyncio.wait_for(graceful, 2.0) is True
+    assert (await outcome(run)).reason == "killed"
+    assert source.released == [(worker, False)]
 
 
 async def test_server_info_describes_the_pool_and_the_table(
