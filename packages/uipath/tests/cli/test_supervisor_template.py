@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import itertools
+import json
 import os
 import signal
 import stat
@@ -390,6 +391,36 @@ def test_the_template_exits_when_the_control_socket_closes(
     template.control.close()
 
     assert template.process.wait(10) == 0
+
+
+@pytest.mark.timeout(120)
+def test_the_template_exits_cleanly_when_the_supervisor_goes_with_unread_events(
+    template: TemplateProcess, pipe: str
+) -> None:
+    request = {"op": "fork", "workerId": "w1", "pipe": pipe}
+    template.send(json.dumps(request).encode())
+    time.sleep(1)
+
+    template.control.close()
+
+    assert template.process.wait(10) == 0
+
+
+@pytest.mark.timeout(120)
+def test_a_malformed_request_is_skipped_and_the_template_keeps_serving(
+    template: TemplateProcess, pipe: str, tmp_path: Path
+) -> None:
+    template.send(b"this is not json")
+    template.send(b"[1, 2]")
+    template.send(json.dumps({"op": "fork", "workerId": "w1"}).encode())
+    template.send(json.dumps({"op": "unknown"}).encode())
+
+    forked = template.fork("w2", pipe)
+
+    log = (tmp_path / "template-1.log").read_text()
+    assert forked["workerId"] == "w2"
+    assert pid_alive(forked["pid"])
+    assert log.count("skipped a bad request") == 3
 
 
 @pytest.mark.timeout(120)
