@@ -31,6 +31,7 @@ from uipath_ipc import (
 
 from uipath._cli import _server_core
 from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._server_contract import runtime_version
 from uipath._cli.cli_server import (
     IPythonRuntimeServer,
     PythonRuntimeService,
@@ -162,6 +163,7 @@ class TestIpcServer:
 
         assert result.exitCode == 0
         assert result.error is None
+        assert result.reason == "completed"
         assert os.path.exists(output_file)
         with open(output_file, "r") as f:
             assert "Hello" in f.read()
@@ -205,6 +207,42 @@ class TestIpcServer:
             )
         )
         assert result is True
+
+    def test_get_server_info_describes_a_single_job_server(self, pipe):
+        info = asyncio.run(_with_proxy(pipe, lambda p: p.GetServerInfo()))
+
+        assert (info.protocolVersion, info.workerModel, info.maxConcurrentJobs) == (
+            2,
+            "inline",
+            1,
+        )
+        assert (info.runningJobs, info.readyWorkers) == (0, 1)
+        assert info.capabilities == ["completion-reason"]
+        assert info.runtimeVersion == runtime_version()
+
+    def test_run_job_names_the_reason_for_a_failure(self, pipe):
+        request = {"jobKey": "job-1", "command": "does_not_exist"}
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
+
+        assert result.exitCode == 1
+        assert result.reason == "failed"
+
+    def test_run_job_names_the_reason_for_a_missing_command(self, pipe):
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob({"jobKey": "job-1"})))
+
+        assert result.exitCode == 1
+        assert result.reason == "failed"
+
+    def test_run_job_names_the_reason_for_a_stop_before_the_start(self, pipe):
+        job_key = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+
+        async def stop_then_run(proxy: Any) -> Any:
+            await proxy.StopJob({"jobKey": job_key, "forceStop": True})
+            return await proxy.RunJob({"jobKey": job_key, "command": "run"})
+
+        result = asyncio.run(_with_proxy(pipe, stop_then_run))
+
+        assert (result.exitCode, result.reason) == (143, "stopped")
 
 
 class TestIpcServerEnvIsolation:
