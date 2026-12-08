@@ -5,7 +5,7 @@ from typing import Any, Literal
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import SpanContext, SpanKind, TraceFlags
 from opentelemetry.trace.status import Status, StatusCode
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
 
 SCORING_SCHEMA_VERSION = 1
@@ -20,7 +20,8 @@ class _CamelModel(BaseModel):
 class ScoringSpan(_CamelModel):
     """A span of the scored workload's trace.
 
-    Snake-case keys are accepted as well, so an LLMOps span adapted by the eval worker passes through unchanged.
+    Snake-case keys are accepted as well, so an LLMOps span adapted by the eval worker passes through
+    unchanged. Ids may be integers or hex strings.
     """
 
     name: str
@@ -33,6 +34,16 @@ class ScoringSpan(_CamelModel):
     parent_trace_id: int | None = None
     status_code: int = 0
     kind: int = 0
+
+    @field_validator(
+        "span_id", "trace_id", "parent_span_id", "parent_trace_id", mode="before"
+    )
+    @classmethod
+    def _hex_id(cls, value: Any) -> Any:
+        """Accept OTel hex or GUID-formatted ids as well as integers."""
+        if isinstance(value, str):
+            return int(value.replace("-", ""), 16) if value else None
+        return value
 
     def to_readable_span(self) -> ReadableSpan:
         """Build the OpenTelemetry span evaluators read."""

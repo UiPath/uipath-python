@@ -85,10 +85,10 @@ def _request(*evaluators: dict) -> ScoringRequest:
                         },
                         {
                             "name": "tool",
-                            "span_id": 2,
-                            "trace_id": 7,
-                            "parent_span_id": 1,
-                            "status_code": 1,
+                            "spanId": "0000000000000002",
+                            "traceId": "00000000-0000-0000-0000-000000000007",
+                            "parentSpanId": "0000000000000001",
+                            "statusCode": 1,
                         },
                     ],
                     "evaluationCriterias": {"correct-operator": {"operator": "+"}},
@@ -251,3 +251,20 @@ def test_cli_attachment_mode_puts_only_the_results_attachment_id_in_the_job_outp
     assert len(uploads[0]["content"]["results"]) == 4
     envelope = json.loads((project / "__uipath" / "output.json").read_text())
     assert envelope["output"] == {"resultsAttachmentId": results_key}
+
+
+def test_span_ids_may_be_hex_strings():
+    from uipath.eval.scoring import ScoringSpan
+
+    span = ScoringSpan.model_validate(
+        {
+            "name": "tool",
+            "spanId": "00000000000000ff",
+            "traceId": "0af7651916cd43dd8448eb211c80319c",
+            "parentSpanId": "0000000000000001",
+        }
+    ).to_readable_span()
+
+    assert span.context.span_id == 255
+    assert span.context.trace_id == 0x0AF7651916CD43DD8448EB211C80319C
+    assert span.parent is not None and span.parent.span_id == 1
