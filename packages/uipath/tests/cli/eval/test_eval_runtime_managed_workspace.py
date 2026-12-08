@@ -17,6 +17,7 @@ from tests.cli.utils.workspace_fakes import (
     FakeSdk,
     FileRuntime,
     MemoryStorage,
+    SlowClosingRuntime,
     StoppedRuntime,
     WorkspaceFactory,
 )
@@ -64,6 +65,7 @@ def _suspending_factory(
 @pytest.fixture
 def trace_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[UiPathTraceManager]:
     provider = TracerProvider()
+    monkeypatch.setattr(trace, "set_tracer_provider", lambda _: None)
     monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
     monkeypatch.setattr(_DelegatingSpanProcessor, "_instance", None)
     manager = UiPathTraceManager()
@@ -225,4 +227,37 @@ async def test_eval_item_stopped_while_running_stays_stopped_when_cleanup_fails(
         )
 
     assert runtime.disposed
+    assert "is in use" in cleanup_log.text
+
+
+async def test_eval_item_stopped_twice_while_closing_still_finishes_closing(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    locked_workspaces: Path,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    context = await _eval_context()
+    runtime = SlowClosingRuntime(write="draft")
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(runtime, storage=MemoryStorage()),
+        trace_manager,
+        EventBus(),
+    )
+    item = asyncio.create_task(
+        eval_runtime.execute_runtime(
+            context.evaluation_set.evaluations[0], str(uuid.uuid4())
+        )
+    )
+    await asyncio.wait_for(runtime.closing.wait(), 5)
+
+    item.cancel()
+    await asyncio.sleep(0)
+    item.cancel()
+    await asyncio.sleep(0)
+    runtime.release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await item
+    assert runtime.closed
     assert "is in use" in cleanup_log.text

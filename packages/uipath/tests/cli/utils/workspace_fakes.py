@@ -173,6 +173,22 @@ class StoppedRuntime(FileRuntime):
         raise asyncio.CancelledError()
 
 
+class SlowClosingRuntime(FileRuntime):
+    """Takes a while to close, the way a graph closing its checkpoints does."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def dispose(self) -> None:
+        await super().dispose()
+        self.closing.set()
+        await self.release.wait()
+        self.closed = True
+
+
 class WorkspaceFactory:
     """A factory that opts in to the managed workspace and hands out ``FileRuntime``s."""
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 from uipath.runtime.base import UiPathDisposableProtocol
@@ -20,17 +21,34 @@ async def dispose_all(
     already raising. When it is set, every cleanup failure is logged and
     nothing is raised here, so ``error`` reaches the caller. Otherwise the
     first cleanup failure is raised once everything has been disposed, and
-    later ones are logged. A stop that arrives during cleanup always wins:
-    the remaining objects are disposed, then its ``CancelledError`` is raised.
+    later ones are logged.
+
+    A stop never cuts cleanup short. Whether it cancels this task or is
+    raised by a dispose call, every object is still disposed, then the first
+    ``CancelledError`` is raised. Other ``BaseException`` types, such as
+    ``KeyboardInterrupt``, propagate at once.
     """
-    pending = [disposable for disposable in disposables if disposable is not None]
-    failures: list[Exception] = []
+    cleanup = asyncio.ensure_future(
+        _dispose_in_order([d for d in disposables if d is not None], error)
+    )
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        await _finish(cleanup)
+        raise
+
+
+async def _dispose_in_order(
+    pending: list[UiPathDisposableProtocol], error: BaseException | None
+) -> None:
+    failures: list[BaseException] = []
     for index, disposable in enumerate(pending):
         try:
             await disposable.dispose()
         except asyncio.CancelledError as stop:
             _log(failures)
-            await dispose_all(*pending[index + 1 :], error=stop)
+            with contextlib.suppress(asyncio.CancelledError):
+                await _dispose_in_order(pending[index + 1 :], stop)
             raise
         except Exception as exc:
             failures.append(exc)
@@ -40,6 +58,14 @@ async def dispose_all(
     _log(failures)
 
 
-def _log(failures: list[Exception]) -> None:
+async def _finish(cleanup: asyncio.Future[None]) -> None:
+    while not cleanup.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait([cleanup])
+    if not cleanup.cancelled() and (failure := cleanup.exception()) is not None:
+        _log([failure])
+
+
+def _log(failures: list[BaseException]) -> None:
     for failure in failures:
         logger.warning("Cleanup failed: %s", failure, exc_info=failure)

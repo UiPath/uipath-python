@@ -71,6 +71,12 @@ class FactoryFailingToClose(WorkspaceFactory):
         raise RuntimeError("factory close failed")
 
 
+class FactoryStoppedWhileClosing(WorkspaceFactory):
+    async def dispose(self) -> None:
+        await super().dispose()
+        raise asyncio.CancelledError()
+
+
 class CancelledDisconnectBridge(DetachedDebugBridge):
     async def disconnect(self) -> None:
         raise asyncio.CancelledError()
@@ -510,3 +516,22 @@ def test_debug_reports_the_agent_error_when_the_factory_fails_to_close(
     assert "factory close failed" not in result.output
     assert "factory close failed" in cleanup_log.text
     assert runtime.disposed
+
+
+def test_run_stopped_while_closing_the_factory_keeps_an_earlier_cleanup_failure(
+    runner: CliRunner,
+    temp_dir: str,
+    locked_workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    runtime = FileRuntime(write="draft")
+    factory = FactoryStoppedWhileClosing(runtime, storage=MemoryStorage())
+
+    with pytest.raises(asyncio.CancelledError):
+        _invoke("run", runner, temp_dir, factory)
+
+    assert runtime.disposed
+    assert factory.disposed
+    assert "is in use" in cleanup_log.text
