@@ -144,6 +144,7 @@ async def test_the_tree_includes_a_child_process(
 
 
 @needs_memory
+@pytest.mark.timeout(120)
 def test_a_pid_that_is_gone_counts_nothing() -> None:
     process = subprocess.Popen([sys.executable, "-c", "pass"])
     process.wait()
@@ -151,18 +152,36 @@ def test_a_pid_that_is_gone_counts_nothing() -> None:
     assert private_bytes([process.pid]) == 0
 
 
-@needs_memory
+@pytest.mark.skipif(sys.platform != "win32", reason="the job object list is Windows")
 @pytest.mark.timeout(120)
-async def test_a_tree_that_has_exited_has_no_processes(
-    tmp_path: Path, trees: list[SpawnedTree]
+async def test_a_job_with_more_processes_than_the_first_buffer_holds_is_listed(
+    tmp_path: Path, trees: list[SpawnedTree], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(_process_tree, "_INITIAL_JOB_PIDS", 1)
     tree = await start(PARENT_WITH_CHILD, tmp_path)
     trees.append(tree)
     await until_exists(tmp_path / "ready")
 
+    pids = tree.pids()
+
+    assert len(pids) == 2
+    assert tree.pid in pids
+
+
+@needs_memory
+@pytest.mark.timeout(120)
+async def test_a_tree_that_has_exited_has_no_processes(
+    tmp_path: Path, trees: list[SpawnedTree], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
+    tree = await start(PARENT_WITH_CHILD, tmp_path)
+    trees.append(tree)
+    await until_exists(tmp_path / "ready")
+    forget_process_scan()
+    assert len(tree.pids()) == 2
+
     tree.kill()
     assert await tree.wait(10) is not None
-    forget_process_scan()
 
     assert tree.pids() == []
 
@@ -237,7 +256,9 @@ async def test_one_scan_serves_every_tree_within_the_interval(
         scans.append(1)
         return real_scan()
 
+    clock = ScanClock()
     monkeypatch.setattr(_process_tree, "_scan_process_groups", counting_scan)
+    monkeypatch.setattr(_process_tree, "_monotonic", clock)
     forget_process_scan()
 
     first = trees[0].pids()
@@ -246,9 +267,18 @@ async def test_one_scan_serves_every_tree_within_the_interval(
     assert len(scans) == 1
     assert len(first) == 2
     assert len(second) == 2
-    forget_process_scan()
+
+    clock.now += _process_tree._SCAN_MAX_AGE_SECONDS - 0.01
+    trees[0].pids()
+    assert len(scans) == 1
+
+    clock.now += 0.02
     trees[0].pids()
     assert len(scans) == 2
+
+    forget_process_scan()
+    trees[0].pids()
+    assert len(scans) == 3
 
 
 @linux_only
@@ -286,3 +316,7 @@ def test_private_bytes_is_none_where_memory_is_not_supported(
 
 def test_the_poll_interval_is_half_a_second() -> None:
     assert MEMORY_POLL_SECONDS == 0.5
+
+
+def test_the_scan_is_reused_for_half_the_poll_interval() -> None:
+    assert _process_tree._SCAN_MAX_AGE_SECONDS == MEMORY_POLL_SECONDS / 2
