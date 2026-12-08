@@ -36,6 +36,7 @@ __all__ = [
     "JobEndReason",
     "Message",
     "PythonJobSettings",
+    "PythonJobUsage",
     "PythonServerInfo",
     "PythonServerRunJobResult",
     "PythonServerRunRequest",
@@ -172,10 +173,17 @@ class PythonServerStopJobRequest:
 
 
 @dataclass
+class PythonJobUsage:
+    peakMemoryMb: int | None = None
+    durationSeconds: float = 0.0
+
+
+@dataclass
 class PythonServerRunJobResult:
     exitCode: int = 0
     error: str | None = None
     reason: str | None = None
+    usage: PythonJobUsage | None = None
 
 
 @dataclass

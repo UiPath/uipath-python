@@ -939,6 +939,7 @@ async def test_server_info_describes_the_pool_and_the_table(
         "concurrent-jobs",
         "force-stop",
         "typed-job",
+        "usage",
     ]
     run, worker = await start_job(service, source)
     busy = await service.GetServerInfo()

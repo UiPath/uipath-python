@@ -45,6 +45,7 @@ from uipath._cli._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from uipath._cli._supervisor._resources import memory_supported
 
 on_linux = sys.platform == "linux"
 

@@ -21,6 +21,7 @@ from ._config import SupervisorConfig
 from ._fork import ForkFactory, TemplateGone, TemplateNotForkSafe
 from ._output import OutputHub
 from ._pool import Worker, WorkerFactory, WorkerPool
+from ._resources import memory_supported, private_bytes
 from ._service import SupervisorService
 from ._spawn import SpawnFactory
 
