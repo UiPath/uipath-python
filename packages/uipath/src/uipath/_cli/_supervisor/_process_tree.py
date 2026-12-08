@@ -304,12 +304,16 @@ if sys.platform == "win32":
             env=env,
             creationflags=_CREATE_SUSPENDED,
         )
-        tree = _WindowsTree(transport, protocol)
+        tree: _WindowsTree | None = None
         try:
+            tree = _WindowsTree(transport, protocol)
             tree.attach()
-        except OSError:
+        except BaseException:
             transport.kill()
-            tree.close()
+            if tree is not None:
+                tree.close()
+            else:
+                transport.close()
             raise
         return tree
 

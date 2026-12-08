@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -142,3 +143,61 @@ async def test_unread_output_holds_the_writer_back_and_arrives_whole() -> None:
         assert await tree.wait(30) == 0
     finally:
         await _end(tree)
+
+
+@pytest.mark.timeout(120)
+async def test_close_ends_a_running_process_and_its_child(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    tree = await _start(pid_file, "stay")
+    try:
+        child = await read_pid(pid_file)
+        tree.close()
+        assert await tree.wait(10) is not None
+        assert await gone(tree.pid, 10)
+        assert await gone(child, 10)
+    finally:
+        await _end(tree)
+
+
+def _failing_attach(monkeypatch: pytest.MonkeyPatch, error: Exception) -> list[Any]:
+    created: list[Any] = []
+
+    def attach(self: Any) -> None:
+        created.append(self)
+        raise error
+
+    monkeypatch.setattr(
+        "uipath._cli._supervisor._process_tree._WindowsTree.attach", attach
+    )
+    return created
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+@pytest.mark.timeout(120)
+async def test_a_process_that_cannot_join_its_job_is_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = _failing_attach(monkeypatch, OSError("could not assign"))
+    with pytest.raises(OSError, match="could not assign"):
+        await spawn_tree([sys.executable, "-c", "import time; time.sleep(600)"])
+    tree = created[0]
+    try:
+        assert await gone(tree.pid, 10)
+        assert tree._job is None
+    finally:
+        tree.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+@pytest.mark.timeout(120)
+async def test_a_process_is_ended_when_job_setup_fails_unexpectedly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = _failing_attach(monkeypatch, RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        await spawn_tree([sys.executable, "-c", "import time; time.sleep(600)"])
+    tree = created[0]
+    try:
+        assert await gone(tree.pid, 10)
+    finally:
+        tree.close()
