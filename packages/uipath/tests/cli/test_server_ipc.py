@@ -244,6 +244,41 @@ class TestIpcServer:
 
         assert (result.exitCode, result.reason) == (143, "stopped")
 
+    def test_get_server_info_counts_a_running_job_without_a_key(self, pipe):
+        entered = threading.Event()
+        release = threading.Event()
+
+        @click.command()
+        def blocking_cmd() -> None:
+            entered.set()
+            release.wait(30)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["blocking"] = blocking_cmd
+
+        async def scenario(proxy: Any) -> tuple[Any, Any, Any]:
+            job = asyncio.create_task(proxy.RunJob({"command": "blocking"}))
+            try:
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+                during = await proxy.GetServerInfo()
+            finally:
+                release.set()
+            result = await job
+            after = await proxy.GetServerInfo()
+            return during, result, after
+
+        try:
+            during, result, after = asyncio.run(_with_proxy(pipe, scenario))
+        finally:
+            release.set()
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert (during.runningJobs, during.readyWorkers) == (1, 0)
+        assert result.exitCode == 0
+        assert (after.runningJobs, after.readyWorkers) == (0, 1)
+
 
 class TestIpcServerEnvIsolation:
     """Env vars must not leak between sequential jobs (as on the HTTP path)."""

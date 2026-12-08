@@ -146,7 +146,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         return _job_result(result["ExitCode"], result["Error"])
 
     async def GetServerInfo(self) -> PythonServerInfo:
-        running = sum(1 for execution in _state.executions if execution.started)
+        running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(
             runtimeVersion=runtime_version(),
             workerModel="inline",
