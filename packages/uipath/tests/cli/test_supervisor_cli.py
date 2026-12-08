@@ -161,7 +161,7 @@ class _Calls:
     def __init__(self) -> None:
         self.supervisor: list[SupervisorConfig] = []
         self.classic: list[tuple[Any, ...]] = []
-        self.worker: list[str] = []
+        self.worker: list[tuple[str, int | None]] = []
         self.preload = 0
         self.runtime_initialised = 0
 
@@ -184,7 +184,11 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
         cli_server, "_run_server", lambda *args: recorded.classic.append(args)
     )
     monkeypatch.setattr(_app, "run_supervisor", recorded.supervisor.append)
-    monkeypatch.setattr(_worker, "run_worker", recorded.worker.append)
+
+    def run_worker(pipe_name: str, parent_pid: int | None = None) -> None:
+        recorded.worker.append((pipe_name, parent_pid))
+
+    monkeypatch.setattr(_worker, "run_worker", run_worker)
     return recorded
 
 
@@ -321,9 +325,17 @@ def test_a_worker_ignores_the_supervisor_environment_switch(calls: _Calls) -> No
     result = invoke(["--ipc-pipe", "X", "--worker"], env={SUPERVISOR_ENV: "1"})
 
     assert result.exit_code == 0, result.output
-    assert calls.worker == ["X"]
+    assert calls.worker == [("X", None)]
     assert calls.supervisor == []
     assert calls.classic == []
+
+
+def test_the_worker_option_passes_the_parent_pid_on(calls: _Calls) -> None:
+    told = invoke(["--ipc-pipe", "p", "--worker", "--parent-pid", "4242"])
+    untold = invoke(["--ipc-pipe", "p", "--worker"])
+
+    assert (told.exit_code, untold.exit_code) == (0, 0)
+    assert calls.worker == [("p", 4242), ("p", None)]
 
 
 def test_a_worker_with_the_supervisor_flag_is_a_usage_error(calls: _Calls) -> None:

@@ -114,6 +114,29 @@ async def test_a_worker_notes_its_parent_before_it_initialises(
     assert order[:2] == ["getppid", "init"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a job object ends the worker")
+async def test_a_worker_told_a_parent_that_is_not_its_parent_returns_at_once(
+    pipe: str,
+) -> None:
+    thread = _serve_in_background(pipe, attach_timeout=30, parent_pid=os.getppid() + 1)
+
+    await asyncio.to_thread(thread.join, 5)
+
+    assert not thread.is_alive()
+    assert not _pipe_file(pipe).exists()
+
+
+async def test_a_worker_told_its_real_parent_waits_to_be_attached(pipe: str) -> None:
+    thread = _serve_in_background(pipe, parent_pid=os.getppid())
+
+    await asyncio.to_thread(thread.join, 1.5)
+    assert thread.is_alive()
+
+    assert await with_proxy(pipe, lambda proxy: proxy.Register()) is True
+    await asyncio.to_thread(thread.join, 10)
+    assert not thread.is_alive()
+
+
 @pytest.mark.timeout(120)
 async def test_the_worker_command_exits_cleanly_when_the_supervisor_disconnects(
     pipe: str,

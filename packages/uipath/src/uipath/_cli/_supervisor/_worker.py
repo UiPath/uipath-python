@@ -39,6 +39,7 @@ async def serve_worker(
     pipe_name: str,
     attach_timeout: float = ATTACH_TIMEOUT_SECONDS,
     on_detach: Callable[[], None] | None = None,
+    parent_pid: int | None = None,
 ) -> None:
     """Serve the job contract on a private pipe until the supervisor is gone.
 
@@ -51,10 +52,10 @@ async def serve_worker(
         attach_timeout: Seconds to wait for the supervisor's first call.
         on_detach: Called when the supervisor's connection has closed, before the
             server shuts down (shutdown waits for a running job).
+        parent_pid: The process whose end ends an unattached worker; None means
+            the parent at the time of the call.
     """
-    # Read before the slow imports: a supervisor that dies meanwhile must not become this
-    # worker's idea of its parent.
-    parent = os.getppid()
+    parent = os.getppid() if parent_pid is None else parent_pid
 
     from uipath_ipc import IpcServer, NamedPipeServerTransport
 
@@ -98,13 +99,16 @@ def _exit_even_if_a_job_is_stuck() -> None:
     timer.start()
 
 
-def run_worker(pipe_name: str) -> None:
+def run_worker(pipe_name: str, parent_pid: int | None = None) -> None:
     """Run ``serve_worker`` on the event loop the platform needs.
 
     Args:
         pipe_name: The pipe to serve on.
+        parent_pid: The supervisor's pid; None means the current parent.
     """
-    coro = serve_worker(pipe_name, on_detach=_exit_even_if_a_job_is_stuck)
+    coro = serve_worker(
+        pipe_name, on_detach=_exit_even_if_a_job_is_stuck, parent_pid=parent_pid
+    )
     if sys.platform == "win32":
         with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
             runner.run(coro)

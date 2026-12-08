@@ -203,6 +203,7 @@ async def start_ipc_server(pipe_name: str) -> None:
     help="With --supervisor: how many idle workers to keep ready.",
 )
 @click.option("--worker", is_flag=True, hidden=True)
+@click.option("--parent-pid", type=int, default=None, hidden=True)
 def server(
     client_socket: str | None,
     server_socket: str | None,
@@ -213,6 +214,7 @@ def server(
     max_jobs: int | None,
     spares: int | None,
     worker: bool,
+    parent_pid: int | None,
 ) -> None:
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
     from . import _ensure_runtime_initialized
@@ -239,7 +241,7 @@ def server(
 
         _ensure_runtime_initialized()
         preload_modules()
-        run_worker(ipc_pipe)
+        run_worker(ipc_pipe, parent_pid=parent_pid)
         return
     if supervisor:
         reason = None
