@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -670,6 +671,105 @@ async def test_an_interrupt_is_a_clean_exit(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(_app, "start_supervisor", interrupted)
 
     await asyncio.to_thread(_real_run_supervisor, SupervisorConfig("p"))
+
+
+class _SignalHandlers:
+    def __init__(self) -> None:
+        self.added: dict[int, Any] = {}
+        self.removed: list[int] = []
+
+
+@pytest.fixture
+async def signal_handlers(monkeypatch: pytest.MonkeyPatch) -> _SignalHandlers:
+    recorded = _SignalHandlers()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "add_signal_handler",
+        lambda sig, callback: recorded.added.update({sig: callback}),
+    )
+    monkeypatch.setattr(loop, "remove_signal_handler", recorded.removed.append)
+    return recorded
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is a POSIX signal")
+async def test_sigterm_cancels_the_supervisor_task_once(
+    signal_handlers: _SignalHandlers,
+) -> None:
+    cleaned = False
+
+    async def supervise() -> bool:
+        nonlocal cleaned
+        with _app._cancel_on_sigterm() as terminated:
+            asyncio.get_running_loop().call_later(
+                0.05, signal_handlers.added[signal.SIGTERM]
+            )
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                signal_handlers.added[signal.SIGTERM]()
+                await asyncio.sleep(0.2)
+                cleaned = True
+                return terminated()
+        return False
+
+    assert await asyncio.create_task(supervise()) is True
+    assert cleaned is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is a POSIX signal")
+async def test_sigterm_while_the_pool_starts_closes_what_was_opened(
+    monkeypatch: pytest.MonkeyPatch,
+    signal_handlers: _SignalHandlers,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    events = _Events()
+
+    class StartingPool(_FakePool):
+        async def start(self) -> None:
+            await super().start()
+            asyncio.get_running_loop().call_soon(signal_handlers.added[signal.SIGTERM])
+            await asyncio.sleep(30)
+
+    _install_fakes(monkeypatch, events, StartingPool(events))
+
+    await _app.start_supervisor(SupervisorConfig("p"))
+
+    assert events.names == ["create_source", "pool.start", "pool.aclose", "hub.aclose"]
+    assert "Shutting down" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is a POSIX signal")
+async def test_the_sigterm_handler_is_removed_when_the_supervisor_ends(
+    signal_handlers: _SignalHandlers,
+) -> None:
+    with _app._cancel_on_sigterm() as terminated:
+        assert list(signal_handlers.added) == [signal.SIGTERM]
+        assert signal_handlers.removed == []
+    assert signal_handlers.removed == [signal.SIGTERM]
+    assert terminated() is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is a POSIX signal")
+async def test_sigterm_is_restored_to_what_it_was() -> None:
+    def previous(signum: int, frame: Any) -> None:
+        return None
+
+    original = signal.signal(signal.SIGTERM, previous)
+    try:
+        with _app._cancel_on_sigterm():
+            assert signal.getsignal(signal.SIGTERM) is not previous
+        assert signal.getsignal(signal.SIGTERM) is previous
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows has no SIGTERM handler")
+async def test_no_sigterm_handler_is_installed_on_windows() -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    with _app._cancel_on_sigterm() as terminated:
+        assert signal.getsignal(signal.SIGTERM) is before
+    assert terminated() is False
 
 
 async def test_create_source_builds_a_pool_of_spawned_workers() -> None:
