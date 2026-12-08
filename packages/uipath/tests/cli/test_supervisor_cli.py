@@ -22,7 +22,7 @@ from uipath._cli._server_contract import (
     PythonJobSettings,
     PythonServerRunRequest,
 )
-from uipath._cli._supervisor import _app, _template, _worker
+from uipath._cli._supervisor import _app, _resources, _template, _worker
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     SUPERVISOR_ENV,
@@ -660,6 +660,20 @@ async def test_the_service_gets_an_admission_for_this_servers_runtime(
     )
     assert refusal is not None
     assert refusal.error is not None and "9.9.9" in refusal.error
+
+
+@pytest.mark.parametrize("supported", [True, False])
+async def test_the_service_gets_a_memory_probe_where_memory_is_measured(
+    monkeypatch: pytest.MonkeyPatch, supported: bool
+) -> None:
+    events = _Events()
+    servers = _install_fakes(monkeypatch, events, _FakePool(events))
+    monkeypatch.setattr(_app, "memory_supported", lambda: supported)
+
+    await _app.start_supervisor(SupervisorConfig("pipe-name", 3, 1, "auto", 50))
+
+    expected = _resources.private_bytes if supported else None
+    assert servers[0].service.memory is expected
 
 
 async def test_the_listening_line_is_printed_once_the_pipe_is_served(

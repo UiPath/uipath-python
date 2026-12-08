@@ -822,6 +822,7 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
     assert b.usage is not None and b.usage.peakMemoryMb is not None
     assert b.usage.peakMemoryMb > 0
     assert a_elapsed < 20
+    assert a.usage is not None and a.usage.durationSeconds < 20
     assert a.usage is not None and a.usage.peakMemoryMb is not None
     assert a.usage.peakMemoryMb > start + 200
     assert "memory-limit" in info.capabilities and "usage" in info.capabilities
