@@ -71,7 +71,12 @@ class FakeWorkerProxy:
     async def RunJob(self, request: PythonServerRunRequest) -> PythonServerRunJobResult:
         self.run_requests.append(request)
         self.run_started.set()
-        await self.run_gate.wait()
+        try:
+            await self.run_gate.wait()
+        except asyncio.CancelledError:
+            if self.hold_after_cancel is not None:
+                await self.hold_after_cancel.wait()
+            raise
         if self.run_error is not None:
             raise self.run_error
         return self.run_result
