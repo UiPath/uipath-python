@@ -47,7 +47,7 @@ export const uipathSmoke = defineWorkflow({
       [
         "sh",
         "-c",
-        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -E '^[A-Za-z_.]+(Error|Exception)\\b|File .*(llm_client|openai|httpx/_transports|httpcore/_exceptions|uipath_langchain/chat)' | cut -c1-260 | uniq -c | head -50",
+        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore','openai','anthropic','uipath.llm_client')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -E 'Encountered|Retrying|Request options|^[A-Za-z_.]*(Error|Exception)|ssl|SSL|Errno|Tunnel|proxy|Proxy|llm/' | grep -v -E 'automationtracker|Traces/v3|featureFlags' | cut -c1-300 | head -40",
       ],
       UIPATH_ENV,
     );
