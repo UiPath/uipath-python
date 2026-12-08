@@ -424,6 +424,50 @@ def test_a_malformed_request_is_skipped_and_the_template_keeps_serving(
 
 
 @pytest.mark.timeout(120)
+def test_a_child_that_fails_after_the_fork_leaves_with_code_1(
+    start_template: StartTemplate, pipe: str, tmp_path: Path
+) -> None:
+    started = start_template(None, "--output-socket", str(tmp_path / "nobody-listens"))
+
+    first = started.fork("w1", pipe)
+    exited = started.next_event("exit")
+    second = started.request_fork("w2", pipe)
+
+    assert exited == {"event": "exit", "pid": first["pid"], "exitCode": 1}
+    assert second["event"] == "forked"
+    assert second["workerId"] == "w2"
+
+
+@pytest.mark.timeout(120)
+async def test_a_forked_workers_output_reaches_the_hub_through_the_template(
+    start_template: StartTemplate,
+    hub: OutputHub,
+    emitted: list[str],
+    pipe: str,
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path / "project")
+    key = job_key(1)
+    path = await hub.listen()
+    hub.expect(make_worker("w1", "job x"))
+    started = start_template(None, "--output-socket", path)
+    started.fork("w1", pipe)
+
+    async with RecordingClient(pipe) as client:
+        result = await client.proxy.RunJob(
+            run_request(project, key, "print", stream=False)
+        )
+
+    assert result.reason == "completed"
+    marker = f"[job x] marker-{key}"
+    deadline = time.monotonic() + 10
+    while marker not in emitted:
+        assert time.monotonic() < deadline, emitted
+        await asyncio.sleep(0.02)
+    assert all(line.startswith("[job x] ") for line in emitted)
+
+
+@pytest.mark.timeout(120)
 def test_the_template_starts_no_thread_and_opens_no_socket_while_serving(
     template: TemplateProcess, pipe: str
 ) -> None:
