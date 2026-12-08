@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { commands, defineWorkflow, repository } from "@ctrlaltship/sdk";
+import { commands, defineWorkflow, repository, TASK_REPOSITORY } from "@ctrlaltship/sdk";
 import { UIPATH_ENV, UIPATH_ENVIRONMENT } from "../../reproduction.js";
 
 const REPOSITORY = "UiPath/uipath-agents-python";
@@ -10,6 +10,7 @@ export const uipathSmoke = defineWorkflow({
   inputs: z.object({ connection: z.string().default("github") }),
   needs: { connections: ["github"], environments: [UIPATH_ENVIRONMENT] },
   async run(ctx, input) {
+    await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const checkout = repository.checkout({ repository: REPOSITORY, revision: { branch: "main" }, access: "write" });
     const { workspace } = await ctx.step("source", checkout);
     const run = (name: string, argv: string[], env: Record<string, string> = {}) =>
