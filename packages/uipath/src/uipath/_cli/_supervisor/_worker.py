@@ -20,7 +20,7 @@ async def _wait_for_attach(
     deadline = time.monotonic() + timeout
     while not attached.is_set():
         # A Windows job object ends an unattached worker with its supervisor; elsewhere
-        # nothing else would, and the attach timeout is minutes.
+        # nothing else would.
         if sys.platform != "win32" and os.getppid() != parent:
             return False
         remaining = deadline - time.monotonic()
