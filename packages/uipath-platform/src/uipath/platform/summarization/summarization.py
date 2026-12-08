@@ -1,7 +1,7 @@
 """Models for Summarize runs on the Enterprise Context Service (ECS)."""
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -53,6 +53,16 @@ class SummarizationRun(BaseModel):
         default=None,
         alias="attachmentId",
         description="The Orchestrator attachment the run summarizes, when this SDK uploaded it.",
+    )
+    odata_type: Optional[str] = Field(
+        default=None,
+        alias="@odata.type",
+        description="The kind of run, as ECS names it.",
+    )
+    digitizer_bucket_id: Optional[str] = Field(
+        default=None,
+        alias="digitizerBucketId",
+        description="Where a Summarize run recorded the document's digitization, which the judge and drafter read.",
     )
 
     @property
@@ -116,3 +126,124 @@ class Summary(BaseModel):
         default_factory=list,
         description="Marker citations in marker order, then JSON Pointer citations in the order ECS gave them.",
     )
+
+
+SectionPath = List[str]
+"""A section of a summary, as the path of prompt headings above it (`["Amounts", "Totals"]`)."""
+
+
+class ChecklistKeyFact(BaseModel):
+    """A fact a good summary of the document states."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    text: str
+    importance: Literal["mustHave", "niceToHave"]
+    pages: Optional[List[int]] = Field(
+        default=None, description="Pages the drafter found it on. The judge ignores it."
+    )
+    summary_section: Optional[SectionPath] = Field(
+        default=None,
+        alias="summarySection",
+        description="The prompt section it belongs under. The judge ignores it.",
+    )
+
+
+class ChecklistForbiddenClaim(BaseModel):
+    """A claim a good summary of the document never makes."""
+
+    id: str
+    text: str
+
+
+class ChecklistRubricRule(BaseModel):
+    """A rule for how the summary is written."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    text: str
+    kind: Literal["must", "mustNot"]
+    summary_section: Optional[SectionPath] = Field(default=None, alias="summarySection")
+
+
+class Checklist(BaseModel):
+    """What a good summary of a document says, never says, and how it is written.
+
+    The judge scores a summary against it and reports items back by `id`, so
+    ids are unique within each list. Draft one with `draft_checklist`, have a
+    person review it and add forbidden claims, then pass it to `judge`.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    key_facts: List[ChecklistKeyFact] = Field(alias="keyFacts")
+    forbidden_claims: List[ChecklistForbiddenClaim] = Field(
+        default_factory=list, alias="forbiddenClaims"
+    )
+    rubric: List[ChecklistRubricRule] = Field(default_factory=list)
+
+
+class JudgementScores(BaseModel):
+    """The judge's scores, each from 0 to 1."""
+
+    coverage: Optional[float] = None
+    faithfulness: Optional[float] = None
+    adherence: Optional[float] = None
+    structure: Optional[float] = None
+    citation_accuracy: Optional[float] = None
+
+
+class Judgement(BaseModel):
+    """How a summary scored against a checklist."""
+
+    run_id: str
+    status: str
+    passed: bool = Field(
+        description="Whether the summary passed, as the judge decided."
+    )
+    scores: JudgementScores = Field(default_factory=JudgementScores)
+    must_have_missed: List[str] = Field(
+        default_factory=list,
+        description="Ids of must-have key facts the summary left out.",
+    )
+    unsupported_claims: List[str] = Field(
+        default_factory=list,
+        description="Ids of the summary's claims the document doesn't support.",
+    )
+    contradicted_claims: List[str] = Field(
+        default_factory=list,
+        description="Ids of the summary's claims the document contradicts.",
+    )
+    forbidden_asserted: List[str] = Field(
+        default_factory=list, description="Ids of forbidden claims the summary makes."
+    )
+    miscited_claims: List[str] = Field(
+        default_factory=list,
+        description="Ids of claims whose citations point at the wrong passages.",
+    )
+    partial_citations: List[str] = Field(
+        default_factory=list,
+        description="Ids of claims whose citations support them only in part.",
+    )
+    judgement: Any = Field(
+        default=None,
+        description="The judge's output as written: its verdicts, evidence and reasons.",
+    )
+
+
+class ChecklistCut(BaseModel):
+    """How many statements and facts the drafter's caps left out."""
+
+    statements: int = 0
+    facts: int = 0
+
+
+class ChecklistDraft(BaseModel):
+    """A checklist drafted from Summarize runs, for a person to review before judging."""
+
+    run_id: str
+    status: str
+    checklist: Checklist
+    cut: Optional[ChecklistCut] = None

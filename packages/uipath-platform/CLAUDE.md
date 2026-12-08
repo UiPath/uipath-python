@@ -105,7 +105,7 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `connections/` | External connection management, plus running calls through a connection: `execute_activity()` on a connector object and `execute_http()` to the vendor, neither raising on a non-2xx (`_execution_service.py`, pure request/response helpers in the private `_execution/`) |
 | `context_grounding/` | RAG services (DeepRAG, batch RAG, ephemeral indexes) |
 | `documents/` | Document Understanding (IXP) |
-| `summarization/` | Summarize on ECS (preview): one-off summarization runs on an attachment or local file, with citations; `start`, `retrieve`, `retrieve_result`, `wait`, `summarize` |
+| `summarization/` | Summarize on ECS (preview): one-off summarization runs on an attachment or local file, with citations (`start`, `retrieve`, `retrieve_result`, `wait`, `summarize`); judging a summary against a checklist (`judge` and its `start_`/`retrieve_`/`wait_` steps) and drafting a checklist from runs (`draft_checklist`, likewise); pure mapping helpers in `_evals.py` |
 | `entities/` | Data Service entity management |
 | `ontology/` | Ontology service: an ontology by id, its artifact files, its graph, SQL over its objects |
 | `guardrails/` | LLM output guardrails |

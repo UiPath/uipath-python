@@ -1,0 +1,288 @@
+"""Pure helpers for judging summaries and drafting checklists.
+
+They follow `uip documents summarize judge` and `checklist draft`
+(UiPath/cli#6859), so the SDK and the CLI send and read the same shapes.
+"""
+
+import re
+from typing import Any, Dict, List, Mapping, Optional, Union
+
+from .summarization import (
+    Checklist,
+    ChecklistCut,
+    ChecklistDraft,
+    Judgement,
+    JudgementScores,
+    SectionPath,
+    SummarizationRun,
+)
+
+V20 = "#UiPath.Vdbs.Domain.Api.V20Models"
+JUDGE_REQUEST_TYPE = f"{V20}.SummarizationScoringRunOnceProcessorRequest"
+DRAFT_REQUEST_TYPE = f"{V20}.SummaryChecklistDraftingRunOnceProcessorRequest"
+SUMMARY_RUN_TYPE = f"{V20}.SummarizationPipelineRun"
+
+# ECS requires a model for drafting. Flow and the CLI send Summarize's own
+# default when none is named, and so does the SDK.
+DEFAULT_DRAFTING_MODEL = "gemini-3.8-flash"
+# ECS and the drafter refuse more runs than this.
+MAX_DRAFTING_RUNS = 5
+
+_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_FENCE = re.compile(r"^[ \t]*(```|~~~)")
+
+
+def sections_from_prompt(prompt: str) -> List[SectionPath]:
+    """The sections a Summarize prompt lays out, from its Markdown headings.
+
+    Each section is the path of headings above it: `## Totals` under
+    `# Amounts` is `["Amounts", "Totals"]`. Headings in fenced code are
+    skipped. The summary follows these headings, so the judge checks its
+    structure against them and the drafter places each fact under one.
+
+    Args:
+        prompt (str): The prompt the summary was written from.
+
+    Returns:
+        List[SectionPath]: The sections, in the prompt's order.
+    """
+    sections: List[SectionPath] = []
+    stack: List[tuple[int, str]] = []
+    in_fence = False
+    for line in re.split(r"\r?\n", prompt):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = _HEADING.match(line)
+        if not match:
+            continue
+        level, title = len(match.group(1)), match.group(2).strip()
+        if not title:
+            continue
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, title))
+        sections.append([entry[1] for entry in stack])
+    return sections
+
+
+def sections_body(sections: List[SectionPath]) -> List[Dict[str, List[str]]]:
+    return [{"path": list(path)} for path in sections]
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def checklist_problem(value: Any) -> Optional[str]:
+    """Why the judge cannot read a checklist, or None when it can.
+
+    It needs an object with at least one key fact, and every item an object
+    with a non-empty `id` and `text`, ids unique within each list. The judge
+    checks the rest (importance and kind values) itself.
+    """
+    if not isinstance(value, Mapping):
+        return "is not an object with keyFacts, forbiddenClaims and rubric"
+    for key, noun in (
+        ("keyFacts", "key fact"),
+        ("forbiddenClaims", "forbidden claim"),
+        ("rubric", "rubric rule"),
+    ):
+        items = value.get(key)
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            return f"has a '{key}' that is not a list"
+        seen: set[str] = set()
+        for item in items:
+            if (
+                not isinstance(item, Mapping)
+                or not _text(item.get("id"))
+                or not _text(item.get("text"))
+            ):
+                return f"has a {noun} without an id and text"
+            item_id = _text(item["id"])
+            if item_id in seen:
+                return f"repeats the {noun} id '{item_id}'"
+            seen.add(item_id)
+    if not value.get("keyFacts"):
+        return "has no key facts"
+    return None
+
+
+def checklist_body(checklist: Union[Checklist, Mapping[str, Any]]) -> Dict[str, Any]:
+    """The checklist as the judge reads it, or ValueError if it cannot."""
+    body: Any = (
+        checklist.model_dump(by_alias=True, exclude_none=True)
+        if isinstance(checklist, Checklist)
+        else checklist
+    )
+    problem = checklist_problem(body)
+    if problem is not None:
+        raise ValueError(f"The checklist {problem}.")
+    return dict(body)
+
+
+def drafting_run_ids(run_ids: List[str]) -> List[str]:
+    """The distinct run ids to draft from, in order, or ValueError."""
+    unique = list(dict.fromkeys(run_id.strip() for run_id in run_ids if run_id.strip()))
+    if not unique:
+        raise ValueError("Pass at least one Summarize run id to draft from.")
+    if len(unique) > MAX_DRAFTING_RUNS:
+        raise ValueError(
+            f"Draft from at most {MAX_DRAFTING_RUNS} Summarize runs; got {len(unique)}."
+        )
+    return unique
+
+
+def summary_bucket(run: SummarizationRun) -> str:
+    """The digitization of a finished Summarize run, which the judge and drafter read.
+
+    Raises:
+        ValueError: If the run is not a successful Summarize run with a digitization.
+    """
+    if run.odata_type is not None and run.odata_type != SUMMARY_RUN_TYPE:
+        raise ValueError(f"Run '{run.run_id}' is not a Summarize run.")
+    if not run.is_successful:
+        raise ValueError(
+            f"Summarize run '{run.run_id}' is {run.status.lower()}, not successful."
+        )
+    if not run.digitizer_bucket_id:
+        raise ValueError(
+            f"Summarize run '{run.run_id}' recorded no digitization to read the document from."
+        )
+    return run.digitizer_bucket_id
+
+
+def _ids(value: Any) -> List[str]:
+    return (
+        [item for item in value if isinstance(item, str)]
+        if isinstance(value, list)
+        else []
+    )
+
+
+_SCORE_KEYS = {
+    "coverage": "coverage",
+    "faithfulness": "faithfulness",
+    "adherence": "adherence",
+    "structure": "structure",
+    "citation_accuracy": "citationAccuracy",
+}
+
+
+def to_judgement(run: SummarizationRun, output: Any) -> Judgement:
+    """Map the judge's output onto a `Judgement`."""
+    body = output if isinstance(output, dict) else {}
+    scores = body.get("scores") if isinstance(body.get("scores"), dict) else {}
+    assert isinstance(scores, dict)
+    values = {
+        name: scores[key]
+        for name, key in _SCORE_KEYS.items()
+        if isinstance(scores.get(key), (int, float))
+        and not isinstance(scores.get(key), bool)
+    }
+    return Judgement(
+        run_id=run.run_id,
+        status=run.status,
+        passed=scores.get("passed") is True,
+        scores=JudgementScores(**values),
+        must_have_missed=_ids(scores.get("mustHaveMissed")),
+        unsupported_claims=_ids(scores.get("unsupportedClaims")),
+        contradicted_claims=_ids(scores.get("contradictedClaims")),
+        forbidden_asserted=_ids(scores.get("forbiddenAsserted")),
+        miscited_claims=_ids(scores.get("miscitedClaims")),
+        partial_citations=_ids(scores.get("partialCitations")),
+        judgement=output,
+    )
+
+
+def _section(value: Any) -> Optional[SectionPath]:
+    if isinstance(value, list) and value and all(isinstance(p, str) for p in value):
+        return list(value)
+    return None
+
+
+def _pages(raw: Mapping[str, Any]) -> Optional[List[int]]:
+    def page(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+    listed = (
+        [p for p in raw.get("pages") or [] if page(p)]
+        if isinstance(raw.get("pages"), list)
+        else []
+    )
+    if listed:
+        return listed
+    return [raw["page"]] if page(raw.get("page")) else None
+
+
+def checklist_from_draft(output: Any) -> Checklist:
+    """The drafter's output as a checklist the judge reads.
+
+    Flow's evals and the CLI map it the same way: the drafter's own ids,
+    slots and drafter block are dropped, an item with no text or an unknown
+    importance or kind is skipped, and items get fresh ids (`f1`, `r1`) in
+    the drafter's order. The drafter writes no forbidden claims; that list is
+    left empty for the reviewer.
+    """
+    body = output if isinstance(output, dict) else {}
+    key_facts: List[Dict[str, Any]] = []
+    for raw in body.get("keyFacts") or []:
+        if not isinstance(raw, dict):
+            continue
+        text, importance = _text(raw.get("text")), raw.get("importance")
+        if not text or importance not in ("mustHave", "niceToHave"):
+            continue
+        fact: Dict[str, Any] = {
+            "id": f"f{len(key_facts) + 1}",
+            "text": text,
+            "importance": importance,
+        }
+        pages, section = _pages(raw), _section(raw.get("summarySection"))
+        if pages:
+            fact["pages"] = pages
+        if section:
+            fact["summarySection"] = section
+        key_facts.append(fact)
+    rubric: List[Dict[str, Any]] = []
+    for raw in body.get("rubric") or []:
+        if not isinstance(raw, dict):
+            continue
+        text, kind = _text(raw.get("text")), raw.get("kind")
+        if not text or kind not in ("must", "mustNot"):
+            continue
+        rule: Dict[str, Any] = {"id": f"r{len(rubric) + 1}", "text": text, "kind": kind}
+        section = _section(raw.get("summarySection"))
+        if section:
+            rule["summarySection"] = section
+        rubric.append(rule)
+    return Checklist.model_validate(
+        {"keyFacts": key_facts, "forbiddenClaims": [], "rubric": rubric}
+    )
+
+
+def _count(value: Any) -> int:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+        else 0
+    )
+
+
+def to_checklist_draft(run: SummarizationRun, output: Any) -> ChecklistDraft:
+    """Map the drafter's output onto a `ChecklistDraft`."""
+    body = output if isinstance(output, dict) else {}
+    cut = body.get("cut") if isinstance(body.get("cut"), dict) else {}
+    assert isinstance(cut, dict)
+    statements, facts = _count(cut.get("statements")), _count(cut.get("facts"))
+    return ChecklistDraft(
+        run_id=run.run_id,
+        status=run.status,
+        checklist=checklist_from_draft(output),
+        cut=ChecklistCut(statements=statements, facts=facts)
+        if statements or facts
+        else None,
+    )
