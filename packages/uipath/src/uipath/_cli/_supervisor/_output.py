@@ -2,10 +2,12 @@
 
 import asyncio
 import codecs
+import contextlib
 import logging
 import queue
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from ._pool import Worker
 from ._process_tree import WORKER_OUTPUT_ENCODING
@@ -17,6 +19,8 @@ _MAX_QUEUED_LINES = 10_000
 _MAX_QUEUED_CHARS = 16 * 1024 * 1024
 _READ_BYTES = 65536
 _MAX_LINE_CHARS = 65536
+_MAX_ID_BYTES = 256
+_SOCKET_NAME = "o"
 
 
 def _print_flushed(line: str) -> None:
@@ -57,9 +61,39 @@ class OutputHub:
             worker: The worker whose label prefixes each line when it is emitted.
             output: The worker's output.
         """
-        task = asyncio.ensure_future(self._pump(worker, output))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task = asyncio.create_task(self._pump(lambda: worker.label, output))
+        self._track(task)
+
+    def expect(self, worker: Worker) -> None:
+        """Label the output that arrives over the socket under this worker's id.
+
+        The expectation lasts until that connection ends.
+
+        Args:
+            worker: The worker whose `worker_id` the connection names first.
+        """
+        self._expected[worker.worker_id] = worker
+
+    async def listen(self) -> str:
+        """Accept connections whose first line is a worker id and the rest its output.
+
+        Returns:
+            The path of the Unix socket; the same one when called again.
+        """
+        if self._path is not None:
+            return self._path
+        if sys.platform == "win32":
+            raise RuntimeError("The output socket needs Unix domain sockets")
+        directory = tempfile.mkdtemp(prefix="uipath-out-")
+        path = os.path.join(directory, _SOCKET_NAME)
+        try:
+            self._server = await asyncio.start_unix_server(self._connected, path)
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        self._directory = directory
+        self._path = path
+        return path
 
     async def aclose(self) -> None:
         """Let the watched outputs reach their end for a while, then stop reading.
@@ -148,16 +182,21 @@ class OutputHub:
             self._queued_chars += len(text)
             return True
 
-    async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
+    async def _pump(
+        self, label: Callable[[], str], output: asyncio.StreamReader, head: bytes = b""
+    ) -> None:
         decoder = codecs.getincrementaldecoder(WORKER_OUTPUT_ENCODING)(errors="replace")
         pending = ""
         pending_label: str | None = None
         while True:
-            try:
-                data = await output.read(_READ_BYTES)
-            except Exception:
-                logger.debug("Could not read worker output", exc_info=True)
-                break
+            if head:
+                data, head = head, b""
+            else:
+                try:
+                    data = await output.read(_READ_BYTES)
+                except Exception:
+                    logger.debug("Could not read worker output", exc_info=True)
+                    break
             text = decoder.decode(data, final=not data)
             if text:
                 label = self._label_of(worker)
