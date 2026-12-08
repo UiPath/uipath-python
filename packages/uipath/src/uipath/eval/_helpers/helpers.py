@@ -1,13 +1,14 @@
 """Helper functions for evaluation process."""
 
 import functools
+import json
 import logging
 import time
 from collections.abc import Callable
 from typing import Any, cast
 
 from pydantic import JsonValue
-from pydantic_core import to_jsonable_python
+from pydantic_core import to_json
 
 from ..models import ErrorEvaluationResult, EvaluationResult
 
@@ -44,10 +45,12 @@ def is_empty_value(value: Any) -> bool:
 def to_json_value(value: Any) -> JsonValue:
     """Return a JSON-compatible copy of value for an evaluator justification.
 
-    Models are dumped, tuples and sets become lists, and anything the JSON
-    encoder cannot represent falls back to ``str()``.
+    Models are dumped, tuples and sets become lists, NaN and infinity become
+    null, and anything the JSON encoder cannot represent falls back to ``str()``.
     """
-    return cast(JsonValue, to_jsonable_python(value, fallback=str))
+    return cast(
+        JsonValue, json.loads(to_json(value, fallback=str, inf_nan_mode="null"))
+    )
 
 
 def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:

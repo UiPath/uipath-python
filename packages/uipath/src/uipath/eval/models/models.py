@@ -65,7 +65,7 @@ class UiPathEvaluationErrorContract(BaseModel):
     category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN
 
 
-UNEXPECTED_EVALUATOR_ERROR_CODE = "Python.UNEXPECTED_EVALUATOR_ERROR"
+EVALUATOR_FAILED_CODE = "Python.EVALUATOR_FAILED"
 
 
 class BaseEvaluationResult(BaseModel):
@@ -110,8 +110,8 @@ class ErrorEvaluationResult(BaseEvaluationResult):
             error_info = exception.error_info.model_copy()
         else:
             error_info = UiPathEvaluationErrorContract(
-                code=UNEXPECTED_EVALUATOR_ERROR_CODE,
-                title="The evaluator raised an unexpected error",
+                code=EVALUATOR_FAILED_CODE,
+                title="The evaluator failed",
                 detail=f"{type(exception).__name__}: {exception}",
                 category=UiPathEvaluationErrorCategory.UNKNOWN,
             )

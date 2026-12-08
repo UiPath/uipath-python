@@ -24,7 +24,7 @@ from uipath.eval.evaluators.llm_judge_output_evaluator import LLMJudgeOutputEval
 from uipath.eval.evaluators.output_evaluator import OutputEvaluationCriteria
 from uipath.eval.models import ErrorEvaluationResult, NumericEvaluationResult
 from uipath.eval.models.models import (
-    UNEXPECTED_EVALUATOR_ERROR_CODE,
+    EVALUATOR_FAILED_CODE,
     UiPathEvaluationError,
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
@@ -117,7 +117,7 @@ class TestTrackEvaluationMetricsErrors:
         assert isinstance(result, ErrorEvaluationResult)
         assert result.details == "Exception thrown by evaluator: boom"
         assert result.error_info is not None
-        assert result.error_info.code == UNEXPECTED_EVALUATOR_ERROR_CODE
+        assert result.error_info.code == EVALUATOR_FAILED_CODE
         assert result.error_info.detail == "ValueError: boom"
         assert result.error_info.category == UiPathEvaluationErrorCategory.UNKNOWN
 
@@ -184,6 +184,14 @@ class TestToJsonValue:
     ) -> None:
         assert to_json_value(value) == expected
 
+    def test_non_finite_numbers_become_null(self) -> None:
+        value = {"nan": float("nan"), "inf": float("inf"), "ninf": [float("-inf")]}
+
+        result = to_json_value(value)
+
+        assert result == {"nan": None, "inf": None, "ninf": [None]}
+        json.dumps(result, allow_nan=False)
+
     def test_unknown_objects_fall_back_to_str(self) -> None:
         class Opaque:
             def __str__(self) -> str:
@@ -203,7 +211,7 @@ class TestJsonJustifications:
             "S1": {"I1": True, "I2": None, "I3": [1.0, "a"]}
         }
         assert result.details.actual == result.details.expected
-        json.dumps(result.details.model_dump())
+        json.dumps(result.details.model_dump(), allow_nan=False)
 
     async def test_json_similarity_with_target_output_key(self) -> None:
         evaluator = _evaluator(

@@ -447,7 +447,7 @@ async def evaluate(
         return ErrorEvaluationResult.from_exception(e)
 ```
 
-`from_exception` keeps the code, title and detail of a `UiPathEvaluationError` in `error_info`; any other exception gets the code `Python.UNEXPECTED_EVALUATOR_ERROR`. Exceptions that escape `evaluate()` are turned into the same result for you.
+`from_exception` keeps the code, title and detail of a `UiPathEvaluationError` in `error_info`; any other exception gets the code `Python.EVALUATOR_FAILED`. Exceptions that escape `evaluate()` are turned into the same result for you.
 
 ### 3. Reusable Helper Methods
 
