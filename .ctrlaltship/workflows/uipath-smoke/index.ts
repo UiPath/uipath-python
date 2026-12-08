@@ -2,6 +2,7 @@ import { z } from "zod";
 import { commands, defineWorkflow, repository, TASK_REPOSITORY } from "@ctrlaltship/sdk";
 import { UIPATH_ENV, UIPATH_ENVIRONMENT } from "../../reproduction.js";
 
+const PROBE = "import logging,sys,json\nimport uipath.llm_client.utils.exceptions as ex\norig=ex.as_uipath_error\ndef patched(exc):\n    x=exc\n    seen=0\n    while x is not None and seen<8:\n        print('CAUSE',type(x).__module__+'.'+type(x).__name__,str(x)[:240].replace('\\\\n',' '),file=sys.stderr)\n        x=x.__cause__ or x.__context__\n        seen+=1\n    return orig(exc)\nex.as_uipath_error=patched\nsys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})]\nfrom uipath._cli import cli\ncli()";
 const REPOSITORY = "UiPath/uipath-agents-python";
 
 export const uipathSmoke = defineWorkflow({
@@ -44,12 +45,8 @@ export const uipathSmoke = defineWorkflow({
     );
     const debug = await run(
       "run-agent-debug",
-      [
-        "sh",
-        "-c",
-        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore','openai','anthropic','uipath.llm_client')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -E 'Encountered|Retrying|Request options|^[A-Za-z_.]*(Error|Exception)|ssl|SSL|Errno|Tunnel|proxy|Proxy|llm/' | grep -v -E 'automationtracker|Traces/v3|featureFlags' | cut -c1-300 | head -40",
-      ],
-      UIPATH_ENV,
+      ["sh", "-c", "uv run --directory examples/calculator python -c \"$PROBE\" 2>&1 | grep -E 'CAUSE|HTTP Request' | grep -v -E 'automationtracker|Traces/v3|featureFlags' | cut -c1-320 | head -40"],
+      { ...UIPATH_ENV, PROBE: PROBE },
     );
     return { debug: debug.status, probe: probe.status, tokenShape: tokenShape.status, sync: sync.status, agent: agent.status };
   },
