@@ -712,5 +712,7 @@ def descendants_of(pid: int) -> list[int]:
 
 
 def template_pids(supervisor: SupervisorProcess) -> list[int]:
-    found = re.findall(r"fork template ready: pid=(\d+)", supervisor.output())
-    return [int(pid) for pid in dict.fromkeys(found)]
+    return [
+        int(found)
+        for found in re.findall(r"fork template ready: pid=(\d+)", supervisor.output())
+    ]

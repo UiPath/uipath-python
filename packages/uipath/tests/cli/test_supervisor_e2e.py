@@ -634,6 +634,7 @@ async def test_each_forked_job_runs_in_a_process_of_its_own(folder: Folders) -> 
     assert [r.reason for r in results] == ["completed"] * 4
     assert len(set(pids)) == 4
     assert own.process.pid not in pids
+    assert len(template_pids(own)) == 1
     assert not set(template_pids(own)) & set(pids)
 
 
@@ -663,7 +664,10 @@ async def test_jobs_keep_running_after_the_template_is_killed(
             assert await eventually(lambda: len(template_pids(own)) >= 2, 30)
             info = await client.proxy.GetServerInfo()
     assert [r.reason for r in results] == ["completed"] * 3
-    assert template_pids(own)[1] != first_template
+    ready = template_pids(own)
+    assert len(ready) == 2
+    assert ready[0] == first_template
+    assert ready[1] != first_template
     assert info.workerModel == "fork"
 
 
