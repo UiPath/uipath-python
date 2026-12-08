@@ -227,7 +227,9 @@ async def _serve(config: SupervisorConfig) -> None:
 
 def _show_supervisor_logs() -> None:
     logger = logging.getLogger(_LOGGER_NAME)
-    if logger.handlers or logging.getLogger().handlers:
+    if logger.hasHandlers():
+        if logger.getEffectiveLevel() > logging.INFO:
+            logger.setLevel(logging.INFO)
         return
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))

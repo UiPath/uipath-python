@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import io
 import logging
 import os
 import queue
@@ -693,6 +694,12 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
     logger = logging.getLogger(_SUPERVISOR_LOGGER)
     handlers, level = list(logger.handlers), logger.level
     logger.handlers.clear()
+    logger.setLevel(logging.NOTSET)
+    ancestors = [logging.getLogger(name) for name in ("uipath._cli", "uipath")]
+    ancestor_state = [(a.handlers[:], a.level, a.propagate) for a in ancestors]
+    for ancestor in ancestors:
+        ancestor.handlers.clear()
+        ancestor.setLevel(logging.NOTSET)
     children = [
         child
         for name, child in logging.root.manager.loggerDict.items()
@@ -707,6 +714,12 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
         child.propagate = propagates
     logger.handlers[:] = handlers
     logger.setLevel(level)
+    for ancestor, (kept, kept_level, propagates) in zip(
+        ancestors, ancestor_state, strict=True
+    ):
+        ancestor.handlers[:] = kept
+        ancestor.setLevel(kept_level)
+        ancestor.propagate = propagates
 
 
 async def _run_with_idle_supervisor(
@@ -762,6 +775,55 @@ async def test_no_log_handler_is_added_when_the_logger_has_one(
     await _run_with_idle_supervisor(monkeypatch)
 
     assert clean_supervisor_logger.handlers == [own]
+
+
+def _cli_logging(level: int) -> io.StringIO:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    cli_logger = logging.getLogger("uipath")
+    cli_logger.addHandler(handler)
+    cli_logger.setLevel(level)
+    cli_logger.propagate = False
+    return stream
+
+
+async def test_a_supervisor_record_is_written_once_under_the_cli_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_supervisor_logger: logging.Logger,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stream = _cli_logging(logging.INFO)
+
+    await _run_with_idle_supervisor(monkeypatch)
+    logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").info("a pool message")
+
+    assert stream.getvalue() == "a pool message\n"
+    assert "a pool message" not in capsys.readouterr().err
+    assert clean_supervisor_logger.handlers == []
+
+
+async def test_an_info_record_gets_through_when_the_inherited_level_is_higher(
+    monkeypatch: pytest.MonkeyPatch, clean_supervisor_logger: logging.Logger
+) -> None:
+    stream = _cli_logging(logging.WARNING)
+
+    await _run_with_idle_supervisor(monkeypatch)
+    logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").info("a pool message")
+
+    assert stream.getvalue() == "a pool message\n"
+    assert clean_supervisor_logger.handlers == []
+
+
+async def test_an_inherited_debug_level_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch, clean_supervisor_logger: logging.Logger
+) -> None:
+    _cli_logging(logging.DEBUG)
+
+    await _run_with_idle_supervisor(monkeypatch)
+
+    assert clean_supervisor_logger.level == logging.NOTSET
+    assert clean_supervisor_logger.getEffectiveLevel() == logging.DEBUG
 
 
 async def test_an_interrupt_is_a_clean_exit(monkeypatch: pytest.MonkeyPatch) -> None:
