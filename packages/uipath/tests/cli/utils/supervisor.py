@@ -4,8 +4,11 @@ import contextlib
 import itertools
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from collections import defaultdict
@@ -143,6 +146,137 @@ class FakeTree:
 
     def close(self) -> None:
         self.closed = True
+
+
+def end_group(pid: int) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("process groups are a Linux matter here")
+    os.killpg(pid, signal.SIGKILL)
+
+
+def write_module(directory: Path, name: str, source: str) -> None:
+    (directory / f"{name}.py").write_text(textwrap.dedent(source))
+
+
+def fake_distribution(
+    directory: Path, group: str, name: str, module_source: str
+) -> None:
+    write_module(directory, name, module_source)
+    info = directory / f"{name}-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+    )
+    (info / "entry_points.txt").write_text(f"[{group}]\n{name} = {name}:names\n")
+
+
+def names_returning(*names: str) -> str:
+    return f"def names():\n    return {list(names)!r}\n"
+
+
+def start_ticks_of(pid: int) -> int:
+    text = Path(f"/proc/{pid}/stat").read_text()
+    return int(text[text.rindex(")") + 2 :].split()[19])
+
+
+class TemplateProcess:
+    """A running fork template and the supervisor's end of its control socket."""
+
+    def __init__(self, process: subprocess.Popen[bytes], control: socket.socket):
+        self.process = process
+        self.control = control
+        self.ready: dict[str, Any] = {}
+        self.pids: list[int] = []
+        self._pending: list[dict[str, Any]] = []
+        self._buffer = b""
+
+    def _read_event(self, timeout: float) -> dict[str, Any]:
+        self.control.settimeout(timeout)
+        while b"\n" not in self._buffer:
+            chunk = self.control.recv(65536)
+            if not chunk:
+                raise EOFError("the template closed the control socket")
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        event: dict[str, Any] = json.loads(line)
+        return event
+
+    def next_event(self, *names: str, timeout: float = 60.0) -> dict[str, Any]:
+        for event in self._pending:
+            if event["event"] in names:
+                self._pending.remove(event)
+                return event
+        while True:
+            event = self._read_event(timeout)
+            if event["event"] in names:
+                return event
+            self._pending.append(event)
+
+    def send(self, line: bytes) -> None:
+        self.control.sendall(line + b"\n")
+
+    def request_fork(self, worker_id: str, pipe: str) -> dict[str, Any]:
+        request = {"op": "fork", "workerId": worker_id, "pipe": pipe}
+        self.send(json.dumps(request).encode())
+        event = self.next_event("forked", "forkFailed")
+        if event["event"] == "forked":
+            self.pids.append(event["pid"])
+        return event
+
+    def fork(self, worker_id: str, pipe: str) -> dict[str, Any]:
+        event = self.request_fork(worker_id, pipe)
+        assert event["event"] == "forked", event
+        return event
+
+    def close(self) -> None:
+        self.control.close()
+        try:
+            self.process.wait(15)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        for pid in self.pids:
+            try:
+                end_group(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+@contextlib.contextmanager
+def running_template(
+    log_path: Path,
+    env: dict[str, str] | None = None,
+    *server_args: str,
+    cwd: Path | None = None,
+) -> Iterator[TemplateProcess]:
+    """Start `uipath server --fork-template` and wait until it reports ready.
+
+    On the way out it closes the control socket, ends the template if it has not
+    exited, and ends the process group of every worker it forked.
+    """
+    parent_end, child_end = socket.socketpair()
+    command, tree_env = server_command(
+        "--fork-template", "--control-fd", str(child_end.fileno()), *server_args
+    )
+    process_env = dict(tree_env if tree_env is not None else os.environ)
+    process_env.update(env or {})
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(
+            command,
+            env=process_env,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            pass_fds=[child_end.fileno()],
+        )
+        child_end.close()
+        template = TemplateProcess(process, parent_end)
+        try:
+            template.ready = template.next_event("ready", timeout=120)
+            yield template
+        finally:
+            template.close()
 
 
 async def settle() -> None:

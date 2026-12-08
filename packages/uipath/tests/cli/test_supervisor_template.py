@@ -1,12 +1,11 @@
 import asyncio
-import json
+import contextlib
+import itertools
 import os
 import signal
-import socket
 import stat
 import subprocess
 import sys
-import textwrap
 import time
 import types
 from collections.abc import Callable, Iterator
@@ -18,20 +17,26 @@ import pytest
 from tests.cli.utils.supervisor import (
     FakeTree,
     RecordingClient,
+    TemplateProcess,
+    fake_distribution,
     gone,
     job_key,
     make_project,
+    names_returning,
     pid_alive,
     read_pids,
     run_request,
+    running_template,
     settle,
+    start_ticks_of,
     unique_pipe,
     with_proxy,
+    write_module,
 )
 from uipath._cli._supervisor import _output
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker
-from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
+from uipath._cli._supervisor._process_tree import remove_stale_pipe
 from uipath._cli._supervisor._template import (
     NOT_FORK_SAFE_ENV,
     NOT_FORK_SAFE_GROUP,
@@ -68,12 +73,6 @@ os.fork = _fork
 """
 
 
-def end_group(pid: int) -> None:
-    if sys.platform == "win32":
-        raise RuntimeError("process groups are a Linux matter here")
-    os.killpg(pid, signal.SIGKILL)
-
-
 def end_process(pid: int) -> None:
     if sys.platform == "win32":
         raise RuntimeError("signals are a Linux matter here")
@@ -92,129 +91,25 @@ async def connect(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter
     return await asyncio.open_unix_connection(path)
 
 
-def write_module(directory: Path, name: str, source: str) -> None:
-    (directory / f"{name}.py").write_text(textwrap.dedent(source))
-
-
-def fake_distribution(
-    directory: Path, group: str, name: str, module_source: str
-) -> None:
-    write_module(directory, name, module_source)
-    info = directory / f"{name}-1.0.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_text(
-        f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
-    )
-    (info / "entry_points.txt").write_text(f"[{group}]\n{name} = {name}:names\n")
-
-
-def names_returning(*names: str) -> str:
-    return f"def names():\n    return {list(names)!r}\n"
-
-
-def start_ticks_of(pid: int) -> int:
-    text = Path(f"/proc/{pid}/stat").read_text()
-    return int(text[text.rindex(")") + 2 :].split()[19])
-
-
-class TemplateProcess:
-    def __init__(self, process: subprocess.Popen[bytes], control: socket.socket):
-        self.process = process
-        self.control = control
-        self.pids: list[int] = []
-        self._pending: list[dict[str, Any]] = []
-        self._buffer = b""
-        self._ready: dict[str, Any] = {}
-
-    def _read_event(self, timeout: float) -> dict[str, Any]:
-        self.control.settimeout(timeout)
-        while b"\n" not in self._buffer:
-            chunk = self.control.recv(65536)
-            if not chunk:
-                raise EOFError("the template closed the control socket")
-            self._buffer += chunk
-        line, self._buffer = self._buffer.split(b"\n", 1)
-        event: dict[str, Any] = json.loads(line)
-        return event
-
-    def next_event(self, *names: str, timeout: float = 60.0) -> dict[str, Any]:
-        for event in self._pending:
-            if event["event"] in names:
-                self._pending.remove(event)
-                return event
-        while True:
-            event = self._read_event(timeout)
-            if event["event"] in names:
-                return event
-            self._pending.append(event)
-
-    def request_fork(self, worker_id: str, pipe: str) -> dict[str, Any]:
-        request = {"op": "fork", "workerId": worker_id, "pipe": pipe}
-        self.control.sendall(json.dumps(request).encode() + b"\n")
-        event = self.next_event("forked", "forkFailed")
-        if event["event"] == "forked":
-            self.pids.append(event["pid"])
-        return event
-
-    def fork(self, worker_id: str, pipe: str) -> dict[str, Any]:
-        event = self.request_fork(worker_id, pipe)
-        assert event["event"] == "forked", event
-        return event
-
-    @property
-    def ready(self) -> dict[str, Any]:
-        return self._ready
-
-    def close(self) -> None:
-        self.control.close()
-        try:
-            self.process.wait(15)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        for pid in self.pids:
-            try:
-                end_group(pid)
-            except (ProcessLookupError, PermissionError):
-                pass
-
-
 StartTemplate = Callable[..., TemplateProcess]
 
 
 @pytest.fixture
 def start_template(tmp_path: Path) -> Iterator[StartTemplate]:
-    started: list[TemplateProcess] = []
-    log = (tmp_path / "template.log").open("wb")
+    with contextlib.ExitStack() as stack:
+        counter = itertools.count(1)
 
-    def start(
-        env: dict[str, str] | None = None, *server_args: str, cwd: Path | None = None
-    ) -> TemplateProcess:
-        parent_end, child_end = socket.socketpair()
-        command, tree_env = server_command(
-            "--fork-template", "--control-fd", str(child_end.fileno()), *server_args
-        )
-        process_env = dict(tree_env if tree_env is not None else os.environ)
-        process_env.update(env or {})
-        process = subprocess.Popen(
-            command,
-            env=process_env,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            pass_fds=[child_end.fileno()],
-        )
-        child_end.close()
-        template = TemplateProcess(process, parent_end)
-        started.append(template)
-        template._ready = template.next_event("ready", timeout=120)
-        return template
+        def start(
+            env: dict[str, str] | None = None,
+            *server_args: str,
+            cwd: Path | None = None,
+        ) -> TemplateProcess:
+            log = tmp_path / f"template-{next(counter)}.log"
+            return stack.enter_context(
+                running_template(log, env, *server_args, cwd=cwd)
+            )
 
-    yield start
-    for template in started:
-        template.close()
-    log.close()
+        yield start
 
 
 @pytest.fixture
