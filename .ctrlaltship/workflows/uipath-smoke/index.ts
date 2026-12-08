@@ -45,7 +45,7 @@ export const uipathSmoke = defineWorkflow({
         "examples/calculator",
         "python",
         "-c",
-        "import logging,sys;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json','{\\"a\\":5,\\"b\\":3,\\"operator\\":\\"+\\"}'];from uipath._cli import cli;cli()",
+        "import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()",
       ],
       UIPATH_ENV,
     );
