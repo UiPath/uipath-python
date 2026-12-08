@@ -7,6 +7,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import types
 from collections.abc import Callable, Iterator
@@ -538,6 +539,29 @@ async def test_the_hub_listens_on_a_private_socket_with_a_short_path(
     assert stat.S_ISSOCK(os.stat(path).st_mode)
     assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
     assert await hub.listen() == path
+
+
+async def test_the_hub_falls_back_to_tmp_when_the_temporary_directory_is_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, emitted: list[str]
+) -> None:
+    long_directory = tmp_path / ("d" * 90)
+    long_directory.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_directory))
+    hub = OutputHub(emitted.append)
+
+    path = await hub.listen()
+    try:
+        _, writer = await connect(path)
+        writer.write(b"a1\nhi\n")
+        await writer.drain()
+        writer.close()
+        await lines_emitted(emitted, 1)
+    finally:
+        await hub.aclose()
+
+    assert path.startswith("/tmp/")
+    assert len(path.encode()) < 100
+    assert emitted == ["[worker a1] hi"]
 
 
 async def test_closing_the_hub_removes_the_socket_and_its_directory() -> None:

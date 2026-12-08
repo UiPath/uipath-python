@@ -21,6 +21,7 @@ _READ_BYTES = 65536
 _MAX_LINE_CHARS = 65536
 _MAX_ID_BYTES = 256
 _SOCKET_NAME = "o"
+_MAX_SOCKET_PATH_BYTES = 100
 
 
 def _print_flushed(line: str) -> None:
@@ -75,6 +76,10 @@ class OutputHub:
             raise RuntimeError("The output socket needs Unix domain sockets")
         directory = tempfile.mkdtemp(prefix="uipath-out-")
         path = os.path.join(directory, _SOCKET_NAME)
+        if len(path.encode()) >= _MAX_SOCKET_PATH_BYTES:
+            shutil.rmtree(directory, ignore_errors=True)
+            directory = tempfile.mkdtemp(prefix="uipath-out-", dir="/tmp")
+            path = os.path.join(directory, _SOCKET_NAME)
         try:
             self._server = await asyncio.start_unix_server(self._connected, path)
         except BaseException:
