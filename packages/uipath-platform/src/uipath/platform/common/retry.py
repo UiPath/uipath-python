@@ -15,7 +15,7 @@ from httpx import (
 )
 from tenacity import RetryCallState
 
-from ..errors import EnrichedException
+from ..errors import BucketFileReadError, EnrichedException
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 502, 503, 504, 524})
 NON_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 413, 422})
@@ -75,6 +75,11 @@ def is_retryable_platform_exception(exception: BaseException) -> bool:
     """Return True if the exception is transient and should be retried."""
     # A failed connect never sent the request, so any method is safe to retry.
     if isinstance(exception, (ConnectError, TimeoutException)):
+        return True
+    # Reading the bucket file the request was sending failed, so the request
+    # was not sent in full: sending it again is safe, and sends the whole file
+    # from a new download.
+    if isinstance(exception, BucketFileReadError):
         return True
     if isinstance(exception, EnrichedException):
         return exception.status_code in RETRYABLE_STATUS_CODES

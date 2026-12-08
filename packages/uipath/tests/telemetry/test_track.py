@@ -4,6 +4,8 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import version
+from logging import Logger
 from queue import Empty, Queue
 from unittest.mock import MagicMock, patch
 
@@ -713,6 +715,52 @@ class TestTelemetryClient:
     def teardown_method(self):
         """Clean up after each test."""
         _TelemetryClient._initialized = False
+
+    def test_emitted_method_event(self, monkeypatch):
+        from uipath.telemetry import _track
+
+        provider = MagicMock()
+        monkeypatch.setattr(_track, "_logger", Logger(__name__))
+        monkeypatch.setenv("UIPATH_TELEMETRY_DISABLED", "false")
+        monkeypatch.setenv("UIPATH_TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("UIPATH_TENANT_ID", "tenant")
+        monkeypatch.setenv("UIPATH_ORGANIZATION_ID", "org")
+        monkeypatch.setenv("UIPATH_URL", "https://example.com")
+        monkeypatch.setattr(_track, "_get_project_key", lambda: "project")
+        with (
+            patch(
+                "uipath._cli._utils._common.get_claim_from_token", return_value="user"
+            ),
+            patch(
+                "opentelemetry.instrumentation.logging.handler.get_logger_provider",
+                return_value=provider,
+            ),
+        ):
+            _TelemetryClient._track_method(
+                "example",
+                {
+                    "custom": "value",
+                    "code.file.path": "private.py",
+                    "code.function.name": "private",
+                    "code.line.number": 42,
+                },
+            )
+
+        emit = provider.get_logger.return_value.emit
+        emit.assert_called_once()
+        (event,) = emit.call_args.args
+        assert event.body == "Sdk.Example"
+        assert event.attributes == {
+            "custom": "value",
+            "APPLICATION_INSIGHTS_EVENT_MARKER_ATTRIBUTE": True,
+            "CloudTenantId": "tenant",
+            "CloudOrganizationId": "org",
+            "CloudUrl": "https://example.com",
+            "ApplicationName": "UiPath.Sdk",
+            "SdkVersion": version("uipath"),
+            "CloudUserId": "user",
+            "ProjectKey": "project",
+        }
 
     def test_is_enabled_default_true(self):
         """Test that telemetry is enabled by default."""

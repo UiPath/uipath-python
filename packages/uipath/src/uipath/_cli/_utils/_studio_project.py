@@ -27,6 +27,81 @@ from uipath.tracing import traced
 
 logger = logging.getLogger(__name__)
 
+# Binding types Studio's binding-overwrites endpoint never answers for.
+_BINDING_TYPES_WITHOUT_OVERWRITES = frozenset(
+    {"property", "timetrigger", "appstrigger", "ixp"}
+)
+# Binding types Studio answers with a connection id instead of a name and a folder path.
+_CONNECTION_BINDING_TYPES = frozenset({"connection", "eventtrigger"})
+
+
+def _is_solution_binding(metadata: Any) -> bool:
+    """Whether a binding's metadata marks it as one a solution resolves.
+
+    Solution support is stated outright, or implied by bindings version 2.2
+    and later.
+    """
+    if not isinstance(metadata, dict):
+        return False
+
+    by_name = {str(name).lower(): value for name, value in metadata.items()}
+    if str(by_name.get("solutionssupport")).lower() == "true":
+        return True
+
+    version = str(by_name.get("bindingsversion", "")).split(".")
+    if len(version) < 2 or not (version[0].isdigit() and version[1].isdigit()):
+        return False
+    return (int(version[0]), int(version[1])) >= (2, 2)
+
+
+def _overwrite_key_of(binding: Any) -> str | None:
+    """The key Studio answers a binding under, or None for one it resolves nothing for.
+
+    Follows the resource builder's own rule: a solution binding with a key and
+    a value that is not an expression is answered as ``<resource>.<key>``.
+    """
+    if not isinstance(binding, dict):
+        return None
+
+    resource, key, value = (
+        binding.get("resource"),
+        binding.get("key"),
+        binding.get("value"),
+    )
+    if not isinstance(resource, str) or not isinstance(key, str):
+        return None
+    if not resource or not key:
+        return None
+    if resource.lower() in _BINDING_TYPES_WITHOUT_OVERWRITES:
+        return None
+    if not _is_solution_binding(binding.get("metadata")):
+        return None
+    if not isinstance(value, dict) or all(
+        isinstance(entry, dict) and entry.get("isExpression") is True
+        for entry in value.values()
+    ):
+        return None
+    return f"{resource}.{key}"
+
+
+def _is_complete_overwrite(resource: str, overwrite: Any) -> bool:
+    """Whether an overwrite holds what Studio always answers for its kind of resource.
+
+    A connection is answered with its id, any other resource with its name and
+    folder path. An entry that lacks them would leave a design-time value in place.
+    """
+    if not isinstance(overwrite, dict):
+        return False
+    if resource.lower() in _CONNECTION_BINDING_TYPES:
+        return any(str(name).lower() == "connectionid" for name in overwrite)
+    return "name" in overwrite and "folderPath" in overwrite
+
+
+def _in_one_type_case(overwrite_key: str) -> str:
+    """An overwrite key with its resource type lowercased; the binding key keeps its case."""
+    resource, separator, key = overwrite_key.partition(".")
+    return f"{resource.lower()}{separator}{key}"
+
 
 class NonCodedAgentProjectException(Exception):
     """Raised when the targeted project is not a coded agent one."""
@@ -612,9 +687,29 @@ class StudioClient:
         a kind added later does not fail a debug or eval run. A malformed entry
         of a known kind still raises.
 
+        A debug job that carries the overwrites of this project's bindings is not
+        asked of Studio at all: those are what Studio would answer with.
+
         Returns:
             dict[str, ResourceOverwrite]: Dict of resource overwrites
         """
+        carried = UiPathConfig.debug_resource_overwrites
+        if carried is not None:
+            of_bindings = self._carried_of_bindings(carried)
+            if of_bindings is not None:
+                logger.info(
+                    "Resource overwrites carried by the debug job (%d entries):\n%s",
+                    len(of_bindings),
+                    json.dumps(of_bindings, indent=2),
+                )
+                return self._parse_resource_overwrites(
+                    self._in_this_sdks_spelling(of_bindings), origin="the debug job"
+                )
+            logger.info(
+                "The resource overwrites the debug job carries do not cover the "
+                "project's bindings; asking Studio for them"
+            )
+
         if not os.path.exists(UiPathConfig.bindings_file_path):
             logger.warning(
                 "Bindings file not found at %s, no overwrites to fetch from Studio",
@@ -661,12 +756,84 @@ class StudioClient:
             json.dumps(data, indent=2),
         )
 
+        return self._parse_resource_overwrites(data, origin="Studio")
+
+    @staticmethod
+    def _carried_of_bindings(carried: dict[str, Any]) -> dict[str, Any] | None:
+        """The carried overwrites of the bindings Studio resolves for this project.
+
+        That is what Studio would answer for the bindings file: entries for
+        anything else, a resource the project does not bind for one, are left
+        out, as Studio leaves them out. None when the file cannot be read as a
+        bindings file, or when one of those bindings has no complete entry, so
+        Studio is asked. A project with no bindings file binds nothing.
+        """
+        if not os.path.exists(UiPathConfig.bindings_file_path):
+            return {}
+
+        try:
+            with open(UiPathConfig.bindings_file_path, encoding="utf-8") as f:
+                bindings = json.load(f)
+        except (OSError, ValueError):
+            return None
+
+        resources = bindings.get("resources") if isinstance(bindings, dict) else None
+        if not isinstance(resources, list):
+            return None
+
+        resource_of: dict[str, str] = {}
+        for binding in resources:
+            if not isinstance(binding, dict):
+                return None
+            key = _overwrite_key_of(binding)
+            if key is not None:
+                resource_of[_in_one_type_case(key)] = binding["resource"]
+
+        of_bindings = {
+            key: overwrite
+            for key, overwrite in carried.items()
+            if _in_one_type_case(key) in resource_of
+            and _is_complete_overwrite(resource_of[_in_one_type_case(key)], overwrite)
+        }
+        covered = {_in_one_type_case(key) for key in of_bindings}
+        return of_bindings if covered == set(resource_of) else None
+
+    @staticmethod
+    def _in_this_sdks_spelling(carried: dict[str, Any]) -> dict[str, Any]:
+        """Respell the resource types of the overwrites a debug job carries.
+
+        Studio resolves them for every runtime of the solution, so a type can
+        come in another runtime's case ("Connection.<key>"). An entry already in
+        this SDK's spelling wins over a respelled one with the same key, and of
+        two respelled ones the first wins. The entry left out is logged.
+        """
+        respelled: dict[str, Any] = {}
+        for key, value in carried.items():
+            own_spelling = ResourceOverwriteParser.in_this_sdks_spelling(key)
+            if own_spelling != key and (
+                own_spelling in carried or own_spelling in respelled
+            ):
+                logger.warning(
+                    "Skipping resource overwrite '%s' from the debug job: "
+                    "'%s' is already there",
+                    key,
+                    own_spelling,
+                )
+                continue
+            respelled[own_spelling] = value
+        return respelled
+
+    @staticmethod
+    def _parse_resource_overwrites(
+        data: dict[str, Any], origin: str
+    ) -> dict[str, ResourceOverwrite]:
         overwrites: dict[str, ResourceOverwrite] = {}
         for key, value in data.items():
             if not ResourceOverwriteParser.knows(key):
                 logger.warning(
-                    "Skipping resource overwrite '%s' from Studio: unknown kind '%s'",
+                    "Skipping resource overwrite '%s' from %s: unknown kind '%s'",
                     key,
+                    origin,
                     key.split(".")[0],
                 )
                 continue
