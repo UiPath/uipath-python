@@ -209,7 +209,9 @@ async def test_a_worker_reports_the_detach_of_its_supervisor(pipe: str) -> None:
     assert detached.is_set() is True
 
 
-def test_run_worker_passes_the_parent_pid_on(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_run_worker_passes_the_parent_pid_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     received: dict[str, Any] = {}
 
     async def serve(pipe_name: str, **kwargs: Any) -> None:
@@ -218,7 +220,7 @@ def test_run_worker_passes_the_parent_pid_on(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(_worker, "serve_worker", serve)
 
-    _worker.run_worker("p", parent_pid=4242)
+    await asyncio.to_thread(_worker.run_worker, "p", parent_pid=4242)
 
     assert received["pipe_name"] == "p"
     assert received["parent_pid"] == 4242
