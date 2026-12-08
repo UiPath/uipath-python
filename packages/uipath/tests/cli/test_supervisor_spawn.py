@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
@@ -175,6 +176,23 @@ def patch_command(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
     monkeypatch.setattr(
         _spawn, "server_command", lambda *args: ([sys.executable, "-c", code], None)
     )
+
+
+async def test_the_worker_is_told_the_supervisors_pid(
+    monkeypatch: pytest.MonkeyPatch, hub: OutputHub, spawned: list[SpawnedTree]
+) -> None:
+    commands: list[tuple[str, ...]] = []
+
+    def recording_command(*args: str) -> tuple[list[str], None]:
+        commands.append(args)
+        return [sys.executable, "-c", "raise SystemExit(3)"], None
+
+    monkeypatch.setattr(_spawn, "server_command", recording_command)
+    with pytest.raises(RuntimeError):
+        await SpawnFactory(hub).create()
+
+    command = list(commands[0])
+    assert command[command.index("--parent-pid") + 1] == str(os.getpid())
 
 
 @pytest.mark.timeout(120)

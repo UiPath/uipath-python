@@ -1,5 +1,7 @@
 """Start spare workers as separate processes."""
 
+import os
+
 from ._output import OutputHub
 from ._pool import Worker, attach, new_worker_identity
 from ._process_tree import remove_stale_pipe, server_command, spawn_tree
@@ -38,7 +40,9 @@ class SpawnFactory:
             TimeoutError: When it does not serve in time.
         """
         worker_id, pipe_name = new_worker_identity()
-        command, env = server_command("--ipc-pipe", pipe_name, "--worker")
+        command, env = server_command(
+            "--ipc-pipe", pipe_name, "--worker", "--parent-pid", str(os.getpid())
+        )
         tree = await spawn_tree(command, env)
         try:
             worker = Worker(
