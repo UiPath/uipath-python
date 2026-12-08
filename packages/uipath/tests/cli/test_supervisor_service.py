@@ -13,6 +13,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 )
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,
+    PythonJobSettings,
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,

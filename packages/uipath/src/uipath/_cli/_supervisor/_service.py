@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
@@ -123,6 +124,7 @@ class SupervisorService(IPythonRuntimeServer):
         *,
         stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS,
         kill_confirm: float = KILL_CONFIRM_SECONDS,
+        admission: Admission | None = None,
     ) -> None:
         """Create the service.
 
@@ -133,6 +135,7 @@ class SupervisorService(IPythonRuntimeServer):
             kill_confirm: Seconds to wait for exit before reporting a failed stop
                 and pausing admission. The job still holds its slot until exit.
         """
+        self._admission = admission
         self._source = source
         self._max_jobs = max_jobs
         self._stop_timeout = stop_timeout

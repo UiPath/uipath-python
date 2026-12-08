@@ -21,7 +21,12 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     with_proxy,
 )
 from uipath._cli import _telemetry, cli_server
-from uipath._cli._server_contract import Capability
+from uipath._cli._server_admission import Admission
+from uipath._cli._server_contract import (
+    Capability,
+    PythonJobSettings,
+    PythonServerRunRequest,
+)
 from uipath._cli._supervisor import _app, _template, _worker
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
@@ -596,8 +601,11 @@ class _FakeService:
     events: _Events
     failing = False
 
-    def __init__(self, source: Any, max_jobs: int, *, stop_timeout: float) -> None:
+    def __init__(
+        self, source: Any, max_jobs: int, *, stop_timeout: float, admission: Any = None
+    ) -> None:
         self.arguments = (source, max_jobs, stop_timeout)
+        self.admission = admission
 
     async def aclose(self) -> None:
         self.events.names.append("service.aclose")
@@ -711,6 +719,26 @@ async def test_the_pool_starts_before_the_pipe_is_served(
     ]
     assert servers[0].pipe_name == "pipe-name"
     assert servers[0].service.arguments[1:] == (3, 12.5)
+
+
+async def test_the_service_gets_an_admission_for_this_servers_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "9.9.9")
+    events = _Events()
+    servers = _install_fakes(monkeypatch, events, _FakePool(events))
+
+    await _app.start_supervisor(SupervisorConfig("pipe-name", 3, 1, "auto", 50))
+
+    admission = servers[0].service.admission
+    assert isinstance(admission, Admission)
+    refusal = admission.refusal(
+        PythonServerRunRequest(
+            resumeVersion=1, job=PythonJobSettings(runtimeVersion="1.0.0")
+        )
+    )
+    assert refusal is not None
+    assert refusal.error is not None and "9.9.9" in refusal.error
 
 
 async def test_the_listening_line_is_printed_once_the_pipe_is_served(
