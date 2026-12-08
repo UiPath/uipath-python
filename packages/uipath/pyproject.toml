@@ -1,11 +1,11 @@
 [project]
 name = "uipath"
-version = "2.15.16"
+version = "2.15.18"
 description = "Python SDK and CLI for UiPath Platform, enabling programmatic interaction with automation services, process management, and deployment tools."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 dependencies = [
-  "uipath-core>=0.5.35, <0.6.0",
+  "uipath-core>=0.5.36, <0.7.0",
   "uipath-runtime>=0.13.7, <0.14.0",
   "uipath-platform>=0.3.25, <0.4.0",
   "uipath-ipc>=2.5.1, <2.6.0",
@@ -24,6 +24,7 @@ dependencies = [
   "coverage>=7.8.2",
   "mermaid-builder==0.0.3",
   "graphtty==0.1.8",
+  "opentelemetry-instrumentation-logging>=0.66b2, <1.0.0",
   "applicationinsights>=0.11.10",
   "pyyaml>=6.0, <7.0",
 ]
