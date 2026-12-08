@@ -313,6 +313,7 @@ class WorkerPool:
             clean
             and not self._closed
             and self._factory.reusable
+            and not worker.single_use
             and worker.tree.alive()
             and worker.jobs_run < self._reuse_limit
         ):
