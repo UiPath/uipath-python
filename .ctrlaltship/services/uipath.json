@@ -1,13 +1,7 @@
 {
   "id": "uipath",
-  "name": "UiPath Cloud model calls",
+  "name": "UiPath tenant",
   "connection": "uipath",
   "hosts": ["alpha.uipath.com"],
-  "allow": [
-    { "methods": ["GET"], "path": "/unifiedruntimedogfooding/DefaultTenant/agenthub_/llm/api/discovery" },
-    { "methods": ["GET"], "path": "/unifiedruntimedogfooding/DefaultTenant/agenthub_/llm/api/capabilities" },
-    { "methods": ["GET"], "path": "/unifiedruntimedogfooding/DefaultTenant/orchestrator_/llm/api/capabilities" },
-    { "methods": ["POST"], "path": "/unifiedruntimedogfooding/DefaultTenant/agenthub_/llm/api/chat/completions" },
-    { "methods": ["POST"], "path": "/unifiedruntimedogfooding/DefaultTenant/agenthub_/llm/raw/vendor/{vendor}/model/{model}/completions" }
-  ]
+  "allow": [{ "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], "path": "/{org}/{tenant}/**" }]
 }
