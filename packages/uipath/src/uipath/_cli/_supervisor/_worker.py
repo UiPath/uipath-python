@@ -3,13 +3,36 @@ import os
 import signal
 import sys
 import threading
+import time
 from typing import Callable
 
 from uipath._cli._server_contract import EXIT_CODE_STOPPED, STOP_GRACE_SECONDS
 
 ATTACH_TIMEOUT_SECONDS = 300.0
 _POLL_SECONDS = 0.1
+_PARENT_POLL_SECONDS = 0.5
 _EXIT_GRACE_SECONDS = STOP_GRACE_SECONDS
+
+
+async def _wait_for_attach(
+    attached: asyncio.Event, timeout: float, parent: int
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while not attached.is_set():
+        # A Windows job object ends an unattached worker with its supervisor; elsewhere
+        # nothing else would, and the attach timeout is minutes.
+        if sys.platform != "win32" and os.getppid() != parent:
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            await asyncio.wait_for(
+                attached.wait(), min(_PARENT_POLL_SECONDS, remaining)
+            )
+        except asyncio.TimeoutError:
+            pass
+    return True
 
 
 async def serve_worker(
@@ -20,8 +43,8 @@ async def serve_worker(
     """Serve the job contract on a private pipe until the supervisor is gone.
 
     The supervisor's first call attaches the worker. If none arrives within
-    ``attach_timeout`` the worker returns; after it, the worker returns when the
-    supervisor's connection closes.
+    ``attach_timeout``, or its process ends first, the worker returns; after it, the
+    worker returns when the supervisor's connection closes.
 
     Args:
         pipe_name: The pipe to serve on.
@@ -36,6 +59,7 @@ async def serve_worker(
     from uipath._cli.cli_server_ipc import IPythonRuntimeServer, PythonRuntimeService
 
     _state.init()
+    parent = os.getppid()
 
     # Attachment is the first call, not the connection count: a supervisor that
     # dies right after connecting would otherwise go unnoticed.
@@ -49,9 +73,7 @@ async def serve_worker(
         max_message_size=_MAX_MESSAGE_BYTES,
     )
     async with server:
-        try:
-            await asyncio.wait_for(attached.wait(), attach_timeout)
-        except asyncio.TimeoutError:
+        if not await _wait_for_attach(attached, attach_timeout, parent):
             return
         while server.connection_count > 0:
             await asyncio.sleep(_POLL_SECONDS)

@@ -73,6 +73,20 @@ async def test_a_worker_that_is_never_attached_gives_up(pipe: str) -> None:
         assert not _pipe_file(pipe).exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a job object ends the worker")
+async def test_a_worker_that_is_never_attached_returns_when_its_supervisor_is_gone(
+    pipe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = iter([4242])
+    monkeypatch.setattr(os, "getppid", lambda: next(calls, 1))
+    thread = _serve_in_background(pipe)
+
+    await asyncio.to_thread(thread.join, 10)
+
+    assert not thread.is_alive()
+    assert not _pipe_file(pipe).exists()
+
+
 @pytest.mark.timeout(120)
 async def test_the_worker_command_exits_cleanly_when_the_supervisor_disconnects(
     pipe: str,
