@@ -75,7 +75,9 @@ EXACT_MATCH_EVALUATOR = {
 
 @pytest.fixture(scope="module")
 def supervisor() -> Iterator[SupervisorProcess]:
-    with running_supervisor(max_jobs=4, spares=4) as running:
+    with running_supervisor(
+        max_jobs=4, spares=4, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as running:
         yield running
 
 
