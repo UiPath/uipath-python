@@ -129,7 +129,7 @@ def test_connection_is_identified_by_its_id() -> None:
         resource.connection(id="3121165f-ce9b-4503-8c10-289ae6b21bd8", connector=" ")
 
 
-@pytest.mark.parametrize("version", [None, "latest", "LATEST", " latest "])
+@pytest.mark.parametrize("version", [None, "", "  ", "latest", "LATEST", " latest "])
 def test_skill_bundle_without_a_version_takes_the_latest(version: str | None) -> None:
     handle = resource.skill_bundle(
         name="finance", folder_path="Shared/Skills", version=version

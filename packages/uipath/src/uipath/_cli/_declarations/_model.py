@@ -82,6 +82,13 @@ class Declaration:
         return binding_identity(self.kind, self.key)
 
     @property
+    def identity_fields(self) -> tuple[str | None, str | None]:
+        """What makes two declarations the same resource beyond the key: a connection's id and connector (its label never identifies it), else name and folder."""
+        if self.kind == CONNECTION_KIND:
+            return (self.id, self.type)
+        return (self.name, self.folder_path)
+
+    @property
     def method(self) -> str:
         """The ``resource.<method>`` that declares this kind."""
         return METHOD_BY_KIND[self.kind]

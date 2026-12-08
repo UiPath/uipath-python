@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from typing import Any, cast, get_args
@@ -294,7 +295,9 @@ def debug(
                             # uipath_resources.py.
                             from .cli_resources import regenerate_bindings
 
-                            regenerate_bindings(os.getcwd(), via_logger=True)
+                            await asyncio.to_thread(
+                                regenerate_bindings, os.getcwd(), via_logger=True
+                            )
                             studio_client = StudioClient(project_id)
 
                             async with ResourceOverwritesContext(

@@ -295,8 +295,12 @@ class ResourceFactory:
     def skill_bundle(
         self, *, name: str, folder_path: str | None = None, version: str | None = None
     ) -> SkillBundleHandle:
-        """A skill bundle; ``version`` pins one, ``None`` or ``"latest"`` takes the newest at run start."""
-        latest = version is None or version.strip().lower() == VersionMode.LATEST
+        """A skill bundle; ``version`` pins one, ``None``, blank or ``"latest"`` takes the newest at run start (the same rule the CLI reads the file with)."""
+        latest = (
+            version is None
+            or not version.strip()
+            or version.strip().lower() == VersionMode.LATEST
+        )
         return SkillBundleHandle(
             name=name,
             folder_path=normalize_folder_path(folder_path),

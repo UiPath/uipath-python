@@ -249,11 +249,11 @@ def _check_saved_declaration(
     )
     if saved is None:
         return
+    from ._declarations._model import CONNECTION_KIND
+
     current = saved.declaration
-    if (current.name, current.folder_path) != (
-        declaration.name,
-        declaration.folder_path,
-    ):
+    is_connection = declaration.kind == CONNECTION_KIND
+    if current.identity_fields != declaration.identity_fields and not is_connection:
         _fail(
             f'{declaration.label} would share the binding key "{declaration.key}" with '
             f"{_describe(current)} at {file.relative_path}:{saved.lineno}, so the SDK "
@@ -263,10 +263,13 @@ def _check_saved_declaration(
         wanted = getattr(declaration, field_name)
         has = getattr(current, field_name)
         if has != wanted:
+            label = (
+                "connector" if is_connection and field_name == "type" else field_name
+            )
             _fail(
                 f"{declaration.label} is already declared in {file.relative_path}:"
-                f"{saved.lineno} {_saved_field(field_name, has)}. Edit or remove that line to change the "
-                f"{field_name}, then run the command again."
+                f"{saved.lineno} {_saved_field(label, has)}. Edit or remove that line to change the "
+                f"{label}, then run the command again."
             )
 
 
@@ -389,7 +392,11 @@ def add(
     """  # noqa: D301
     from ._declarations._editor import DeclarationsFileError, insert_declaration
     from ._declarations._parser import DeclarationsSyntaxError
-    from ._declarations._project import read_declarations_file, write_declarations_file
+    from ._declarations._project import (
+        DeclarationsChangedError,
+        read_declarations_file,
+        write_declarations_file,
+    )
 
     root = _resolve_root(project_path)
     resolved_kind = _resolved_kind(kind)
@@ -397,20 +404,28 @@ def add(
         name, resolved_kind, folder_path, type_, connection_id, connector, version
     )
 
+    # A connection's connector is stored as the declaration's type.
     explicit = frozenset(
         name
-        for name, value in (("type", type_), ("version", version))
+        for name, value in (
+            ("type", type_ if type_ is not None else connector),
+            ("version", version),
+        )
         if value is not None
     )
     file = read_declarations_file(root)
     try:
         _check_saved_declaration(file, declaration, explicit)
         result = insert_declaration(file.content, declaration, file.relative_path)
-    except (DeclarationsSyntaxError, DeclarationsFileError) as error:
+        if result.added:
+            write_declarations_file(file, result.source)
+    except (
+        DeclarationsSyntaxError,
+        DeclarationsFileError,
+        DeclarationsChangedError,
+    ) as error:
         _fail(str(error))
         return
-    if result.added:
-        write_declarations_file(file, result.source)
     _report_added(file, declaration, result)
 
 
@@ -545,7 +560,11 @@ def remove(
     from ._declarations._editor import DeclarationsFileError, remove_declaration
     from ._declarations._model import normalize_folder_path
     from ._declarations._parser import DeclarationsSyntaxError, parse_declarations
-    from ._declarations._project import read_declarations_file, write_declarations_file
+    from ._declarations._project import (
+        DeclarationsChangedError,
+        read_declarations_file,
+        write_declarations_file,
+    )
 
     root = _resolve_root(project_path)
     wanted_kind = _resolved_kind(kind) if kind is not None else None
@@ -574,10 +593,10 @@ def remove(
     )
     try:
         result = remove_declaration(file.content, target, file.relative_path)
-    except DeclarationsFileError as error:
+        write_declarations_file(file, result.source)
+    except (DeclarationsFileError, DeclarationsChangedError) as error:
         _fail(str(error))
         return
-    write_declarations_file(file, result.source)
 
     if _wants_json():
         _emit(

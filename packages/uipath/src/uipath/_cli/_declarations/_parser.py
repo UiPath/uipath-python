@@ -96,7 +96,8 @@ class ParsedDeclarations:
         declarations: The declarations read, in file order.
         diagnostics: One line per call that was skipped, with its line and why.
         project_resources: The ``ProjectResources`` class, when the file has one.
-        imports_helper: Whether the file binds the SDK helper as ``resource``.
+        imports_helper: Whether the file binds the SDK helper as ``resource``
+            before the class, where its body calls it at import time.
     """
 
     declarations: list[ParsedDeclaration]
@@ -139,6 +140,8 @@ def _literal_keywords(call: ast.Call) -> dict[str, str] | str:
     for keyword in call.keywords:
         if keyword.arg is None:
             return "unpacks its arguments"
+        if keyword.arg in values:
+            return f"repeats the keyword {keyword.arg}"
         value = keyword.value
         if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
             return f"has a non-literal {keyword.arg}"
@@ -237,14 +240,36 @@ def _names_in_target(target: ast.expr) -> set[str]:
 
 
 def _bound_names(statement: ast.stmt) -> set[str]:
-    """Every name a statement binds: each target of a chained or unpacking assignment, a def, a class."""
+    """Every name a statement binds in its scope: assignment targets (chained, unpacked), a def, a class, an import, and whatever a nested suite (``if``, ``try``, ``with``, a loop) binds."""
     if isinstance(statement, ast.Assign):
         return set().union(*(_names_in_target(target) for target in statement.targets))
     if isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
         return _names_in_target(statement.target)
     if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return {statement.name}
-    return set()
+    if isinstance(statement, (ast.Import, ast.ImportFrom)):
+        return {
+            alias.asname or alias.name.split(".")[0]
+            for alias in statement.names
+            if alias.name != "*"
+        }
+    bound: set[str] = set()
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        bound |= _names_in_target(statement.target)
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        for item in statement.items:
+            if item.optional_vars is not None:
+                bound |= _names_in_target(item.optional_vars)
+    for _, field in ast.iter_fields(statement):
+        if isinstance(field, list):
+            for item in field:
+                if isinstance(item, ast.stmt):
+                    bound |= _bound_names(item)
+                elif isinstance(item, ast.ExceptHandler):
+                    if item.name:
+                        bound.add(item.name)
+                    bound |= set().union(*(_bound_names(s) for s in item.body))
+    return bound
 
 
 def _statement_value(statement: ast.stmt) -> ast.expr | None:
@@ -267,23 +292,27 @@ def _statement_lists(tree: ast.Module) -> list[tuple[ast.AST, list[ast.stmt]]]:
     return lists
 
 
-def _owns_its_lines(parent: ast.AST, body: list[ast.stmt], index: int) -> bool:
-    """Whether no sibling, and not the parent's header, shares a line with ``body[index]``."""
+def _owns_its_lines(body: list[ast.stmt], index: int, lines: list[str]) -> bool:
+    """Whether ``body[index]`` can be cut out by whole lines: nothing but indentation precedes it on its first line (no sibling, no ``):`` of a header, no ``finally:``) and no sibling starts on its last line."""
     node = body[index]
     start, end = node.lineno, node.end_lineno or node.lineno
-    if index > 0 and (body[index - 1].end_lineno or body[index - 1].lineno) >= start:
+    if lines[start - 1][: node.col_offset].strip():
         return False
     if index + 1 < len(body) and body[index + 1].lineno <= end:
         return False
-    header = getattr(parent, "lineno", None)
-    return header is None or header < start
+    return True
 
 
-def _imports_helper(tree: ast.Module) -> bool:
-    """Whether the module binds the SDK helper as ``resource``; ``resource as r`` does not."""
+def _imports_helper(tree: ast.Module, before_line: int | None) -> bool:
+    """Whether the module binds the SDK helper as ``resource`` before ``before_line`` (the class, which calls it at import time); ``resource as r`` does not count."""
     from ._model import SDK_MODULE
 
     for statement in tree.body:
+        if (
+            before_line is not None
+            and (statement.end_lineno or statement.lineno) >= before_line
+        ):
+            continue
         if not isinstance(statement, ast.ImportFrom) or statement.level != 0:
             continue
         if statement.module != SDK_MODULE:
@@ -297,6 +326,38 @@ def _imports_helper(tree: ast.Module) -> bool:
             ):
                 return True
     return False
+
+
+def _helper_alias_diagnostics(tree: ast.Module, file_name: str) -> list[str]:
+    """One line per import that binds the SDK helper under another name: calls through it would run but never be read as declarations."""
+    from ._model import SDK_MODULE
+
+    diagnostics: list[str] = []
+    for statement in tree.body:
+        if (
+            isinstance(statement, ast.ImportFrom)
+            and statement.level == 0
+            and statement.module == SDK_MODULE
+        ):
+            for alias in statement.names:
+                if alias.name == SDK_HELPER_NAME and alias.asname not in (
+                    None,
+                    SDK_HELPER_NAME,
+                ):
+                    diagnostics.append(
+                        f"{file_name}:{statement.lineno}: the SDK helper is imported as "
+                        f"`{alias.asname}`; declarations are read only as resource.<kind>(...), "
+                        f"so import it as `resource`"
+                    )
+        elif isinstance(statement, ast.Import):
+            for alias in statement.names:
+                if alias.name == SDK_MODULE or alias.name.startswith(SDK_MODULE + "."):
+                    diagnostics.append(
+                        f"{file_name}:{statement.lineno}: `import {alias.name}` binds the SDK "
+                        f"helper under a module path; declarations are read only as "
+                        f"resource.<kind>(...), so use `from {SDK_MODULE} import {SDK_HELPER_NAME}`"
+                    )
+    return diagnostics
 
 
 def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
@@ -332,10 +393,10 @@ def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
 _StatementFacts = tuple[str | None, tuple[int, int] | None, bool]
 
 
-def _statement_facts(tree: ast.Module) -> dict[int, _StatementFacts]:
+def _statement_facts(tree: ast.Module, lines: list[str]) -> dict[int, _StatementFacts]:
     """For each declaring call that is a statement's whole value, keyed by the call node: the name it binds, its removable line span, and whether it is alone in its block."""
     facts: dict[int, _StatementFacts] = {}
-    for parent, body in _statement_lists(tree):
+    for _, body in _statement_lists(tree):
         for index, node in enumerate(body):
             value = _statement_value(node)
             if not (isinstance(value, ast.Call) and _declared_method(value)):
@@ -343,7 +404,7 @@ def _statement_facts(tree: ast.Module) -> dict[int, _StatementFacts]:
             span = (node.lineno, node.end_lineno or node.lineno)
             facts[id(value)] = (
                 _bound_name(node),
-                span if _owns_its_lines(parent, body, index) else None,
+                span if _owns_its_lines(body, index, lines) else None,
                 len(body) == 1,
             )
     return facts
@@ -368,9 +429,10 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
     except SyntaxError as error:
         raise DeclarationsSyntaxError(file_name, error) from error
 
-    facts = _statement_facts(tree)
+    lines = source.split("\n")
+    facts = _statement_facts(tree, lines)
     declarations: list[ParsedDeclaration] = []
-    diagnostics: list[str] = []
+    diagnostics: list[str] = _helper_alias_diagnostics(tree, file_name)
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
@@ -395,9 +457,12 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
         )
 
     declarations.sort(key=lambda parsed: parsed.lineno)
+    project_resources = _class_info(tree, lines) if tree.body else None
     return ParsedDeclarations(
         declarations=declarations,
         diagnostics=diagnostics,
-        project_resources=_class_info(tree, source.split("\n")) if tree.body else None,
-        imports_helper=_imports_helper(tree),
+        project_resources=project_resources,
+        imports_helper=_imports_helper(
+            tree, project_resources.lineno if project_resources else None
+        ),
     )

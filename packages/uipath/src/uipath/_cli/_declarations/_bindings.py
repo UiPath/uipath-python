@@ -151,8 +151,9 @@ def derive_bindings(
     Two declarations of the same resource (same kind, name and folder) are one
     binding, with a warning when their type or version differ. Two different
     resources that share a key, ``asset(name="Review.Shared")`` and
-    ``asset(name="Review", folder_path="Shared")``, cannot both be bound and are
-    reported in ``errors``.
+    ``asset(name="Review", folder_path="Shared")``, or one connection id with
+    two connectors, cannot both be bound and are reported in ``errors``. A
+    connection's label is not part of its identity.
     """
     derived: dict[str, dict[str, Any]] = {}
     first_declared: dict[str, Declaration] = {}
@@ -162,10 +163,7 @@ def derive_bindings(
         identity = declaration.identity
         first = first_declared.get(identity)
         if first is not None:
-            if (first.name, first.folder_path) != (
-                declaration.name,
-                declaration.folder_path,
-            ):
+            if first.identity_fields != declaration.identity_fields:
                 errors.append(
                     f"{_describe(declaration)} and {_describe(first)} would share the "
                     f'binding key "{declaration.key}", so the SDK could not tell their '
@@ -204,6 +202,8 @@ def derive_bindings(
 
 
 def _describe(declaration: Declaration) -> str:
+    if declaration.kind == CONNECTION_KIND:
+        return f'connection {declaration.id} of connector "{declaration.type}"'
     folder = (
         f' in folder "{declaration.folder_path}"'
         if declaration.folder_path

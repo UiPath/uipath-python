@@ -145,8 +145,9 @@ async def _find_in_resource_catalog(
     """Look up a single resource in the Resource Catalog.
 
     Returns the first match or None if the catalog can't search this kind, the
-    folder is unknown, or no resource matches. Without a folder the search is
-    tenant-wide.
+    folder is unknown, or no resource matches. Without a folder the catalog is
+    searched across the tenant for a resource of that kind with exactly that
+    name, since the folder-scoped listing needs a folder to resolve.
     """
     catalog_type = next(
         (m for m in ResourceType if m.value == resource_type.lower()), None
@@ -154,6 +155,8 @@ async def _find_in_resource_catalog(
     if catalog_type is None:
         return None
 
+    if folder_path is None:
+        return await _search_tenant(resource_catalog, catalog_type, name)
     resources = resource_catalog.list_by_type_async(
         resource_type=catalog_type, name=name, folder_path=folder_path
     )
@@ -163,6 +166,24 @@ async def _find_in_resource_catalog(
         return None
     finally:
         await resources.aclose()
+
+
+async def _search_tenant(
+    resource_catalog: ResourceCatalogService, catalog_type: ResourceType, name: str
+) -> Resource | None:
+    """The tenant's resource of ``catalog_type`` named exactly ``name`` (case-insensitive) that sits in a folder, or None."""
+    resources = resource_catalog.search_async(name=name, resource_types=[catalog_type])
+    try:
+        async for resource in resources:
+            if (
+                resource.name.lower() == name.lower()
+                and resource.resource_type.lower() == catalog_type.value
+                and resource.folders
+            ):
+                return resource
+    finally:
+        await resources.aclose()
+    return None
 
 
 def _build_create_reference(

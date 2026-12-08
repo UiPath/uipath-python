@@ -350,6 +350,50 @@ class TestResourcesAdd:
             '"Review", folder_path="Shared"', ""
         )
 
+    def test_re_adding_a_connection_with_another_connector_fails_and_another_label_does_not(
+        self, runner: CliRunner
+    ) -> None:
+        base = ["--kind", "connection", "--id", CONNECTION_ID]
+        assert (
+            runner.invoke(
+                cli,
+                [
+                    "resources",
+                    "add",
+                    "Finance Slack",
+                    *base,
+                    "--connector",
+                    "uipath-slack",
+                ],
+            ).exit_code
+            == 0
+        )
+        other = runner.invoke(
+            cli,
+            ["resources", "add", "Finance Slack", *base, "--connector", "uipath-teams"],
+        )
+        assert other.exit_code == 1
+        assert (
+            "is already declared in uipath_resources.py:5 with connector uipath-slack"
+            in other.output
+        )
+        relabelled = runner.invoke(
+            cli,
+            [
+                "resources",
+                "add",
+                "Slack (finance)",
+                *base,
+                "--connector",
+                "uipath-slack",
+                "--format",
+                "json",
+            ],
+        )
+        assert relabelled.exit_code == 0, relabelled.output
+        assert json.loads(relabelled.stdout)["added"] is False
+        assert read_file().count("resource.connection(") == 1
+
     def test_a_file_without_the_class_fails(self, runner: CliRunner) -> None:
         with open(FILE, "w") as f:
             f.write(

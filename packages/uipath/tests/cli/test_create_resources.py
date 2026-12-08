@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from pytest_httpx import HTTPXMock
 
 from uipath._cli._utils._studio_project import (
     Status,
@@ -340,17 +341,14 @@ async def test_entity_binding_catalog_hit_creates_reference(
     studio_client.create_virtual_resource.assert_not_awaited()
 
 
-async def test_entity_binding_without_a_folder_is_looked_up_across_the_tenant(
-    bindings_file, mock_uipath, studio_client
-):
-    """A declared entity's binding says folder ".", which is no folder: the
-    catalog is searched tenant-wide, not in a folder named "."."""
-    entity_binding = {
+def _folderless_entity_binding(name: str = "Invoices") -> dict[str, Any]:
+    """A declared entity's binding: folder "." means no folder."""
+    return {
         "resource": "entity",
-        "key": "Invoices",
+        "key": name,
         "value": {
             "name": {
-                "defaultValue": "Invoices",
+                "defaultValue": name,
                 "isExpression": False,
                 "displayName": "Name",
             },
@@ -362,9 +360,21 @@ async def test_entity_binding_without_a_folder_is_looked_up_across_the_tenant(
         },
         "metadata": {"BindingsVersion": "2.2", "Source": "code"},
     }
-    bindings_file(_make_bindings([entity_binding]))
-    mock_uipath.resource_catalog.list_by_type_async.return_value = _AsyncIterator(
-        [_found_resource(resource_type="entity", resource_sub_type="Native")]
+
+
+async def test_entity_binding_without_a_folder_is_searched_across_the_tenant(
+    bindings_file, mock_uipath, studio_client
+):
+    """No folder to list in, so the catalog is searched by kind and exact name."""
+    bindings_file(_make_bindings([_folderless_entity_binding()]))
+    found = _found_resource(resource_type="entity", resource_sub_type="Native")
+    found.name = "Invoices"
+    other = _found_resource(
+        key="other", resource_type="entity", resource_sub_type="Native"
+    )
+    other.name = "Invoices Archive"
+    mock_uipath.resource_catalog.search_async.return_value = _AsyncIterator(
+        [other, found]
     )
     studio_client.create_referenced_resource.return_value = SimpleNamespace(
         status=Status.ADDED
@@ -372,12 +382,74 @@ async def test_entity_binding_without_a_folder_is_looked_up_across_the_tenant(
 
     await _run_create_resources(studio_client)
 
-    mock_uipath.resource_catalog.list_by_type_async.assert_called_once_with(
-        resource_type=ResourceType.ENTITY,
-        name="Invoices",
-        folder_path=None,
+    mock_uipath.resource_catalog.list_by_type_async.assert_not_called()
+    mock_uipath.resource_catalog.search_async.assert_called_once_with(
+        name="Invoices", resource_types=[ResourceType.ENTITY]
     )
-    studio_client.create_referenced_resource.assert_awaited_once()
+    request = studio_client.create_referenced_resource.await_args.args[0]
+    assert request.key == "resource-key"
+    studio_client.create_virtual_resource.assert_not_awaited()
+
+
+async def test_entity_search_runs_against_the_real_catalog_service(
+    bindings_file, mock_uipath, studio_client, httpx_mock: HTTPXMock, monkeypatch
+):
+    """The lookup must not go through the folder-scoped listing, which raises without a folder."""
+    from uipath.platform.common import UiPathApiConfig, UiPathExecutionContext
+    from uipath.platform.resource_catalog import ResourceCatalogService
+
+    monkeypatch.setenv("UIPATH_ROBOT_KEY", "test-robot-key")
+    base_url = "https://test.uipath.com/org/tenant"
+    folder_service = MagicMock()
+    folder_service.retrieve_folder_key_async = AsyncMock(
+        side_effect=ValueError("Cannot obtain folder_key without providing folder_path")
+    )
+    mock_uipath.resource_catalog = ResourceCatalogService(
+        config=UiPathApiConfig(base_url=base_url, secret="secret"),
+        execution_context=UiPathExecutionContext(),
+        folder_service=folder_service,
+    )
+    folder = {
+        "id": 1,
+        "key": "folder-key",
+        "displayName": "Shared",
+        "code": "SH",
+        "fullyQualifiedName": "Shared",
+        "timestamp": "2024-01-01T00:00:00Z",
+        "tenantKey": "tenant-key",
+        "accountKey": "account-key",
+        "type": "Standard",
+        "path": "Shared",
+    }
+    entity = {
+        "entityKey": "entity-key",
+        "name": "Invoices",
+        "entityType": "entity",
+        "entitySubType": "Native",
+        "scope": "Tenant",
+        "searchState": "Available",
+        "timestamp": "2024-01-01T00:00:00Z",
+        "accountKey": "account-key",
+        "folders": [folder],
+    }
+    httpx_mock.add_response(
+        url=f"{base_url}/resourcecatalog_/Entities/Search?skip=0&take=20&name=Invoices&entityTypes=entity",
+        json={"value": [entity]},
+    )
+    bindings_file(_make_bindings([_folderless_entity_binding()]))
+    studio_client.create_referenced_resource.return_value = SimpleNamespace(
+        status=Status.ADDED
+    )
+
+    await _run_create_resources(studio_client)
+
+    folder_service.retrieve_folder_key_async.assert_not_awaited()
+    request = studio_client.create_referenced_resource.await_args.args[0]
+    assert (request.key, request.kind, request.folder.path) == (
+        "entity-key",
+        "entity",
+        "Shared",
+    )
     studio_client.create_virtual_resource.assert_not_awaited()
 
 

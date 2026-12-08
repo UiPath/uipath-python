@@ -25,6 +25,11 @@ from uipath._cli._declarations._parser import (
     DeclarationsSyntaxError,
     parse_declarations,
 )
+from uipath._cli._declarations._project import (
+    DeclarationsChangedError,
+    DeclarationsFile,
+    write_declarations_file,
+)
 
 FILE = "uipath_resources.py"
 CONNECTION_ID = "3121165f-ce9b-4503-8c10-289ae6b21bd8"
@@ -282,6 +287,98 @@ class TestParse:
             ("a", False),
             ("b", True),
         ]
+
+    def test_a_repeated_keyword_is_unreadable(self) -> None:
+        source = 'from uipath.resources import resource\n\n\nclass ProjectResources:\n    q = resource.queue(name="First", name="Second")\n'
+        parsed = parse_declarations(source, FILE)
+        assert parsed.resources == []
+        assert parsed.diagnostics == [
+            f"{FILE}:5: resource.queue() repeats the keyword name; skipped"
+        ]
+
+    @pytest.mark.parametrize(
+        ("import_line", "fragment"),
+        [
+            ("from uipath.resources import resource as r", "imported as `r`"),
+            (
+                "import uipath.resources",
+                "`import uipath.resources` binds the SDK helper under a module path",
+            ),
+            ("import uipath.resources as ur", "`import uipath.resources` binds"),
+        ],
+    )
+    def test_the_helper_imported_under_another_name_is_a_diagnostic(
+        self, import_line: str, fragment: str
+    ) -> None:
+        source = f'{import_line}\n\n\nclass ProjectResources:\n    q = r.queue(name="Review")\n'
+        parsed = parse_declarations(source, FILE)
+        assert parsed.resources == []
+        assert len(parsed.diagnostics) == 1
+        assert parsed.diagnostics[0].startswith(f"{FILE}:1: ")
+        assert fragment in parsed.diagnostics[0]
+        assert not parsed.imports_helper
+
+    def test_an_import_below_the_class_does_not_count(self) -> None:
+        source = "class ProjectResources:\n    pass\n\n\nfrom uipath.resources import resource\n"
+        parsed = parse_declarations(source, FILE)
+        assert not parsed.imports_helper
+        result = insert_declaration(
+            source, Declaration(kind="queue", name="Review"), FILE
+        )
+        assert result.source.startswith(
+            "from uipath.resources import resource\nclass ProjectResources:\n"
+        )
+        compile(result.source, FILE, "exec")
+
+    def test_names_bound_by_imports_and_nested_suites_are_taken(self) -> None:
+        source = src(
+            """
+            import os
+
+
+            class ProjectResources:
+                from math import pi as review
+                import json as review_2
+                if os.name == "nt":
+                    invoices = 1
+                else:
+                    for item, other in []:
+                        pass
+                try:
+                    attempt = 1
+                except ValueError as failure:
+                    pass
+                with open("x") as handle:
+                    pass
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.project_resources is not None
+        assert parsed.project_resources.taken == {
+            "review",
+            "review_2",
+            "invoices",
+            "item",
+            "other",
+            "attempt",
+            "failure",
+            "handle",
+        }
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'from uipath.resources import resource\n\n\nclass ProjectResources(\n    object\n): review = resource.queue(name="Review")\n',
+            'from uipath.resources import resource\n\n\nclass ProjectResources:\n    try:\n        pass\n    finally: review = resource.queue(name="Review")\n',
+        ],
+        ids=["header-closing-line", "inline-finally"],
+    )
+    def test_a_declaration_after_code_on_its_line_is_not_removable(
+        self, source: str
+    ) -> None:
+        parsed = parse_declarations(source, FILE)
+        assert [p.declaration.name for p in parsed.declarations] == ["Review"]
+        assert parsed.declarations[0].statement_lines is None
 
 
 class TestResolveKind:
@@ -541,6 +638,47 @@ class TestRemove:
         assert result.source.endswith('    if os.name == "nt":\n        pass\n')
         compile(result.source, FILE, "exec")
 
+    def test_a_declaration_on_the_header_line_is_left_to_the_user(self) -> None:
+        source = 'from uipath.resources import resource\n\n\nclass ProjectResources(\n    object\n): review = resource.queue(name="Review")\n'
+        parsed = parse_declarations(source, FILE)
+        target = self._target(parsed, "Review")
+        with pytest.raises(DeclarationsFileError, match="remove it by hand"):
+            remove_declaration(source, target, FILE)
+
+
+class TestWriteDeclarationsFile:
+    def test_writes_through_a_temporary_file_and_leaves_none_behind(
+        self, tmp_path
+    ) -> None:
+        path = tmp_path / "uipath_resources.py"
+        file = DeclarationsFile(
+            path=str(path),
+            relative_path="uipath_resources.py",
+            content="",
+            exists=False,
+        )
+        write_declarations_file(file, "x = 1\n")
+        assert path.read_text() == "x = 1\n"
+        assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
+
+    def test_a_file_changed_since_it_was_read_is_not_overwritten(
+        self, tmp_path
+    ) -> None:
+        path = tmp_path / "uipath_resources.py"
+        path.write_text("a = 1\n")
+        file = DeclarationsFile(
+            path=str(path),
+            relative_path="uipath_resources.py",
+            content="a = 1\n",
+            exists=True,
+        )
+        path.write_text("a = 1\nb = 2\n")
+        with pytest.raises(
+            DeclarationsChangedError, match="changed while the command ran"
+        ):
+            write_declarations_file(file, "a = 1\nc = 3\n")
+        assert path.read_text() == "a = 1\nb = 2\n"
+
 
 class TestDeriveBindings:
     def test_entry_shapes(self) -> None:
@@ -712,6 +850,36 @@ class TestDeriveBindings:
         assert derived.document["version"] == "2.1"
         assert [r["key"] for r in derived.document["resources"]] == ["Q"]
         assert base["resources"] == []
+
+    def test_connections_are_the_same_resource_whatever_their_label(self) -> None:
+        declared = [
+            Declaration(
+                kind="connection",
+                name="Finance Slack",
+                type="uipath-slack",
+                id=CONNECTION_ID,
+            ),
+            Declaration(
+                kind="connection", name="", type="uipath-slack", id=CONNECTION_ID
+            ),
+        ]
+        derived = derive_bindings(declared, None)
+        assert (derived.derived, derived.warnings, derived.errors) == (1, [], [])
+
+    def test_one_connection_id_with_two_connectors_is_an_error(self) -> None:
+        declared = [
+            Declaration(
+                kind="connection", name="Slack", type="uipath-slack", id=CONNECTION_ID
+            ),
+            Declaration(
+                kind="connection", name="Slack", type="uipath-teams", id=CONNECTION_ID
+            ),
+        ]
+        derived = derive_bindings(declared, None)
+        assert derived.derived == 1
+        assert len(derived.errors) == 1
+        assert 'of connector "uipath-teams"' in derived.errors[0]
+        assert 'of connector "uipath-slack"' in derived.errors[0]
 
 
 class TestSyncBindings:

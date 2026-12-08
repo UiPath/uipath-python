@@ -1,6 +1,7 @@
 """Where a project keeps its declarations and bindings files."""
 
 import os
+import tempfile
 from dataclasses import dataclass
 
 from uipath.platform.constants import PYTHON_CONFIGURATION_FILE, UIPATH_BINDINGS_FILE
@@ -16,6 +17,10 @@ DECLARATIONS_PATHS = (
 
 class NotAProjectError(Exception):
     """The folder holds no Python project the declarations could belong to."""
+
+
+class DeclarationsChangedError(Exception):
+    """The declarations file changed on disk after it was read, so writing would lose that change."""
 
 
 @dataclass(frozen=True)
@@ -85,9 +90,38 @@ def read_declarations_file(root: str) -> DeclarationsFile:
 
 
 def write_declarations_file(file: DeclarationsFile, content: str) -> None:
-    """Writes ``content`` to the declarations file, creating it when needed."""
-    with open(file.path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
+    """Writes ``content`` to the declarations file, creating it when needed.
+
+    The text goes to a temporary file beside it that then replaces the file,
+    so a failed write never leaves a truncated ``uipath_resources.py``. The
+    file is compared with what was read first, so two commands editing it at
+    once cannot silently drop each other's declaration.
+
+    Raises:
+        DeclarationsChangedError: The file no longer reads as it did when the
+            command started.
+    """
+    current = ""
+    if os.path.isfile(file.path):
+        with open(file.path, encoding="utf-8", newline="") as f:
+            current = f.read()
+    if current != file.content:
+        raise DeclarationsChangedError(
+            f"{file.relative_path} changed while the command ran; nothing was written. "
+            f"Run the command again."
+        )
+    folder = os.path.dirname(file.path) or "."
+    handle, temporary = tempfile.mkstemp(
+        prefix=".uipath_resources-", suffix=".py.tmp", dir=folder
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        os.replace(temporary, file.path)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
 
 
 def bindings_path(root: str) -> str:
