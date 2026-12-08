@@ -7,6 +7,7 @@ from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import ConsoleDebugBridge
 from uipath._cli._utils._common import read_resource_overwrites_from_file
 from uipath._cli._utils._debug import setup_debugging
+from uipath._cli._utils._dispose import dispose_all
 from uipath._cli._utils._tracing import create_trace_manager
 from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
@@ -239,6 +240,7 @@ def run(  # NOSONAR: one parameter per click option
                     ),
                 ):
                     with ExecutionSourceContext(ctx.execution_source), ctx:
+                        factory_runtime: UiPathRuntimeProtocol | None = None
                         base_runtime: UiPathRuntimeProtocol | None = None
                         runtime: UiPathRuntimeProtocol | None = None
                         chat_runtime: UiPathRuntimeProtocol | None = None
@@ -295,11 +297,12 @@ def run(  # NOSONAR: one parameter per click option
                                     governance_bootstrap.evaluator
                                 )
 
-                            base_runtime = await factory.new_runtime(
+                            factory_runtime = await factory.new_runtime(
                                 resolved_entrypoint,
                                 governance_runtime_id,
                                 **new_runtime_kwargs,
                             )
+                            base_runtime = factory_runtime
 
                             if governance_bootstrap is not None:
                                 base_runtime = governance_bootstrap.wrap_runtime(
@@ -368,12 +371,15 @@ def run(  # NOSONAR: one parameter per click option
                             raise
                         finally:
                             try:
-                                if chat_runtime:
-                                    await chat_runtime.dispose()
-                                if runtime is not None and runtime is not base_runtime:
-                                    await runtime.dispose()
-                                if base_runtime is not None:
-                                    await base_runtime.dispose()
+                                await dispose_all(
+                                    chat_runtime,
+                                    runtime if runtime is not base_runtime else None,
+                                    base_runtime,
+                                    factory_runtime
+                                    if governance_bootstrap is not None
+                                    and base_runtime is not factory_runtime
+                                    else None,
+                                )
                                 if governance_bootstrap is not None:
                                     governance_bootstrap.dispose()
                                 if factory:

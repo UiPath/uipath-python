@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncIterator
 from unittest.mock import patch
 
@@ -30,13 +32,12 @@ from uipath.runtime.governance.native.models import PolicyIndex
 
 JOB_ID = str(uuid.uuid4())
 
-pytestmark = pytest.mark.usefixtures("managed_workspace_enabled")
-
 
 @pytest.fixture
 def job_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("UIPATH_JOB_KEY", JOB_ID)
     monkeypatch.setenv("UIPATH_TRACING_ENABLED", "false")
+    monkeypatch.setenv("UIPATH_TELEMETRY_DISABLED", "true")
     monkeypatch.setenv("UIPATH_FEATURE_EnablePythonGovernanceChecker", "false")
     monkeypatch.delenv("UIPATH_PROJECT_ID", raising=False)
 
@@ -119,7 +120,9 @@ def test_run_uploads_the_workspace_when_a_job_suspends(
     assert (JOB_ID, *REGISTRY) in storage.values
 
 
-def _invoke_run(runner: CliRunner, factory: WorkspaceFactory, *args: str) -> Any:
+def _invoke_run(
+    runner: CliRunner, factory: WorkspaceFactory, *args: str, governed: bool = False
+) -> Any:
     with (
         patch("uipath._cli.cli_run.Middlewares.next", return_value=_continue()),
         patch(
@@ -131,6 +134,12 @@ def _invoke_run(runner: CliRunner, factory: WorkspaceFactory, *args: str) -> Any
             side_effect=_no_resource_overwrites,
         ),
     ):
+        if governed:
+            with patch(
+                "uipath._cli.cli_run.resolve_governance",
+                side_effect=_governance_without_policies,
+            ):
+                return runner.invoke(cli, ["run", "main", *args])
         return runner.invoke(cli, ["run", "main", *args])
 
 
@@ -340,3 +349,52 @@ def test_debug_finishes_cleanup_when_the_debugger_disconnect_is_cancelled(
 
     assert runtime.disposed
     assert list(workspaces.glob("uipath-workspace-*")) == []
+
+
+def test_run_disposes_the_governed_runtime_when_storage_setup_fails(
+    runner: CliRunner, temp_dir: str, sdk: FakeSdk, job_env: None
+) -> None:
+    runtime = FileRuntime()
+
+    with runner.isolated_filesystem(temp_dir=temp_dir):
+        result = _invoke_run(
+            runner,
+            StorageFailingFactory(runtime, storage=MemoryStorage()),
+            "{}",
+            governed=True,
+        )
+
+    assert result.exit_code != 0
+    assert runtime.disposed
+
+
+def test_debug_keeps_the_cancellation_when_a_later_cleanup_step_fails(
+    runner: CliRunner,
+    temp_dir: str,
+    workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def locked(path: str) -> None:
+        raise PermissionError(f"{path} is in use")
+
+    monkeypatch.setattr(
+        "uipath.runtime.workspace.workspace.shutil", SimpleNamespace(rmtree=locked)
+    )
+    cleanup_log = logging.Logger("cleanup")
+    cleanup_log.addHandler(caplog.handler)
+    monkeypatch.setattr("uipath._cli._utils._dispose.logger", cleanup_log)
+    runtime = FileRuntime(write="draft", status=UiPathRuntimeStatus.SUSPENDED)
+
+    with pytest.raises(asyncio.CancelledError):
+        _invoke_debug(
+            runner,
+            temp_dir,
+            WorkspaceFactory(runtime, storage=MemoryStorage()),
+            bridge=CancelledDisconnectBridge(),
+        )
+
+    assert runtime.disposed
+    assert "is in use" in caplog.text

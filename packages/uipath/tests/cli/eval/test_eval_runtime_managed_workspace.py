@@ -24,8 +24,6 @@ from uipath.runtime import UiPathRuntimeFactorySettings, UiPathRuntimeStatus
 JOB_ID = str(uuid.uuid4())
 EVAL_SET = Path(__file__).parent / "evals" / "eval-sets" / "default.json"
 
-pytestmark = pytest.mark.usefixtures("managed_workspace_enabled")
-
 
 async def _eval_context(items: int = 1) -> UiPathEvalContext:
     evaluation_set, _ = EvalHelpers.load_eval_set(str(EVAL_SET))
