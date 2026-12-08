@@ -41,6 +41,7 @@ class _ForkOrSpawnFactory:
         self._fork = ForkFactory(output)
         self._spawn = SpawnFactory(output)
         self._active: WorkerFactory = self._fork
+        self._spawn_start: asyncio.Future[None] | None = None
         self.model = self._fork.model
         self.reusable = self._fork.reusable
 
@@ -49,7 +50,8 @@ class _ForkOrSpawnFactory:
             await self._fork.start()
         except (TemplateNotForkSafe, TemplateGone) as error:
             await self._fall_back(str(error))
-        await self._active.start()
+        if self._active is self._spawn:
+            await self._start_spawn()
 
     async def create(self) -> Worker:
         if self._active is self._fork:
@@ -57,6 +59,7 @@ class _ForkOrSpawnFactory:
                 return await self._fork.create()
             except TemplateGone as error:
                 await self._fall_back(str(error))
+        await self._start_spawn()
         return await self._spawn.create()
 
     async def aclose(self) -> None:
@@ -71,7 +74,15 @@ class _ForkOrSpawnFactory:
         logger.warning(
             "Forked workers are unavailable (%s); using spare workers", reason
         )
-        await self._fork.aclose()
+        try:
+            await self._fork.aclose()
+        except Exception:
+            logger.warning("Closing the fork factory failed", exc_info=True)
+
+    async def _start_spawn(self) -> None:
+        if self._spawn_start is None:
+            self._spawn_start = asyncio.ensure_future(self._spawn.start())
+        await asyncio.shield(self._spawn_start)
 
 
 async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPool:
