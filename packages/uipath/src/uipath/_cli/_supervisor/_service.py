@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
@@ -97,6 +98,7 @@ class SupervisorService(IPythonRuntimeServer):
         *,
         stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS,
         kill_confirm: float = KILL_CONFIRM_SECONDS,
+        admission: Admission | None = None,
     ) -> None:
         """Create the service.
 
@@ -105,7 +107,9 @@ class SupervisorService(IPythonRuntimeServer):
             max_jobs: How many jobs may run at once.
             stop_timeout: Seconds a worker has to answer a graceful stop.
             kill_confirm: Seconds a killed worker has to be seen exiting.
+            admission: The check applied to every request; None checks nothing.
         """
+        self._admission = admission
         self._source = source
         self._max_jobs = max_jobs
         self._stop_timeout = stop_timeout
@@ -141,6 +145,15 @@ class SupervisorService(IPythonRuntimeServer):
         self, request: PythonServerRunRequest, *, message: Any = None
     ) -> PythonServerRunJobResult:
         """Run a job on a worker and report how it ended."""
+        if self._admission is not None:
+            refusal = self._admission.refusal(request)
+            if refusal is not None:
+                logger.warning(
+                    "Refused job %s: %s",
+                    run_id(request.jobKey, request.resumeVersion),
+                    refusal.reason,
+                )
+                return refusal
         if self._closing:
             return _failed("The server is shutting down")
         key = (request.jobKey, request.resumeVersion)

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -6,8 +7,10 @@ from typing import Any, cast
 import pytest
 
 from tests.cli.utils.supervisor import FakeTree, settle
+from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,
+    PythonJobSettings,
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
@@ -755,3 +758,99 @@ def test_stop_timings_stay_under_the_handlers_minute() -> None:
     assert COOPERATIVE_STOP_TIMEOUT_SECONDS == 42.0
     assert KILL_CONFIRM_SECONDS == 10.0
     assert COOPERATIVE_STOP_TIMEOUT_SECONDS + KILL_CONFIRM_SECONDS < 60
+
+
+def typed_request(key: str, tenant: str, resume: int | None = None) -> Any:
+    return PythonServerRunRequest(
+        jobKey=key,
+        resumeVersion=resume,
+        job=PythonJobSettings(organizationId="o", tenantId=tenant),
+    )
+
+
+async def test_a_refused_job_takes_no_worker_and_no_slot(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=Admission("1")
+    )
+    pinned = asyncio.ensure_future(service.RunJob(typed_request("a", "t1")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+
+    result = await service.RunJob(typed_request("b", "t2"))
+
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+    assert source.acquire_count == 1
+    assert await running_jobs(service) == 1
+    worker.proxy.finish()
+    await outcome(pinned)
+
+
+async def test_a_refused_job_leaves_the_early_stops_alone(
+    source: FakeSource,
+) -> None:
+    admission = Admission("1")
+    admission.refusal(typed_request("seed", "t1"))
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
+    )
+    await service.StopJob(stop("b"))
+
+    refused = await service.RunJob(typed_request("b", "t2"))
+    later = await service.RunJob(request("b"))
+
+    assert refused.reason == "tenant_mismatch"
+    assert later.reason == "stopped"
+
+
+async def test_a_resume_from_another_runtime_is_refused_without_a_worker(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=Admission("2")
+    )
+    resume = typed_request("a", "t1", resume=1)
+    assert resume.job is not None
+    resume.job.runtimeVersion = "1"
+
+    result = await service.RunJob(resume)
+
+    assert (result.exitCode, result.reason) == (78, "runtime_mismatch")
+    assert source.acquire_count == 0
+
+
+class _Collector(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
+    source: FakeSource,
+) -> None:
+    admission = Admission("1")
+    admission.refusal(typed_request("seed", "t1"))
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
+    )
+    secret = typed_request("b", "t2", resume=4)
+    assert secret.job is not None
+    secret.job.userAccessToken = "TOKEN-VALUE"
+    collector = _Collector()
+    level = _service.logger.level
+    _service.logger.addHandler(collector)
+    _service.logger.setLevel(logging.WARNING)
+    try:
+        await service.RunJob(secret)
+    finally:
+        _service.logger.removeHandler(collector)
+        _service.logger.setLevel(level)
+
+    assert len(collector.records) == 1
+    text = collector.records[0].getMessage()
+    assert "b-4" in text and "tenant_mismatch" in text
+    assert "TOKEN-VALUE" not in text

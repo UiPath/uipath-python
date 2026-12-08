@@ -16,7 +16,12 @@ from click.testing import CliRunner, Result
 
 from tests.cli.utils.supervisor import HEAVY, unique_pipe, with_proxy
 from uipath._cli import _telemetry, cli_server
-from uipath._cli._server_contract import Capability
+from uipath._cli._server_admission import Admission
+from uipath._cli._server_contract import (
+    Capability,
+    PythonJobSettings,
+    PythonServerRunRequest,
+)
 from uipath._cli._supervisor import _app, _template, _worker
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
@@ -491,8 +496,11 @@ class _FakeService:
     events: _Events
     failing = False
 
-    def __init__(self, source: Any, max_jobs: int, *, stop_timeout: float) -> None:
+    def __init__(
+        self, source: Any, max_jobs: int, *, stop_timeout: float, admission: Any = None
+    ) -> None:
         self.arguments = (source, max_jobs, stop_timeout)
+        self.admission = admission
 
     async def aclose(self) -> None:
         self.events.names.append("service.aclose")
@@ -606,6 +614,26 @@ async def test_the_pool_starts_before_the_pipe_is_served(
     ]
     assert servers[0].pipe_name == "pipe-name"
     assert servers[0].service.arguments[1:] == (3, 12.5)
+
+
+async def test_the_service_gets_an_admission_for_this_servers_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "9.9.9")
+    events = _Events()
+    servers = _install_fakes(monkeypatch, events, _FakePool(events))
+
+    await _app.start_supervisor(SupervisorConfig("pipe-name", 3, 1, "auto", 50))
+
+    admission = servers[0].service.admission
+    assert isinstance(admission, Admission)
+    refusal = admission.refusal(
+        PythonServerRunRequest(
+            resumeVersion=1, job=PythonJobSettings(runtimeVersion="1.0.0")
+        )
+    )
+    assert refusal is not None
+    assert refusal.error is not None and "9.9.9" in refusal.error
 
 
 async def test_the_listening_line_is_printed_once_the_pipe_is_served(
@@ -1068,3 +1096,56 @@ async def test_the_supervisor_serves_server_info() -> None:
     )
     assert Capability.CONCURRENT_JOBS in info.capabilities
     assert Capability.FORCE_STOP in info.capabilities
+
+
+def test_the_runtime_version_option_is_exported_to_the_environment(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
+
+    result = CliRunner().invoke(
+        cli_server.server,
+        ["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert os.environ["UIPATH_SERVER_RUNTIME_VERSION"] == "9.9.9"
+    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+
+
+def test_the_runtime_version_from_the_variable_alone_is_used(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
+    seen: list[str | None] = []
+    monkeypatch.setattr(
+        _app,
+        "run_supervisor",
+        lambda config: seen.append(os.environ.get("UIPATH_SERVER_RUNTIME_VERSION")),
+    )
+
+    result = CliRunner().invoke(
+        cli_server.server,
+        ["--supervisor", "--ipc-pipe", "p"],
+        env={"UIPATH_SERVER_RUNTIME_VERSION": "8.8.8"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == ["8.8.8"]
+
+
+def test_no_runtime_version_leaves_the_environment_alone(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
+
+    result = invoke(["--supervisor", "--ipc-pipe", "p"])
+
+    assert result.exit_code == 0, result.output
+    assert "UIPATH_SERVER_RUNTIME_VERSION" not in os.environ
+
+
+def test_the_help_lists_the_runtime_version_option() -> None:
+    result = invoke(["--help"])
+
+    assert "--runtime-version" in result.output

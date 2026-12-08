@@ -1,6 +1,7 @@
 import asyncio
 from typing import Any
 
+from ._server_admission import Admission
 from ._server_contract import (
     Capability,
     IPythonRuntimeServer,
@@ -47,6 +48,15 @@ def _job_result(exit_code: int, error: str | None) -> PythonServerRunJobResult:
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
+    def __init__(self, admission: Admission | None = None) -> None:
+        """Create the service.
+
+        Args:
+            admission: The check applied to every request; by default one for this
+                process's runtime version.
+        """
+        self._admission = admission or Admission(runtime_version())
+
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")
         return True
@@ -54,6 +64,13 @@ class PythonRuntimeService(IPythonRuntimeServer):
     async def RunJob(
         self, request: PythonServerRunRequest, *, message: "Message[None] | None" = None
     ) -> PythonServerRunJobResult:
+        refusal = self._admission.refusal(request)
+        if refusal is not None:
+            console.warning(
+                f"Refused job {_run_id(request.jobKey, request.resumeVersion)}: "
+                f"{refusal.reason}"
+            )
+            return refusal
         command_name = request.command
         if not isinstance(command_name, str) or not command_name:
             return _job_result(1, "Missing or invalid field: 'command'")

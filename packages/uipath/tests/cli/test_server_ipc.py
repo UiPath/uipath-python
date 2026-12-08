@@ -943,3 +943,52 @@ class TestPooledTokenRefresh:
         assert result.exitCode == 1
         assert (result.error or "").startswith("streamOutputOverIpc needs a 'jobKey'")
         assert events == []
+
+
+async def test_todays_server_refuses_a_resume_from_another_runtime() -> None:
+    from uipath._cli._server_admission import Admission
+    from uipath._cli._server_contract import PythonJobSettings
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    request = _server_core_request(
+        resumeVersion=1, job=PythonJobSettings(runtimeVersion="1.0.0")
+    )
+
+    result = await service.RunJob(request)
+
+    assert (result.exitCode, result.reason) == (78, "runtime_mismatch")
+    assert result.error is not None and "1.0.0" in result.error
+
+
+async def test_todays_server_refuses_another_tenant() -> None:
+    from uipath._cli._server_admission import Admission
+    from uipath._cli._server_contract import PythonJobSettings
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    first = _server_core_request(
+        command="does_not_exist", job=PythonJobSettings(tenantId="t1")
+    )
+    other = _server_core_request(job=PythonJobSettings(tenantId="t2"))
+
+    await service.RunJob(first)
+    result = await service.RunJob(other)
+
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+
+
+async def test_an_untyped_resume_is_not_refused() -> None:
+    from uipath._cli._server_admission import Admission
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    request = _server_core_request(resumeVersion=1, command="does_not_exist")
+
+    result = await service.RunJob(request)
+
+    assert result.reason == "failed"
+    assert "Unknown command" in (result.error or "")
+
+
+def _server_core_request(**fields: Any) -> Any:
+    from uipath._cli._server_contract import PythonServerRunRequest
+
+    return PythonServerRunRequest(**{"jobKey": "job-1", "command": "run", **fields})
