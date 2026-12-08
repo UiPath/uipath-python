@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 from urllib.parse import quote, urlparse
 
 import httpx
+from typing_extensions import Unpack
 from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
@@ -28,6 +29,7 @@ from ..orchestrator._attachments_service import AttachmentsService
 from ..orchestrator._folder_service import FolderService
 from .summarization import (
     SummarizationRun,
+    SummarizeArguments,
     Summary,
     SummaryCitation,
     SummaryFormat,
@@ -719,40 +721,33 @@ class SummarizationService(FolderContext, BaseService):
 
     # --- summarize ---
 
+    def _check_summarize(self, arguments: SummarizeArguments) -> None:
+        _check_start_arguments(
+            arguments.get("source_path"),
+            arguments.get("attachment_id"),
+            arguments.get("output_format", SummaryFormat.MARKDOWN),
+            arguments.get("output_schema"),
+        )
+
     @traced(name="summarization_summarize", run_type="uipath")
     def summarize(
         self,
         *,
-        prompt: str,
-        source_path: Optional[str] = None,
-        attachment_id: Optional[Union[str, uuid.UUID]] = None,
-        output_format: SummaryFormat = SummaryFormat.MARKDOWN,
-        output_schema: Union[str, Mapping[str, Any], None] = None,
-        variables: Optional[Mapping[str, str]] = None,
-        model: Optional[str] = None,
-        page_range: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[SummarizeArguments],
     ) -> Summary:
         """Summarize a document: start a run, wait for it, and read its summary.
 
-        See `start` for the run's arguments. If the wait runs out, the run
-        keeps going: catch `SummarizationTimeoutError` and call `wait` with
-        its `run_id` instead of calling `summarize` again.
+        Takes `start`'s arguments, plus `timeout`. If the wait runs out, the
+        run keeps going: catch `SummarizationTimeoutError` and call `wait`
+        with its `run_id` instead of calling `summarize` again.
 
         Args:
-            prompt (str): What the summary is for and what it covers.
-            source_path (Optional[str]): A local file to summarize.
-            attachment_id (Optional[Union[str, uuid.UUID]]): An Orchestrator attachment to summarize.
-            output_format (SummaryFormat): The summary's format. Defaults to Markdown.
-            output_schema (Union[str, Mapping[str, Any], None]): A JSON Schema; needs `SummaryFormat.JSON`.
-            variables (Optional[Mapping[str, str]]): A value for each `{{name}}` placeholder.
-            model (Optional[str]): A model to use instead of Summarize's default.
-            page_range (Optional[str]): The pages to summarize, for example `1-3,5`.
             timeout (float): Seconds to wait for the run. Defaults to 600.
-            folder_key (Optional[str]): The key of the folder to run in.
-            folder_path (Optional[str]): The path of the folder to run in.
+            **arguments (Unpack[SummarizeArguments]): `start`'s arguments:
+                `prompt` (required), `source_path` or `attachment_id`,
+                `output_format`, `output_schema`, `variables`, `model`,
+                `page_range`, and `folder_key` or `folder_path`.
 
         Returns:
             Summary: The summary and its citations.
@@ -788,56 +783,27 @@ class SummarizationService(FolderContext, BaseService):
                 print(citation.path, citation.pages)
             ```
         """
-        _check_start_arguments(source_path, attachment_id, output_format, output_schema)
-        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
-        run = self.start(
-            prompt=prompt,
-            source_path=source_path,
-            attachment_id=attachment_id,
-            output_format=output_format,
-            output_schema=output_schema,
-            variables=variables,
-            model=model,
-            page_range=page_range,
-            folder_key=resolved_folder_key,
+        self._check_summarize(arguments)
+        folder_key = self._resolve_folder_key(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
-        return self.wait(run.run_id, timeout=timeout, folder_key=resolved_folder_key)
+        run = self.start(**arguments, folder_key=folder_key)
+        return self.wait(run.run_id, timeout=timeout, folder_key=folder_key)
 
     @traced(name="summarization_summarize_async", run_type="uipath")
     async def summarize_async(
         self,
         *,
-        prompt: str,
-        source_path: Optional[str] = None,
-        attachment_id: Optional[Union[str, uuid.UUID]] = None,
-        output_format: SummaryFormat = SummaryFormat.MARKDOWN,
-        output_schema: Union[str, Mapping[str, Any], None] = None,
-        variables: Optional[Mapping[str, str]] = None,
-        model: Optional[str] = None,
-        page_range: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[SummarizeArguments],
     ) -> Summary:
         """Asynchronously summarize a document: start a run, wait for it, and read its summary.
 
         See `summarize` for the arguments, return value and errors.
         """
-        _check_start_arguments(source_path, attachment_id, output_format, output_schema)
-        resolved_folder_key = await self._resolve_folder_key_async(
-            folder_key, folder_path
+        self._check_summarize(arguments)
+        folder_key = await self._resolve_folder_key_async(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
-        run = await self.start_async(
-            prompt=prompt,
-            source_path=source_path,
-            attachment_id=attachment_id,
-            output_format=output_format,
-            output_schema=output_schema,
-            variables=variables,
-            model=model,
-            page_range=page_range,
-            folder_key=resolved_folder_key,
-        )
-        return await self.wait_async(
-            run.run_id, timeout=timeout, folder_key=resolved_folder_key
-        )
+        run = await self.start_async(**arguments, folder_key=folder_key)
+        return await self.wait_async(run.run_id, timeout=timeout, folder_key=folder_key)

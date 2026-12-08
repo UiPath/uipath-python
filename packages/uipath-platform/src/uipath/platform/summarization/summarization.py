@@ -1,9 +1,11 @@
 """Models for Summarize runs on the Enterprise Context Service (ECS)."""
 
+import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import Required, TypedDict
 
 
 class SummaryFormat(str, Enum):
@@ -116,3 +118,21 @@ class Summary(BaseModel):
         default_factory=list,
         description="Marker citations in marker order, then JSON Pointer citations in the order ECS gave them.",
     )
+
+
+class SummarizeArguments(TypedDict, total=False):
+    """The arguments of `SummarizationService.start`, which `summarize` takes too.
+
+    See `start` for what each one means.
+    """
+
+    prompt: Required[str]
+    source_path: Optional[str]
+    attachment_id: Optional[Union[str, uuid.UUID]]
+    output_format: SummaryFormat
+    output_schema: Union[str, Mapping[str, Any], None]
+    variables: Optional[Mapping[str, str]]
+    model: Optional[str]
+    page_range: Optional[str]
+    folder_key: Optional[str]
+    folder_path: Optional[str]
