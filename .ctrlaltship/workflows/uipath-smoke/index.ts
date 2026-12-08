@@ -47,7 +47,7 @@ export const uipathSmoke = defineWorkflow({
       [
         "sh",
         "-c",
-        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -v -E 'automationtracker|Traces/v3|featureFlags|Response Content' | grep -B45 -m1 'Connection error' | cut -c1-240",
+        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -E 'connect_tcp|ConnectError|ProxyError|gaierror|Errno|SSLError|CERTIFICATE|ConnectTimeout|APIConnectionError|Caused by|cause' | cut -c1-260 | sort | uniq -c | head -40",
       ],
       UIPATH_ENV,
     );
