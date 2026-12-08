@@ -37,11 +37,14 @@ class FakeFactory:
         reusable: bool = True,
         delay: float = 0.0,
         exits_on_detach: bool = True,
+        dead_on_arrival: bool = False,
     ) -> None:
         self.model = "spawn"
         self.reusable = reusable
         self.delay = delay
         self.exits_on_detach = exits_on_detach
+        self.dead_on_arrival = dead_on_arrival
+        self.created_event = asyncio.Event()
         self.calls = 0
         self.workers: list[Worker] = []
         self.cancelled = 0
@@ -75,7 +78,10 @@ class FakeFactory:
         worker.client = FakeClient(tree, self.exits_on_detach)
         worker.proxy = object()
         worker.label = f"worker {worker_id}"
+        if self.dead_on_arrival:
+            tree.exit(1)
         self.workers.append(worker)
+        self.created_event.set()
         return worker
 
     async def aclose(self) -> None:
@@ -491,3 +497,110 @@ async def test_attach_and_detach_against_a_real_worker() -> None:
     finally:
         await detach(worker)
         remove_stale_pipe(pipe)
+
+
+async def test_a_clean_release_feeds_a_waiting_caller(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=0)
+    first = await pool.acquire()
+    factory.delay = 0.2
+    waiter = asyncio.ensure_future(pool.acquire())
+    await settle()
+
+    pool.release(first, clean=True)
+
+    assert await asyncio.wait_for(waiter, 1.0) is first
+    assert pool.ready_count == 0
+    await until(lambda: pool.ready_count == 1)
+    assert factory.created == 2
+    assert factory.workers[1] is not first
+
+
+async def test_a_cancelled_acquire_leaves_no_waiter_behind(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory(delay=0.1)
+    pool = make_pool(factory, spares=0)
+    task = asyncio.ensure_future(pool.acquire())
+    await settle()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await until(lambda: pool.ready_count == 1)
+
+    worker = await asyncio.wait_for(pool.acquire(), 0.05)
+    assert worker is factory.workers[0]
+    assert pool.ready_count == 0
+
+
+async def test_a_cancelled_acquire_that_was_already_given_a_worker_gives_it_back(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=0)
+    first = await pool.acquire()
+    factory.delay = 30.0
+    task = asyncio.ensure_future(pool.acquire())
+    await settle()
+
+    pool.release(first, clean=True)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pool.ready_count == 1
+    assert first.jobs_run == 1
+    assert await asyncio.wait_for(pool.acquire(), 0.05) is first
+    assert first.jobs_run == 2
+    assert pool.ready_count == 0
+
+
+async def test_a_cancelled_acquire_after_aclose_retires_its_worker(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory(delay=0.05)
+    pool = make_pool(factory, spares=0)
+    task = asyncio.ensure_future(pool.acquire())
+    await factory.created_event.wait()
+
+    task.cancel()
+    await pool.aclose()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await settle()
+
+    assert pool.ready_count == 0
+    assert fake(factory.workers[0]).closed is True
+
+
+async def test_a_worker_that_dies_right_after_it_starts_fails_the_waiting_job(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory(dead_on_arrival=True)
+    pool = make_pool(factory, spares=0)
+
+    with pytest.raises(WorkerUnavailable, match="exited right after it started"):
+        await asyncio.wait_for(pool.acquire(), 2.0)
+
+    await settle()
+    assert fake(factory.workers[0]).closed is True
+    assert factory.calls == 1
+
+
+async def test_a_spare_that_dies_right_after_it_starts_is_not_replaced_in_a_loop(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=1)
+    await pool.start()
+    factory.dead_on_arrival = True
+    await pool.acquire()
+
+    await settle()
+    await asyncio.sleep(0.05)
+
+    assert factory.calls == 2
+    assert pool.ready_count == 0
