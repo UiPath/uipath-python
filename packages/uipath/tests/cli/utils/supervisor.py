@@ -126,11 +126,17 @@ class FakeTree:
         self.survives_kill = survives_kill
         self.killed = False
         self.closed = False
+        self.members: list[int] | None = None
         self._code: int | None = None
         self._exited = asyncio.Event()
 
     def alive(self) -> bool:
         return self._code is None
+
+    def pids(self) -> list[int]:
+        if self._code is not None:
+            return []
+        return [self.pid] if self.members is None else list(self.members)
 
     def kill(self) -> None:
         self.killed = True

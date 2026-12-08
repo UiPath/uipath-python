@@ -40,6 +40,7 @@ from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, WorkerUnavailable, detach
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
+    forget_process_scan,
     remove_stale_pipe,
     spawn_tree,
 )
@@ -255,6 +256,33 @@ async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
     assert await worker.tree.wait(10) == 137
     assert worker.tree.alive() is False
     assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_forked_workers_pids_hold_the_worker(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+    forget_process_scan()
+
+    assert worker.tree.pids() == [worker.tree.pid]
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_forked_workers_pids_are_empty_after_it_exited(
+    factory: ForkFactory, workers: list[Worker]
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+
+    worker.tree.kill()
+    assert await worker.tree.wait(10) == 137
+    forget_process_scan()
+
+    assert worker.tree.pids() == []
 
 
 @linux_only
