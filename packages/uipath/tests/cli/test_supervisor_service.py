@@ -86,6 +86,7 @@ class FakeSource:
 
     def __init__(self, survives_kill: bool = False) -> None:
         self.survives_kill = survives_kill
+        self.members: list[int] | None = None
         self.acquire_count = 0
         self.acquire_gate: asyncio.Event | None = None
         self.acquire_error: Exception | None = None
@@ -106,10 +107,12 @@ class FakeSource:
                 raise
         if self.acquire_error is not None:
             raise self.acquire_error
+        tree = FakeTree(survives_kill=self.survives_kill)
+        tree.members = self.members
         worker = Worker(
             worker_id=f"w{len(self.workers) + 1}",
             pipe_name="pipe",
-            tree=cast(Any, FakeTree(survives_kill=self.survives_kill)),
+            tree=cast(Any, tree),
             proxy=FakeWorkerProxy(),
             label=f"worker w{len(self.workers) + 1}",
         )
@@ -1100,3 +1103,45 @@ async def test_a_crashed_job_still_reports_its_duration(
     assert result.usage is not None
     assert result.usage.durationSeconds > 0
     assert result.usage.peakMemoryMb == 10
+
+
+async def test_a_sample_of_a_worker_without_processes_is_not_a_sample(
+    source: FakeSource,
+) -> None:
+    source.members = []
+    probe = Probe(0)
+    service = sampled(source, probe)
+    run, worker = await start_request(service, source, limited(256))
+    await asyncio.sleep(0.05)
+    worker.proxy.finish()
+    result = await outcome(run)
+    assert result.usage is not None
+    assert result.usage.peakMemoryMb is None
+    assert result.usage.durationSeconds > 0
+    assert probe.calls == []
+
+
+async def test_a_sampler_that_ends_with_an_error_is_logged_and_the_job_still_ends(
+    source: FakeSource,
+) -> None:
+    gate = threading.Event()
+    service = sampled(source, Probe(300 * MIB, gate=gate))
+    records = Records()
+    _service.logger.addHandler(records)
+    try:
+        run, worker = await start_request(service, source, limited(256))
+
+        def failing_kill() -> None:
+            raise OSError("cannot kill")
+
+        cast(Any, worker.tree).kill = failing_kill
+        gate.set()
+        result = await outcome(run)
+    finally:
+        _service.logger.removeHandler(records)
+    assert result.reason == "memory_limit"
+    assert source.released == [(worker, False)]
+    assert len(records.records) == 2
+    assert "cannot kill" in "".join(
+        str(r.exc_info[1]) for r in records.records if r.exc_info
+    )

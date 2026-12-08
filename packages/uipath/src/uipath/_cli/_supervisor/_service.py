@@ -297,7 +297,13 @@ class SupervisorService(IPythonRuntimeServer):
         finally:
             sampling.set()
             if sampler is not None:
-                await asyncio.gather(sampler, return_exceptions=True)
+                (ended,) = await asyncio.gather(sampler, return_exceptions=True)
+                if isinstance(ended, Exception):
+                    logger.warning(
+                        "Memory sampling of job %s ended with an error",
+                        name,
+                        exc_info=ended,
+                    )
         result, clean = await self._outcome(job, worker, call, name)
         result = self._with_usage(job, result)
         if job.killed:
@@ -324,11 +330,16 @@ class SupervisorService(IPythonRuntimeServer):
     ) -> None:
         memory = self._memory
         assert memory is not None
+
+        def read() -> int | None:
+            pids = list(worker.tree.pids())
+            return memory(pids) if pids else None
+
         settings = job.request.job
         limit = settings.memoryLimitMb if settings is not None else None
         while True:
             try:
-                used = await asyncio.to_thread(lambda: memory(worker.tree.pids()))
+                used = await asyncio.to_thread(read)
             except Exception:
                 logger.warning(
                     "Sampling the memory of job %s failed; it is no longer sampled",
@@ -475,9 +486,11 @@ class SupervisorService(IPythonRuntimeServer):
             return
         job.killed = True
         job.ending.set()
-        worker.tree.kill()
-        if job.call is not None:
-            job.call.cancel()
+        try:
+            worker.tree.kill()
+        finally:
+            if job.call is not None:
+                job.call.cancel()
 
     async def _kill(self, job: _Job, worker: Worker) -> bool:
         self._kill_now(job, worker)
