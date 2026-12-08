@@ -1,0 +1,6 @@
+"""Settings of the supervisor process."""
+
+from uipath._cli._server_contract import STOP_ESCALATION_SECONDS, STOP_GRACE_SECONDS
+
+COOPERATIVE_STOP_TIMEOUT_SECONDS = STOP_GRACE_SECONDS + STOP_ESCALATION_SECONDS + 2.0
+KILL_CONFIRM_SECONDS = 10.0

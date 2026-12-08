@@ -86,8 +86,9 @@ async def read_pid(path: Path, timeout: float = 10.0) -> int:
 class FakeTree:
     """A `ProcessTree` without a process: it "exits" when told to."""
 
-    def __init__(self, pid: int = 4242) -> None:
+    def __init__(self, pid: int = 4242, survives_kill: bool = False) -> None:
         self.pid = pid
+        self.survives_kill = survives_kill
         self.killed = False
         self.closed = False
         self._code: int | None = None
@@ -98,7 +99,8 @@ class FakeTree:
 
     def kill(self) -> None:
         self.killed = True
-        self.exit(137)
+        if not self.survives_kill:
+            self.exit(137)
 
     def exit(self, code: int) -> None:
         if self._code is None:
