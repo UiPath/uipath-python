@@ -81,3 +81,41 @@ async def read_pid(path: Path, timeout: float = 10.0) -> int:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"no pid in {path}") from None
             await asyncio.sleep(0.05)
+
+
+class FakeTree:
+    """A `ProcessTree` without a process: it "exits" when told to."""
+
+    def __init__(self, pid: int = 4242) -> None:
+        self.pid = pid
+        self.killed = False
+        self.closed = False
+        self._code: int | None = None
+        self._exited = asyncio.Event()
+
+    def alive(self) -> bool:
+        return self._code is None
+
+    def kill(self) -> None:
+        self.killed = True
+        self.exit(137)
+
+    def exit(self, code: int) -> None:
+        if self._code is None:
+            self._code = code
+        self._exited.set()
+
+    async def wait(self, timeout: float) -> int | None:
+        try:
+            await asyncio.wait_for(self._exited.wait(), timeout)
+        except asyncio.TimeoutError:
+            return None
+        return self._code
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
