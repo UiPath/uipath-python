@@ -297,26 +297,51 @@ class TestParse:
         ]
 
     @pytest.mark.parametrize(
-        ("import_line", "fragment"),
+        ("source", "receiver"),
         [
-            ("from uipath.resources import resource as r", "imported as `r`"),
             (
-                "import uipath.resources",
-                "`import uipath.resources` binds the SDK helper under a module path",
+                'from uipath.resources import resource as r\n\n\nclass ProjectResources:\n    q = r.queue(name="Review")\n',
+                "r",
             ),
-            ("import uipath.resources as ur", "`import uipath.resources` binds"),
+            (
+                'from uipath import resources\n\n\nclass ProjectResources:\n    q = resources.resource.queue(name="Review")\n',
+                "resources.resource",
+            ),
+            (
+                'import uipath.resources as m\n\n\nclass ProjectResources:\n    q = m.resource.queue(name="Review")\n',
+                "m.resource",
+            ),
+            (
+                'import uipath.resources\n\n\nclass ProjectResources:\n    q = uipath.resources.resource.queue(name="Review")\n',
+                "uipath.resources.resource",
+            ),
         ],
+        ids=["as-alias", "from-package", "module-alias", "full-path"],
     )
-    def test_the_helper_imported_under_another_name_is_a_diagnostic(
-        self, import_line: str, fragment: str
+    def test_a_call_that_reaches_the_helper_under_another_name_is_a_diagnostic(
+        self, source: str, receiver: str
     ) -> None:
-        source = f'{import_line}\n\n\nclass ProjectResources:\n    q = r.queue(name="Review")\n'
         parsed = parse_declarations(source, FILE)
         assert parsed.resources == []
-        assert len(parsed.diagnostics) == 1
-        assert parsed.diagnostics[0].startswith(f"{FILE}:1: ")
-        assert fragment in parsed.diagnostics[0]
-        assert not parsed.imports_helper
+        assert parsed.diagnostics == [
+            f"{FILE}:5: {receiver}.queue() reaches the SDK helper under another name; declarations are read only as resource.<kind>(...); skipped"
+        ]
+
+    def test_an_import_used_only_for_annotations_is_fine(self) -> None:
+        source = (
+            "import uipath.resources\nfrom uipath.resources import resource\n\n\n"
+            'class ProjectResources:\n    q: uipath.resources.ResourceHandle = resource.queue(name="Review")\n'
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.diagnostics == []
+        assert [d.name for d in parsed.resources] == ["Review"]
+        assert parsed.imports_helper
+
+    def test_an_unrelated_object_with_a_queue_method_is_not_a_declaration(self) -> None:
+        source = 'from uipath.resources import resource\nimport boto3\n\n\nclass ProjectResources:\n    q = boto3.queue(name="Other")\n    r = resource.queue(name="Review")\n'
+        parsed = parse_declarations(source, FILE)
+        assert parsed.diagnostics == []
+        assert [d.name for d in parsed.resources] == ["Review"]
 
     def test_an_import_below_the_class_does_not_count(self) -> None:
         source = "class ProjectResources:\n    pass\n\n\nfrom uipath.resources import resource\n"
@@ -363,6 +388,35 @@ class TestParse:
             "attempt",
             "failure",
             "handle",
+        }
+
+    def test_names_bound_in_match_cases_are_taken(self) -> None:
+        source = src(
+            """
+            import os
+
+
+            class ProjectResources:
+                match os.name:
+                    case "nt":
+                        review = 42
+                    case [first, *rest]:
+                        pass
+                    case {"k": value, **extra}:
+                        pass
+                    case str() as whole:
+                        pass
+            """
+        )
+        parsed = parse_declarations(source, FILE)
+        assert parsed.project_resources is not None
+        assert parsed.project_resources.taken == {
+            "review",
+            "first",
+            "rest",
+            "value",
+            "extra",
+            "whole",
         }
 
     @pytest.mark.parametrize(
@@ -647,6 +701,41 @@ class TestRemove:
 
 
 class TestWriteDeclarationsFile:
+    def test_concurrent_writers_never_lose_a_line(self, tmp_path) -> None:
+        import threading
+
+        path = tmp_path / "uipath_resources.py"
+        path.write_text("")
+        errors: list[BaseException] = []
+
+        def append(line: str) -> None:
+            for _ in range(200):
+                current = path.read_text() if path.exists() else ""
+                file = DeclarationsFile(
+                    path=str(path),
+                    relative_path="uipath_resources.py",
+                    content=current,
+                    exists=True,
+                )
+                try:
+                    write_declarations_file(file, current + line + "\n")
+                    return
+                except DeclarationsChangedError:
+                    continue
+            errors.append(AssertionError(f"{line} never got written"))
+
+        threads = [
+            threading.Thread(target=append, args=(f"line_{i} = {i}",)) for i in range(8)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        assert sorted(path.read_text().splitlines()) == sorted(
+            f"line_{i} = {i}" for i in range(8)
+        )
+
     def test_writes_through_a_temporary_file_and_leaves_none_behind(
         self, tmp_path
     ) -> None:
@@ -850,6 +939,74 @@ class TestDeriveBindings:
         assert derived.document["version"] == "2.1"
         assert [r["key"] for r in derived.document["resources"]] == ["Q"]
         assert base["resources"] == []
+
+    def test_a_hand_written_entry_for_a_different_resource_with_the_same_key_is_an_error(
+        self,
+    ) -> None:
+        base = {
+            "version": "2.0",
+            "resources": [
+                {
+                    "resource": "asset",
+                    "key": "Review.Shared",
+                    "value": {
+                        "name": {
+                            "defaultValue": "Review.Shared",
+                            "isExpression": False,
+                            "displayName": "Name",
+                        },
+                        "folderPath": {
+                            "defaultValue": ".",
+                            "isExpression": False,
+                            "displayName": "Folder Path",
+                        },
+                    },
+                }
+            ],
+        }
+        derived = derive_bindings(
+            [Declaration(kind="asset", name="Review", folder_path="Shared")], base
+        )
+        assert len(derived.errors) == 1
+        assert (
+            'would replace the hand-written binding "Review.Shared" for asset "Review.Shared" without a folder'
+            in derived.errors[0]
+        )
+
+    def test_a_hand_written_entry_for_the_same_resource_is_replaced(self) -> None:
+        base = {
+            "version": "2.0",
+            "resources": [
+                {
+                    "resource": "Asset",
+                    "key": "Review.Shared",
+                    "value": {
+                        "name": {
+                            "defaultValue": "Review",
+                            "isExpression": False,
+                            "displayName": "Name",
+                        },
+                        "folderPath": {
+                            "defaultValue": "Shared",
+                            "isExpression": False,
+                            "displayName": "Folder Path",
+                        },
+                    },
+                    "metadata": {"BindingsVersion": "2.0"},
+                }
+            ],
+        }
+        derived = derive_bindings(
+            [
+                Declaration(
+                    kind="asset", name="Review", folder_path="Shared", type="text"
+                )
+            ],
+            base,
+        )
+        assert derived.errors == []
+        assert (derived.kept, derived.derived) == (0, 1)
+        assert derived.document["resources"][0]["metadata"]["Source"] == "code"
 
     def test_connections_are_the_same_resource_whatever_their_label(self) -> None:
         declared = [

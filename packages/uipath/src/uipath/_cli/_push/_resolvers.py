@@ -73,11 +73,18 @@ async def _resolve_connection(
         )
 
     resource_name: str = connection.name
-    folder_path: str = connection.folder.get("path")
+    folder_path: str | None = connection.folder.get("path")
 
-    found = await _find_in_resource_catalog(
-        resource_catalog, "connection", resource_name, folder_path
-    )
+    if folder_path is None:
+        # The connection's folder has no path to list in; the catalog is
+        # searched across the tenant for the connection with this very id.
+        found = await _search_tenant_by_key(
+            resource_catalog, ResourceType.CONNECTION, resource_name, connection_key
+        )
+    else:
+        found = await _find_in_resource_catalog(
+            resource_catalog, "connection", resource_name, folder_path
+        )
     if found is None:
         return Skip(
             message=(
@@ -168,10 +175,11 @@ async def _find_in_resource_catalog(
         await resources.aclose()
 
 
-async def _search_tenant(
+async def _tenant_matches(
     resource_catalog: ResourceCatalogService, catalog_type: ResourceType, name: str
-) -> Resource | None:
-    """The tenant's resource of ``catalog_type`` named exactly ``name`` (case-insensitive) that sits in a folder, or None."""
+) -> list[Resource]:
+    """Every tenant resource of ``catalog_type`` named exactly ``name`` (case-insensitive) that sits in a folder."""
+    matches: list[Resource] = []
     resources = resource_catalog.search_async(name=name, resource_types=[catalog_type])
     try:
         async for resource in resources:
@@ -180,9 +188,47 @@ async def _search_tenant(
                 and resource.resource_type.lower() == catalog_type.value
                 and resource.folders
             ):
-                return resource
+                matches.append(resource)
     finally:
         await resources.aclose()
+    return matches
+
+
+async def _search_tenant(
+    resource_catalog: ResourceCatalogService, catalog_type: ResourceType, name: str
+) -> Resource | None:
+    """The one tenant resource of ``catalog_type`` named ``name``, or None.
+
+    Raises:
+        ValueError: The name matches resources in several folders. A folderless
+            declaration cannot say which one is meant, so the push stops rather
+            than bind whichever the catalog listed first.
+    """
+    matches = await _tenant_matches(resource_catalog, catalog_type, name)
+    if len(matches) > 1:
+        folders = ", ".join(
+            sorted(
+                {f"'{folder.path}'" for match in matches for folder in match.folders}
+            )
+        )
+        raise ValueError(
+            f"{catalog_type.value} '{name}' exists in several folders ({folders}), and "
+            f"its declaration names none. Bind it with a hand-written bindings.json "
+            f"entry that names the folder, then push again."
+        )
+    return matches[0] if matches else None
+
+
+async def _search_tenant_by_key(
+    resource_catalog: ResourceCatalogService,
+    catalog_type: ResourceType,
+    name: str,
+    key: str,
+) -> Resource | None:
+    """The tenant resource of ``catalog_type`` named ``name`` whose catalog key is ``key``, or None."""
+    for match in await _tenant_matches(resource_catalog, catalog_type, name):
+        if match.resource_key == key:
+            return match
     return None
 
 

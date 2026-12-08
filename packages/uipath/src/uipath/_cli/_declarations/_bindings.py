@@ -179,14 +179,22 @@ def derive_bindings(
         derived[identity] = binding_entry(declaration)
         first_declared[identity] = declaration
 
-    kept = [
-        entry
-        for entry in (base or {}).get("resources", [])
-        if isinstance(entry, dict)
-        and not is_derived_binding(entry)
-        and binding_identity(str(entry.get("resource", "")), str(entry.get("key", "")))
-        not in derived
-    ]
+    kept: list[dict[str, Any]] = []
+    for entry in (base or {}).get("resources", []):
+        if not isinstance(entry, dict) or is_derived_binding(entry):
+            continue
+        identity = binding_identity(
+            str(entry.get("resource", "")), str(entry.get("key", ""))
+        )
+        declared_here = first_declared.get(identity)
+        if declared_here is None:
+            kept.append(entry)
+        elif not _same_resource(entry, declared_here):
+            errors.append(
+                f"{_describe(declared_here)} would replace the hand-written binding "
+                f'"{entry.get("key")}" for {_describe_entry(entry)}, a different resource '
+                f"with the same key; rename one of them or remove the hand-written entry."
+            )
     # The base document is kept whole; only what the declarations own changes.
     document: dict[str, Any] = dict(base) if base else {}
     if not isinstance(document.get("version"), str):
@@ -199,6 +207,37 @@ def derive_bindings(
         warnings=warnings,
         errors=errors,
     )
+
+
+def _entry_value(entry: dict[str, Any], field: str) -> str | None:
+    value = entry.get("value")
+    if not isinstance(value, dict) or not isinstance(value.get(field), dict):
+        return None
+    default = value[field].get("defaultValue")
+    return default if isinstance(default, str) else None
+
+
+def _same_resource(entry: dict[str, Any], declaration: Declaration) -> bool:
+    """Whether a hand-written binding names the resource a declaration does, beyond sharing its key: for a connection its id, otherwise its name and folder."""
+    if declaration.kind == CONNECTION_KIND:
+        return _entry_value(entry, "ConnectionId") == declaration.id
+    name = _entry_value(entry, "name")
+    folder = _entry_value(entry, "folderPath")
+    if name is None:
+        return True  # Nothing to compare: the entry says only what its key says.
+    declared_folder = declaration.folder_path or _PROJECT_FOLDER
+    return name == declaration.name and (folder or _PROJECT_FOLDER) == declared_folder
+
+
+def _describe_entry(entry: dict[str, Any]) -> str:
+    name = _entry_value(entry, "name") or _entry_value(entry, "ConnectionId") or ""
+    folder = _entry_value(entry, "folderPath")
+    where = (
+        f' in folder "{folder}"'
+        if folder and folder != _PROJECT_FOLDER
+        else " without a folder"
+    )
+    return f'{entry.get("resource")} "{name}"{where}'
 
 
 def _describe(declaration: Declaration) -> str:

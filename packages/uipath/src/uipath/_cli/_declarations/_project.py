@@ -1,8 +1,12 @@
 """Where a project keeps its declarations and bindings files."""
 
+import hashlib
 import os
+import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Iterator
 
 from uipath.platform.constants import PYTHON_CONFIGURATION_FILE, UIPATH_BINDINGS_FILE
 
@@ -89,39 +93,67 @@ def read_declarations_file(root: str) -> DeclarationsFile:
     )
 
 
+@contextmanager
+def _exclusive_lock(path: str) -> Iterator[None]:
+    """An exclusive, machine-wide lock for editing ``path``, held on a lock file in the temp directory so nothing lands in the project."""
+    digest = hashlib.sha1(os.path.abspath(path).encode("utf-8")).hexdigest()
+    lock_path = os.path.join(tempfile.gettempdir(), f"uipath-resources-{digest}.lock")
+    with open(lock_path, "a+") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def write_declarations_file(file: DeclarationsFile, content: str) -> None:
     """Writes ``content`` to the declarations file, creating it when needed.
 
-    The text goes to a temporary file beside it that then replaces the file,
-    so a failed write never leaves a truncated ``uipath_resources.py``. The
-    file is compared with what was read first, so two commands editing it at
-    once cannot silently drop each other's declaration.
+    Under a lock, the file is compared with what the command read, then the
+    text goes to a temporary file beside it that replaces the file. So a
+    failed write never leaves a truncated ``uipath_resources.py``, and of two
+    commands editing it at once the second sees the first's change and stops
+    instead of overwriting it.
 
     Raises:
         DeclarationsChangedError: The file no longer reads as it did when the
             command started.
     """
-    current = ""
-    if os.path.isfile(file.path):
-        with open(file.path, encoding="utf-8", newline="") as f:
-            current = f.read()
-    if current != file.content:
-        raise DeclarationsChangedError(
-            f"{file.relative_path} changed while the command ran; nothing was written. "
-            f"Run the command again."
+    with _exclusive_lock(file.path):
+        current = ""
+        if os.path.isfile(file.path):
+            with open(file.path, encoding="utf-8", newline="") as f:
+                current = f.read()
+        if current != file.content:
+            raise DeclarationsChangedError(
+                f"{file.relative_path} changed while the command ran; nothing was written. "
+                f"Run the command again."
+            )
+        folder = os.path.dirname(file.path) or "."
+        handle, temporary = tempfile.mkstemp(
+            prefix=".uipath_resources-", suffix=".py.tmp", dir=folder
         )
-    folder = os.path.dirname(file.path) or "."
-    handle, temporary = tempfile.mkstemp(
-        prefix=".uipath_resources-", suffix=".py.tmp", dir=folder
-    )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-        os.replace(temporary, file.path)
-    except BaseException:
-        if os.path.exists(temporary):
-            os.remove(temporary)
-        raise
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
+                f.write(content)
+            os.replace(temporary, file.path)
+        except BaseException:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+            raise
 
 
 def bindings_path(root: str) -> str:

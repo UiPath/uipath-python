@@ -269,7 +269,21 @@ def _bound_names(statement: ast.stmt) -> set[str]:
                     if item.name:
                         bound.add(item.name)
                     bound |= set().union(*(_bound_names(s) for s in item.body))
+                elif isinstance(item, ast.match_case):
+                    bound |= _pattern_captures(item.pattern)
+                    bound |= set().union(*(_bound_names(s) for s in item.body))
     return bound
+
+
+def _pattern_captures(pattern: ast.pattern) -> set[str]:
+    """The names a ``match`` case pattern binds: ``case Point(x=x)``, ``case [first, *rest]``, ``case {**extra}``, ``case _ as whole``."""
+    captures: set[str] = set()
+    for node in ast.walk(pattern):
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            captures.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            captures.add(node.rest)
+    return captures
 
 
 def _statement_value(statement: ast.stmt) -> ast.expr | None:
@@ -328,36 +342,68 @@ def _imports_helper(tree: ast.Module, before_line: int | None) -> bool:
     return False
 
 
-def _helper_alias_diagnostics(tree: ast.Module, file_name: str) -> list[str]:
-    """One line per import that binds the SDK helper under another name: calls through it would run but never be read as declarations."""
+def _helper_aliases(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """How the module can reach the SDK helper other than as ``resource``.
+
+    Returns the names bound to the helper itself (``from uipath.resources import
+    resource as r``) and the names bound to its module (``import uipath.resources
+    as m``, ``from uipath import resources``, the ``uipath`` of a plain
+    ``import uipath.resources``), through which ``<module>.resource`` is the helper.
+    """
     from ._model import SDK_MODULE
 
-    diagnostics: list[str] = []
+    helper_names: set[str] = set()
+    module_names: set[str] = set()
+    parent, _, leaf = SDK_MODULE.rpartition(".")
     for statement in tree.body:
-        if (
-            isinstance(statement, ast.ImportFrom)
-            and statement.level == 0
-            and statement.module == SDK_MODULE
-        ):
-            for alias in statement.names:
-                if alias.name == SDK_HELPER_NAME and alias.asname not in (
-                    None,
-                    SDK_HELPER_NAME,
-                ):
-                    diagnostics.append(
-                        f"{file_name}:{statement.lineno}: the SDK helper is imported as "
-                        f"`{alias.asname}`; declarations are read only as resource.<kind>(...), "
-                        f"so import it as `resource`"
-                    )
+        if isinstance(statement, ast.ImportFrom) and statement.level == 0:
+            if statement.module == SDK_MODULE:
+                for alias in statement.names:
+                    if alias.name == SDK_HELPER_NAME and alias.asname not in (
+                        None,
+                        SDK_HELPER_NAME,
+                    ):
+                        helper_names.add(alias.asname)  # type: ignore[arg-type]
+            elif statement.module == parent:
+                for alias in statement.names:
+                    if alias.name == leaf:
+                        module_names.add(alias.asname or alias.name)
         elif isinstance(statement, ast.Import):
             for alias in statement.names:
-                if alias.name == SDK_MODULE or alias.name.startswith(SDK_MODULE + "."):
-                    diagnostics.append(
-                        f"{file_name}:{statement.lineno}: `import {alias.name}` binds the SDK "
-                        f"helper under a module path; declarations are read only as "
-                        f"resource.<kind>(...), so use `from {SDK_MODULE} import {SDK_HELPER_NAME}`"
-                    )
-    return diagnostics
+                if alias.name == SDK_MODULE:
+                    module_names.add(alias.asname or parent)
+    return helper_names, module_names
+
+
+def _dotted(node: ast.expr) -> str | None:
+    """``a.b.c`` for an attribute chain of names, else None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return None if base is None else f"{base}.{node.attr}"
+    return None
+
+
+def _call_through_alias(
+    call: ast.Call, helper_names: set[str], module_names: set[str]
+) -> str | None:
+    """The receiver of a ``<something>.<method>(...)`` call that reaches the SDK helper under another name, or None."""
+    from ._model import SDK_MODULE
+
+    func = call.func
+    if not isinstance(func, ast.Attribute) or func.attr not in KIND_METHODS:
+        return None
+    receiver = _dotted(func.value)
+    if receiver is None or receiver == SDK_HELPER_NAME:
+        return None
+    if receiver in helper_names:
+        return receiver
+    if receiver.endswith(f".{SDK_HELPER_NAME}"):
+        module = receiver[: -len(SDK_HELPER_NAME) - 1]
+        if module in module_names or module == SDK_MODULE:
+            return receiver
+    return None
 
 
 def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
@@ -431,10 +477,19 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
 
     lines = source.split("\n")
     facts = _statement_facts(tree, lines)
+    helper_names, module_names = _helper_aliases(tree)
     declarations: list[ParsedDeclaration] = []
-    diagnostics: list[str] = _helper_alias_diagnostics(tree, file_name)
+    diagnostics: list[str] = []
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
+            continue
+        aliased = _call_through_alias(call, helper_names, module_names)
+        if aliased is not None:
+            diagnostics.append(
+                f"{file_name}:{call.lineno}: {aliased}.{call.func.attr}() reaches the SDK "  # type: ignore[attr-defined]
+                f"helper under another name; declarations are read only as "
+                f"{SDK_HELPER_NAME}.<kind>(...); skipped"
+            )
             continue
         method = _declared_method(call)
         if method is None:

@@ -453,6 +453,73 @@ async def test_entity_search_runs_against_the_real_catalog_service(
     studio_client.create_virtual_resource.assert_not_awaited()
 
 
+async def test_an_entity_name_found_in_several_folders_stops_the_push(
+    bindings_file, mock_uipath, studio_client
+):
+    bindings_file(_make_bindings([_folderless_entity_binding()]))
+    finance = _found_resource(key="k1", resource_type="entity", folder_path="Finance")
+    finance.name = "Invoices"
+    ops = _found_resource(key="k2", resource_type="entity", folder_path="Ops")
+    ops.name = "Invoices"
+    mock_uipath.resource_catalog.search_async.return_value = _AsyncIterator(
+        [finance, ops]
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"entity 'Invoices' exists in several folders \('Finance', 'Ops'\)",
+    ):
+        await _run_create_resources(studio_client)
+
+    studio_client.create_referenced_resource.assert_not_awaited()
+    studio_client.create_virtual_resource.assert_not_awaited()
+
+
+async def test_a_connection_whose_folder_has_no_path_is_matched_by_its_id(
+    bindings_file, mock_uipath, studio_client
+):
+    """Two connections named Slack: the declared id picks the right one, not the first by name."""
+    connection_binding = {
+        "resource": "connection",
+        "key": "conn-2",
+        "value": {
+            "ConnectionId": {
+                "defaultValue": "conn-2",
+                "isExpression": False,
+                "displayName": "Connection",
+            }
+        },
+        "metadata": {"Connector": "uipath-slack"},
+    }
+    bindings_file(_make_bindings([connection_binding]))
+    mock_uipath.connections.retrieve_async = AsyncMock(
+        return_value=SimpleNamespace(name="Slack", folder={"key": "folder-key"})
+    )
+    first = _found_resource(
+        key="conn-1", resource_type="connection", folder_path="Finance"
+    )
+    first.name = "Slack"
+    second = _found_resource(
+        key="conn-2", resource_type="connection", folder_path="Ops"
+    )
+    second.name = "Slack"
+    mock_uipath.resource_catalog.search_async.return_value = _AsyncIterator(
+        [first, second]
+    )
+    studio_client.create_referenced_resource.return_value = SimpleNamespace(
+        status=Status.ADDED
+    )
+
+    await _run_create_resources(studio_client)
+
+    mock_uipath.resource_catalog.list_by_type_async.assert_not_called()
+    mock_uipath.resource_catalog.search_async.assert_called_once_with(
+        name="Slack", resource_types=[ResourceType.CONNECTION]
+    )
+    request = studio_client.create_referenced_resource.await_args.args[0]
+    assert (request.key, request.folder.path) == ("conn-2", "Ops")
+
+
 async def test_create_resources_reads_the_bindings_of_the_given_root(
     tmp_path, monkeypatch, mock_uipath, studio_client
 ):
