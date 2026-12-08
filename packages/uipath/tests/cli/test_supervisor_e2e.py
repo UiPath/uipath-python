@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import sys
 import time
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
@@ -495,6 +496,27 @@ async def test_workers_do_not_outlive_a_killed_supervisor(folder: Folders) -> No
             await asyncio.gather(running, return_exceptions=True)
     assert await gone(pids["worker"], 45) and await gone(pids["child"], 45)
     assert await no_workers_of(own.process.pid, 45)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is a POSIX signal")
+@pytest.mark.timeout(120)
+async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
+    project: Path,
+) -> None:
+    key = job_key(171)
+    with running_supervisor(max_jobs=2, spares=1) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            running = asyncio.ensure_future(
+                client.proxy.RunJob(run_request(project, key, "block"))
+            )
+            pids = await read_pids(project, key)
+            own.process.terminate()
+            exit_code = await asyncio.to_thread(own.process.wait, 20)
+            await asyncio.gather(running, return_exceptions=True)
+        assert exit_code == 0
+        assert await eventually(lambda: "Shutting down" in own.output())
+        assert await gone(pids["worker"], 10) and await gone(pids["child"], 10)
+        assert await no_workers_of(own.process.pid, 10)
 
 
 @pytest.mark.timeout(120)

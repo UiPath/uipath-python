@@ -1,8 +1,11 @@
 """The supervisor process: owns the pipe and the job table, never runs job code."""
 
 import asyncio
+import contextlib
 import logging
+import signal
 import sys
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from uipath._cli._job_api import _MAX_MESSAGE_BYTES
@@ -62,8 +65,46 @@ async def _close_all(*steps: Any) -> None:
         raise failure
 
 
+@contextlib.contextmanager
+def _cancel_on_sigterm() -> Iterator[Callable[[], bool]]:
+    """Cancel the running task on the first SIGTERM, outside Windows.
+
+    Yields:
+        A function telling whether SIGTERM was what cancelled the task.
+    """
+    fired = False
+    if sys.platform == "win32":
+        yield lambda: fired
+        return
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+
+    def on_sigterm() -> None:
+        # Cleanup runs under the cancellation, so a repeated signal must not cut it short.
+        nonlocal fired
+        if fired or task is None:
+            return
+        fired = True
+        task.cancel()
+
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    except (NotImplementedError, RuntimeError, ValueError):
+        yield lambda: fired
+        return
+    try:
+        yield lambda: fired
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        if previous not in (None, signal.SIG_DFL):
+            signal.signal(signal.SIGTERM, previous)
+
+
 async def start_supervisor(config: SupervisorConfig) -> None:
     """Serve the runtime contract on the pipe, running each job on a worker.
+
+    Returns normally after a SIGTERM, once everything it started is closed.
 
     Args:
         config: The supervisor's settings.
@@ -72,6 +113,18 @@ async def start_supervisor(config: SupervisorConfig) -> None:
         WorkerUnavailable: When the pool cannot create its spare workers.
         PipeUnavailable: When the pipe cannot be served.
     """
+    with _cancel_on_sigterm() as terminated:
+        try:
+            await _serve(config)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if not terminated() or task is None:
+                raise
+            task.uncancel()
+            console.info("Shutting down")
+
+
+async def _serve(config: SupervisorConfig) -> None:
     hub = OutputHub()
     pool: WorkerPool | None = None
     service: SupervisorService | None = None
