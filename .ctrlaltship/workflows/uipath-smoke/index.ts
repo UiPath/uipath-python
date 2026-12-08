@@ -47,7 +47,7 @@ export const uipathSmoke = defineWorkflow({
       [
         "sh",
         "-c",
-        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -E 'connect_tcp|ConnectError|ProxyError|gaierror|Errno|SSLError|CERTIFICATE|ConnectTimeout|APIConnectionError|Caused by|cause' | cut -c1-260 | sort | uniq -c | head -40",
+        "uv run --directory examples/calculator python -c \"import logging,sys,json;logging.basicConfig(level=logging.INFO);[logging.getLogger(n).setLevel(logging.DEBUG) for n in ('httpx','httpcore')];sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()\" 2>&1 | grep -E '^[A-Za-z_.]+(Error|Exception)\\b|File .*(llm_client|openai|httpx/_transports|httpcore/_exceptions|uipath_langchain/chat)' | cut -c1-260 | uniq -c | head -50",
       ],
       UIPATH_ENV,
     );
