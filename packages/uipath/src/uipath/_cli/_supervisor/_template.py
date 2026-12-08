@@ -194,9 +194,16 @@ def run_template(control_fd: int, output_socket: str | None) -> None:
     """
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
+    control = socket.socket(fileno=control_fd)
+    try:
+        _serve(control, control_fd, output_socket)
+    except ConnectionError:
+        return
+
+
+def _serve(control: socket.socket, control_fd: int, output_socket: str | None) -> None:
     from uipath._cli.cli_server import preload_modules
 
-    control = socket.socket(fileno=control_fd)
     started = time.perf_counter()
     preload_modules(skip=not_fork_safe_modules())
     gc.collect()
@@ -226,6 +233,23 @@ def run_template(control_fd: int, output_socket: str | None) -> None:
         buffer += chunk
         while b"\n" in buffer:
             line, buffer = buffer.split(b"\n", 1)
-            request = json.loads(line)
-            if request.get("op") == "fork":
+            request = _parse_fork_request(line)
+            if request is not None:
                 _fork_worker(control, children, request, output_socket)
+
+
+def _parse_fork_request(line: bytes) -> dict[str, Any] | None:
+    try:
+        request = json.loads(line)
+        if not isinstance(request, dict):
+            raise ValueError("the request is not an object")
+        if request.get("op") != "fork":
+            return None
+        for key in ("workerId", "pipe"):
+            if not isinstance(request.get(key), str):
+                raise ValueError(f"the request has no {key}")
+    except ValueError as error:
+        print(f"fork template: skipped a bad request ({error})", file=sys.stderr)
+        sys.stderr.flush()
+        return None
+    return request
