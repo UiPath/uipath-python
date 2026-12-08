@@ -140,7 +140,9 @@ class ForkedTree:
             if remaining <= 0:
                 return None
             waiting: set[asyncio.Future[Any]] = {self._exited, self._control.closed}
-            done, _ = await asyncio.wait(waiting, timeout=remaining)
+            done, _ = await asyncio.wait(
+                waiting, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
             if not done:
                 return None
 
