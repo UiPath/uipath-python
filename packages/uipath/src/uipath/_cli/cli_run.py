@@ -386,6 +386,7 @@ def run(  # NOSONAR: one parameter per click option
                                     else None,
                                     factory,
                                     error=failure,
+                                    result=ctx.result,
                                 )
                             finally:
                                 if governance_bootstrap is not None:

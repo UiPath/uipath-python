@@ -158,6 +158,31 @@ async def test_eval_item_keeps_the_agent_error_when_workspace_cleanup_also_fails
     assert "is in use" in cleanup_log.text
 
 
+async def test_eval_item_keeps_a_faulted_result_when_workspace_cleanup_fails(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    locked_workspaces: Path,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    context = await _eval_context()
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(
+            FileRuntime(write="draft", status=UiPathRuntimeStatus.FAULTED),
+            storage=MemoryStorage(),
+        ),
+        trace_manager,
+        EventBus(),
+    )
+
+    output = await eval_runtime.execute_runtime(
+        context.evaluation_set.evaluations[0], str(uuid.uuid4())
+    )
+
+    assert output.result.status == UiPathRuntimeStatus.FAULTED
+    assert "is in use" in cleanup_log.text
+
+
 async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
@@ -254,6 +279,5 @@ async def test_eval_item_stopped_again_while_closing_gives_up_closing(
         runtime.release.set()
 
     assert done == {item}
+    assert item.cancelled()
     assert not runtime.closed
-    with pytest.raises(asyncio.CancelledError, match="stopped while running"):
-        item.result()

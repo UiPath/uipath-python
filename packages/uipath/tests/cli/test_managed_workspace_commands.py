@@ -101,6 +101,10 @@ class RuntimeStoppedWhileClosing(FileRuntime):
         raise asyncio.CancelledError("stopped while closing")
 
 
+class StoppedAgainWhileClosingRuntime(StoppedRuntime, RuntimeStoppedWhileClosing):
+    pass
+
+
 class CancelledDisconnectBridge(DetachedDebugBridge):
     async def disconnect(self) -> None:
         raise asyncio.CancelledError()
@@ -595,3 +599,40 @@ def test_run_stopped_while_closing_the_runtime_still_closes_the_factory(
         _invoke("run", runner, temp_dir, factory)
 
     assert factory.disposed
+
+
+@pytest.mark.parametrize("command", ["run", "debug"])
+def test_faulted_job_keeps_its_result_when_workspace_cleanup_fails(
+    command: str,
+    runner: CliRunner,
+    temp_dir: str,
+    locked_workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    runtime = FileRuntime(write="draft", status=UiPathRuntimeStatus.FAULTED)
+    factory = WorkspaceFactory(runtime, storage=MemoryStorage())
+
+    result = _invoke(command, runner, temp_dir, factory)
+
+    assert "is in use" not in result.output
+    assert "is in use" in cleanup_log.text
+    assert factory.disposed
+
+
+def test_run_stopped_again_while_closing_ends_cleanup(
+    runner: CliRunner,
+    temp_dir: str,
+    workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+) -> None:
+    factory = WorkspaceFactory(
+        StoppedAgainWhileClosingRuntime(write="draft"), storage=MemoryStorage()
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        _invoke("run", runner, temp_dir, factory)
+
+    assert not factory.disposed

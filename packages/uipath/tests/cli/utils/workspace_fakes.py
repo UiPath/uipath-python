@@ -173,7 +173,7 @@ class StoppedRuntime(FileRuntime):
         options: UiPathExecuteOptions | None = None,
     ) -> UiPathRuntimeResult:
         await super().execute(input, options)
-        raise asyncio.CancelledError("stopped while running")
+        raise asyncio.CancelledError()
 
 
 class SlowClosingRuntime(FileRuntime):

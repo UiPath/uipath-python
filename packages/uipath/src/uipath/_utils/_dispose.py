@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from uipath.runtime import UiPathRuntimeResult, UiPathRuntimeStatus
 from uipath.runtime.base import UiPathDisposableProtocol
 
 logger = logging.getLogger(__name__)
@@ -13,26 +14,33 @@ logger = logging.getLogger(__name__)
 async def dispose_all(
     *disposables: UiPathDisposableProtocol | None,
     error: BaseException | None = None,
+    result: UiPathRuntimeResult | None = None,
 ) -> None:
     """Dispose each object in order, in the caller's task, even when one fails.
 
     ``error`` is the failure, cancellation included, that the run itself is
-    already raising. When it is set, every cleanup failure is logged and
-    nothing is raised here, so ``error`` reaches the caller. Otherwise the
-    first cleanup failure is raised once everything has been disposed, and
-    later ones are logged.
+    already raising, and ``result`` is what the run returned. When the run
+    failed, by raising ``error`` or by returning a ``FAULTED`` result, every
+    cleanup failure is logged and nothing is raised here, so the caller still
+    reports the run's own failure. Otherwise the first cleanup failure is
+    raised once everything has been disposed, and later ones are logged.
 
     The first stop interrupts only the dispose call it lands in: the rest
     still run, then that stop is raised. A later stop, such as a force-stop
-    after the run was already stopped, ends cleanup at once and raises the
-    first stop. Other ``BaseException`` types, such as ``KeyboardInterrupt``,
-    propagate at once.
+    after the run was already stopped, ends cleanup at once. Other
+    ``BaseException`` types, such as ``KeyboardInterrupt``, propagate at once.
     """
-    await _dispose_in_order([d for d in disposables if d is not None], error)
+    faulted = result is not None and result.status == UiPathRuntimeStatus.FAULTED
+    await _dispose_in_order(
+        [d for d in disposables if d is not None], error, faulted=faulted
+    )
 
 
 async def _dispose_in_order(
-    pending: list[UiPathDisposableProtocol], error: BaseException | None
+    pending: list[UiPathDisposableProtocol],
+    error: BaseException | None,
+    *,
+    faulted: bool = False,
 ) -> None:
     failures: list[BaseException] = []
     for index, disposable in enumerate(pending):
@@ -41,12 +49,12 @@ async def _dispose_in_order(
         except asyncio.CancelledError as stop:
             _log(failures)
             if isinstance(error, asyncio.CancelledError):
-                raise error from stop
+                raise
             await _dispose_in_order(pending[index + 1 :], stop)
             raise
         except Exception as exc:
             failures.append(exc)
-    if error is None and failures:
+    if error is None and not faulted and failures:
         _log(failures[1:])
         raise failures[0]
     _log(failures)

@@ -1041,6 +1041,7 @@ class UiPathEvalRuntime:
 
         eval_runtime = None
         failure: BaseException | None = None
+        result: UiPathRuntimeResult | None = None
         try:
             eval_runtime = await self.factory.new_runtime(
                 entrypoint=self.context.entrypoint or "",
@@ -1150,7 +1151,7 @@ class UiPathEvalRuntime:
             failure = e
             raise
         finally:
-            await dispose_all(eval_runtime, error=failure)
+            await dispose_all(eval_runtime, error=failure, result=result)
 
     def _setup_execution_logging(
         self, eval_item_id: str

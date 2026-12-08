@@ -315,6 +315,7 @@ def debug(
                                     and runtime is not factory_runtime
                                     else None,
                                     error=run_failure,
+                                    result=ctx.result,
                                 )
 
                         if project_id := UiPathConfig.project_id:
@@ -350,7 +351,7 @@ def debug(
                         raise
                     finally:
                         try:
-                            await dispose_all(factory, error=failure)
+                            await dispose_all(factory, error=failure, result=ctx.result)
                         finally:
                             if governance_bootstrap is not None:
                                 governance_bootstrap.dispose()
