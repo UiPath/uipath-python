@@ -41,6 +41,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     write_module,
 )
 from uipath._cli._server_contract import (
+    PythonJobSettings,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )

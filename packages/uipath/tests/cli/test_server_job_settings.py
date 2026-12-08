@@ -1,0 +1,207 @@
+import dataclasses
+
+from uipath_ipc.wire.serialization import from_wire
+
+from uipath._cli._server_contract import PythonJobSettings, PythonServerRunRequest
+from uipath._cli._server_job_settings import job_environment
+
+KEY = "00000000-0000-4000-8000-000000000001"
+
+DESCRIPTION_VALUES: dict[str, str | bool | int] = {
+    "organizationId": "org-id",
+    "tenantId": "tenant-id",
+    "tenantName": "tenant-name",
+    "projectKey": "project-key",
+    "folderKey": "folder-key",
+    "url": "https://cloud.example/org/tenant",
+    "robotKey": "robot-key",
+    "traceId": "trace-id",
+    "parentSpanId": "parent-span-id",
+    "rootSpanId": "root-span-id",
+    "userAccessToken": "access-token",
+    "packageId": "package-id",
+    "packageVersion": "1.2.3",
+    "processKey": "process-key",
+    "configPath": "config/path.json",
+    "conversationId": "conversation-id",
+    "isDebug": True,
+    "sslCertFile": "cert-file",
+    "sslCertDir": "cert-dir",
+    "persistenceId": "persistence-id",
+    "jobWorkingDirectory": "job-dir",
+    "packageDirectory": "package-dir",
+    "projectId": "project-id",
+    "governanceEnabled": True,
+    "governanceDirectory": "governance-dir",
+    "governanceCondensedTraces": True,
+    "runtimeVersion": "2.10.0",
+    "memoryLimitMb": 512,
+}
+
+EXPECTED = {
+    "UIPATH_ORGANIZATION_ID": "org-id",
+    "UIPATH_TENANT_ID": "tenant-id",
+    "UIPATH_TENANT_NAME": "tenant-name",
+    "PROJECT_KEY": "project-key",
+    "UIPATH_FOLDER_KEY": "folder-key",
+    "UIPATH_URL": "https://cloud.example/org/tenant",
+    "UIPATH_ROBOT_KEY": "robot-key",
+    "UIPATH_JOB_KEY": KEY,
+    "UIPATH_TRACE_ID": "trace-id",
+    "UIPATH_PARENT_SPAN_ID": "parent-span-id",
+    "UIPATH_ROOT_SPAN_ID": "root-span-id",
+    "UIPATH_ACCESS_TOKEN": "access-token",
+    "UNATTENDED_USER_ACCESS_TOKEN": "access-token",
+    "UIPATH_PROCESS_KEY": "package-id",
+    "UIPATH_PROCESS_VERSION": "1.2.3",
+    "UIPATH_PROCESS_UUID": "process-key",
+    "UIPATH_CONFIG_PATH": "config/path.json",
+    "UIPATH_CONVERSATION_ID": "conversation-id",
+    "UIPATH_IS_DEBUG": "True",
+    "SSL_CERT_FILE": "cert-file",
+    "SSL_CERT_DIR": "cert-dir",
+    "JOB_PERSISTENCE_ID": "persistence-id",
+    "JOB_WORKING_DIRECTORY": "job-dir",
+    "JOB_PACKAGE_DIRECTORY": "package-dir",
+    "UIPATH_PROJECT_ID": "project-id",
+    "UIPATH_GOVERNANCE_ENABLED": "true",
+    "UIPATH_GOVERNANCE_DIR": "governance-dir",
+    "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces": "true",
+}
+
+
+def test_a_request_without_a_description_keeps_its_environment_map() -> None:
+    request = PythonServerRunRequest(environmentVariables={"A": "1"})
+
+    assert job_environment(request) == {"A": "1"}
+
+
+def test_user_variables_without_a_description_are_not_applied() -> None:
+    request = PythonServerRunRequest(
+        environmentVariables={"A": "1"}, userVariables={"X": "1"}
+    )
+
+    assert job_environment(request) == {"A": "1"}
+
+
+def test_every_description_field_is_covered() -> None:
+    names = {f.name for f in dataclasses.fields(PythonJobSettings)}
+
+    assert names == set(DESCRIPTION_VALUES)
+
+
+def test_every_field_maps_to_its_variable() -> None:
+    request = PythonServerRunRequest(
+        jobKey=KEY,
+        job=PythonJobSettings(**DESCRIPTION_VALUES),  # type: ignore[arg-type]
+    )
+
+    assert job_environment(request) == EXPECTED
+
+
+def test_false_flags_are_written_as_their_forms() -> None:
+    job = PythonJobSettings(
+        isDebug=False, governanceEnabled=False, governanceCondensedTraces=False
+    )
+
+    env = job_environment(PythonServerRunRequest(job=job))
+
+    assert env == {
+        "UIPATH_IS_DEBUG": "False",
+        "UIPATH_GOVERNANCE_ENABLED": "false",
+        "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces": "false",
+    }
+
+
+def test_empty_values_set_nothing() -> None:
+    request = PythonServerRunRequest(
+        jobKey=KEY, job=PythonJobSettings(tenantName="", folderKey=None)
+    )
+
+    assert job_environment(request) == {
+        "UIPATH_JOB_KEY": KEY,
+        "UIPATH_IS_DEBUG": "False",
+    }
+
+
+def test_an_empty_job_key_sets_nothing() -> None:
+    env = job_environment(PythonServerRunRequest(job=PythonJobSettings()))
+
+    assert "UIPATH_JOB_KEY" not in env
+
+
+def test_values_are_written_as_they_arrive() -> None:
+    request = PythonServerRunRequest(job=PythonJobSettings(tenantName="  Mixed Case "))
+
+    assert job_environment(request)["UIPATH_TENANT_NAME"] == "  Mixed Case "
+
+
+def test_a_user_variable_overrides_a_platform_value_but_not_the_late_ones() -> None:
+    request = PythonServerRunRequest(
+        jobKey=KEY,
+        job=PythonJobSettings(tenantName="t", projectId="p", governanceEnabled=True),
+        userVariables={
+            "UIPATH_TENANT_NAME": "mine",
+            "UIPATH_PROJECT_ID": "mine",
+            "UIPATH_GOVERNANCE_ENABLED": "false",
+            "X": "1",
+        },
+    )
+
+    env = job_environment(request)
+
+    assert (
+        env["UIPATH_TENANT_NAME"],
+        env["UIPATH_PROJECT_ID"],
+        env["UIPATH_GOVERNANCE_ENABLED"],
+        env["X"],
+    ) == ("mine", "p", "true", "1")
+
+
+def test_the_environment_map_is_the_lowest_layer() -> None:
+    request = PythonServerRunRequest(
+        environmentVariables={"UIPATH_TENANT_ID": "old", "NODE_OPTIONS": "x"},
+        job=PythonJobSettings(tenantId="new"),
+    )
+
+    env = job_environment(request)
+
+    assert (env["UIPATH_TENANT_ID"], env["NODE_OPTIONS"]) == ("new", "x")
+
+
+def test_the_request_and_its_maps_are_left_unchanged() -> None:
+    environment = {"A": "1"}
+    users = {"X": "1"}
+    request = PythonServerRunRequest(
+        jobKey=KEY,
+        environmentVariables=environment,
+        job=PythonJobSettings(tenantId="t"),
+        userVariables=users,
+    )
+
+    merged = job_environment(request)
+
+    assert merged is not environment
+    assert environment == {"A": "1"}
+    assert users == {"X": "1"}
+    assert request.job == PythonJobSettings(tenantId="t")
+
+
+def test_a_typed_request_decodes_from_the_wire() -> None:
+    request = from_wire(
+        {
+            "jobKey": KEY,
+            "command": "run",
+            "job": {"tenantId": "t", "isDebug": True, "memoryLimitMb": 256},
+            "userVariables": {"X": "1"},
+        },
+        PythonServerRunRequest,
+    )
+
+    assert request.job is not None
+    assert (
+        request.job.tenantId,
+        request.job.isDebug,
+        request.job.memoryLimitMb,
+        request.userVariables,
+    ) == ("t", True, 256, {"X": "1"})
