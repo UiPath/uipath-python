@@ -17,6 +17,7 @@ from tests.cli.utils.workspace_fakes import (
     FakeSdk,
     FileRuntime,
     MemoryStorage,
+    StoppedRuntime,
     WorkspaceFactory,
 )
 from uipath.core.events import EventBus
@@ -201,3 +202,27 @@ async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
             await item
     finally:
         release.set()
+
+
+async def test_eval_item_stopped_while_running_stays_stopped_when_cleanup_fails(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    locked_workspaces: Path,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    context = await _eval_context()
+    runtime = StoppedRuntime(write="draft")
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(runtime, storage=MemoryStorage()),
+        trace_manager,
+        EventBus(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await eval_runtime.execute_runtime(
+            context.evaluation_set.evaluations[0], str(uuid.uuid4())
+        )
+
+    assert runtime.disposed
+    assert "is in use" in cleanup_log.text

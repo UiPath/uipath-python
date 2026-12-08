@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, AsyncGenerator
 from uuid import UUID, uuid4
@@ -119,7 +120,7 @@ class FileRuntime:
         self.fail = fail
         self.workspace_path: Path | None = None
         self.resumed: bool | None = None
-        self.disposed = False
+        self.disposals = 0
 
     async def execute(
         self,
@@ -152,8 +153,24 @@ class FileRuntime:
             output={"type": "object", "properties": {}},
         )
 
+    @property
+    def disposed(self) -> bool:
+        return self.disposals > 0
+
     async def dispose(self) -> None:
-        self.disposed = True
+        self.disposals += 1
+
+
+class StoppedRuntime(FileRuntime):
+    """Writes its file, then is stopped the way a cancelled job is."""
+
+    async def execute(
+        self,
+        input: dict[str, Any] | None = None,
+        options: UiPathExecuteOptions | None = None,
+    ) -> UiPathRuntimeResult:
+        await super().execute(input, options)
+        raise asyncio.CancelledError()
 
 
 class WorkspaceFactory:

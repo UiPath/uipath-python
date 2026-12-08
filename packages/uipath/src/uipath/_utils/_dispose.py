@@ -21,27 +21,25 @@ async def dispose_all(
     nothing is raised here, so ``error`` reaches the caller. Otherwise the
     first cleanup failure is raised once everything has been disposed, and
     later ones are logged. A stop that arrives during cleanup always wins:
-    the first ``CancelledError`` is raised once everything has been disposed.
+    the remaining objects are disposed, then its ``CancelledError`` is raised.
     """
-    failures: list[BaseException] = []
-    stop: asyncio.CancelledError | None = None
-    for disposable in disposables:
-        if disposable is None:
-            continue
+    pending = [disposable for disposable in disposables if disposable is not None]
+    failures: list[Exception] = []
+    for index, disposable in enumerate(pending):
         try:
             await disposable.dispose()
-        except asyncio.CancelledError as exc:
-            if stop is None:
-                stop = exc
-            else:
-                failures.append(exc)
-        except BaseException as exc:
+        except asyncio.CancelledError as stop:
+            _log(failures)
+            await dispose_all(*pending[index + 1 :], error=stop)
+            raise
+        except Exception as exc:
             failures.append(exc)
-    raised = stop or error or (failures[0] if failures else None)
-    for failure in failures:
-        if failure is not raised:
-            logger.warning("Cleanup failed: %s", failure, exc_info=failure)
-    if stop is not None:
-        raise stop
     if error is None and failures:
+        _log(failures[1:])
         raise failures[0]
+    _log(failures)
+
+
+def _log(failures: list[Exception]) -> None:
+    for failure in failures:
+        logger.warning("Cleanup failed: %s", failure, exc_info=failure)
