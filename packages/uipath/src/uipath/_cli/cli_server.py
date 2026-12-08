@@ -273,7 +273,7 @@ def server(
 
 
 def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> None:
-    from ._supervisor._app import run_supervisor
+    from ._supervisor._app import PipeUnavailable, run_supervisor
     from ._supervisor._pool import WorkerUnavailable
 
     try:
@@ -282,7 +282,7 @@ def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> 
         raise click.UsageError(str(error)) from None
     try:
         run_supervisor(config)
-    except WorkerUnavailable as error:
+    except (WorkerUnavailable, PipeUnavailable) as error:
         raise click.ClickException(str(error)) from None
 
 

@@ -20,6 +20,10 @@ console = ConsoleLogger()
 _LOGGER_NAME = "uipath._cli._supervisor"
 
 
+class PipeUnavailable(RuntimeError):
+    """The pipe could not be served."""
+
+
 async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPool:
     """Create the pool the service takes its workers from.
 
@@ -66,6 +70,7 @@ async def start_supervisor(config: SupervisorConfig) -> None:
 
     Raises:
         WorkerUnavailable: When the pool cannot create its spare workers.
+        PipeUnavailable: When the pipe cannot be served.
     """
     hub = OutputHub()
     pool: WorkerPool | None = None
@@ -78,7 +83,12 @@ async def start_supervisor(config: SupervisorConfig) -> None:
             pool, config.max_jobs, stop_timeout=config.stop_timeout
         )
         server = _new_pipe_server(config.pipe_name, service)
-        await server.start()
+        try:
+            await server.start()
+        except Exception as error:
+            raise PipeUnavailable(
+                f"Cannot serve pipe '{config.pipe_name}': {error}"
+            ) from error
         print(
             f"Supervisor listening on pipe '{config.pipe_name}' "
             f"({pool.model} workers, up to {config.max_jobs} jobs at once)",
