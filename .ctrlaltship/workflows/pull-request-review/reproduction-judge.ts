@@ -12,7 +12,7 @@ export function selectForReproduction(findings: readonly CombinedFinding[]): Com
 }
 
 type CommandRun = z.output<typeof CommandResultSchema>;
-type TestRun = "failed" | "passed" | { readonly unknown: string };
+type TestRun = { readonly failed: string } | "passed" | { readonly unknown: string };
 
 /** What the workflow's own run of the agent's test showed; anything but a clean exit is unknown. */
 export function readTestRun(run: Settled<CommandRun>): TestRun {
@@ -22,7 +22,7 @@ export function readTestRun(run: Settled<CommandRun>): TestRun {
   if (execution.timedOut) return { unknown: "The test run timed out." };
   if (execution.cancelled || execution.exit.status !== "reported" || execution.exit.code === undefined)
     return { unknown: "The test run ended with no exit code." };
-  return execution.exit.code === 0 ? "passed" : "failed";
+  return execution.exit.code === 0 ? "passed" : { failed: run.value.output };
 }
 
 /** Settle one finding's state from the agent's report and the workflow's own run; a disagreement is not validated. */
@@ -31,10 +31,17 @@ export function judgeReproduction(agent: Settled<ReproducerOutput>, run: TestRun
   const { verdict, testFile } = agent.value;
   if (verdict === "could-not-run") return unvalidated("The reproducer could not run a test.", testFile);
   if (run === null) return unvalidated("The test was not run by the workflow.", testFile);
-  if (typeof run === "object") return unvalidated(run.unknown, testFile);
-  if (verdict === "reproduced" && run === "failed") return { state: "reproduced", why: "The test fails on head.", testFile, testCode: null };
+  if (typeof run === "object" && "unknown" in run) return unvalidated(run.unknown, testFile);
   if (verdict === "not-reproduced" && run === "passed") return { state: "not-reproduced", why: "The test passes on head.", testFile, testCode: null };
-  return unvalidated(`The reproducer said ${verdict}, but the workflow's run of the test ${run === "failed" ? "failed" : "passed"}.`, testFile);
+  if (verdict === "reproduced" && run !== "passed") return judgeFailure(agent.value, run.failed);
+  return unvalidated(`The reproducer said ${verdict}, but the workflow's run of the test ${run === "passed" ? "passed" : "failed"}.`, testFile);
+}
+
+/** A failing run counts only when it shows the failure the reproducer said the defect causes. */
+function judgeFailure({ testFile, expectedFailure }: ReproducerOutput, output: string): FindingReproduction {
+  if (!expectedFailure) return unvalidated("The reproducer named no failure to expect.", testFile);
+  if (!output.includes(expectedFailure)) return unvalidated("The workflow's run of the test failed, but not with the expected failure.", testFile);
+  return { state: "reproduced", why: "The test fails on head.", testFile, testCode: null };
 }
 
 function unvalidated(why: string, testFile: string | null): FindingReproduction {

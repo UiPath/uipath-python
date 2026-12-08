@@ -10,6 +10,7 @@ export const ReproducerOutputSchema = z.object({
   testFile: RepositoryRelativePath,
   argv: z.array(z.string().max(500)).min(1).max(30),
   verdict: z.enum(["reproduced", "not-reproduced", "could-not-run"]),
+  expectedFailure: z.string().trim().max(300).nullable().default(null),
   notes: z.string().max(500).default(""),
 });
 export type ReproducerOutput = z.infer<typeof ReproducerOutputSchema>;

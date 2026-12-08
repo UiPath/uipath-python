@@ -51,6 +51,8 @@ export const PULL_REQUEST_REPRODUCER_INSTRUCTIONS = [
   "Work only in this working copy. It is a throwaway copy: nothing you change here reaches the pull request.",
   "Write one new, focused test in the repository's own test framework that fails on this head because of the defect and would pass once the defect is fixed. Do not change existing source files.",
   "Run the test. Report the test file's path relative to the repository root, the exact argument array that runs only that test with no shell, and your verdict.",
+  "The workflow runs that argument array again from the repository root: when the test belongs to a package in a sub-folder, name the folder in the arguments, such as uv run --directory <folder> pytest <test>.",
+  "For verdict reproduced, set expectedFailure to one exact short line the failing run prints that shows the defect, such as the assertion message.",
   "Verdict reproduced: the test ran and failed because of the defect, not because of a typing, import or setup mistake. Verdict not-reproduced: the test ran and passed, so the claim does not hold. Verdict could-not-run: you could not run a test, with why in notes.",
   "Never state reproduced for a test you did not run. Keep notes short and plain.",
 ].join(" ");
