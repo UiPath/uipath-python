@@ -5,10 +5,7 @@ import threading
 from functools import wraps
 from importlib.metadata import version
 from logging import INFO, WARNING, LogRecord, getLogger
-from typing import Any, Callable, ClassVar, Dict, Mapping
-
-from opentelemetry.sdk._logs import LoggingHandler
-from opentelemetry.util.types import AnyValue
+from typing import Any, Callable, ClassVar, Dict
 
 from uipath.core.feature_flags import FeatureFlags
 from uipath.platform.constants import (
@@ -31,6 +28,7 @@ from ._constants import (
     _CONNECTION_STRING_ALPHA,
     _CONNECTION_STRING_PROD,
     _CONNECTION_STRING_STAGING,
+    _ENV_TELEMETRY_DISABLED,
     _OTEL_RESOURCE_ATTRIBUTES,
     _PROJECT_KEY,
     _SDK_VERSION,
@@ -181,34 +179,27 @@ def _get_project_key() -> str:
     return _UNKNOWN
 
 
-class _AzureMonitorOpenTelemetryEventHandler(LoggingHandler):
-    @staticmethod
-    def _get_attributes(record: LogRecord) -> Mapping[str, AnyValue]:
-        attributes = dict(LoggingHandler._get_attributes(record) or {})
-        attributes[_APP_INSIGHTS_EVENT_MARKER_ATTRIBUTE] = True
-        attributes[_CLOUD_TENANT_ID] = os.getenv(ENV_TENANT_ID, _UNKNOWN)
-        attributes[_CLOUD_ORG_ID] = os.getenv(ENV_ORGANIZATION_ID, _UNKNOWN)
-        attributes[_CLOUD_URL] = os.getenv(ENV_BASE_URL, _UNKNOWN)
-        attributes[_APP_NAME] = "UiPath.Sdk"
-        attributes[_SDK_VERSION] = version("uipath")
-        try:
-            # Lazy import to avoid circular dependency
-            from .._cli._utils._common import get_claim_from_token
+def _add_event_attributes(record: LogRecord) -> bool:
+    attributes = vars(record)
+    attributes[_APP_INSIGHTS_EVENT_MARKER_ATTRIBUTE] = True
+    attributes[_CLOUD_TENANT_ID] = os.getenv(ENV_TENANT_ID, _UNKNOWN)
+    attributes[_CLOUD_ORG_ID] = os.getenv(ENV_ORGANIZATION_ID, _UNKNOWN)
+    attributes[_CLOUD_URL] = os.getenv(ENV_BASE_URL, _UNKNOWN)
+    attributes[_APP_NAME] = "UiPath.Sdk"
+    attributes[_SDK_VERSION] = version("uipath")
+    try:
+        # Lazy import to avoid circular dependency
+        from .._cli._utils._common import get_claim_from_token
 
-            cloud_user_id = get_claim_from_token("sub")
-        except Exception:
-            cloud_user_id = _UNKNOWN
-        attributes[_CLOUD_USER_ID] = cloud_user_id
-        attributes[_PROJECT_KEY] = _get_project_key()
+        cloud_user_id = get_claim_from_token("sub")
+    except Exception:
+        cloud_user_id = _UNKNOWN
+    attributes[_CLOUD_USER_ID] = cloud_user_id
+    attributes[_PROJECT_KEY] = _get_project_key()
 
-        if _CODE_FILEPATH in attributes:
-            del attributes[_CODE_FILEPATH]
-        if _CODE_FUNCTION in attributes:
-            del attributes[_CODE_FUNCTION]
-        if _CODE_LINENO in attributes:
-            del attributes[_CODE_LINENO]
-
-        return attributes
+    for key in (_CODE_FILEPATH, _CODE_FUNCTION, _CODE_LINENO):
+        attributes.pop(key, None)
+    return True
 
 
 class _DiagnosticSender(SynchronousSender):
@@ -512,7 +503,14 @@ class _TelemetryClient:
 
     @staticmethod
     def _is_enabled() -> bool:
-        """Check if telemetry is enabled at runtime."""
+        """Check if telemetry is enabled at runtime.
+
+        ``UIPATH_TELEMETRY_DISABLED=true`` turns it off whatever
+        ``UIPATH_TELEMETRY_ENABLED`` says, so a host environment can switch
+        telemetry off for the processes it starts.
+        """
+        if os.getenv(_ENV_TELEMETRY_DISABLED, "").strip().lower() in ("true", "1"):
+            return False
         return os.getenv(ENV_TELEMETRY_ENABLED, "true").lower() == "true"
 
     @staticmethod
@@ -522,6 +520,8 @@ class _TelemetryClient:
             return
 
         try:
+            from opentelemetry.instrumentation.logging.handler import LoggingHandler
+
             os.environ[_OTEL_RESOURCE_ATTRIBUTES] = (
                 "service.name=uipath-sdk,service.instance.id=" + version("uipath")
             )
@@ -532,7 +532,9 @@ class _TelemetryClient:
             getLogger("azure").setLevel(WARNING)
             getLogger("applicationinsights").setLevel(WARNING)
             getLogger("opentelemetry").setLevel(WARNING)
-            _logger.addHandler(_AzureMonitorOpenTelemetryEventHandler())
+            handler = LoggingHandler(log_code_attributes=False)
+            handler.addFilter(_add_event_attributes)
+            _logger.addHandler(handler)
             _logger.setLevel(INFO)
 
             _TelemetryClient._initialized = True

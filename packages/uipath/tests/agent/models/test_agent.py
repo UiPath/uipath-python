@@ -6,6 +6,8 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from uipath.agent.models.agent import (
+    AdvancedAgentSettings,
+    AdvancedSubagent,
     AgentA2aResourceConfig,
     AgentBooleanOperator,
     AgentBooleanRule,
@@ -4866,6 +4868,125 @@ class TestAgentModelSettings:
         assert settings.model_dump(by_alias=True)["modelSettings"] == native
 
 
+class TestAdvancedAgentSettings:
+    """settings.advancedAgent carries the advanced harness's built-in tool choices."""
+
+    def _agent_settings(self, **extra: Any) -> dict[str, Any]:
+        return {
+            "engine": "basic-v2",
+            "model": "anthropic.claude-opus-4-6-v1",
+            "maxTokens": 49047,
+            "temperature": 0.63,
+            "mode": "advanced",
+            **extra,
+        }
+
+    def _built_in_tools(self, built_in_tools: Any) -> Any:
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent={"builtInTools": built_in_tools})
+        )
+        assert settings.advanced_agent is not None
+        return settings.advanced_agent.built_in_tools
+
+    def test_absent_advanced_agent_is_none(self):
+        settings = AgentSettings.model_validate(self._agent_settings())
+        assert settings.advanced_agent is None
+
+    @pytest.mark.parametrize(
+        "advanced_agent",
+        [{}, {"builtInTools": None}, {"builtInTools": ["task", "ls"]}],
+        ids=["absent", "null", "not-an-object"],
+    )
+    def test_built_in_tools_without_a_map_is_none(self, advanced_agent: Any):
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent=advanced_agent)
+        )
+        assert settings.advanced_agent is not None
+        assert settings.advanced_agent.built_in_tools is None
+
+    def test_empty_built_in_tools_is_kept_empty(self):
+        assert self._built_in_tools({}) == {}
+
+    def test_contract_round_trips_by_alias(self):
+        advanced_agent = {
+            "builtInTools": {
+                "read_file": {"enabled": True, "config": {}},
+                "delete": {"enabled": False, "config": {}},
+                "eval": {"enabled": True, "config": {"timeoutSeconds": 5}},
+                "move_file": {"enabled": True, "config": {}},
+            },
+        }
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent=advanced_agent)
+        )
+        assert settings.advanced_agent is not None
+        tools = settings.advanced_agent.built_in_tools
+        assert tools is not None
+        assert tools["eval"].enabled is True
+        assert tools["eval"].config == {"timeoutSeconds": 5}
+        assert tools["delete"].enabled is False
+        dumped = settings.model_dump(by_alias=True)["advancedAgent"]
+        assert dumped == advanced_agent
+
+    def test_tool_without_enabled_is_off(self):
+        tools = self._built_in_tools({"write_file": {}})
+        assert tools["write_file"].enabled is False
+        assert tools["write_file"].config == {}
+
+    def test_malformed_tool_entry_is_dropped_and_others_kept(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            tools = self._built_in_tools(
+                {
+                    "task": True,
+                    "grep": {"enabled": "maybe"},
+                    "ls": {"enabled": True},
+                }
+            )
+        assert set(tools) == {"ls"}
+        assert "task" in caplog.text
+        assert "grep" in caplog.text
+
+    @pytest.mark.parametrize("advanced_agent", ["x", ["task"], 5])
+    def test_malformed_advanced_agent_is_ignored(
+        self, advanced_agent: Any, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            settings = AgentSettings.model_validate(
+                self._agent_settings(advancedAgent=advanced_agent)
+            )
+        assert settings.advanced_agent is None
+        assert "advancedAgent" in caplog.text
+
+    @pytest.mark.parametrize("config", [None, "fork", ["mode"]])
+    def test_malformed_config_keeps_the_tool(
+        self, config: Any, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            tools = self._built_in_tools({"task": {"enabled": True, "config": config}})
+        assert tools["task"].enabled is True
+        assert tools["task"].config == {}
+        assert "config" in caplog.text
+
+    @pytest.mark.parametrize("enabled", ["yes", "true", 1])
+    def test_a_non_boolean_enabled_drops_the_tool(self, enabled: Any):
+        tools = self._built_in_tools({"task": {"enabled": enabled}})
+        assert "task" not in tools
+
+    def test_a_settings_object_is_kept(self):
+        advanced_agent = AdvancedAgentSettings.model_validate(
+            {"builtInTools": {"ls": {"enabled": True}}}
+        )
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent=advanced_agent)
+        )
+        assert settings.advanced_agent is not None
+        tools = settings.advanced_agent.built_in_tools
+        assert tools is not None
+        assert tools["ls"].enabled is True
+
+
 class TestSearchDuringIngestion:
     """settings.searchDuringIngestion opts a context resource into mid-ingestion search."""
 
@@ -5255,3 +5376,107 @@ class TestConversationalAgentToolSettings:
         (reparsed,) = AgentDefinition.model_validate(dumped).resources
         assert isinstance(reparsed, AgentConversationalAgentToolResourceConfig)
         assert reparsed.settings.conversation_mode == "multiple"
+
+
+class TestAdvancedSubagents:
+    """``settings.mode`` and ``settings.subagents`` as written by Agent Builder."""
+
+    base = {"engine": "basic-v1", "model": "gpt-4o", "maxTokens": 100, "temperature": 0}
+
+    def test_absent_mode_and_subagents_are_none(self):
+        settings = AgentSettings.model_validate(self.base)
+        assert settings.mode is None
+        assert settings.subagents is None
+
+    def test_empty_list_is_kept_distinct_from_absent(self):
+        settings = AgentSettings.model_validate(
+            {**self.base, "mode": "advanced", "subagents": []}
+        )
+        assert settings.mode == "advanced"
+        assert settings.subagents == []
+
+    def test_parses_a_subagent_by_alias_with_defaults(self):
+        settings = AgentSettings.model_validate(
+            {
+                **self.base,
+                "mode": "advanced",
+                "subagents": [
+                    {"id": "s1", "name": "general-purpose", "description": "Anything"}
+                ],
+            }
+        )
+        assert settings.subagents is not None
+        (subagent,) = settings.subagents
+        assert isinstance(subagent, AdvancedSubagent)
+        assert subagent.mode == "isolated"
+        assert subagent.tools is None
+        assert subagent.model is None
+        assert subagent.system_prompt is None
+        assert subagent.byom_properties is None
+
+    def test_parses_a_fully_configured_subagent(self):
+        subagent = AdvancedSubagent.model_validate(
+            {
+                "id": "s2",
+                "name": "researcher",
+                "description": "Reads files",
+                "systemPrompt": "Be brief",
+                "model": "gpt-4o-mini",
+                "byomProperties": {
+                    "connectionId": "c1",
+                    "connectorKey": "uipath-openai",
+                },
+                "mode": "fork",
+                "tools": ["tool-1"],
+            }
+        )
+        assert subagent.system_prompt == "Be brief"
+        assert subagent.mode == "fork"
+        assert subagent.tools == ["tool-1"]
+        assert subagent.byom_properties is not None
+        assert subagent.byom_properties.connection_id == "c1"
+
+    def test_malformed_subagent_entry_is_dropped_and_others_kept(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            settings = AgentSettings.model_validate(
+                {
+                    **self.base,
+                    "mode": "advanced",
+                    "subagents": [
+                        {"name": "no-description"},
+                        {
+                            "id": "s1",
+                            "name": "future",
+                            "description": "d",
+                            "mode": "async",
+                        },
+                        {"name": "no-id", "description": "d"},
+                        {"id": "s2", "name": "kept", "description": "d"},
+                        "not-an-object",
+                    ],
+                }
+            )
+        assert settings.subagents is not None
+        assert [subagent.name for subagent in settings.subagents] == ["kept"]
+        assert "no-description" in caplog.text
+        assert "future" in caplog.text
+        assert "no-id" in caplog.text
+
+    @pytest.mark.parametrize("subagents", ["x", {"name": "x"}, 5])
+    def test_malformed_subagents_is_ignored(
+        self, subagents: Any, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            settings = AgentSettings.model_validate(
+                {**self.base, "mode": "advanced", "subagents": subagents}
+            )
+        assert settings.subagents is None
+        assert "subagents" in caplog.text
+
+    def test_rejects_an_unknown_mode(self):
+        with pytest.raises(ValidationError):
+            AdvancedSubagent.model_validate(
+                {"id": "s1", "name": "x", "description": "y", "mode": "handoff"}
+            )
