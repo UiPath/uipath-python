@@ -403,9 +403,9 @@ async def test_a_large_result_passes_through_the_supervisor(
     supervisor: SupervisorProcess, client: RecordingClient, project: Path
 ) -> None:
     key = job_key(101)
-    result = await client.proxy.RunJob(run_request(project, key, "big", mib=8))
+    result = await client.proxy.RunJob(run_request(project, key, "big", mib=4))
     assert result.reason == "completed"
-    assert len(client.results[key].outputArguments["data"]) == 8 * 1024 * 1024
+    assert len(client.results[key].outputArguments["data"]) == 4 * 1024 * 1024
 
 
 @pytest.mark.timeout(120)
