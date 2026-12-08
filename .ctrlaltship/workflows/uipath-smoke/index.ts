@@ -16,21 +16,26 @@ export const uipathSmoke = defineWorkflow({
     const run = (name: string, argv: string[], env: Record<string, string> = {}) =>
       ctx.settle(name, commands.run({ workspace, argv, environment: UIPATH_ENVIRONMENT, env, timeoutSeconds: 900 }));
     await run("open-sandbox", ["true"]);
-    await ctx.approval("allow-uipath", {
-      title: "Allow the uipath service in the Inbox, then continue",
-      output: z.object({ action: z.literal("continue") }).meta({ title: "Continue" }),
-    });
     const tokenShape = await run("token-shape", [
       "python3",
       "-c",
       "import os;t=os.environ.get('UIPATH_ACCESS_TOKEN','');print('set' if t else 'unset', 'dots', t.count('.'), 'len', len(t))",
     ]);
+    const probe = await run(
+      "probe",
+      [
+        "python3",
+        "-c",
+        "import os,urllib.request as u\nfor k in ('HTTPS_PROXY','https_proxy','SSL_CERT_FILE','REQUESTS_CA_BUNDLE'):print(k,'set' if os.environ.get(k) else 'unset')\nr=u.Request(os.environ['UIPATH_URL'].rsplit('/',0)[0]+'/agenthub_/llm/api/discovery',headers={'Authorization':'Bearer '+os.environ.get('UIPATH_ACCESS_TOKEN','')})\ntry:\n print(u.urlopen(r,timeout=30).status)\nexcept Exception as e:\n print('ERR',type(e).__name__,getattr(e,'code',''),str(e)[:300])",
+      ],
+      UIPATH_ENV,
+    );
     const sync = await run("sync", ["uv", "sync", "--frozen"]);
     const agent = await run(
       "run-agent",
       ["uv", "run", "--directory", "examples/calculator", "uipath", "run", "agent.json", '{"a":5,"b":3,"operator":"+"}'],
       UIPATH_ENV,
     );
-    return { tokenShape: tokenShape.status, sync: sync.status, agent: agent.status };
+    return { probe: probe.status, tokenShape: tokenShape.status, sync: sync.status, agent: agent.status };
   },
 });
