@@ -209,6 +209,25 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
     return recorded
 
 
+@contextlib.contextmanager
+def _restored_runtime_version() -> Iterator[None]:
+    name = "UIPATH_SERVER_RUNTIME_VERSION"
+    before = os.environ.get(name)
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+
+@pytest.fixture(autouse=True)
+def _keep_runtime_version() -> Iterator[None]:
+    with _restored_runtime_version():
+        yield
+
+
 def invoke(args: list[str], env: dict[str, str] | None = None) -> Result:
     return CliRunner().invoke(cli_server.server, args, env=env)
 
@@ -1149,3 +1168,24 @@ def test_the_help_lists_the_runtime_version_option() -> None:
     result = invoke(["--help"])
 
     assert "--runtime-version" in result.output
+
+
+def test_the_runtime_version_is_put_back_after_the_server_command(
+    calls: _Calls,
+) -> None:
+    name = "UIPATH_SERVER_RUNTIME_VERSION"
+    os.environ.pop(name, None)
+    seen: list[str | None] = []
+    with _restored_runtime_version():
+        result = invoke(
+            ["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"]
+        )
+        seen.append(os.environ.get(name))
+    assert result.exit_code == 0, result.output
+    assert seen == ["9.9.9"]
+    assert name not in os.environ
+
+    os.environ[name] = "3.3.3"
+    with _restored_runtime_version():
+        invoke(["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"])
+    assert os.environ[name] == "3.3.3"
