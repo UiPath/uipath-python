@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Awaitable, Callable, Iterator
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 
 from tests.cli.utils.workspace_fakes import (
@@ -17,6 +21,7 @@ from tests.cli.utils.workspace_fakes import (
 )
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
+from uipath.core.tracing.trace_manager import _DelegatingSpanProcessor
 from uipath.eval.helpers import EvalHelpers
 from uipath.eval.runtime import UiPathEvalContext, UiPathEvalRuntime, evaluate
 from uipath.eval.runtime._types import EvaluationRuntimeException
@@ -56,10 +61,11 @@ def _suspending_factory(
 
 
 @pytest.fixture
-def trace_manager() -> Iterator[UiPathTraceManager]:
-    manager = UiPathTraceManager()
+def trace_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[UiPathTraceManager]:
     provider = TracerProvider()
-    manager.tracer_provider = provider
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    monkeypatch.setattr(_DelegatingSpanProcessor, "_instance", None)
+    manager = UiPathTraceManager()
     yield manager
     manager.shutdown()
     provider.shutdown()
@@ -154,3 +160,44 @@ async def test_eval_item_keeps_the_agent_error_when_workspace_cleanup_also_fails
     assert str(raised.value.root_exception) == "agent failed"
     assert runtime.disposed
     assert "is in use" in cleanup_log.text
+
+
+async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    workspaces: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleting = threading.Event()
+    release = threading.Event()
+
+    def slow_delete(path: str) -> None:
+        deleting.set()
+        release.wait(5)
+
+    monkeypatch.setattr(
+        "uipath.runtime.workspace.workspace.shutil",
+        SimpleNamespace(rmtree=slow_delete),
+    )
+    context = await _eval_context()
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(
+            FileRuntime(write="draft", fail="agent failed"), storage=MemoryStorage()
+        ),
+        trace_manager,
+        EventBus(),
+    )
+    item = asyncio.create_task(
+        eval_runtime.execute_runtime(
+            context.evaluation_set.evaluations[0], str(uuid.uuid4())
+        )
+    )
+
+    try:
+        assert await asyncio.to_thread(deleting.wait, 5)
+        item.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await item
+    finally:
+        release.set()

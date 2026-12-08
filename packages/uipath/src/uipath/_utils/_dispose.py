@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from uipath.runtime.base import UiPathDisposableProtocol
@@ -19,18 +20,28 @@ async def dispose_all(
     already raising. When it is set, every cleanup failure is logged and
     nothing is raised here, so ``error`` reaches the caller. Otherwise the
     first cleanup failure is raised once everything has been disposed, and
-    later ones are logged.
+    later ones are logged. A stop that arrives during cleanup always wins:
+    the first ``CancelledError`` is raised once everything has been disposed.
     """
-    first: BaseException | None = None
+    failures: list[BaseException] = []
+    stop: asyncio.CancelledError | None = None
     for disposable in disposables:
         if disposable is None:
             continue
         try:
             await disposable.dispose()
-        except BaseException as exc:
-            if error is None and first is None:
-                first = exc
+        except asyncio.CancelledError as exc:
+            if stop is None:
+                stop = exc
             else:
-                logger.warning("Cleanup failed: %s", exc, exc_info=exc)
-    if first is not None:
-        raise first
+                failures.append(exc)
+        except BaseException as exc:
+            failures.append(exc)
+    raised = stop or error or (failures[0] if failures else None)
+    for failure in failures:
+        if failure is not raised:
+            logger.warning("Cleanup failed: %s", failure, exc_info=failure)
+    if stop is not None:
+        raise stop
+    if error is None and failures:
+        raise failures[0]
