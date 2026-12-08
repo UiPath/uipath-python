@@ -3,15 +3,7 @@ import sys
 
 import pytest
 
-HEAVY = (
-    "aiohttp",
-    "uipath._cli._server_core",
-    "uipath._cli.cli_server_ipc",
-    "uipath._cli._telemetry",
-    "uipath._cli.cli_run",
-    "uipath._cli.cli_debug",
-    "uipath._cli.cli_eval",
-)
+from tests.cli.utils.supervisor import HEAVY
 
 
 @pytest.mark.timeout(120)

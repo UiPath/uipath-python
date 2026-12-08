@@ -8,6 +8,7 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import click
+from click.core import ParameterSource
 
 from ._server_contract import (
     IPythonRuntimeServer,
@@ -15,6 +16,7 @@ from ._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from ._supervisor._config import SUPERVISOR_ENV, SupervisorConfig
 from ._utils._console import ConsoleLogger
 
 if TYPE_CHECKING:
@@ -181,6 +183,25 @@ async def start_ipc_server(pipe_name: str) -> None:
     is_flag=True,
     help="Force TCP mode even on Unix systems.",
 )
+@click.option(
+    "--supervisor",
+    is_flag=True,
+    envvar=SUPERVISOR_ENV,
+    help="Run each job in a worker process of its own. Serves the IPC channel "
+    f"only, so it needs --ipc-pipe (also switched on by ${SUPERVISOR_ENV}).",
+)
+@click.option(
+    "--max-jobs",
+    type=int,
+    default=None,
+    help="With --supervisor: how many jobs may run at once.",
+)
+@click.option(
+    "--spares",
+    type=int,
+    default=None,
+    help="With --supervisor: how many idle workers to keep ready.",
+)
 @click.option("--worker", is_flag=True, hidden=True)
 def server(
     client_socket: str | None,
@@ -188,22 +209,28 @@ def server(
     ipc_pipe: str | None,
     port: int | None,
     tcp: bool,
+    supervisor: bool,
+    max_jobs: int | None,
+    spares: int | None,
     worker: bool,
 ) -> None:
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
     from . import _ensure_runtime_initialized
 
+    switched_on_by_flag = (
+        supervisor
+        and click.get_current_context().get_parameter_source("supervisor")
+        == ParameterSource.COMMANDLINE
+    )
+    http_option_given = any(
+        (client_socket is not None, server_socket is not None, port is not None, tcp)
+    )
     if worker:
+        if switched_on_by_flag:
+            raise click.UsageError("--worker cannot be combined with --supervisor")
         if not ipc_pipe:
             raise click.UsageError("--worker needs --ipc-pipe")
-        if any(
-            (
-                client_socket is not None,
-                server_socket is not None,
-                port is not None,
-                tcp,
-            )
-        ):
+        if http_option_given:
             raise click.UsageError(
                 "--worker serves only the pipe: drop --client-socket, "
                 "--server-socket, --port and --tcp"
@@ -214,12 +241,49 @@ def server(
         preload_modules()
         run_worker(ipc_pipe)
         return
+    if supervisor:
+        reason = None
+        if not ipc_pipe:
+            reason = "--supervisor needs --ipc-pipe"
+        elif http_option_given:
+            reason = "--supervisor serves the IPC channel only"
+        if reason is not None and switched_on_by_flag:
+            raise click.UsageError(reason)
+        if reason is not None:
+            console.warning(
+                f"{SUPERVISOR_ENV} is set but {reason[len('--supervisor ') :]}; "
+                "running the server without the supervisor"
+            )
+            supervisor = False
+    if supervisor:
+        assert ipc_pipe is not None
+        _run_supervisor(ipc_pipe, max_jobs, spares)
+        return
+    if max_jobs is not None or spares is not None:
+        console.warning(
+            "--max-jobs and --spares are ignored without --supervisor; "
+            "running the server without the supervisor"
+        )
     from ._telemetry import track_command
 
     _ensure_runtime_initialized()
     track_command("server")(_preload_and_run)(
         client_socket, server_socket, ipc_pipe, port, tcp
     )
+
+
+def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> None:
+    from ._supervisor._app import run_supervisor
+    from ._supervisor._pool import WorkerUnavailable
+
+    try:
+        config = SupervisorConfig.resolve(ipc_pipe, max_jobs, spares)
+    except ValueError as error:
+        raise click.UsageError(str(error)) from None
+    try:
+        run_supervisor(config)
+    except WorkerUnavailable as error:
+        raise click.ClickException(str(error)) from None
 
 
 def _preload_and_run(
