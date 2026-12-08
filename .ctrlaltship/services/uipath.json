@@ -1,6 +1,6 @@
 {
   "id": "uipath",
-  "name": "UiPath Cloud, model calls only",
+  "name": "UiPath Cloud model calls",
   "connection": "uipath",
   "hosts": ["alpha.uipath.com"],
   "allow": [
