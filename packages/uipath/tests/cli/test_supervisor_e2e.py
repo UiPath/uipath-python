@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -11,24 +12,33 @@ from typing import Any
 import pytest
 
 from tests.cli.utils.supervisor import (
+    THREAD_MODULE,
     TOKEN_ENV,
     RecordingClient,
     SupervisorProcess,
+    descendants_of,
+    end_process,
+    fake_distribution,
     fake_token,
     gone,
     job_key,
     make_project,
+    names_returning,
     no_workers_of,
     output_path,
     pid_alive,
     read_pids,
     run_request,
     running_supervisor,
+    template_pids,
+    write_module,
 )
 from uipath._cli._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+
+on_linux = sys.platform == "linux"
 
 EVAL_SCRIPT = """
 import asyncio
@@ -73,10 +83,26 @@ EXACT_MATCH_EVALUATOR = {
 }
 
 
+@pytest.fixture(
+    scope="module",
+    params=[
+        "spawn",
+        pytest.param(
+            "fork",
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="forked workers need Linux"
+            ),
+        ),
+    ],
+)
+def worker_model(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
 @pytest.fixture(scope="module")
-def supervisor() -> Iterator[SupervisorProcess]:
+def supervisor(worker_model: str) -> Iterator[SupervisorProcess]:
     with running_supervisor(
-        max_jobs=4, spares=4, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+        max_jobs=4, spares=4, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
     ) as running:
         yield running
 
@@ -252,14 +278,14 @@ async def test_tokens_are_renewed_for_streaming_and_quiet_jobs(
 
 @pytest.mark.timeout(120)
 async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
-    project: Path,
+    project: Path, worker_model: str
 ) -> None:
     key = job_key(71)
     with running_supervisor(
         max_jobs=2,
         spares=1,
         env={
-            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
             "UIPATH_SERVER_STOP_TIMEOUT_SECONDS": "2",
         },
     ) as own:
@@ -444,7 +470,10 @@ async def test_stray_output_is_labelled_with_its_job(
 
 @pytest.mark.timeout(120)
 async def test_server_info_reports_capacity_and_running_jobs(
-    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+    supervisor: SupervisorProcess,
+    client: RecordingClient,
+    folder: Folders,
+    worker_model: str,
 ) -> None:
     keys = [job_key(131), job_key(132)]
     running = [
@@ -456,7 +485,7 @@ async def test_server_info_reports_capacity_and_running_jobs(
     assert await eventually(lambda: all(k in client.logs for k in keys), 30)
     info = await client.proxy.GetServerInfo()
     assert (info.workerModel, info.maxConcurrentJobs, info.runningJobs) == (
-        "spawn",
+        worker_model,
         4,
         2,
     )
@@ -491,36 +520,44 @@ async def test_a_client_that_ignores_the_new_fields_still_works(
 
 
 @pytest.mark.timeout(120)
-async def test_workers_do_not_outlive_a_killed_supervisor(folder: Folders) -> None:
+async def test_workers_do_not_outlive_a_killed_supervisor(
+    folder: Folders, worker_model: str
+) -> None:
     key = job_key(151)
     with running_supervisor(
-        max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+        max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             running = asyncio.ensure_future(
                 client.proxy.RunJob(run_request(folder(key), key, "block"))
             )
             pids = await read_pids(folder(key), key)
+            below = descendants_of(own.process.pid) if on_linux else []
+            assert below or not on_linux
             own.process.kill()
             await asyncio.gather(running, return_exceptions=True)
     assert await gone(pids["worker"], 45) and await gone(pids["child"], 45)
+    for pid in below:
+        assert await gone(pid, 45)
     assert await no_workers_of(own.process.pid, 45)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is a POSIX signal")
 @pytest.mark.timeout(120)
 async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
-    project: Path,
+    project: Path, worker_model: str
 ) -> None:
     key = job_key(171)
     with running_supervisor(
-        max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+        max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             running = asyncio.ensure_future(
                 client.proxy.RunJob(run_request(project, key, "block"))
             )
             pids = await read_pids(project, key)
+            below = descendants_of(own.process.pid) if on_linux else []
+            assert below or not on_linux
             own.process.terminate()
             exit_code = await asyncio.to_thread(own.process.wait, 20)
             await asyncio.gather(running, return_exceptions=True)
@@ -528,18 +565,20 @@ async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
         assert await eventually(lambda: "Shutting down" in own.output())
         assert await gone(pids["worker"], 10) and await gone(pids["child"], 10)
         assert await no_workers_of(own.process.pid, 10)
+        for pid in below:
+            assert await gone(pid, 10)
 
 
 @pytest.mark.timeout(120)
 async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
-    project: Path,
+    project: Path, worker_model: str
 ) -> None:
     key = job_key(161)
     with running_supervisor(
         max_jobs=1,
         spares=1,
         env={
-            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
             "UIPATH_SERVER_WORKER_REUSE_LIMIT": "1",
         },
     ) as own:
@@ -551,3 +590,108 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
             assert result.reason == "completed"
             assert await gone(pids["child"], 20)
             assert await gone(pids["worker"], 20)
+
+
+linux_only = pytest.mark.skipif(not on_linux, reason="forked workers need Linux")
+FORK_ENV = {"UIPATH_SERVER_WORKER_MODEL": "fork"}
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_thirty_two_jobs_run_at_once_on_forked_workers(folder: Folders) -> None:
+    keys = [job_key(n) for n in range(201, 233)]
+    with running_supervisor(max_jobs=32, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            started = time.monotonic()
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(run_request(folder(k), k, "sleep", seconds=3))
+                    for k in keys
+                )
+            )
+            elapsed = time.monotonic() - started
+            info = await client.proxy.GetServerInfo()
+    assert [r.reason for r in results] == ["completed"] * 32
+    assert elapsed < 20
+    assert info.workerModel == "fork"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_each_forked_job_runs_in_a_process_of_its_own(folder: Folders) -> None:
+    keys = [job_key(n) for n in range(241, 245)]
+    with running_supervisor(max_jobs=4, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(folder(k), k, "env", name="E2E_UNSET")
+                    )
+                    for k in keys
+                )
+            )
+            pids = [client.results[k].outputArguments["pid"] for k in keys]
+    assert [r.reason for r in results] == ["completed"] * 4
+    assert len(set(pids)) == 4
+    assert own.process.pid not in pids
+    assert not set(template_pids(own)) & set(pids)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_jobs_keep_running_after_the_template_is_killed(
+    folder: Folders,
+) -> None:
+    keys = [job_key(n) for n in range(251, 254)]
+    with running_supervisor(max_jobs=4, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            first_two = [
+                asyncio.ensure_future(
+                    client.proxy.RunJob(run_request(folder(k), k, "sleep", seconds=5))
+                )
+                for k in keys[:2]
+            ]
+            assert await eventually(lambda: all(k in client.logs for k in keys[:2]), 30)
+            (first_template,) = template_pids(own)
+            end_process(first_template)
+            third = asyncio.ensure_future(
+                client.proxy.RunJob(
+                    run_request(folder(keys[2]), keys[2], "sleep", seconds=1)
+                )
+            )
+            results = await asyncio.gather(*first_two, third)
+            assert await eventually(lambda: len(template_pids(own)) >= 2, 30)
+            info = await client.proxy.GetServerInfo()
+    assert [r.reason for r in results] == ["completed"] * 3
+    assert template_pids(own)[1] != first_template
+    assert info.workerModel == "fork"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_an_unsafe_preload_makes_the_server_use_spares(
+    tmp_path: Path, project: Path
+) -> None:
+    directory = tmp_path / "mods"
+    directory.mkdir()
+    write_module(directory, "e2e_thread_module", THREAD_MODULE)
+    fake_distribution(
+        directory,
+        "uipath.preload",
+        "e2e_thread_loader",
+        names_returning("e2e_thread_module"),
+    )
+    inherited = os.environ.get("PYTHONPATH")
+    path = str(directory) if not inherited else f"{directory}{os.pathsep}{inherited}"
+    with running_supervisor(
+        max_jobs=2, spares=1, env={**FORK_ENV, "PYTHONPATH": path}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, job_key(261), "sleep", seconds=1)
+            )
+            info = await client.proxy.GetServerInfo()
+    assert result.reason == "completed"
+    assert info.workerModel == "spawn"
+    assert "using spare workers" in own.output()
+    assert template_pids(own) == []

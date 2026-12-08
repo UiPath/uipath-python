@@ -4,6 +4,7 @@ import contextlib
 import itertools
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -687,3 +688,29 @@ async def no_workers_of(supervisor_pid: int, timeout: float) -> bool:
             return False
         await asyncio.sleep(0.5)
     return True
+
+
+def descendants_of(pid: int) -> list[int]:
+    parents: dict[int, int] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+        except OSError:
+            continue
+        parents[int(entry.name)] = int(text[text.rindex(")") + 2 :].split()[1])
+    found: list[int] = []
+    frontier = [pid]
+    while frontier:
+        parent = frontier.pop()
+        for child, its_parent in parents.items():
+            if its_parent == parent and child not in found:
+                found.append(child)
+                frontier.append(child)
+    return found
+
+
+def template_pids(supervisor: SupervisorProcess) -> list[int]:
+    found = re.findall(r"fork template ready: pid=(\d+)", supervisor.output())
+    return [int(pid) for pid in dict.fromkeys(found)]
