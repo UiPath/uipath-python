@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 from urllib.parse import quote, urlparse
 
 import httpx
+from typing_extensions import Unpack
 from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
@@ -41,8 +42,11 @@ from ._evals import (
 from .summarization import (
     Checklist,
     ChecklistDraft,
+    DraftChecklistArguments,
+    JudgeArguments,
     Judgement,
     SummarizationRun,
+    SummarizeArguments,
     Summary,
     SummaryCitation,
     SummaryFormat,
@@ -744,40 +748,33 @@ class SummarizationService(FolderContext, BaseService):
 
     # --- summarize ---
 
+    def _check_summarize(self, arguments: SummarizeArguments) -> None:
+        _check_start_arguments(
+            arguments.get("source_path"),
+            arguments.get("attachment_id"),
+            arguments.get("output_format", SummaryFormat.MARKDOWN),
+            arguments.get("output_schema"),
+        )
+
     @traced(name="summarization_summarize", run_type="uipath")
     def summarize(
         self,
         *,
-        prompt: str,
-        source_path: Optional[str] = None,
-        attachment_id: Optional[Union[str, uuid.UUID]] = None,
-        output_format: SummaryFormat = SummaryFormat.MARKDOWN,
-        output_schema: Union[str, Mapping[str, Any], None] = None,
-        variables: Optional[Mapping[str, str]] = None,
-        model: Optional[str] = None,
-        page_range: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[SummarizeArguments],
     ) -> Summary:
         """Summarize a document: start a run, wait for it, and read its summary.
 
-        See `start` for the run's arguments. If the wait runs out, the run
-        keeps going: catch `SummarizationTimeoutError` and call `wait` with
-        its `run_id` instead of calling `summarize` again.
+        Takes `start`'s arguments, plus `timeout`. If the wait runs out, the
+        run keeps going: catch `SummarizationTimeoutError` and call `wait`
+        with its `run_id` instead of calling `summarize` again.
 
         Args:
-            prompt (str): What the summary is for and what it covers.
-            source_path (Optional[str]): A local file to summarize.
-            attachment_id (Optional[Union[str, uuid.UUID]]): An Orchestrator attachment to summarize.
-            output_format (SummaryFormat): The summary's format. Defaults to Markdown.
-            output_schema (Union[str, Mapping[str, Any], None]): A JSON Schema; needs `SummaryFormat.JSON`.
-            variables (Optional[Mapping[str, str]]): A value for each `{{name}}` placeholder.
-            model (Optional[str]): A model to use instead of Summarize's default.
-            page_range (Optional[str]): The pages to summarize, for example `1-3,5`.
             timeout (float): Seconds to wait for the run. Defaults to 600.
-            folder_key (Optional[str]): The key of the folder to run in.
-            folder_path (Optional[str]): The path of the folder to run in.
+            **arguments (Unpack[SummarizeArguments]): `start`'s arguments:
+                `prompt` (required), `source_path` or `attachment_id`,
+                `output_format`, `output_schema`, `variables`, `model`,
+                `page_range`, and `folder_key` or `folder_path`.
 
         Returns:
             Summary: The summary and its citations.
@@ -813,59 +810,30 @@ class SummarizationService(FolderContext, BaseService):
                 print(citation.path, citation.pages)
             ```
         """
-        _check_start_arguments(source_path, attachment_id, output_format, output_schema)
-        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
-        run = self.start(
-            prompt=prompt,
-            source_path=source_path,
-            attachment_id=attachment_id,
-            output_format=output_format,
-            output_schema=output_schema,
-            variables=variables,
-            model=model,
-            page_range=page_range,
-            folder_key=resolved_folder_key,
+        self._check_summarize(arguments)
+        folder_key = self._resolve_folder_key(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
-        return self.wait(run.run_id, timeout=timeout, folder_key=resolved_folder_key)
+        run = self.start(**arguments, folder_key=folder_key)
+        return self.wait(run.run_id, timeout=timeout, folder_key=folder_key)
 
     @traced(name="summarization_summarize_async", run_type="uipath")
     async def summarize_async(
         self,
         *,
-        prompt: str,
-        source_path: Optional[str] = None,
-        attachment_id: Optional[Union[str, uuid.UUID]] = None,
-        output_format: SummaryFormat = SummaryFormat.MARKDOWN,
-        output_schema: Union[str, Mapping[str, Any], None] = None,
-        variables: Optional[Mapping[str, str]] = None,
-        model: Optional[str] = None,
-        page_range: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[SummarizeArguments],
     ) -> Summary:
         """Asynchronously summarize a document: start a run, wait for it, and read its summary.
 
         See `summarize` for the arguments, return value and errors.
         """
-        _check_start_arguments(source_path, attachment_id, output_format, output_schema)
-        resolved_folder_key = await self._resolve_folder_key_async(
-            folder_key, folder_path
+        self._check_summarize(arguments)
+        folder_key = await self._resolve_folder_key_async(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
-        run = await self.start_async(
-            prompt=prompt,
-            source_path=source_path,
-            attachment_id=attachment_id,
-            output_format=output_format,
-            output_schema=output_schema,
-            variables=variables,
-            model=model,
-            page_range=page_range,
-            folder_key=resolved_folder_key,
-        )
-        return await self.wait_async(
-            run.run_id, timeout=timeout, folder_key=resolved_folder_key
-        )
+        run = await self.start_async(**arguments, folder_key=folder_key)
+        return await self.wait_async(run.run_id, timeout=timeout, folder_key=folder_key)
 
     # --- Judge and checklist drafting ---
 
@@ -1144,32 +1112,22 @@ class SummarizationService(FolderContext, BaseService):
         self,
         summary_run_id: str,
         *,
-        checklist: Union[Checklist, Mapping[str, Any]],
-        prompt: Optional[str] = None,
-        coverage_threshold: Optional[float] = None,
-        faithfulness_threshold: Optional[float] = None,
-        model: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[JudgeArguments],
     ) -> Judgement:
         """Judge a finished summary against a checklist, and wait for the judgement.
 
-        See `start_judgement` for the arguments. Pass the `prompt` the summary
-        was written from, so the judge checks the summary's sections. If the
-        wait runs out, call `wait_judgement` with the error's `run_id` instead
-        of judging again.
+        Takes `start_judgement`'s arguments, plus `timeout`. Pass the `prompt`
+        the summary was written from, so the judge checks the summary's
+        sections. If the wait runs out, call `wait_judgement` with the error's
+        `run_id` instead of judging again.
 
         Args:
             summary_run_id (str): The id of a successful Summarize run.
-            checklist (Union[Checklist, Mapping[str, Any]]): The checklist to judge against.
-            prompt (Optional[str]): The prompt the summary was written from.
-            coverage_threshold (Optional[float]): The coverage a summary needs to pass.
-            faithfulness_threshold (Optional[float]): The faithfulness a summary needs to pass.
-            model (Optional[str]): A model to judge with instead of the default.
             timeout (float): Seconds to wait for the judge run. Defaults to 600.
-            folder_key (Optional[str]): The key of the folder the Summarize run is in.
-            folder_path (Optional[str]): The path of the folder the Summarize run is in.
+            **arguments (Unpack[JudgeArguments]): `start_judgement`'s arguments:
+                `checklist` (required), `prompt`, `coverage_threshold`,
+                `faithfulness_threshold`, `model`, and `folder_key` or `folder_path`.
 
         Returns:
             Judgement: Whether the summary passed, its scores, and the ids of what failed.
@@ -1205,52 +1163,32 @@ class SummarizationService(FolderContext, BaseService):
             print(judgement.passed, judgement.scores, judgement.must_have_missed)
             ```
         """
-        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
-        run = self.start_judgement(
-            summary_run_id,
-            checklist=checklist,
-            prompt=prompt,
-            coverage_threshold=coverage_threshold,
-            faithfulness_threshold=faithfulness_threshold,
-            model=model,
-            folder_key=resolved_folder_key,
+        folder_key = self._resolve_folder_key(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
-        return self.wait_judgement(
-            run.run_id, timeout=timeout, folder_key=resolved_folder_key
-        )
+        run = self.start_judgement(summary_run_id, **arguments, folder_key=folder_key)
+        return self.wait_judgement(run.run_id, timeout=timeout, folder_key=folder_key)
 
     @traced(name="summarization_judge_async", run_type="uipath")
     async def judge_async(
         self,
         summary_run_id: str,
         *,
-        checklist: Union[Checklist, Mapping[str, Any]],
-        prompt: Optional[str] = None,
-        coverage_threshold: Optional[float] = None,
-        faithfulness_threshold: Optional[float] = None,
-        model: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[JudgeArguments],
     ) -> Judgement:
         """Asynchronously judge a finished summary against a checklist, and wait.
 
         See `judge` for the arguments, return value and errors.
         """
-        resolved_folder_key = await self._resolve_folder_key_async(
-            folder_key, folder_path
+        folder_key = await self._resolve_folder_key_async(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
         run = await self.start_judgement_async(
-            summary_run_id,
-            checklist=checklist,
-            prompt=prompt,
-            coverage_threshold=coverage_threshold,
-            faithfulness_threshold=faithfulness_threshold,
-            model=model,
-            folder_key=resolved_folder_key,
+            summary_run_id, **arguments, folder_key=folder_key
         )
         return await self.wait_judgement_async(
-            run.run_id, timeout=timeout, folder_key=resolved_folder_key
+            run.run_id, timeout=timeout, folder_key=folder_key
         )
 
     @traced(name="summarization_start_checklist_draft", run_type="uipath")
@@ -1429,25 +1367,21 @@ class SummarizationService(FolderContext, BaseService):
         self,
         run_ids: List[str],
         *,
-        prompt: Optional[str] = None,
-        model: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[DraftChecklistArguments],
     ) -> ChecklistDraft:
         """Draft a checklist from finished Summarize runs, and wait for it.
 
-        See `start_checklist_draft` for the arguments. Have a person review the
-        draft, and add forbidden claims, before judging with it. If the wait
-        runs out, call `wait_checklist_draft` with the error's `run_id`.
+        Takes `start_checklist_draft`'s arguments, plus `timeout`. Have a
+        person review the draft, and add forbidden claims, before judging with
+        it. If the wait runs out, call `wait_checklist_draft` with the error's
+        `run_id`.
 
         Args:
             run_ids (List[str]): One to five successful Summarize runs of the same document.
-            prompt (Optional[str]): The prompt the summaries were written from.
-            model (Optional[str]): A model to draft with. Defaults to Summarize's own.
             timeout (float): Seconds to wait for the drafting run. Defaults to 600.
-            folder_key (Optional[str]): The key of the folder the runs are in.
-            folder_path (Optional[str]): The path of the folder the runs are in.
+            **arguments (Unpack[DraftChecklistArguments]): `start_checklist_draft`'s
+                arguments: `prompt`, `model`, and `folder_key` or `folder_path`.
 
         Returns:
             ChecklistDraft: The drafted checklist, for a person to review.
@@ -1459,12 +1393,12 @@ class SummarizationService(FolderContext, BaseService):
             SummarizationTimeoutError: If the drafting run is still running after `timeout`.
             OperationFailedException: If the drafting run failed or was cancelled.
         """
-        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
-        run = self.start_checklist_draft(
-            run_ids, prompt=prompt, model=model, folder_key=resolved_folder_key
+        folder_key = self._resolve_folder_key(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
+        run = self.start_checklist_draft(run_ids, **arguments, folder_key=folder_key)
         return self.wait_checklist_draft(
-            run.run_id, timeout=timeout, folder_key=resolved_folder_key
+            run.run_id, timeout=timeout, folder_key=folder_key
         )
 
     @traced(name="summarization_draft_checklist_async", run_type="uipath")
@@ -1472,22 +1406,19 @@ class SummarizationService(FolderContext, BaseService):
         self,
         run_ids: List[str],
         *,
-        prompt: Optional[str] = None,
-        model: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
-        folder_key: Optional[str] = None,
-        folder_path: Optional[str] = None,
+        **arguments: Unpack[DraftChecklistArguments],
     ) -> ChecklistDraft:
         """Asynchronously draft a checklist from finished Summarize runs, and wait.
 
         See `draft_checklist` for the arguments, return value and errors.
         """
-        resolved_folder_key = await self._resolve_folder_key_async(
-            folder_key, folder_path
+        folder_key = await self._resolve_folder_key_async(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
         )
         run = await self.start_checklist_draft_async(
-            run_ids, prompt=prompt, model=model, folder_key=resolved_folder_key
+            run_ids, **arguments, folder_key=folder_key
         )
         return await self.wait_checklist_draft_async(
-            run.run_id, timeout=timeout, folder_key=resolved_folder_key
+            run.run_id, timeout=timeout, folder_key=folder_key
         )
