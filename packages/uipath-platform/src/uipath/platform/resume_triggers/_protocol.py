@@ -62,6 +62,7 @@ from uipath.platform.errors import (
     BatchTransformFailedException,
     BatchTransformNotCompleteException,
     ContextGroundingIndexNotFoundError,
+    EnrichedException,
     OperationNotCompleteException,
 )
 from uipath.platform.orchestrator.job import JobState
@@ -88,6 +89,20 @@ def _documents_service(
         ErrorCategory.SYSTEM,
         f"Unsupported DU Framework API version: {api_version}",
     )
+
+
+# Auth (job token), timeouts, conflicts and throttling are not the caller's fault.
+_SYSTEM_CLIENT_STATUSES = frozenset({401, 408, 409, 429})
+
+
+def _trigger_creation_category(error: Exception) -> ErrorCategory:
+    if (
+        isinstance(error, EnrichedException)
+        and 400 <= error.status_code < 500
+        and error.status_code not in _SYSTEM_CLIENT_STATUSES
+    ):
+        return ErrorCategory.USER
+    return ErrorCategory.SYSTEM
 
 
 def _try_convert_to_json_format(value: str | None) -> Any:
@@ -290,8 +305,9 @@ class UiPathResumeTriggerReader:
 
                     if deep_rag_status != DeepRagStatus.SUCCESSFUL:
                         raise UiPathFaultedTriggerError(
-                            ErrorCategory.USER,
+                            ErrorCategory.SYSTEM,
                             f"DeepRag '{deep_rag.name}' did not finish successfully.",
+                            deep_rag.failure_reason or "",
                         )
 
                     trigger_response = deep_rag.content
@@ -335,7 +351,7 @@ class UiPathResumeTriggerReader:
 
                     if ephemeral_index_status != IndexStatus.SUCCESSFUL:
                         raise UiPathFaultedTriggerError(
-                            ErrorCategory.USER,
+                            ErrorCategory.SYSTEM,
                             f"Index ingestion '{ephemeral_index.name}' did not finish successfully.",
                         )
 
@@ -521,6 +537,7 @@ class UiPathResumeTriggerCreator:
                 unknown model type is encountered.
             Exception: If any underlying UiPath service calls fail.
         """
+        trigger_type: UiPathResumeTriggerType | None = None
         try:
             trigger_type = self._determine_trigger_type(suspend_value)
             trigger_name = self._determine_trigger_name(suspend_value)
@@ -576,10 +593,13 @@ class UiPathResumeTriggerCreator:
         except UiPathFaultedTriggerError:
             raise
         except Exception as e:
+            message = (
+                f"Failed to create resume trigger of type {trigger_type.value}"
+                if trigger_type is not None
+                else "Failed to create resume trigger"
+            )
             raise UiPathFaultedTriggerError(
-                ErrorCategory.SYSTEM,
-                "Failed to create HITL action",
-                f"{str(e)}",
+                _trigger_creation_category(e), message, str(e)
             ) from e
         return resume_trigger
 
@@ -590,11 +610,19 @@ class UiPathResumeTriggerCreator:
             return
 
         uipath = UiPath()
-        await uipath.api_client.request_async(
-            method="POST",
-            url="orchestrator_/api/JobTriggers/SaveExternalTrigger",
-            json=external_trigger.model_dump(by_alias=True),
-        )
+        try:
+            await uipath.api_client.request_async(
+                method="POST",
+                url="orchestrator_/api/JobTriggers/SaveExternalTrigger",
+                json=external_trigger.model_dump(by_alias=True),
+            )
+        except Exception as e:
+            # Our own call: a 4xx here is not the caller's fault.
+            raise UiPathFaultedTriggerError(
+                ErrorCategory.SYSTEM,
+                "Failed to register the resume trigger with Orchestrator",
+                str(e),
+            ) from e
 
     def _determine_trigger_type(self, value: Any) -> UiPathResumeTriggerType:
         """Determines the resume trigger type based on the input value.

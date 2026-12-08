@@ -378,6 +378,35 @@ class TestEvalRunUpdated:
 
     @pytest.mark.asyncio
     @patch("uipath._cli._evals._telemetry.track_event")
+    async def test_on_eval_run_updated_faulted_trigger_emits_category(
+        self, mock_track_event
+    ):
+        from uipath.core.errors import ErrorCategory, UiPathFaultedTriggerError
+
+        subscriber = EvalTelemetrySubscriber()
+        error = UiPathFaultedTriggerError(
+            ErrorCategory.USER,
+            "Failed to create resume trigger of type DeepRag",
+            "Status Code: 400, No valid files to use for Summarization.",
+        )
+        event = self._create_eval_run_updated_event(
+            success=False,
+            exception_details=EvalItemExceptionDetails(
+                exception=error, runtime_exception=True
+            ),
+        )
+
+        await subscriber._on_eval_run_updated(event)
+
+        mock_track_event.assert_called_once()
+        event_name, properties = mock_track_event.call_args[0]
+        assert event_name == "EvalRun.Failed"
+        assert properties["ErrorType"] == "UiPathFaultedTriggerError"
+        assert properties.get("ErrorCategory") == "User"
+        assert "ErrorCode" not in properties
+
+    @pytest.mark.asyncio
+    @patch("uipath._cli._evals._telemetry.track_event")
     async def test_on_eval_run_updated_with_scores(self, mock_track_event):
         """Test that average score is calculated and tracked."""
         subscriber = EvalTelemetrySubscriber()

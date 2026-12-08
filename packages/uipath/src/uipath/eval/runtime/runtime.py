@@ -27,6 +27,7 @@ from opentelemetry.trace import (
 )
 from pydantic import BaseModel, ValidationError
 
+from uipath.core.errors import ErrorCategory, UiPathFaultedTriggerError
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
 from uipath.runtime import (
@@ -118,6 +119,8 @@ def _is_user_facing_error(exception: BaseException) -> bool:
     failures of the agent under evaluation, not eval infrastructure crashes,
     so they must not be flagged as runtime exceptions.
     """
+    if isinstance(exception, UiPathFaultedTriggerError):
+        return exception.category == ErrorCategory.USER
     return (
         isinstance(exception, UiPathBaseRuntimeError)
         and exception.error_info.category == UiPathErrorCategory.USER

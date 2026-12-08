@@ -4,6 +4,7 @@ import uuid
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
+from uipath.core.errors import ErrorCategory, UiPathFaultedTriggerError
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
 from uipath.eval.helpers import EvalHelpers
@@ -47,6 +48,16 @@ def test_system_category_error_is_not_user_facing():
 
 def test_unknown_category_error_is_not_user_facing():
     assert _is_user_facing_error(_make_error(UiPathErrorCategory.UNKNOWN)) is False
+
+
+def test_user_category_trigger_error_is_user_facing():
+    error = UiPathFaultedTriggerError(ErrorCategory.USER, "Failed", "400")
+    assert _is_user_facing_error(error) is True
+
+
+def test_system_category_trigger_error_is_not_user_facing():
+    error = UiPathFaultedTriggerError(ErrorCategory.SYSTEM, "Failed", "500")
+    assert _is_user_facing_error(error) is False
 
 
 def test_plain_exception_is_not_user_facing():
