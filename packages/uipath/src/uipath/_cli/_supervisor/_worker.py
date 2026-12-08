@@ -52,6 +52,10 @@ async def serve_worker(
         on_detach: Called when the supervisor's connection has closed, before the
             server shuts down (shutdown waits for a running job).
     """
+    # Read before the slow imports: a supervisor that dies meanwhile must not become this
+    # worker's idea of its parent.
+    parent = os.getppid()
+
     from uipath_ipc import IpcServer, NamedPipeServerTransport
 
     from uipath._cli._job_api import _MAX_MESSAGE_BYTES
@@ -59,7 +63,6 @@ async def serve_worker(
     from uipath._cli.cli_server_ipc import IPythonRuntimeServer, PythonRuntimeService
 
     _state.init()
-    parent = os.getppid()
 
     # Attachment is the first call, not the connection count: a supervisor that
     # dies right after connecting would otherwise go unnoticed.

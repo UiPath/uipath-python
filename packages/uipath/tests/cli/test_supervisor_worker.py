@@ -87,6 +87,33 @@ async def test_a_worker_that_is_never_attached_returns_when_its_supervisor_is_go
     assert not _pipe_file(pipe).exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a job object ends the worker")
+async def test_a_worker_notes_its_parent_before_it_initialises(
+    pipe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli._server_core import _state
+
+    order: list[str] = []
+    real_getppid = os.getppid
+    real_init = _state.init
+
+    def getppid() -> int:
+        order.append("getppid")
+        return real_getppid()
+
+    def init() -> None:
+        order.append("init")
+        real_init()
+
+    monkeypatch.setattr(os, "getppid", getppid)
+    monkeypatch.setattr(_state, "init", init)
+    thread = _serve_in_background(pipe, attach_timeout=0.2)
+
+    await asyncio.to_thread(thread.join, 10)
+
+    assert order[:2] == ["getppid", "init"]
+
+
 @pytest.mark.timeout(120)
 async def test_the_worker_command_exits_cleanly_when_the_supervisor_disconnects(
     pipe: str,
