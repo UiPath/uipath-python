@@ -237,6 +237,25 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
     return recorded
 
 
+@contextlib.contextmanager
+def _restored_runtime_version() -> Iterator[None]:
+    name = "UIPATH_SERVER_RUNTIME_VERSION"
+    before = os.environ.get(name)
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+
+@pytest.fixture(autouse=True)
+def _keep_runtime_version() -> Iterator[None]:
+    with _restored_runtime_version():
+        yield
+
+
 def invoke(args: list[str], env: dict[str, str] | None = None) -> Result:
     return CliRunner().invoke(cli_server.server, args, env=env)
 
