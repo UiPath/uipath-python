@@ -1,14 +1,31 @@
 import asyncio
+import base64
+import contextlib
 import itertools
+import json
 import os
+import subprocess
 import sys
+import threading
 import time
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Awaitable, Callable, TypeVar
 
 from uipath_ipc import IpcClient, NamedPipeClientTransport
 
-from uipath._cli._server_contract import IPythonRuntimeServer
+from uipath._cli._job_api import (
+    _MAX_MESSAGE_BYTES,
+    IPythonJobApi,
+    PythonJobLogDto,
+    PythonJobResultDto,
+    PythonUserAccessTokenRequestDto,
+)
+from uipath._cli._server_contract import IPythonRuntimeServer, PythonServerRunRequest
+from uipath._cli._supervisor._process_tree import server_command
 
 T = TypeVar("T")
 
@@ -131,3 +148,359 @@ class FakeTree:
 async def settle() -> None:
     for _ in range(20):
         await asyncio.sleep(0)
+
+
+JOB_SCRIPT = """
+import asyncio
+import base64
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+logger = logging.getLogger("e2e-job")
+
+
+@dataclass
+class Input:
+    key: str
+    mode: str
+    seconds: float = 0.0
+    lines: int = 0
+    mib: int = 0
+    name: str = ""
+    value: str = ""
+    set: bool = False
+
+
+async def sleep(input: Input) -> dict:
+    logger.info("%s start pid=%s", input.key, os.getpid())
+    await asyncio.sleep(input.seconds)
+    logger.info("%s end", input.key)
+    return {"pid": os.getpid()}
+
+
+def main(input: Input) -> dict:
+    if input.mode == "block":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(600)"]
+        )
+        path = "pids-" + input.key + ".json"
+        with open(path + ".tmp", "w") as f:
+            json.dump({"worker": os.getpid(), "child": child.pid}, f)
+        os.replace(path + ".tmp", path)
+        logger.info("%s start pid=%s", input.key, os.getpid())
+        time.sleep(input.seconds or 600)
+        return {"pid": os.getpid()}
+    if input.mode == "exit":
+        os._exit(7)
+    if input.mode == "chatty":
+        for i in range(input.lines):
+            logger.info("%s line %d", input.key, i)
+        return {"pid": os.getpid()}
+    if input.mode == "env":
+        if input.set:
+            os.environ[input.name] = input.value
+            os.makedirs("elsewhere", exist_ok=True)
+            os.chdir("elsewhere")
+        return {
+            "variable": os.environ.get(input.name),
+            "cwd": os.getcwd(),
+            "pid": os.getpid(),
+        }
+    if input.mode == "big":
+        return {"data": "x" * (input.mib * 1024 * 1024)}
+    if input.mode == "token":
+        time.sleep(input.seconds)
+        payload = os.environ["UNATTENDED_USER_ACCESS_TOKEN"].split(".")[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
+        return {"subject": claims["sub"]}
+    if input.mode == "print":
+        print("marker-" + input.key, flush=True)
+        return {"pid": os.getpid()}
+    raise ValueError(input.mode)
+"""
+
+TOKEN_ENV = "UNATTENDED_USER_ACCESS_TOKEN"
+
+_ASYNC_MODES = {"sleep"}
+
+
+def job_key(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+def make_project(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "main.py").write_text(JOB_SCRIPT)
+    (root / "uipath.json").write_text(
+        json.dumps({"functions": {"main": "main.py:main", "sleep": "main.py:sleep"}})
+    )
+    return root
+
+
+def output_path(project: Path, key: str) -> Path:
+    return project / f"output-{key}.json"
+
+
+async def read_pids(project: Path, key: str, timeout: float = 30.0) -> dict[str, int]:
+    deadline = time.monotonic() + timeout
+    path = project / f"pids-{key}.json"
+    while True:
+        try:
+            return {k: int(v) for k, v in json.loads(path.read_text()).items()}
+        except (OSError, ValueError):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"no pids in {path}") from None
+            await asyncio.sleep(0.05)
+
+
+def run_request(
+    project: Path,
+    key: str,
+    mode: str,
+    *,
+    seconds: float = 0.0,
+    stream: bool = True,
+    resume_version: int | None = None,
+    env: dict[str, str] | None = None,
+    **extra: Any,
+) -> PythonServerRunRequest:
+    input_file = project / f"input-{key}.json"
+    input_file.write_text(
+        json.dumps({"key": key, "mode": mode, "seconds": seconds, **extra})
+    )
+    entry = "sleep" if mode in _ASYNC_MODES else "main"
+    return PythonServerRunRequest(
+        jobKey=key,
+        resumeVersion=resume_version,
+        command="run",
+        args=[
+            entry,
+            "--input-file",
+            str(input_file),
+            "--output-file",
+            str(output_path(project, key)),
+        ],
+        workingDirectory=str(project),
+        environmentVariables=dict(env or {}),
+        streamOutputOverIpc=stream,
+    )
+
+
+def fake_token(subject: str, issued_ago: float, expires_in: float) -> str:
+    now = time.time()
+    claims = {
+        "sub": subject,
+        "iat": int(now - issued_ago),
+        "exp": int(now + expires_in),
+    }
+
+    def part(value: dict[str, Any]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    return f"{part({'alg': 'none'})}.{part(claims)}."
+
+
+class _Callback(IPythonJobApi):
+    def __init__(self) -> None:
+        self.logs: dict[str, list[str]] = defaultdict(list)
+        self.results: dict[str, Any] = {}
+        self.token_requests: list[str] = []
+
+    async def SendLog(self, log: PythonJobLogDto) -> None:
+        self.logs[log.jobKey].append(log.message)
+
+    async def SetResult(self, result: PythonJobResultDto) -> bool:
+        path = result.outputArgumentsFilePath
+        if result.outputArguments is None and path and os.path.exists(path):
+            with open(path) as f:
+                result.outputArguments = json.load(f)
+        self.results[result.jobKey] = result
+        return True
+
+    async def GetUserAccessToken(self, request: PythonUserAccessTokenRequestDto) -> str:
+        self.token_requests.append(request.jobKey)
+        return fake_token(f"renewed-for-{request.jobKey}", 0, 3600)
+
+
+class RecordingClient:
+    """What a job executor hosts: it records every job's logs, results and token requests."""
+
+    def __init__(self, pipe_name: str, contract: Any = IPythonRuntimeServer) -> None:
+        self._pipe_name = pipe_name
+        self._contract = contract
+        self._callback = _Callback()
+        self._client: IpcClient | None = None
+        self.proxy: Any = None
+
+    @property
+    def logs(self) -> dict[str, list[str]]:
+        return self._callback.logs
+
+    @property
+    def results(self) -> dict[str, Any]:
+        return self._callback.results
+
+    @property
+    def token_requests(self) -> list[str]:
+        return self._callback.token_requests
+
+    async def __aenter__(self) -> "RecordingClient":
+        deadline = time.monotonic() + 30.0
+        while True:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(self._pipe_name),
+                callbacks={IPythonJobApi: self._callback},
+                max_message_size=_MAX_MESSAGE_BYTES,
+            )
+            try:
+                proxy: Any = client.get_proxy(self._contract)
+                await proxy.Register()
+            except Exception:
+                await client.aclose()
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.05)
+                continue
+            self._client = client
+            self.proxy = proxy
+            return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.aclose()
+
+
+@dataclass
+class SupervisorProcess:
+    pipe_name: str
+    process: subprocess.Popen[bytes]
+    _buffer: list[str]
+    _lock: threading.Lock
+
+    def output(self) -> str:
+        with self._lock:
+            return "".join(self._buffer)
+
+
+LISTENING_TIMEOUT_SECONDS = 90.0
+
+
+@contextlib.contextmanager
+def running_supervisor(
+    *, max_jobs: int = 4, spares: int = 2, env: dict[str, str] | None = None
+) -> Iterator[SupervisorProcess]:
+    pipe_name = unique_pipe("uipath-e2e")
+    command, tree_env = server_command(
+        "--ipc-pipe",
+        pipe_name,
+        "--supervisor",
+        "--max-jobs",
+        str(max_jobs),
+        "--spares",
+        str(spares),
+    )
+    process_env = dict(tree_env if tree_env is not None else os.environ)
+    process_env.update(env or {})
+    process = subprocess.Popen(
+        command,
+        env=process_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    buffer: list[str] = []
+    lock = threading.Lock()
+    listening = threading.Event()
+    marker = f"Supervisor listening on pipe '{pipe_name}'"
+
+    def pump() -> None:
+        assert process.stdout is not None
+        for raw in iter(process.stdout.readline, b""):
+            line = raw.decode(errors="replace")
+            with lock:
+                buffer.append(line)
+            if marker in line:
+                listening.set()
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    supervisor = SupervisorProcess(pipe_name, process, buffer, lock)
+    try:
+        deadline = time.monotonic() + LISTENING_TIMEOUT_SECONDS
+        while not listening.wait(0.1):
+            if process.poll() is not None:
+                reader.join(5)
+                raise RuntimeError(
+                    f"the supervisor exited with {process.returncode} before it "
+                    f"listened:\n{supervisor.output()}"
+                )
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"the supervisor did not listen within "
+                    f"{LISTENING_TIMEOUT_SECONDS}s:\n{supervisor.output()}"
+                )
+        yield supervisor
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        process.wait()
+        reader.join(10)
+        if not reader.is_alive() and process.stdout is not None:
+            process.stdout.close()
+
+
+def worker_pids_of(supervisor_pid: int) -> list[int]:
+    needle = f"uipath-worker-{supervisor_pid}-"
+    if sys.platform == "win32":
+        query = (
+            "Get-CimInstance Win32_Process | Where-Object "
+            "{ $_.CommandLine -like ('*uipath-worker-' + '%d' + '-*') } "
+            "| ForEach-Object { $_.ProcessId }" % supervisor_pid
+        )
+        shown = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", query],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return [int(line) for line in shown.split()]
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode()
+        except OSError:
+            continue
+        if needle in command:
+            found.append(int(entry.name))
+    return found
+
+
+async def no_workers_of(supervisor_pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while worker_pids_of(supervisor_pid):
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.5)
+    return True
