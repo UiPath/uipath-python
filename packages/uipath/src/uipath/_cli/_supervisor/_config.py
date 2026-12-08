@@ -1,5 +1,6 @@
 """Settings of the supervisor process."""
 
+import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -29,8 +30,8 @@ def _number(
     convert: Callable[[str], float],
     default: float,
 ) -> float:
-    raw = environ.get(name)
-    if raw is None:
+    raw = environ.get(name, "").strip()
+    if not raw:
         return default
     try:
         return convert(raw)
@@ -92,7 +93,7 @@ class SupervisorConfig:
         stop_timeout = float(
             _number(env, STOP_TIMEOUT_ENV, float, COOPERATIVE_STOP_TIMEOUT_SECONDS)
         )
-        worker_model = env.get(WORKER_MODEL_ENV, "auto")
+        worker_model = env.get(WORKER_MODEL_ENV, "").strip().lower() or "auto"
         if max_jobs < 1:
             raise ValueError(f"max_jobs must be at least 1, got {max_jobs}")
         if spares < 0:
@@ -101,8 +102,11 @@ class SupervisorConfig:
             raise ValueError(
                 f"{WORKER_REUSE_LIMIT_ENV} must be at least 1, got {reuse_limit}"
             )
-        if stop_timeout <= 0:
-            raise ValueError(f"{STOP_TIMEOUT_ENV} must be positive, got {stop_timeout}")
+        if not math.isfinite(stop_timeout) or stop_timeout <= 0:
+            raise ValueError(
+                f"{STOP_TIMEOUT_ENV} must be a finite number above 0, "
+                f"got {stop_timeout}"
+            )
         if worker_model not in WORKER_MODELS:
             raise ValueError(
                 f"{WORKER_MODEL_ENV} must be one of {', '.join(WORKER_MODELS)}, "

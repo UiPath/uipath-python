@@ -111,6 +111,52 @@ def test_resolve_names_the_variable_that_is_not_a_number(variable: str) -> None:
         SupervisorConfig.resolve("p", None, None, {variable: "many"})
 
 
+_ENVIRONMENT_VARIABLES = [
+    "UIPATH_SERVER_MAX_JOBS",
+    "UIPATH_SERVER_SPARES",
+    "UIPATH_SERVER_WORKER_MODEL",
+    "UIPATH_SERVER_WORKER_REUSE_LIMIT",
+    "UIPATH_SERVER_STOP_TIMEOUT_SECONDS",
+]
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+@pytest.mark.parametrize("variable", _ENVIRONMENT_VARIABLES)
+def test_resolve_treats_blank_environment_values_as_unset(
+    variable: str, blank: str
+) -> None:
+    config = SupervisorConfig.resolve("p", None, None, {variable: blank})
+
+    assert config == SupervisorConfig("p", 8, 1, "auto", 50)
+
+
+def test_resolve_ignores_whitespace_and_case() -> None:
+    config = SupervisorConfig.resolve(
+        "p",
+        None,
+        None,
+        {
+            "UIPATH_SERVER_MAX_JOBS": " 3 ",
+            "UIPATH_SERVER_WORKER_MODEL": " Spawn ",
+            "UIPATH_SERVER_STOP_TIMEOUT_SECONDS": " 2.5 ",
+        },
+    )
+
+    assert (config.max_jobs, config.worker_model, config.stop_timeout) == (
+        3,
+        "spawn",
+        2.5,
+    )
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_resolve_rejects_a_stop_timeout_that_is_not_finite(value: str) -> None:
+    with pytest.raises(ValueError, match="UIPATH_SERVER_STOP_TIMEOUT_SECONDS"):
+        SupervisorConfig.resolve(
+            "p", None, None, {"UIPATH_SERVER_STOP_TIMEOUT_SECONDS": value}
+        )
+
+
 class _Calls:
     def __init__(self) -> None:
         self.supervisor: list[SupervisorConfig] = []
@@ -342,6 +388,7 @@ class _FakeService:
 class _FakeServer:
     events: _Events
     failing = False
+    start_error: Exception | None = None
 
     def __init__(self, pipe_name: str, service: Any) -> None:
         self.pipe_name = pipe_name
@@ -349,6 +396,8 @@ class _FakeServer:
 
     async def start(self) -> None:
         self.events.names.append("server.start")
+        if self.start_error is not None:
+            raise self.start_error
 
     async def serve_forever(self) -> None:
         self.events.names.append("server.serve")
@@ -366,6 +415,7 @@ def _install_fakes(
     *,
     service_fails: bool = False,
     server_fails: bool = False,
+    start_error: Exception | None = None,
 ) -> list[_FakeServer]:
     servers: list[_FakeServer] = []
 
@@ -383,6 +433,7 @@ def _install_fakes(
     Hub.events = Service.events = Server.events = events
     Service.failing = service_fails
     Server.failing = server_fails
+    Server.start_error = start_error
 
     async def create_source(config: SupervisorConfig, output: Any) -> _FakePool:
         events.names.append("create_source")
@@ -487,6 +538,41 @@ async def test_a_pool_that_cannot_start_ends_the_command_with_the_error(
     assert "no worker could be started" in result.output
     assert "Traceback" not in result.output
     assert events.names[-1] == "hub.aclose"
+
+
+async def test_a_pipe_that_cannot_be_served_ends_the_command_with_the_error(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _Events()
+    _install_fakes(
+        monkeypatch,
+        events,
+        _FakePool(events),
+        start_error=OSError("the pipe is in use"),
+    )
+    monkeypatch.setattr(_app, "run_supervisor", _real_run_supervisor)
+
+    result = await asyncio.to_thread(invoke, ["--supervisor", "--ipc-pipe", "p"])
+
+    assert result.exit_code == 1
+    assert "'p'" in result.output
+    assert "the pipe is in use" in result.output
+    assert "Traceback" not in result.output
+    assert events.names[-2:] == ["pool.aclose", "hub.aclose"]
+    assert "server.serve" not in events.names
+
+
+async def test_an_error_while_serving_is_not_reported_as_an_unservable_pipe(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _Events()
+    _install_fakes(monkeypatch, events, _FakePool(events), server_fails=True)
+    monkeypatch.setattr(_app, "run_supervisor", _real_run_supervisor)
+
+    result = await asyncio.to_thread(invoke, ["--supervisor", "--ipc-pipe", "p"])
+
+    assert isinstance(result.exception, RuntimeError)
+    assert str(result.exception) == "serving failed"
 
 
 @pytest.fixture
