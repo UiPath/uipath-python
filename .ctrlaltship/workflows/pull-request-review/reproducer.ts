@@ -1,7 +1,8 @@
 // Reproduces the most important findings with a new test: an agent writes it in its own copy of the snapshot, then the
 // workflow runs the test itself. The copy is evidence only and is never taken into the review's worktree.
 import { commands, repository, type RepositorySnapshot, type Workspace, type WorkflowContext } from "@ctrlaltship/sdk";
-import { questionInvestigator } from "../../agents.js";
+import { reproducer } from "../../agents.js";
+import { UIPATH_ENVIRONMENT, UIPATH_ENV, UIPATH_REPRODUCTION_INSTRUCTIONS } from "../../reproduction.js";
 import { PULL_REQUEST_REPRODUCER_INSTRUCTIONS } from "../../shared/review-instructions.js";
 import type { CombinedFinding, TrustedGuidanceFile } from "./model.js";
 import { ReproducerOutputSchema, type FindingReproduction } from "./reproduction-model.js";
@@ -48,12 +49,12 @@ async function reproduceOne(
   const copy = await ctx.settle("copy", repository.copy({ snapshot, worktree: `repro-${finding.id}`.slice(0, 40) }), { hidden: true });
   if (copy.status === "failed") return judgeReproduction(copy, null);
   const { workspace } = copy.value;
-  const agent = await ctx.agent("reproducer", { profile: questionInvestigator, title: "Reproducer", asks: "deny" });
+  const agent = await ctx.agent("reproducer", { profile: reproducer, title: "Reproducer", asks: "deny" });
   const turn = await ctx.settle(
     "reproduce-finding",
     agent.run({
       workspace,
-      instructions: { text: PULL_REQUEST_REPRODUCER_INSTRUCTIONS },
+      instructions: { text: `${PULL_REQUEST_REPRODUCER_INSTRUCTIONS} ${UIPATH_REPRODUCTION_INSTRUCTIONS}` },
       evidence: {
         trustedGuidance,
         finding: {
@@ -72,7 +73,7 @@ async function reproduceOne(
     { display: { title: "Reproducer", detail: finding.title.slice(0, 120) } },
   );
   if (turn.status === "failed" || turn.value.verdict === "could-not-run") return judgeReproduction(turn, null);
-  const run = await ctx.settle("run-test", commands.run({ workspace, argv: turn.value.argv, timeoutSeconds: TEST_RUN_SECONDS }), { hidden: true });
+  const run = await ctx.settle("run-test", commands.run({ workspace, argv: turn.value.argv, timeoutSeconds: TEST_RUN_SECONDS, environment: UIPATH_ENVIRONMENT, env: UIPATH_ENV }), { hidden: true });
   const judged = judgeReproduction(turn, readTestRun(run));
   return judged.state === "reproduced" ? { ...judged, testCode: await readTestCode(ctx, workspace, judged.testFile) } : judged;
 }

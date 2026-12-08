@@ -1,0 +1,19 @@
+export const UIPATH_ENVIRONMENT = "uipath";
+
+export const UIPATH_ENV: Record<string, string> = {
+  UIPATH_URL: "https://cloud.uipath.com/ORG/TENANT",
+  UIPATH_ORGANIZATION_ID: "00000000-0000-0000-0000-000000000000",
+  UIPATH_TENANT_ID: "00000000-0000-0000-0000-000000000000",
+};
+
+const ENV_ASSIGNMENTS = Object.entries(UIPATH_ENV)
+  .map(([name, value]) => `${name}=${value}`)
+  .join(" ");
+
+export const UIPATH_REPRODUCTION_INSTRUCTIONS = [
+  "A real UiPath agent run is allowed when the finding needs one: run the example closest to the change with uv run uipath run, for example uv run --directory examples/calculator uipath run agent.json '{\"a\":5,\"b\":3,\"operator\":\"+\"}'.",
+  `Start such a run with these values, written in the argument array as env ${ENV_ASSIGNMENTS} uv run …; the workflow sets them again when it runs your arguments.`,
+  "UIPATH_ACCESS_TOKEN already holds a stand-in that the sandbox swaps for a real login, only for the paths the sandbox allows. Never print it, write it to a file or change it.",
+  "A refused request returns a message that names the rule. Report a refusal as could-not-run, with the refused path in notes.",
+  "Keep real runs few: one on the head, and one with the finding's fix if the run's output must differ.",
+].join(" ");

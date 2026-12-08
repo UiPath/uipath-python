@@ -17,6 +17,9 @@ export const securityReviewer = defineAgent({ harness: "codex", model: "gpt-6.1-
  */
 export const questionInvestigator = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write" });
 
+/** The reproducer: `questionInvestigator`, run in the `uipath` container environment where a real `uipath run` signs in with a stand-in. */
+export const reproducer = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write", environment: "uipath" });
+
 /**
  * Development's builder changes files. Its tester runs and builds the product with its tool's full powers and a browser
  * for screenshots; it works on the handed-over snapshot, so any source change it makes is put back.

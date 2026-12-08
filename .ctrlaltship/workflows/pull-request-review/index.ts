@@ -13,7 +13,8 @@ import {
   type WorkflowStepDetails,
 } from "@ctrlaltship/sdk";
 import { github, type GitHubReviewResult } from "@ctrlaltship/sdk/github";
-import { investigator, questionInvestigator, reviewers, securityReviewer } from "../../agents.js";
+import { investigator, reproducer, reviewers, securityReviewer } from "../../agents.js";
+import { UIPATH_ENVIRONMENT } from "../../reproduction.js";
 import { inStage } from "../../shared/declared-stage.js";
 import { participantTitle } from "../../shared/participant-title.js";
 import { PULL_REQUEST_REVIEW_INSTRUCTIONS } from "../../shared/review-instructions.js";
@@ -97,8 +98,9 @@ export const reviewPullRequest = defineWorkflow({
       investigator,
       ...reviewers.map((reviewer) => reviewer.profile),
       when(equals(input("includeSecurityReviewer"), true), securityReviewer),
-      when(equals(input("reproduce"), true), questionInvestigator),
+      when(equals(input("reproduce"), true), reproducer),
     ],
+    environments: [when(equals(input("reproduce"), true), UIPATH_ENVIRONMENT)],
   },
   stages: Object.values(stages),
   async run(ctx, input) {
