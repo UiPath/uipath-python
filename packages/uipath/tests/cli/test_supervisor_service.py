@@ -651,7 +651,12 @@ async def test_server_info_describes_the_pool_and_the_table(
     assert idle.maxConcurrentJobs == 3
     assert idle.runningJobs == 0
     assert idle.readyWorkers == 3
-    assert idle.capabilities == ["completion-reason", "concurrent-jobs", "force-stop"]
+    assert idle.capabilities == [
+        "completion-reason",
+        "concurrent-jobs",
+        "force-stop",
+        "typed-job",
+    ]
     run, worker = await start_job(service, source)
     busy = await service.GetServerInfo()
     assert (busy.runningJobs, busy.readyWorkers) == (1, 2)

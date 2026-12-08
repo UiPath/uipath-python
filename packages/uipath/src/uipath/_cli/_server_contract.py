@@ -33,6 +33,7 @@ __all__ = [
     "IPythonRuntimeServer",
     "JobEndReason",
     "Message",
+    "PythonJobSettings",
     "PythonServerInfo",
     "PythonServerRunJobResult",
     "PythonServerRunRequest",
@@ -84,6 +85,40 @@ class Capability:
 
 
 @dataclass
+class PythonJobSettings:
+    """Typed description of a job; every field is optional."""
+
+    organizationId: str | None = None
+    tenantId: str | None = None
+    tenantName: str | None = None
+    projectKey: str | None = None
+    folderKey: str | None = None
+    url: str | None = None
+    robotKey: str | None = None
+    traceId: str | None = None
+    parentSpanId: str | None = None
+    rootSpanId: str | None = None
+    userAccessToken: str | None = None
+    packageId: str | None = None
+    packageVersion: str | None = None
+    processKey: str | None = None
+    configPath: str | None = None
+    conversationId: str | None = None
+    isDebug: bool | None = None
+    sslCertFile: str | None = None
+    sslCertDir: str | None = None
+    persistenceId: str | None = None
+    jobWorkingDirectory: str | None = None
+    packageDirectory: str | None = None
+    projectId: str | None = None
+    governanceEnabled: bool | None = None
+    governanceDirectory: str | None = None
+    governanceCondensedTraces: bool | None = None
+    runtimeVersion: str | None = None
+    memoryLimitMb: int | None = None
+
+
+@dataclass
 class PythonServerRunRequest:
     """camelCase fields match the wire keys."""
 
@@ -96,6 +131,8 @@ class PythonServerRunRequest:
     workingDirectory: str | None = None
     environmentVariables: dict[str, str] = field(default_factory=dict)
     streamOutputOverIpc: bool = False
+    job: PythonJobSettings | None = None
+    userVariables: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

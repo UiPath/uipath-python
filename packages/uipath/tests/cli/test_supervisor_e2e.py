@@ -34,6 +34,7 @@ from tests.cli.utils.supervisor import (
     write_module,
 )
 from uipath._cli._server_contract import (
+    PythonJobSettings,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
@@ -430,6 +431,30 @@ async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
     assert second["variable"] is None
     assert second["cwd"] == str(project)
     assert second["pid"] == first["pid"]
+
+
+@pytest.mark.timeout(120)
+async def test_a_typed_job_sees_its_settings_as_environment(
+    client: RecordingClient, project: Path
+) -> None:
+    key = job_key(95)
+    request = run_request(
+        project,
+        key,
+        "envs",
+        names="UIPATH_TENANT_ID,X,UIPATH_JOB_KEY",
+        job=PythonJobSettings(tenantId="t"),
+        userVariables={"X": "1"},
+    )
+
+    result = await client.proxy.RunJob(request)
+    info = await client.proxy.GetServerInfo()
+
+    assert result.reason == "completed"
+    seen = client.results[key].outputArguments["variables"]
+    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == ("t", "1")
+    assert seen["UIPATH_JOB_KEY"] == request.jobKey
+    assert "typed-job" in info.capabilities
 
 
 @pytest.mark.timeout(120)

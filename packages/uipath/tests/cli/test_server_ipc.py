@@ -217,7 +217,7 @@ class TestIpcServer:
             1,
         )
         assert (info.runningJobs, info.readyWorkers) == (0, 1)
-        assert info.capabilities == ["completion-reason"]
+        assert info.capabilities == ["completion-reason", "typed-job"]
         assert info.runtimeVersion == runtime_version()
 
     def test_run_job_names_the_reason_for_a_failure(self, pipe):

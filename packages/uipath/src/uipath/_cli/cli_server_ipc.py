@@ -20,6 +20,7 @@ from ._server_core import (
     parse_args,
     stop_execution,
 )
+from ._server_job_settings import job_environment
 from ._utils._console import ConsoleLogger
 
 console = ConsoleLogger()
@@ -130,7 +131,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         result = await _run_command_isolated(
             cmd,
             args,
-            request.environmentVariables,
+            job_environment(request),
             request.workingDirectory,
             on_run_start=on_run_start,
             on_run_end=on_run_end,
@@ -153,7 +154,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             maxConcurrentJobs=1,
             runningJobs=running,
             readyWorkers=1 - running,
-            capabilities=[Capability.COMPLETION_REASON],
+            capabilities=[Capability.COMPLETION_REASON, Capability.TYPED_JOB],
         )
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:

@@ -133,6 +133,7 @@ class SupervisorService(IPythonRuntimeServer):
                 Capability.COMPLETION_REASON,
                 Capability.CONCURRENT_JOBS,
                 Capability.FORCE_STOP,
+                Capability.TYPED_JOB,
             ],
         )
 
