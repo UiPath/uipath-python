@@ -389,11 +389,16 @@ class SupervisorService(IPythonRuntimeServer):
     ) -> None:
         memory = self._memory
         assert memory is not None
+
+        def read() -> int | None:
+            pids = list(worker.tree.pids())
+            return memory(pids) if pids else None
+
         settings = job.request.job
         limit = settings.memoryLimitMb if settings is not None else None
         while True:
             try:
-                used = await asyncio.to_thread(lambda: memory(worker.tree.pids()))
+                used = await asyncio.to_thread(read)
             except Exception:
                 logger.warning(
                     "Sampling the memory of job %s failed; it is no longer sampled",

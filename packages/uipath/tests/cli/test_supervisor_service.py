@@ -95,6 +95,7 @@ class FakeSource:
 
     def __init__(self, survives_kill: bool = False) -> None:
         self.survives_kill = survives_kill
+        self.members: list[int] | None = None
         self.acquire_count = 0
         self.acquire_gate: asyncio.Event | None = None
         self.acquire_error: Exception | None = None
@@ -117,10 +118,12 @@ class FakeSource:
                 raise
         if self.acquire_error is not None:
             raise self.acquire_error
+        tree = FakeTree(survives_kill=self.survives_kill)
+        tree.members = self.members
         worker = Worker(
             worker_id=f"w{len(self.workers) + 1}",
             pipe_name="pipe",
-            tree=cast(Any, FakeTree(survives_kill=self.survives_kill)),
+            tree=cast(Any, tree),
             proxy=FakeWorkerProxy(),
             label=f"worker w{len(self.workers) + 1}",
         )
