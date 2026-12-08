@@ -112,9 +112,11 @@ class FileRuntime:
         *,
         write: str | None = None,
         status: UiPathRuntimeStatus = UiPathRuntimeStatus.SUCCESSFUL,
+        fail: str | None = None,
     ) -> None:
         self.write = write
         self.status = status
+        self.fail = fail
         self.workspace_path: Path | None = None
         self.resumed: bool | None = None
         self.disposed = False
@@ -129,6 +131,8 @@ class FileRuntime:
         report = self.workspace_path / "report.md"
         if self.write is not None:
             report.write_text(self.write)
+        if self.fail is not None:
+            raise RuntimeError(self.fail)
         content = report.read_text() if report.exists() else None
         return UiPathRuntimeResult(status=self.status, output={"report": content})
 
@@ -165,6 +169,7 @@ class WorkspaceFactory:
         self.runtime = runtime
         self.storage = storage
         self.settings = settings
+        self.disposed = False
 
     def discover_entrypoints(self) -> list[str]:
         return ["main"]
@@ -181,4 +186,4 @@ class WorkspaceFactory:
         return self.runtime
 
     async def dispose(self) -> None:
-        pass
+        self.disposed = True

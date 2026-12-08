@@ -1,4 +1,8 @@
+import logging
 import os
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,3 +41,32 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> FakeSdk:
     fake = FakeSdk()
     monkeypatch.setattr("uipath._utils._managed_workspace.UiPath", lambda: fake)
     return fake
+
+
+@pytest.fixture
+def workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    folder = tmp_path / "workspaces"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+@pytest.fixture
+def locked_workspaces(workspaces: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    def locked(path: str) -> None:
+        raise PermissionError(f"{path} is in use")
+
+    monkeypatch.setattr(
+        "uipath.runtime.workspace.workspace.shutil", SimpleNamespace(rmtree=locked)
+    )
+    return workspaces
+
+
+@pytest.fixture
+def cleanup_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> pytest.LogCaptureFixture:
+    logger = logging.Logger("cleanup")
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr("uipath._utils._dispose.logger", logger)
+    return caplog

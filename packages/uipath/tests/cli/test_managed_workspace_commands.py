@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
-import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, AsyncIterator
 from unittest.mock import patch
 
@@ -81,14 +78,6 @@ async def _governance_without_policies(**kwargs: Any) -> GovernanceBootstrap:
         enforcement_mode=EnforcementMode.AUDIT,
         dispose=lambda: None,
     )
-
-
-@pytest.fixture
-def workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    folder = tmp_path / "workspaces"
-    folder.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(folder))
-    return folder
 
 
 def _uploaded(sdk: FakeSdk) -> list[bytes]:
@@ -371,21 +360,11 @@ def test_run_disposes_the_governed_runtime_when_storage_setup_fails(
 def test_debug_keeps_the_cancellation_when_a_later_cleanup_step_fails(
     runner: CliRunner,
     temp_dir: str,
-    workspaces: Path,
+    locked_workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
+    cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    def locked(path: str) -> None:
-        raise PermissionError(f"{path} is in use")
-
-    monkeypatch.setattr(
-        "uipath.runtime.workspace.workspace.shutil", SimpleNamespace(rmtree=locked)
-    )
-    cleanup_log = logging.Logger("cleanup")
-    cleanup_log.addHandler(caplog.handler)
-    monkeypatch.setattr("uipath._cli._utils._dispose.logger", cleanup_log)
     runtime = FileRuntime(write="draft", status=UiPathRuntimeStatus.SUSPENDED)
 
     with pytest.raises(asyncio.CancelledError):
@@ -397,4 +376,61 @@ def test_debug_keeps_the_cancellation_when_a_later_cleanup_step_fails(
         )
 
     assert runtime.disposed
-    assert "is in use" in caplog.text
+    assert "is in use" in cleanup_log.text
+
+
+def test_run_reports_the_agent_error_when_workspace_cleanup_also_fails(
+    runner: CliRunner,
+    temp_dir: str,
+    locked_workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    runtime = FileRuntime(write="draft", fail="agent failed")
+    factory = WorkspaceFactory(runtime, storage=MemoryStorage())
+
+    with runner.isolated_filesystem(temp_dir=temp_dir):
+        result = _invoke_run(runner, factory, "{}")
+
+    assert "agent failed" in result.output
+    assert "is in use" not in result.output
+    assert "is in use" in cleanup_log.text
+    assert runtime.disposed
+    assert factory.disposed
+
+
+def test_run_disposes_the_factory_when_workspace_cleanup_fails(
+    runner: CliRunner,
+    temp_dir: str,
+    locked_workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+) -> None:
+    factory = WorkspaceFactory(FileRuntime(write="draft"), storage=MemoryStorage())
+
+    with runner.isolated_filesystem(temp_dir=temp_dir):
+        result = _invoke_run(runner, factory, "{}")
+
+    assert "is in use" in result.output
+    assert factory.disposed
+
+
+def test_debug_reports_the_agent_error_when_workspace_cleanup_also_fails(
+    runner: CliRunner,
+    temp_dir: str,
+    locked_workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    runtime = FileRuntime(write="draft", fail="agent failed")
+    factory = WorkspaceFactory(runtime, storage=MemoryStorage())
+
+    result = _invoke_debug(runner, temp_dir, factory)
+
+    assert "agent failed" in result.output
+    assert "is in use" not in result.output
+    assert "is in use" in cleanup_log.text
+    assert runtime.disposed
+    assert factory.disposed

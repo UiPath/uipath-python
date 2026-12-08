@@ -7,8 +7,8 @@ from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import ConsoleDebugBridge
 from uipath._cli._utils._common import read_resource_overwrites_from_file
 from uipath._cli._utils._debug import setup_debugging
-from uipath._cli._utils._dispose import dispose_all
 from uipath._cli._utils._tracing import create_trace_manager
+from uipath._utils._dispose import dispose_all
 from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
 from uipath.eval.mocks._simulation_model import get_agent_max_tokens
@@ -247,6 +247,7 @@ def run(  # NOSONAR: one parameter per click option
                         factory: UiPathRuntimeFactoryProtocol | None = None
                         governance_bootstrap: GovernanceBootstrap | None = None
                         run_telemetry: RunTelemetry | None = None
+                        failure: BaseException | None = None
                         try:
                             factory = UiPathRuntimeFactoryRegistry.get(context=ctx)
 
@@ -366,8 +367,12 @@ def run(  # NOSONAR: one parameter per click option
                             if run_telemetry is not None:
                                 run_telemetry.finished(ctx.result)
                         except Exception as e:
+                            failure = e
                             if run_telemetry is not None:
                                 run_telemetry.failed(e)
+                            raise
+                        except BaseException as e:
+                            failure = e
                             raise
                         finally:
                             try:
@@ -379,12 +384,12 @@ def run(  # NOSONAR: one parameter per click option
                                     if governance_bootstrap is not None
                                     and base_runtime is not factory_runtime
                                     else None,
+                                    factory,
+                                    error=failure,
                                 )
+                            finally:
                                 if governance_bootstrap is not None:
                                     governance_bootstrap.dispose()
-                                if factory:
-                                    await factory.dispose()
-                            finally:
                                 trace_manager.shutdown()
 
             run_execution_loop(execute())

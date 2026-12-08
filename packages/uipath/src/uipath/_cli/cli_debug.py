@@ -9,9 +9,9 @@ from pydantic import ValidationError
 from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import DebugAttachMode, get_debug_bridge
 from uipath._cli._utils._debug import setup_debugging
-from uipath._cli._utils._dispose import dispose_all
 from uipath._cli._utils._studio_project import StudioClient
 from uipath._cli._utils._tracing import create_trace_manager
+from uipath._utils._dispose import dispose_all
 from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
 from uipath.eval.mocks._mock_runtime import load_simulation_config
@@ -161,6 +161,7 @@ def debug(
                     factory: UiPathRuntimeFactoryProtocol | None = None
                     governance_bootstrap: GovernanceBootstrap | None = None
                     run_telemetry: RunTelemetry | None = None
+                    failure: BaseException | None = None
 
                     try:
                         trigger_poll_interval: float = 5.0
@@ -231,6 +232,7 @@ def debug(
                             delegate_runtime: (
                                 UiPathDebugRuntime | UiPathMockRuntime | None
                             ) = None
+                            run_failure: BaseException | None = None
                             try:
                                 if governance_bootstrap is not None:
                                     runtime = governance_bootstrap.wrap_runtime(
@@ -297,6 +299,9 @@ def debug(
                                     ctx.get_input(),
                                     options=UiPathExecuteOptions(resume=resume),
                                 )
+                            except BaseException as e:
+                                run_failure = e
+                                raise
                             finally:
                                 await dispose_all(
                                     delegate_runtime
@@ -309,6 +314,7 @@ def debug(
                                     if governance_bootstrap is not None
                                     and runtime is not factory_runtime
                                     else None,
+                                    error=run_failure,
                                 )
 
                         if project_id := UiPathConfig.project_id:
@@ -335,16 +341,19 @@ def debug(
                         if run_telemetry is not None:
                             run_telemetry.finished(ctx.result)
                     except Exception as e:
+                        failure = e
                         if run_telemetry is not None:
                             run_telemetry.failed(e)
                         raise
+                    except BaseException as e:
+                        failure = e
+                        raise
                     finally:
                         try:
+                            await dispose_all(factory, error=failure)
+                        finally:
                             if governance_bootstrap is not None:
                                 governance_bootstrap.dispose()
-                            if factory:
-                                await factory.dispose()
-                        finally:
                             trace_manager.shutdown()
 
             run_execution_loop(execute_debug_runtime())

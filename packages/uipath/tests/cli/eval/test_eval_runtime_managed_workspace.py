@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterator
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
 from tests.cli.utils.workspace_fakes import (
     OPTED_IN,
@@ -18,6 +19,7 @@ from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
 from uipath.eval.helpers import EvalHelpers
 from uipath.eval.runtime import UiPathEvalContext, UiPathEvalRuntime, evaluate
+from uipath.eval.runtime._types import EvaluationRuntimeException
 from uipath.eval.runtime.events import EvalSetRunCreatedEvent, EvaluationEvents
 from uipath.runtime import UiPathRuntimeFactorySettings, UiPathRuntimeStatus
 
@@ -53,13 +55,23 @@ def _suspending_factory(
     )
 
 
-async def test_eval_uploads_each_suspended_item_workspace(sdk: FakeSdk) -> None:
+@pytest.fixture
+def trace_manager() -> Iterator[UiPathTraceManager]:
+    manager = UiPathTraceManager()
+    provider = TracerProvider()
+    manager.tracer_provider = provider
+    yield manager
+    manager.shutdown()
+    provider.shutdown()
+
+
+async def test_eval_uploads_each_suspended_item_workspace(
+    sdk: FakeSdk, trace_manager: UiPathTraceManager
+) -> None:
     context = await _eval_context(items=2)
     storage = MemoryStorage()
 
-    await evaluate(
-        _suspending_factory(storage), UiPathTraceManager(), context, EventBus()
-    )
+    await evaluate(_suspending_factory(storage), trace_manager, context, EventBus())
 
     item_ids = [item.id for item in context.evaluation_set.evaluations]
     assert list(sdk.attachments.blobs.values()) == [b"draft"] * len(item_ids)
@@ -67,15 +79,21 @@ async def test_eval_uploads_each_suspended_item_workspace(sdk: FakeSdk) -> None:
 
 
 async def _run_with_evaluate(
-    factory: WorkspaceFactory, context: UiPathEvalContext, event_bus: EventBus
+    factory: WorkspaceFactory,
+    trace_manager: UiPathTraceManager,
+    context: UiPathEvalContext,
+    event_bus: EventBus,
 ) -> None:
-    await evaluate(factory, UiPathTraceManager(), context, event_bus)
+    await evaluate(factory, trace_manager, context, event_bus)
 
 
 async def _run_without_context_manager(
-    factory: WorkspaceFactory, context: UiPathEvalContext, event_bus: EventBus
+    factory: WorkspaceFactory,
+    trace_manager: UiPathTraceManager,
+    context: UiPathEvalContext,
+    event_bus: EventBus,
 ) -> None:
-    await UiPathEvalRuntime(context, factory, UiPathTraceManager(), event_bus).execute()
+    await UiPathEvalRuntime(context, factory, trace_manager, event_bus).execute()
 
 
 @pytest.mark.parametrize(
@@ -84,8 +102,12 @@ async def _run_without_context_manager(
     ids=["evaluate", "direct"],
 )
 async def test_eval_set_run_carries_the_factory_agent_type(
-    run: Callable[[WorkspaceFactory, UiPathEvalContext, EventBus], Awaitable[None]],
+    run: Callable[
+        [WorkspaceFactory, UiPathTraceManager, UiPathEvalContext, EventBus],
+        Awaitable[None],
+    ],
     sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
 ) -> None:
     created: list[EvalSetRunCreatedEvent] = []
 
@@ -100,9 +122,35 @@ async def test_eval_set_run_carries_the_factory_agent_type(
 
     await run(
         _suspending_factory(MemoryStorage(), settings),
+        trace_manager,
         await _eval_context(),
         event_bus,
     )
     await event_bus.wait_for_all()
 
     assert [event.agent_type for event in created] == ["uipath_coded"]
+
+
+async def test_eval_item_keeps_the_agent_error_when_workspace_cleanup_also_fails(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    locked_workspaces: Path,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    context = await _eval_context()
+    runtime = FileRuntime(write="draft", fail="agent failed")
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(runtime, storage=MemoryStorage()),
+        trace_manager,
+        EventBus(),
+    )
+
+    with pytest.raises(EvaluationRuntimeException) as raised:
+        await eval_runtime.execute_runtime(
+            context.evaluation_set.evaluations[0], str(uuid.uuid4())
+        )
+
+    assert str(raised.value.root_exception) == "agent failed"
+    assert runtime.disposed
+    assert "is in use" in cleanup_log.text

@@ -27,6 +27,7 @@ from opentelemetry.trace import (
 )
 from pydantic import BaseModel, ValidationError
 
+from uipath._utils._dispose import dispose_all
 from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
@@ -1039,6 +1040,7 @@ class UiPathEvalRuntime:
         runtime_id = eval_item.id
 
         eval_runtime = None
+        failure: BaseException | None = None
         try:
             eval_runtime = await self.factory.new_runtime(
                 entrypoint=self.context.entrypoint or "",
@@ -1144,9 +1146,11 @@ class UiPathEvalRuntime:
                 logs=logs,
                 result=result,
             )
+        except BaseException as e:
+            failure = e
+            raise
         finally:
-            if eval_runtime is not None:
-                await eval_runtime.dispose()
+            await dispose_all(eval_runtime, error=failure)
 
     def _setup_execution_logging(
         self, eval_item_id: str
