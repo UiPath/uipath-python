@@ -181,15 +181,39 @@ async def start_ipc_server(pipe_name: str) -> None:
     is_flag=True,
     help="Force TCP mode even on Unix systems.",
 )
+@click.option("--worker", is_flag=True, hidden=True)
 def server(
     client_socket: str | None,
     server_socket: str | None,
     ipc_pipe: str | None,
     port: int | None,
     tcp: bool,
+    worker: bool,
 ) -> None:
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
     from . import _ensure_runtime_initialized
+
+    if worker:
+        if not ipc_pipe:
+            raise click.UsageError("--worker needs --ipc-pipe")
+        if any(
+            (
+                client_socket is not None,
+                server_socket is not None,
+                port is not None,
+                tcp,
+            )
+        ):
+            raise click.UsageError(
+                "--worker serves only the pipe: drop --client-socket, "
+                "--server-socket, --port and --tcp"
+            )
+        from ._supervisor._worker import run_worker
+
+        _ensure_runtime_initialized()
+        preload_modules()
+        run_worker(ipc_pipe)
+        return
     from ._telemetry import track_command
 
     _ensure_runtime_initialized()
