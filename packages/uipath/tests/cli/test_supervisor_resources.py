@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.cli.utils.supervisor import ScanClock
 from uipath._cli._supervisor import _process_tree, _resources
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     forget_process_scan,
+    process_group_members,
     spawn_tree,
 )
 from uipath._cli._supervisor._resources import (
@@ -183,6 +185,38 @@ async def test_a_child_that_ends_leaves_the_list(
         return tree.pids() == [tree.pid]
 
     await until(only_the_leader, timeout=15.0)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_live_tree_is_listed_when_the_kept_scan_predates_it(
+    tmp_path: Path, trees: list[SpawnedTree], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
+    forget_process_scan()
+    process_group_members(os.getpid())
+
+    tree = await start(ALLOCATING_CHILD, tmp_path)
+    trees.append(tree)
+
+    assert tree.pids() == [tree.pid]
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_tree_the_scan_lists_has_each_process_once(
+    tmp_path: Path, trees: list[SpawnedTree], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = await start(PARENT_WITH_CHILD, tmp_path)
+    trees.append(tree)
+    await until_exists(tmp_path / "ready")
+    forget_process_scan()
+
+    pids = tree.pids()
+
+    assert len(pids) == 2
+    assert len(set(pids)) == 2
+    assert pids.count(tree.pid) == 1
 
 
 @linux_only

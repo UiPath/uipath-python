@@ -59,6 +59,7 @@ from uipath._cli._supervisor._pool import (
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     forget_process_scan,
+    process_group_members,
     remove_stale_pipe,
     server_command,
     spawn_tree,
@@ -416,6 +417,21 @@ async def test_a_forked_workers_pids_hold_the_worker(
     await factory.start()
     worker = await new_worker(factory, workers)
     forget_process_scan()
+
+    assert worker.tree.pids() == [worker.tree.pid]
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_forked_worker_is_listed_when_the_kept_scan_predates_it(
+    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await factory.start()
+    monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
+    forget_process_scan()
+    process_group_members(os.getpid())
+
+    worker = await new_worker(factory, workers)
 
     assert worker.tree.pids() == [worker.tree.pid]
 
