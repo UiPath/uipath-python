@@ -5,6 +5,9 @@ from pathlib import Path
 from typing import Any, AsyncGenerator
 from uuid import UUID, uuid4
 
+from opentelemetry.sdk.trace import TracerProvider
+
+from uipath.core.tracing import UiPathTraceManager
 from uipath.runtime import (
     UiPathExecuteOptions,
     UiPathRuntimeFactorySettings,
@@ -170,7 +173,7 @@ class StoppedRuntime(FileRuntime):
         options: UiPathExecuteOptions | None = None,
     ) -> UiPathRuntimeResult:
         await super().execute(input, options)
-        raise asyncio.CancelledError()
+        raise asyncio.CancelledError("stopped while running")
 
 
 class SlowClosingRuntime(FileRuntime):
@@ -187,6 +190,17 @@ class SlowClosingRuntime(FileRuntime):
         self.closing.set()
         await self.release.wait()
         self.closed = True
+
+
+class ScopedTraceManager(UiPathTraceManager):
+    """A trace manager on its own provider, so tests leave the global one alone."""
+
+    def __init__(self) -> None:
+        self.tracer_provider = TracerProvider()
+        self.tracer_span_processors = []
+
+    def shutdown(self) -> None:
+        self.tracer_provider.shutdown()
 
 
 class WorkspaceFactory:

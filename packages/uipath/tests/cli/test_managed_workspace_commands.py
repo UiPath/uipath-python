@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -75,6 +76,29 @@ class FactoryStoppedWhileClosing(WorkspaceFactory):
     async def dispose(self) -> None:
         await super().dispose()
         raise asyncio.CancelledError()
+
+
+_GRAPH_CONTEXT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "graph_context", default=None
+)
+
+
+class FactoryResettingContextOnClose(WorkspaceFactory):
+    async def new_runtime(
+        self, entrypoint: str, runtime_id: str, **kwargs: Any
+    ) -> FileRuntime:
+        self.token = _GRAPH_CONTEXT.set("graph")
+        return await super().new_runtime(entrypoint, runtime_id, **kwargs)
+
+    async def dispose(self) -> None:
+        _GRAPH_CONTEXT.reset(self.token)
+        await super().dispose()
+
+
+class RuntimeStoppedWhileClosing(FileRuntime):
+    async def dispose(self) -> None:
+        await super().dispose()
+        raise asyncio.CancelledError("stopped while closing")
 
 
 class CancelledDisconnectBridge(DetachedDebugBridge):
@@ -535,3 +559,39 @@ def test_run_stopped_while_closing_the_factory_keeps_an_earlier_cleanup_failure(
     assert runtime.disposed
     assert factory.disposed
     assert "is in use" in cleanup_log.text
+
+
+@pytest.mark.parametrize("command", ["run", "debug"])
+def test_factory_closes_in_the_context_it_opened_in(
+    command: str,
+    runner: CliRunner,
+    temp_dir: str,
+    workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+) -> None:
+    factory = FactoryResettingContextOnClose(
+        FileRuntime(write="draft"), storage=MemoryStorage()
+    )
+
+    result = _invoke(command, runner, temp_dir, factory)
+
+    assert result.exit_code == 0, result.output
+    assert factory.disposed
+
+
+def test_run_stopped_while_closing_the_runtime_still_closes_the_factory(
+    runner: CliRunner,
+    temp_dir: str,
+    workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+) -> None:
+    factory = WorkspaceFactory(
+        RuntimeStoppedWhileClosing(write="draft"), storage=MemoryStorage()
+    )
+
+    with pytest.raises(asyncio.CancelledError, match="stopped while closing"):
+        _invoke("run", runner, temp_dir, factory)
+
+    assert factory.disposed

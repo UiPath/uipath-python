@@ -8,8 +8,6 @@ from types import SimpleNamespace
 from typing import Awaitable, Callable, Iterator
 
 import pytest
-from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
 
 from tests.cli.utils.workspace_fakes import (
     OPTED_IN,
@@ -17,13 +15,13 @@ from tests.cli.utils.workspace_fakes import (
     FakeSdk,
     FileRuntime,
     MemoryStorage,
+    ScopedTraceManager,
     SlowClosingRuntime,
     StoppedRuntime,
     WorkspaceFactory,
 )
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
-from uipath.core.tracing.trace_manager import _DelegatingSpanProcessor
 from uipath.eval.helpers import EvalHelpers
 from uipath.eval.runtime import UiPathEvalContext, UiPathEvalRuntime, evaluate
 from uipath.eval.runtime._types import EvaluationRuntimeException
@@ -63,15 +61,10 @@ def _suspending_factory(
 
 
 @pytest.fixture
-def trace_manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[UiPathTraceManager]:
-    provider = TracerProvider()
-    monkeypatch.setattr(trace, "set_tracer_provider", lambda _: None)
-    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
-    monkeypatch.setattr(_DelegatingSpanProcessor, "_instance", None)
-    manager = UiPathTraceManager()
+def trace_manager() -> Iterator[UiPathTraceManager]:
+    manager = ScopedTraceManager()
     yield manager
     manager.shutdown()
-    provider.shutdown()
 
 
 async def test_eval_uploads_each_suspended_item_workspace(
@@ -230,14 +223,17 @@ async def test_eval_item_stopped_while_running_stays_stopped_when_cleanup_fails(
     assert "is in use" in cleanup_log.text
 
 
-async def test_eval_item_stopped_twice_while_closing_still_finishes_closing(
+class StoppedSlowClosingRuntime(StoppedRuntime, SlowClosingRuntime):
+    pass
+
+
+async def test_eval_item_stopped_again_while_closing_gives_up_closing(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
-    locked_workspaces: Path,
-    cleanup_log: pytest.LogCaptureFixture,
+    workspaces: Path,
 ) -> None:
     context = await _eval_context()
-    runtime = SlowClosingRuntime(write="draft")
+    runtime = StoppedSlowClosingRuntime(write="draft")
     eval_runtime = UiPathEvalRuntime(
         context,
         WorkspaceFactory(runtime, storage=MemoryStorage()),
@@ -249,15 +245,15 @@ async def test_eval_item_stopped_twice_while_closing_still_finishes_closing(
             context.evaluation_set.evaluations[0], str(uuid.uuid4())
         )
     )
-    await asyncio.wait_for(runtime.closing.wait(), 5)
 
-    item.cancel()
-    await asyncio.sleep(0)
-    item.cancel()
-    await asyncio.sleep(0)
-    runtime.release.set()
+    try:
+        await asyncio.wait_for(runtime.closing.wait(), 5)
+        item.cancel("force stop")
+        done, _ = await asyncio.wait([item], timeout=5)
+    finally:
+        runtime.release.set()
 
-    with pytest.raises(asyncio.CancelledError):
-        await item
-    assert runtime.closed
-    assert "is in use" in cleanup_log.text
+    assert done == {item}
+    assert not runtime.closed
+    with pytest.raises(asyncio.CancelledError, match="stopped while running"):
+        item.result()
