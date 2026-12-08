@@ -197,7 +197,7 @@ def _apply_task_source(
     is_debug: bool = False,
     custom_metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Populate ``payload["taskSource"]`` when UiPathConfig has project_id + trace_id.
+    """Populate ``payload["taskSource"]`` when UiPathConfig has a trace_id.
 
     Shared between AppTask and QuickForm spec builders — the taskSource block is
     identical for both task types.
@@ -207,14 +207,13 @@ def _apply_task_source(
     conversational-agent id a HITL task should carry) wins on collision rather than
     being silently dropped.
     """
-    project_id = UiPathConfig.project_id
     trace_id = UiPathConfig.trace_id
-    if not (project_id and trace_id):
+    if not trace_id:
         return
     parent_span_id = _SpanUtils.current_span_id()
     payload["taskSource"] = {
         "sourceName": source_name,
-        "sourceId": project_id,
+        "sourceId": UiPathConfig.project_id,
         "taskSourceMetadata": {
             "InstanceId": trace_id,
             "FolderKey": UiPathConfig.folder_key,
@@ -529,9 +528,9 @@ class TasksService(FolderContext, BaseService):
             task_source_metadata: Optional extra keys merged into taskSource.taskSourceMetadata,
                 on top of the built-in InstanceId/FolderKey/JobKey/ProcessKey (e.g. a
                 conversational-agent id a HITL task should carry downstream). Takes
-                effect only when taskSource itself is populated, which needs both
-                UiPathConfig.project_id and UiPathConfig.trace_id set; otherwise this
-                (like the rest of taskSource) is silently dropped.
+                effect only when taskSource itself is populated, which needs
+                UiPathConfig.trace_id set; otherwise this (like the rest of
+                taskSource) is silently dropped.
             source_name: The name of the source that created the task. Defaults to 'Agent'.
 
         Returns:
@@ -631,9 +630,9 @@ class TasksService(FolderContext, BaseService):
             task_source_metadata: Optional extra keys merged into taskSource.taskSourceMetadata,
                 on top of the built-in InstanceId/FolderKey/JobKey/ProcessKey (e.g. a
                 conversational-agent id a HITL task should carry downstream). Takes
-                effect only when taskSource itself is populated, which needs both
-                UiPathConfig.project_id and UiPathConfig.trace_id set; otherwise this
-                (like the rest of taskSource) is silently dropped.
+                effect only when taskSource itself is populated, which needs
+                UiPathConfig.trace_id set; otherwise this (like the rest of
+                taskSource) is silently dropped.
             source_name: The name of the source that created the task. Defaults to 'Agent'.
 
         Returns:
