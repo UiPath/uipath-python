@@ -106,7 +106,7 @@ class ForkedTree:
         """End the worker's process group, unless it is known to have exited."""
         if sys.platform != "linux":
             return
-        if self._exited.done() or self.pid <= 0 or not self._running():
+        if self._exited.done() or not self._holds_pid():
             return
         try:
             os.killpg(self.pid, signal.SIGKILL)
@@ -148,13 +148,14 @@ class ForkedTree:
         """End whatever is left of the worker; idempotent."""
         self.kill()
 
+    def _holds_pid(self) -> bool:
+        # A zombie still holds its pid, so its group id cannot have been reused.
+        stat = _read_stat(self.pid) if self.pid > 0 else None
+        return stat is not None and stat[1] == self._start_ticks
+
     def _running(self) -> bool:
         stat = _read_stat(self.pid)
-        return (
-            stat is not None
-            and stat[1] == self._start_ticks
-            and stat[0] not in _ENDED_STATES
-        )
+        return self._holds_pid() and stat is not None and stat[0] not in _ENDED_STATES
 
 
 @dataclass
@@ -312,8 +313,14 @@ class ForkFactory:
             TemplateNotForkSafe: When the template holds a thread or an open socket.
             TemplateGone: When the template cannot be brought up.
         """
+        if self._closed:
+            raise TemplateGone("the fork factory is closed")
         if self._control is None or self._control.gone:
-            self._control = await self._launch()
+            control = await self._launch()
+            if self._closed:
+                await control.shutdown(0)
+                raise TemplateGone("the fork factory was closed while it started")
+            self._control = control
 
     async def create(self) -> Worker:
         """Fork a worker and wait until it serves.
@@ -324,13 +331,14 @@ class ForkFactory:
             The attached worker.
 
         Raises:
-            TemplateGone: When the template is gone and cannot be restarted.
+            TemplateGone: When the template is gone and cannot be restarted, or the
+                factory is closed.
             WorkerUnavailable: When the template cannot fork or does not answer.
         """
-        if self._closed:
-            raise WorkerUnavailable("the fork factory is closed")
         restarted = False
         while True:
+            if self._closed:
+                raise TemplateGone("the fork factory is closed")
             control = self._control
             if control is None or control.gone:
                 if restarted:
@@ -362,7 +370,13 @@ class ForkFactory:
             task = asyncio.ensure_future(self._replace())
             task.add_done_callback(self._restart_finished)
             self._restarting = task
-        return await asyncio.shield(self._restarting)
+        restarting = self._restarting
+        try:
+            return await asyncio.shield(restarting)
+        except asyncio.CancelledError:
+            if restarting.cancelled() and self._closed:
+                raise TemplateGone("the fork factory was closed") from None
+            raise
 
     def _restart_finished(self, task: "asyncio.Future[_Control]") -> None:
         if self._restarting is task:
@@ -371,6 +385,8 @@ class ForkFactory:
             task.exception()
 
     async def _replace(self) -> _Control:
+        if self._closed:
+            raise TemplateGone("the fork factory is closed")
         old, self._control = self._control, None
         if old is not None:
             await old.shutdown(0)
@@ -378,6 +394,9 @@ class ForkFactory:
             control = await self._launch()
         except TemplateNotForkSafe as error:
             raise TemplateGone(str(error)) from error
+        if self._closed:
+            await control.shutdown(0)
+            raise TemplateGone("the fork factory was closed while it restarted")
         self._control = control
         return control
 
