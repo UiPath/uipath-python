@@ -4594,6 +4594,68 @@ class TestArgumentRecipientDeserialization:
         assert tool.output_schema is None
         assert tool.arguments == {}
 
+    def test_agent_with_tool_example_calls_without_id(self):
+        """Example calls without an id load: Agent Builder's schema allows it."""
+
+        json_data = {
+            "version": "1.0.0",
+            "id": "aaaaaaaa-0000-0000-0000-000000000013",
+            "name": "Agent with example calls",
+            "metadata": {"isConversational": True, "storageVersion": "26.0.0"},
+            "messages": [
+                {"role": "System", "content": "You are an agentic assistant."},
+            ],
+            "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {"type": "object", "properties": {}},
+            "settings": {
+                "model": "gpt-4o-2024-11-20",
+                "maxTokens": 16384,
+                "temperature": 0,
+                "engine": "basic-v2",
+            },
+            "resources": [
+                {
+                    "$resourceType": "tool",
+                    "id": "cst-0004-0000-0000-000000000001",
+                    "name": "book_session",
+                    "description": "Book a session",
+                    "location": "external",
+                    "type": "ClientSide",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"sessionDate": {"type": "string"}},
+                    },
+                    "properties": {
+                        "exampleCalls": [
+                            {
+                                "input": '{"sessionDate": "2026-12-01"}',
+                                "output": '{"status": "booked"}',
+                            },
+                            {
+                                "id": "ex-2",
+                                "input": '{"sessionDate": "2026-12-02"}',
+                                "output": '{"status": "full"}',
+                            },
+                        ]
+                    },
+                    "isEnabled": True,
+                }
+            ],
+            "features": [],
+        }
+
+        config: AgentDefinition = TypeAdapter(AgentDefinition).validate_python(
+            json_data
+        )
+
+        tool = config.resources[0]
+        assert isinstance(tool, AgentClientSideToolResourceConfig)
+        example_calls = tool.properties.example_calls
+        assert example_calls is not None
+        assert [call.id for call in example_calls] == [None, "ex-2"]
+        assert example_calls[0].input == '{"sessionDate": "2026-12-01"}'
+        assert example_calls[0].output == '{"status": "booked"}'
+
     def test_agent_with_client_side_tool_output_schema_alias(self):
         """Test that the outputSchema alias correctly maps to output_schema."""
 
