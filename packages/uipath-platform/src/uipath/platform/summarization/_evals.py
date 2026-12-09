@@ -28,6 +28,25 @@ SUMMARY_RUN_TYPE = f"{V20}.SummarizationPipelineRun"
 DEFAULT_DRAFTING_MODEL = "gemini-3.8-flash"
 # ECS and the drafter refuse more runs than this.
 MAX_DRAFTING_RUNS = 5
+# The most facts a draft can keep for each item (vdbs SummarizationLimits.MaxFactsPerSlot).
+MAX_FACTS_PER_SLOT = 10
+
+
+def facts_per_slot(value: Optional[int]) -> Optional[int]:
+    """Check a draft's facts-per-item setting: a whole number from 1 to 10, or None."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= MAX_FACTS_PER_SLOT
+    ):
+        raise ValueError(
+            f"max_facts_per_slot takes a whole number from 1 to {MAX_FACTS_PER_SLOT}; got {value!r}."
+        )
+    return value
+
+
 # ECS and the drafter refuse more prompt checklist items than this.
 MAX_CHECKLIST_ITEMS = 60
 

@@ -327,5 +327,6 @@ class DraftChecklistArguments(TypedDict, total=False):
     prompt: Optional[str]
     model: Optional[str]
     items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]]
+    max_facts_per_slot: Optional[int]
     folder_key: Optional[str]
     folder_path: Optional[str]

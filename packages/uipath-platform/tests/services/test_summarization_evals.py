@@ -467,6 +467,34 @@ class TestDraftChecklist:
         assert processor["model"] == "gpt-4.1"
         assert "prompt" not in processor
         assert "sections" not in processor
+        assert "maxFactsPerSlot" not in processor
+
+    def test_sends_max_facts_per_slot(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    ) -> None:
+        _add_run(httpx_mock, ecs, _summary_run())
+        httpx_mock.add_response(
+            url=f"{ecs}/processors/runonce",
+            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
+        )
+
+        service.start_checklist_draft(
+            [SUMMARY_RUN_ID], max_facts_per_slot=5, folder_key=FOLDER_KEY
+        )
+
+        assert _run_once_body(httpx_mock)["processor"]["maxFactsPerSlot"] == 5
+
+    @pytest.mark.parametrize("value", [0, 11, 2.5, True])
+    def test_refuses_max_facts_per_slot_outside_1_to_10(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, value: object
+    ) -> None:
+        with pytest.raises(ValueError, match="whole number from 1 to 10"):
+            service.start_checklist_draft(
+                [SUMMARY_RUN_ID],
+                max_facts_per_slot=value,  # type: ignore[arg-type]
+                folder_key=FOLDER_KEY,
+            )
+        assert httpx_mock.get_requests() == []
 
     @pytest.mark.parametrize(
         "run_ids, message",
