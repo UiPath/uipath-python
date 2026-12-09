@@ -714,9 +714,9 @@ class AttachmentsService(FolderContext, BaseService):
                         "PUT", upload_uri, headers=headers, content=file_content
                     )
                 else:
-                    with httpx.Client(**get_httpx_client_kwargs()) as client:
+                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
                         _raise_for_blob_status(
-                            client.put(
+                            await client.put(
                                 upload_uri, headers=headers, content=file_content
                             )
                         )
@@ -731,9 +731,9 @@ class AttachmentsService(FolderContext, BaseService):
                     "PUT", upload_uri, headers=headers, content=content
                 )
             else:
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
                     _raise_for_blob_status(
-                        client.put(upload_uri, headers=headers, content=content)
+                        await client.put(upload_uri, headers=headers, content=content)
                     )
 
         return attachment_key

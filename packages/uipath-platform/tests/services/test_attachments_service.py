@@ -1,9 +1,11 @@
+import asyncio
 import json
 import os
 import shutil
 import uuid
 from typing import TYPE_CHECKING, Any, Generator, Tuple
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -1245,6 +1247,42 @@ class TestBlobTransfers:
             service.upload(name="draft.md", **arguments)
         with pytest.raises(Exception, match="403"):
             await service.upload_async(name="draft.md", **arguments)
+
+    @pytest.mark.parametrize("source", ["content", "file"])
+    async def test_upload_async_lets_other_tasks_run_during_the_blob_put(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+        source: str,
+    ) -> None:
+        source_file = tmp_path / "draft.md"
+        source_file.write_text("draft")
+        arguments: dict[str, Any] = (
+            {"content": "draft"}
+            if source == "content"
+            else {"source_path": str(source_file)}
+        )
+        other_task_ran = asyncio.Event()
+
+        async def slow_put(request: Any) -> Any:
+            await asyncio.wait_for(other_task_ran.wait(), 5)
+            return httpx.Response(201)
+
+        httpx_mock.add_response(
+            url=attachment_api, method="POST", json=blob_uri_response
+        )
+        httpx_mock.add_callback(
+            slow_put, url=blob_uri_response["BlobFileAccess"]["Uri"], method="PUT"
+        )
+
+        upload = asyncio.create_task(service.upload_async(name="draft.md", **arguments))
+        await asyncio.sleep(0)
+        other_task_ran.set()
+
+        assert await upload == uuid.UUID(blob_uri_response["Id"])
 
     async def test_download_raises_without_writing_the_error_body(
         self,
