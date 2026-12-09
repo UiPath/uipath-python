@@ -11,7 +11,14 @@ from typing import Any
 import pytest
 
 from tests.cli.test_supervisor_pool import FakeFactory
-from tests.cli.utils.supervisor import FakeTree, connect, gone, settle
+from tests.cli.utils.supervisor import (  # noqa: F401
+    FakeTree,
+    connect,
+    gone,
+    no_default_event_loop,
+    settle,
+    until,
+)
 from uipath._cli._supervisor import _output, _spawn
 from uipath._cli._supervisor._config import take_worker_environment
 from uipath._cli._supervisor._output import OutputHub
@@ -88,10 +95,8 @@ async def test_a_forgotten_worker_is_not_expected_any_more(
         writer.write(f"{worker_id}\nhello\n".encode())
         await writer.drain()
         writer.close()
-    for _ in range(200):
-        if len(emitted) == 2:
-            break
-        await asyncio.sleep(0.02)
+    await until(lambda: len(emitted) == 2)
+    await hub.aclose()
 
     assert sorted(emitted) == ["[job y] hello", "[worker x1] hello"]
 

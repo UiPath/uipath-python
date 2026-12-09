@@ -19,7 +19,7 @@ import traceback
 from typing import Any
 
 from ._process_tree import normalize_exit_code
-from ._worker import run_worker
+from ._worker import WORKER_MODULES, import_worker_modules, run_worker
 
 NOT_FORK_SAFE_GROUP = "uipath.preload.not_fork_safe"
 NOT_FORK_SAFE_ENV = "UIPATH_SERVER_NOT_FORK_SAFE_MODULES"
@@ -195,20 +195,31 @@ def run_template(control_fd: int, output_socket: str | None) -> None:
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
     control = socket.socket(fileno=control_fd)
+    started = time.perf_counter()
+    _preload()
+    preload_seconds = round(time.perf_counter() - started, 2)
     try:
-        _serve(control, control_fd, output_socket)
+        _serve(control, control_fd, output_socket, preload_seconds)
     except ConnectionError:
         return
 
 
-def _serve(control: socket.socket, control_fd: int, output_socket: str | None) -> None:
+def _preload() -> None:
     from uipath._cli.cli_server import preload_modules
 
-    started = time.perf_counter()
     preload_modules(skip=not_fork_safe_modules())
+    import_worker_modules()
     gc.collect()
     # Keeps the preloaded objects out of the collector, so workers do not copy their pages.
     gc.freeze()
+
+
+def _serve(
+    control: socket.socket,
+    control_fd: int,
+    output_socket: str | None,
+    preload_seconds: float,
+) -> None:
     _send(
         control,
         {
@@ -216,7 +227,8 @@ def _serve(control: socket.socket, control_fd: int, output_socket: str | None) -
             "pid": os.getpid(),
             "threads": _native_thread_count(),
             "sockets": _open_sockets(control_fd),
-            "preloadSeconds": round(time.perf_counter() - started, 2),
+            "preloadSeconds": preload_seconds,
+            "workerModulesLoaded": all(name in sys.modules for name in WORKER_MODULES),
         },
     )
 
