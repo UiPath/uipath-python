@@ -1284,3 +1284,32 @@ async def test_sampling_has_stopped_when_the_job_fails_unexpectedly(
     count = len(probe.calls)
     await asyncio.sleep(0.1)
     assert len(probe.calls) == count
+
+
+@pytest.mark.parametrize("value", ["text", ["a"], 3])
+async def test_a_job_that_is_not_a_description_is_answered_without_a_worker(
+    service: SupervisorService, source: FakeSource, value: Any
+) -> None:
+    bad = PythonServerRunRequest(jobKey="a", job=value)
+
+    result = await service.RunJob(bad)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "'job'" in result.error
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+async def test_a_job_that_is_not_a_description_is_answered_before_admission(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, admission=Admission(runtime_version())
+    )
+
+    result = await service.RunJob(
+        PythonServerRunRequest(jobKey="a", job=cast(Any, "text"))
+    )
+
+    assert result.reason == "failed"
+    assert source.acquire_count == 0

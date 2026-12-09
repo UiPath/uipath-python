@@ -1,9 +1,10 @@
 import dataclasses
 
+import pytest
 from uipath_ipc.wire.serialization import from_wire
 
 from uipath._cli._server_contract import PythonJobSettings, PythonServerRunRequest
-from uipath._cli._server_job_settings import job_environment
+from uipath._cli._server_job_settings import job_environment, malformed_job
 
 KEY = "00000000-0000-4000-8000-000000000001"
 
@@ -205,3 +206,51 @@ def test_a_typed_request_decodes_from_the_wire() -> None:
         request.job.memoryLimitMb,
         request.userVariables,
     ) == ("t", True, 256, {"X": "1"})
+
+
+def test_null_maps_on_the_wire_run_as_empty_maps() -> None:
+    request = from_wire(
+        {
+            "jobKey": KEY,
+            "job": {"tenantName": "t"},
+            "environmentVariables": None,
+            "userVariables": None,
+        },
+        PythonServerRunRequest,
+    )
+
+    env = job_environment(request)
+
+    assert env["UIPATH_TENANT_NAME"] == "t"
+    assert env["UIPATH_JOB_KEY"] == KEY
+
+
+def test_a_null_user_map_keeps_the_environment_map() -> None:
+    request = from_wire(
+        {
+            "jobKey": KEY,
+            "job": {},
+            "environmentVariables": {"A": "1"},
+            "userVariables": None,
+        },
+        PythonServerRunRequest,
+    )
+
+    assert job_environment(request)["A"] == "1"
+
+
+@pytest.mark.parametrize("value", ["text", ["a"], 3])
+def test_a_job_that_is_not_a_description_is_reported(value: object) -> None:
+    request = from_wire({"jobKey": KEY, "job": value}, PythonServerRunRequest)
+
+    refusal = malformed_job(request)
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None and "'job'" in refusal.error
+    assert type(value).__name__ in refusal.error
+
+
+def test_a_description_and_a_missing_job_are_not_reported() -> None:
+    assert malformed_job(PythonServerRunRequest(job=PythonJobSettings())) is None
+    assert malformed_job(PythonServerRunRequest()) is None

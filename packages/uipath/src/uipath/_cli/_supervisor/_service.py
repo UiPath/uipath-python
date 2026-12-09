@@ -29,6 +29,7 @@ from uipath._cli._server_contract import (
     run_id,
     runtime_version,
 )
+from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
 from ._pool import Worker
@@ -163,6 +164,9 @@ class SupervisorService(IPythonRuntimeServer):
         self, request: PythonServerRunRequest, *, message: Any = None
     ) -> PythonServerRunJobResult:
         """Run a job on a worker and report how it ended."""
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
         if self._admission is not None:
             refusal = self._admission.refusal(request)
             if refusal is not None:

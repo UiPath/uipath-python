@@ -21,7 +21,7 @@ from ._server_core import (
     parse_args,
     stop_execution,
 )
-from ._server_job_settings import job_environment
+from ._server_job_settings import job_environment, malformed_job
 from ._utils._console import ConsoleLogger
 
 console = ConsoleLogger()
@@ -64,6 +64,9 @@ class PythonRuntimeService(IPythonRuntimeServer):
     async def RunJob(
         self, request: PythonServerRunRequest, *, message: "Message[None] | None" = None
     ) -> PythonServerRunJobResult:
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
         refusal = self._admission.refusal(request)
         if refusal is not None:
             console.warning(
