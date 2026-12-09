@@ -1,16 +1,26 @@
 import json
+import logging
+from typing import Iterator
 
 import httpx
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pytest_httpx import HTTPXMock
 from uipath.core.guardrails import (
     GuardrailScope,
     GuardrailSelector,
+    GuardrailValidationErrorType,
     GuardrailValidationResultType,
 )
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.common import ExecutionSourceContext
+from uipath.platform.errors import GuardrailValidationTimeoutError
 from uipath.platform.guardrails import (
     BuiltInValidatorGuardrail,
     EnumListParameterValue,
@@ -1061,6 +1071,59 @@ class TestGuardrailTerminationMode:
         assert "terminationMode" not in json.loads(httpx_mock.get_requests()[0].content)
 
 
+class TestGuardrailCheckContext:
+    """evaluate_guardrail forwards what the check guards, when, and what the caller does on a violation."""
+
+    def test_check_context_is_sent_camel_case_when_supplied(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            status_code=200,
+            json={"result": "PASSED", "details": ""},
+        )
+
+        service.evaluate_guardrail(
+            "x",
+            _judge_guardrail(),
+            scope=GuardrailScope.TOOL,
+            execution_stage="preExecution",
+            action_type="Escalate",
+        )
+
+        body = json.loads(httpx_mock.get_requests()[0].content)
+        assert (body["scope"], body["executionStage"], body["actionType"]) == (
+            "Tool",
+            "preExecution",
+            "Escalate",
+        )
+
+    def test_check_context_keys_are_absent_when_not_supplied(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        """An older backend must see a byte-identical body to today."""
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            status_code=200,
+            json={"result": "PASSED", "details": ""},
+        )
+
+        service.evaluate_guardrail("x", _judge_guardrail())
+
+        body = json.loads(httpx_mock.get_requests()[0].content)
+        assert {"scope", "executionStage", "actionType"}.isdisjoint(body)
+
+
 class TestGuardrailAttachmentFolderHeader:
     """evaluate_guardrail sends the folder key alongside attachments."""
 
@@ -1150,37 +1213,23 @@ class TestGuardrailAttachmentFolderHeader:
         assert "x-uipath-folderkey" not in request.headers
 
 
-class TestGuardrailAttachmentTiming:
-    """Attachments still get the longer, file-fetching-aware timeout."""
+class TestGuardrailValidateTiming:
+    """Validate waits 150 s for the verdict, tells the service so, and never resends
+    a request the service already has."""
 
-    def test_evaluate_guardrail_forwards_a_longer_timeout_with_attachments(
+    @pytest.mark.parametrize(
+        "attachments",
+        [None, [], [_attachment()]],
+        ids=["text-only", "empty-attachments", "attachments"],
+    )
+    def test_evaluate_guardrail_waits_150s_and_tells_the_service(
         self,
         httpx_mock: HTTPXMock,
         service: GuardrailsService,
         base_url: str,
         org: str,
         tenant: str,
-    ) -> None:
-        """The default client timeout is 30s; a validate call that waits on the backend
-        fetching files gets 60s. Without this assertion the kwarg could vanish silently."""
-        httpx_mock.add_response(
-            url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
-            status_code=200,
-            json={"result": "PASSED", "details": ""},
-        )
-
-        service.evaluate_guardrail("x", _judge_guardrail(), attachments=[_attachment()])
-
-        timeout = httpx_mock.get_requests()[0].extensions["timeout"]
-        assert timeout["read"] == 60.0
-
-    def test_evaluate_guardrail_keeps_default_timeout_without_attachments(
-        self,
-        httpx_mock: HTTPXMock,
-        service: GuardrailsService,
-        base_url: str,
-        org: str,
-        tenant: str,
+        attachments: list[GuardrailAttachment] | None,
     ) -> None:
         httpx_mock.add_response(
             url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
@@ -1188,12 +1237,14 @@ class TestGuardrailAttachmentTiming:
             json={"result": "PASSED", "details": ""},
         )
 
-        service.evaluate_guardrail("x", _judge_guardrail())
+        service.evaluate_guardrail("x", _judge_guardrail(), attachments=attachments)
 
-        timeout = httpx_mock.get_requests()[0].extensions["timeout"]
-        assert timeout["read"] != 60.0
+        request = httpx_mock.get_requests()[0]
+        assert request.extensions["timeout"]["read"] == 150.0
+        assert request.extensions["timeout"]["connect"] == 30.0
+        assert request.headers["x-uipath-guardrails-timeoutms"] == "150000"
 
-    def test_evaluate_guardrail_keeps_default_timeout_with_empty_attachments(
+    def test_evaluate_guardrail_does_not_resend_after_a_read_timeout(
         self,
         httpx_mock: HTTPXMock,
         service: GuardrailsService,
@@ -1201,17 +1252,65 @@ class TestGuardrailAttachmentTiming:
         org: str,
         tenant: str,
     ) -> None:
-        """No file is fetched for an empty list, so it needs no longer timeout."""
-        httpx_mock.add_response(
+        httpx_mock.add_exception(
+            httpx.ReadTimeout("The read operation timed out"),
             url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
-            status_code=200,
-            json={"result": "PASSED", "details": ""},
         )
 
-        service.evaluate_guardrail("x", _judge_guardrail(), attachments=[])
+        with pytest.raises(GuardrailValidationTimeoutError) as exc_info:
+            service.evaluate_guardrail("x", _judge_guardrail())
 
-        timeout = httpx_mock.get_requests()[0].extensions["timeout"]
-        assert timeout["read"] != 60.0
+        assert len(httpx_mock.get_requests()) == 1
+        assert str(exc_info.value) == (
+            "The guardrails service did not answer within 150 s "
+            "while validating guardrail 'Injection check'."
+        )
+        assert exc_info.value.guardrail_name == "Injection check"
+        assert exc_info.value.timeout_seconds == 150.0
+        assert exc_info.value.request is httpx_mock.get_requests()[0]
+        assert type(exc_info.value.__cause__) is httpx.ReadTimeout
+
+    def test_evaluate_guardrail_still_retries_a_failed_connect(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed connect never reached the service, so it is retried as before."""
+        monkeypatch.setattr("time.sleep", lambda _seconds: None)
+        url = f"{base_url}{org}{tenant}{_VALIDATE_PATH}"
+        httpx_mock.add_exception(httpx.ConnectError("connection reset"), url=url)
+        httpx_mock.add_exception(httpx.ConnectTimeout("timed out"), url=url)
+        httpx_mock.add_response(
+            url=url, status_code=200, json={"result": "PASSED", "details": ""}
+        )
+
+        result = service.evaluate_guardrail("x", _judge_guardrail())
+
+        assert result.result == GuardrailValidationResultType.PASSED
+        assert len(httpx_mock.get_requests()) == 3
+
+    def test_evaluate_guardrail_still_retries_a_retryable_status(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        url = f"{base_url}{org}{tenant}{_VALIDATE_PATH}"
+        httpx_mock.add_response(url=url, status_code=429, headers={"retry-after": "0"})
+        httpx_mock.add_response(
+            url=url, status_code=200, json={"result": "PASSED", "details": ""}
+        )
+
+        result = service.evaluate_guardrail("x", _judge_guardrail())
+
+        assert result.result == GuardrailValidationResultType.PASSED
+        assert len(httpx_mock.get_requests()) == 2
 
 
 class TestGuardrailFlaggedAttachmentIds:
@@ -1378,4 +1477,188 @@ class TestGuardrailFlaggedAttachmentIds:
             "reason": "PII detected",
             "spanId": None,
             "flaggedAttachmentIds": [_ATTACHMENT_ID],
+            "errorType": None,
         }
+
+
+_SERVICE_LOGGER = "uipath.platform.guardrails._guardrails_service"
+
+
+class TestGuardrailErrorType:
+    """evaluate_guardrail fails closed and reports why validation did not complete."""
+
+    @pytest.mark.parametrize(
+        ("result_value", "expected"),
+        [
+            ("PROVIDER_ERROR", GuardrailValidationErrorType.PROVIDER_ERROR),
+            ("INTERNAL_ERROR", GuardrailValidationErrorType.INTERNAL_ERROR),
+            (
+                "RATE_LIMIT_EXCEEDED",
+                GuardrailValidationErrorType.RATE_LIMIT_EXCEEDED,
+            ),
+            ("provider_error", GuardrailValidationErrorType.PROVIDER_ERROR),
+        ],
+    )
+    def test_error_results_fail_closed_with_error_type(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+        result_value: str,
+        expected: GuardrailValidationErrorType,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            status_code=200,
+            json={
+                "result": result_value,
+                "details": "`temperature` is deprecated for this model.",
+            },
+        )
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = service.evaluate_guardrail("x", _judge_guardrail())
+
+        assert result.result == GuardrailValidationResultType.VALIDATION_FAILED
+        assert result.error_type == expected
+        assert result.reason == "`temperature` is deprecated for this model."
+        assert any(
+            record.levelno == logging.WARNING and result_value in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_unknown_result_fails_closed_without_error_type(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            status_code=200,
+            json={"result": "SOMETHING_NEW", "details": "Unexpected"},
+        )
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = service.evaluate_guardrail("x", _judge_guardrail())
+
+        assert result.result == GuardrailValidationResultType.VALIDATION_FAILED
+        assert result.error_type is None
+        assert result.reason == "Unexpected"
+        assert any(
+            record.levelno == logging.WARNING and "SOMETHING_NEW" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        ("result_value", "expected"),
+        [
+            ("PASSED", GuardrailValidationResultType.PASSED),
+            ("VALIDATION_FAILED", GuardrailValidationResultType.VALIDATION_FAILED),
+        ],
+    )
+    def test_evaluated_results_have_no_error_type(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+        result_value: str,
+        expected: GuardrailValidationResultType,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            status_code=200,
+            json={"result": result_value, "details": "Evaluated"},
+        )
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = service.evaluate_guardrail("x", _judge_guardrail())
+
+        assert result.result == expected
+        assert result.error_type is None
+        assert result.reason == "Evaluated"
+        assert not [r for r in caplog.records if r.name == _SERVICE_LOGGER]
+
+
+@pytest.fixture
+def recorded_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+    """Record every span, including any @traced would open, in memory."""
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    yield exporter
+    provider.shutdown()
+
+
+class TestEvaluateGuardrailSpan:
+    """In a job the Guardrails Service's span is the only evaluation span (AL-712)."""
+
+    def _evaluate_under_caller(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        url: str,
+    ) -> int:
+        httpx_mock.add_response(
+            url=url, status_code=200, json={"result": "PASSED", "details": ""}
+        )
+        with trace.get_tracer("test").start_as_current_span("caller") as caller:
+            service.evaluate_guardrail("some text", _judge_guardrail())
+            return caller.get_span_context().span_id
+
+    def test_job_run_opens_no_client_span(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        recorded_spans: InMemorySpanExporter,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("UIPATH_JOB_KEY", "job-123")
+        monkeypatch.setenv("UIPATH_TRACE_ID", "0af7651916cd43dd8448eb211c80319c")
+
+        caller_span_id = self._evaluate_under_caller(
+            httpx_mock, service, f"{base_url}{org}{tenant}{_VALIDATE_PATH}"
+        )
+
+        assert [s.name for s in recorded_spans.get_finished_spans()] == ["caller"]
+        # The service's span is parented directly to the caller's span.
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers["x-uipath-traceparent-id"].split("-")[2] == format(
+            caller_span_id, "016x"
+        )
+
+    def test_local_run_keeps_client_span(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        recorded_spans: InMemorySpanExporter,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("UIPATH_JOB_KEY", raising=False)
+
+        caller_span_id = self._evaluate_under_caller(
+            httpx_mock, service, f"{base_url}{org}{tenant}{_VALIDATE_PATH}"
+        )
+
+        spans = {s.name: s for s in recorded_spans.get_finished_spans()}
+        assert set(spans) == {"caller", "evaluate_guardrail"}
+        parent = spans["evaluate_guardrail"].parent
+        assert parent is not None
+        assert parent.span_id == caller_span_id

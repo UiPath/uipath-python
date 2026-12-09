@@ -15,6 +15,13 @@ from ..common._folder_context import header_folder
 from ..common._models import Endpoint, RequestSpec
 from ..common.retry import is_retryable_platform_exception, is_retryable_response
 from ..orchestrator._folder_service import FolderService
+from ._execution_service import (
+    _ORIGINATOR_VALUE,
+    HEADER_ACTIVITY_JOB_ID,
+    HEADER_ORIGINATOR,
+    HEADER_SOURCE,
+    ConnectionExecutionMixin,
+)
 from .connections import (
     ActivityMetadata,
     Connection,
@@ -26,12 +33,12 @@ from .connections import (
 
 logger: logging.Logger = logging.getLogger("uipath")
 
-HEADER_ORIGINATOR = "x-uipath-originator"
-HEADER_SOURCE = "x-uipath-source"
-# Sent on outbound Integration Service activity invocations so GenAI activities
-# can be stitched back to the parent job for licensing attribution.
-HEADER_ACTIVITY_JOB_ID = "x-uipath-job-id"
-_ORIGINATOR_VALUE = "uipath-python"
+__all__ = [
+    "HEADER_ACTIVITY_JOB_ID",
+    "HEADER_ORIGINATOR",
+    "HEADER_SOURCE",
+    "ConnectionsService",
+]
 
 # Integration Service waits up to ~120 s on the vendor behind an activity (a customer's
 # Kusto query, a web read), so the default 30 s client timeout hangs up while it is still
@@ -65,11 +72,15 @@ def _to_param_str(value: Any) -> str:
     return value if isinstance(value, str) else str(value)
 
 
-class ConnectionsService(BaseService):
+class ConnectionsService(ConnectionExecutionMixin, BaseService):
     """Service for managing UiPath external service connections.
 
     This service provides methods to retrieve direct connection information retrieval
     and secure token management.
+
+    It also runs calls through a connection: `execute_activity` for one
+    operation on a connector object, and `execute_http` for a raw HTTP request
+    to the vendor. Neither raises on a non-2xx response.
     """
 
     def __init__(
