@@ -108,6 +108,7 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `ontology/` | Ontology service: an ontology by id, its artifact files, its graph, SQL over its objects |
 | `guardrails/` | LLM output guardrails |
 | `resource_catalog/` | Resource discovery and metadata |
+| `resources/` (`uipath.resources`, outside `uipath.platform`) | Typed handles for the resources a coded project declares in `uipath_resources.py` (`resource.asset(...)`, `resource.queue(...)`, one method per overridable kind); plain data the code passes to the SDK's methods. The `uipath` CLI reads that file as text and derives `bindings.json` from it |
 | `resume_triggers/` | HITL trigger creation/reading protocols |
 | `common/` | Shared base classes, config, auth, retry, paging, validation |
 | `errors/` | Custom exceptions (`EnrichedException`, `FolderNotFoundException`, `BaseUrlMissingError`, etc.) |
