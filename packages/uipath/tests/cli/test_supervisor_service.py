@@ -106,6 +106,8 @@ class FakeSource:
         self.workers: list[Worker] = []
         self.handed_out: asyncio.Queue[Worker] = asyncio.Queue()
         self.released: list[tuple[Worker, bool]] = []
+        self.single_use = False
+        self.make_tree: Callable[[], FakeTree] | None = None
 
     async def acquire(self) -> Worker:
         self.acquire_count += 1
@@ -118,7 +120,11 @@ class FakeSource:
                 raise
         if self.acquire_error is not None:
             raise self.acquire_error
-        tree = FakeTree(survives_kill=self.survives_kill)
+        tree = (
+            self.make_tree()
+            if self.make_tree is not None
+            else FakeTree(survives_kill=self.survives_kill)
+        )
         tree.members = self.members
         worker = Worker(
             worker_id=f"w{len(self.workers) + 1}",
@@ -126,6 +132,7 @@ class FakeSource:
             tree=cast(Any, tree),
             proxy=FakeWorkerProxy(),
             label=f"worker w{len(self.workers) + 1}",
+            single_use=self.single_use,
         )
         self.workers.append(worker)
         self.handed_out.put_nowait(worker)
@@ -1426,3 +1433,158 @@ async def test_a_call_left_behind_by_an_unexpected_failure_is_cancelled(
     assert len(calls) == 1
     assert calls[0].cancelled() is True
     assert await running_jobs(service) == 0
+
+
+class ReadingTree(FakeTree):
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_threads: list[int] = []
+        self.read_error: Exception | None = None
+        self.read_error_from: int = 0
+
+    def pids(self) -> list[int]:
+        self.read_threads.append(threading.get_ident())
+        if (
+            self.read_error is not None
+            and len(self.read_threads) > self.read_error_from
+        ):
+            raise self.read_error
+        return super().pids()
+
+
+def reading_source(source: FakeSource) -> list[ReadingTree]:
+    trees: list[ReadingTree] = []
+
+    def make() -> FakeTree:
+        tree = ReadingTree()
+        trees.append(tree)
+        return tree
+
+    source.make_tree = make
+    return trees
+
+
+async def run_and_leave(
+    service: SupervisorService,
+    source: FakeSource,
+    *,
+    leave: list[int],
+    exit_code: int = 0,
+) -> tuple[PythonServerRunJobResult, Worker]:
+    run, worker = await start_job(service, source)
+    cast(FakeTree, worker.tree).members = [4242, *leave]
+    worker.proxy.finish(exit_code)
+    return await outcome(run), worker
+
+
+async def test_a_job_that_leaves_a_process_behind_does_not_get_its_worker_reused(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    reading_source(source)
+    collector = Infos()
+    _service.logger.addHandler(collector)
+    level = _service.logger.level
+    _service.logger.setLevel(logging.INFO)
+    try:
+        result, worker = await run_and_leave(service, source, leave=[7, 8])
+    finally:
+        _service.logger.removeHandler(collector)
+        _service.logger.setLevel(level)
+
+    assert result.reason == "completed"
+    assert source.released == [(worker, False)]
+    assert collector.messages == ["Job a left 2 processes behind"]
+
+
+async def test_a_failed_job_that_leaves_a_process_behind_does_not_get_its_worker_reused(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    reading_source(source)
+
+    result, worker = await run_and_leave(service, source, leave=[7], exit_code=1)
+
+    assert result.reason == "failed"
+    assert source.released == [(worker, False)]
+
+
+async def test_a_job_that_leaves_nothing_behind_gets_its_worker_reused(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    reading_source(source)
+
+    result, worker = await run_and_leave(service, source, leave=[])
+
+    assert result.reason == "completed"
+    assert source.released == [(worker, True)]
+
+
+async def test_processes_that_were_there_before_the_job_are_not_left_behind_by_it(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    reading_source(source)
+    source.members = [4242, 5000]
+    run, worker = await start_job(service, source)
+    worker.proxy.finish()
+
+    result = await outcome(run)
+
+    assert result.reason == "completed"
+    assert source.released == [(worker, True)]
+
+
+async def test_the_tree_is_read_in_a_thread_before_and_after_the_job(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    trees = reading_source(source)
+
+    await run_and_leave(service, source, leave=[])
+
+    assert len(trees[0].read_threads) == 2
+    assert threading.get_ident() not in trees[0].read_threads
+
+
+async def test_a_single_use_worker_does_not_have_its_tree_read(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    trees = reading_source(source)
+    source.single_use = True
+
+    result, worker = await run_and_leave(service, source, leave=[7])
+
+    assert result.reason == "completed"
+    assert trees[0].read_threads == []
+    assert source.released == [(worker, True)]
+
+
+@pytest.mark.parametrize("failing_read", [0, 1])
+async def test_a_tree_that_cannot_be_read_is_released_as_not_clean(
+    service: SupervisorService, source: FakeSource, failing_read: int
+) -> None:
+    trees = reading_source(source)
+    source.make_tree = lambda: _failing_from(trees, failing_read)
+    run = asyncio.ensure_future(service.RunJob(request("a")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+
+    result = await outcome(run)
+
+    assert result.reason == "completed"
+    assert source.released == [(worker, False)]
+
+
+def _failing_from(trees: list[ReadingTree], after: int) -> ReadingTree:
+    tree = ReadingTree()
+    tree.read_error = OSError("cannot read the tree")
+    tree.read_error_from = after
+    trees.append(tree)
+    return tree
+
+
+class Infos(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())

@@ -681,6 +681,24 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
             assert await gone(pids["worker"], 20)
 
 
+@pytest.mark.timeout(120)
+async def test_a_child_left_behind_by_a_finished_job_ends_with_the_default_reuse_limit(
+    project: Path, worker_model: str
+) -> None:
+    key = job_key(162)
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, key, "block", seconds=1)
+            )
+            pids = await read_pids(project, key)
+            assert result.reason == "completed"
+            assert await gone(pids["child"], 20)
+            assert await gone(pids["worker"], 20)
+
+
 linux_only = pytest.mark.skipif(not on_linux, reason="forked workers need Linux")
 FORK_ENV = {"UIPATH_SERVER_WORKER_MODEL": "fork"}
 
