@@ -49,6 +49,16 @@ To obtain the folder path, right-click on the folder in UiPath Orchestrator and 
   />
 </picture>
 
+### Skill Bundles
+Coded agents that load [skill bundles](./skills.md) choose where the bundles come from with these variables. None is required: without them an agent fetches bundles from Orchestrator.
+
+| Variable | Values | Default | Description |
+|----------|--------|---------|-------------|
+| `UIPATH_SKILLS_SOURCE` | `orchestrator`, `local` | `orchestrator` | `orchestrator` downloads bundles from Orchestrator; `local` copies them from a folder. An unknown value falls back to `orchestrator` with a warning. |
+| `UIPATH_SKILLS_LOCAL_ROOT` | path | `<cwd>/skills` | The folder the `local` source reads, laid out as `<bundle>/<skill>/SKILL.md` with an optional `<bundle>/bundle.json`. |
+
+A `SkillBundleRef` without a `folder_path` is looked up in the job's folder, which `UIPATH_FOLDER_PATH` or `UIPATH_FOLDER_KEY` supplies (see [Folder Configuration](#folder-configuration)).
+
 ### Telemetry
 To help us improve the developer experience, the CLI collects basic usage data about command invocations. For more details about UiPath's privacy practices, please review the [privacy statement](https://www.uipath.com/legal/privacy-policy).
 
@@ -57,6 +67,8 @@ Telemetry is enabled by default. You can opt out by setting the `UIPATH_TELEMETR
 ```bash
 UIPATH_TELEMETRY_ENABLED=false
 ```
+
+Setting `UIPATH_TELEMETRY_DISABLED=true` has the same effect and takes precedence over `UIPATH_TELEMETRY_ENABLED`.
 
 ## Runtime
 
@@ -113,3 +125,8 @@ The default value is `INFORMATION`
 
 ### Builtin Variables
 The runtime environment automatically includes certain variables (such as `UIPATH_FOLDER_KEY`, `UIPATH_ROBOT_KEY`), eliminating the need for manual configuration.
+
+### Access Token Renewal
+In a long-running job, the access token in `UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` can be renewed while the job runs. While that renewal runs, `UiPath()` clients configured from the environment read the variable on every request, so they send the current token. Otherwise a client keeps the token it has, and a client created with an explicit `secret=` keeps that secret.
+
+If your code reads these variables itself, read them when you need the token instead of keeping a copy.
