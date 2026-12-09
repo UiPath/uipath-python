@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, Tuple, overload
 
+import anyio
 import httpx
 from httpx import Response
 from httpx._types import RequestContent
@@ -415,18 +416,20 @@ class AttachmentsService(FolderContext, BaseService):
                 response = await self.request_async(
                     "GET", download_uri, headers=headers
                 )
-                with open(destination_path, "wb") as file:
+                async with await anyio.open_file(destination_path, "wb") as file:
                     async for chunk in response.aiter_bytes(chunk_size=8192):
-                        file.write(chunk)
+                        await file.write(chunk)
             else:
                 async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
                     async with client.stream(
                         "GET", download_uri, headers=headers
                     ) as response:
                         _raise_for_blob_status(response)
-                        with open(destination_path, "wb") as file:
+                        async with await anyio.open_file(
+                            destination_path, "wb"
+                        ) as file:
                             async for chunk in response.aiter_bytes(chunk_size=8192):
-                                file.write(chunk)
+                                await file.write(chunk)
 
             return attachment_name
         except Exception as e:
