@@ -739,6 +739,27 @@ async def test_a_create_waiting_for_a_restart_when_the_factory_closes_ends_with_
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_a_create_cancelled_as_the_factory_closes_stays_cancelled(
+    factory: ForkFactory, spawns: Spawns
+) -> None:
+    await factory.start()
+    end_process(factory.template_pid)
+    creating = asyncio.ensure_future(factory.create())
+    await until_spawned(spawns, 2)
+    restarting = factory._restarting
+    assert restarting is not None
+    restarting.add_done_callback(lambda _: creating.cancel())
+
+    await factory.aclose()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(creating, 60)
+
+    assert creating.cancelled() is True
+    assert await gone(spawns.trees[1].pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_a_cancelled_create_stays_cancelled_while_a_restart_runs(
     factory: ForkFactory, workers: list[Worker], spawns: Spawns
 ) -> None:

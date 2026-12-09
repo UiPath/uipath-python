@@ -319,7 +319,7 @@ class ForkFactory:
             raise TemplateGone("the fork factory is closed")
         if self._control is None or self._control.gone:
             control = await self._launch()
-            if self._closed:
+            if self._closed:  # NOSONAR: aclose() can run while _launch() is awaited
                 await control.shutdown(0)
                 raise TemplateGone("the fork factory was closed while it started")
             self._control = control
@@ -375,12 +375,10 @@ class ForkFactory:
             task.add_done_callback(self._restart_finished)
             self._restarting = task
         restarting = self._restarting
-        try:
-            return await asyncio.shield(restarting)
-        except asyncio.CancelledError:
-            if restarting.cancelled() and self._closed:
-                raise TemplateGone("the fork factory was closed") from None
-            raise
+        await asyncio.wait({restarting})
+        if restarting.cancelled() and self._closed:
+            raise TemplateGone("the fork factory was closed")
+        return restarting.result()
 
     def _restart_finished(self, task: "asyncio.Future[_Control]") -> None:
         if self._restarting is task:
