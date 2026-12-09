@@ -395,6 +395,7 @@ def add(
     from ._declarations._project import (
         DeclarationsChangedError,
         DeclarationsLockedError,
+        UnsafePathError,
         read_declarations_file,
         write_declarations_file,
     )
@@ -425,6 +426,7 @@ def add(
         DeclarationsFileError,
         DeclarationsChangedError,
         DeclarationsLockedError,
+        UnsafePathError,
     ) as error:
         _fail(str(error))
         return
@@ -565,6 +567,7 @@ def remove(
     from ._declarations._project import (
         DeclarationsChangedError,
         DeclarationsLockedError,
+        UnsafePathError,
         read_declarations_file,
         write_declarations_file,
     )
@@ -601,6 +604,7 @@ def remove(
         DeclarationsFileError,
         DeclarationsChangedError,
         DeclarationsLockedError,
+        UnsafePathError,
     ) as error:
         _fail(str(error))
         return
@@ -704,7 +708,7 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
         sync_bindings,
     )
     from ._declarations._parser import DeclarationsSyntaxError
-    from ._declarations._project import read_declarations_file
+    from ._declarations._project import UnsafePathError, read_declarations_file
 
     root = _resolve_root(project_path)
     try:
@@ -715,7 +719,7 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
             + "\n  ".join(error.problems)
         )
         return
-    except (DeclarationsSyntaxError, BindingsFileError) as error:
+    except (DeclarationsSyntaxError, BindingsFileError, UnsafePathError) as error:
         _fail(str(error))
         return
     if sync is None or (sync.declarations_file is None and not sync.changed):
@@ -763,6 +767,7 @@ def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
         sync_bindings,
     )
     from ._declarations._parser import DeclarationsSyntaxError
+    from ._declarations._project import UnsafePathError
 
     try:
         sync = sync_bindings(root)
@@ -774,7 +779,7 @@ def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
         if via_logger:
             raise click.ClickException(message) from error
         console.error(message)
-    except (DeclarationsSyntaxError, BindingsFileError) as error:
+    except (DeclarationsSyntaxError, BindingsFileError, UnsafePathError) as error:
         if via_logger:
             raise click.ClickException(str(error)) from error
         console.error(str(error))

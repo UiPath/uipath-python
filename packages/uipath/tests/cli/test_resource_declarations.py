@@ -32,6 +32,7 @@ from uipath._cli._declarations._project import (
     DeclarationsChangedError,
     DeclarationsFile,
     DeclarationsLockedError,
+    UnsafePathError,
     _exclusive_lock,
     write_declarations_file,
 )
@@ -729,6 +730,35 @@ class TestRemove:
 
 
 class TestWriteDeclarationsFile:
+    @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks")
+    def test_a_link_planted_at_the_path_is_never_written_through(
+        self, tmp_path
+    ) -> None:
+        target = tmp_path / "elsewhere.txt"
+        link = tmp_path / "uipath_resources.py"
+        os.symlink(
+            target, link
+        )  # dangling: isfile() is False, open("w") would create the target
+        file = DeclarationsFile(
+            path=str(link),
+            relative_path="uipath_resources.py",
+            content="",
+            exists=False,
+        )
+        with pytest.raises(UnsafePathError, match="symbolic link"):
+            write_declarations_file(file, "x = 1\n")
+        assert not target.exists()
+        target.write_text("keep me\n")
+        file = DeclarationsFile(
+            path=str(link),
+            relative_path="uipath_resources.py",
+            content="keep me\n",
+            exists=True,
+        )
+        with pytest.raises(UnsafePathError):
+            write_declarations_file(file, "x = 1\n")
+        assert target.read_text() == "keep me\n"
+
     def test_a_held_lock_makes_the_next_writer_give_up_in_time(self, tmp_path) -> None:
         path = tmp_path / "uipath_resources.py"
         with _exclusive_lock(str(path)):

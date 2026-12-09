@@ -100,6 +100,10 @@ class DeclarationsLockedError(Exception):
     """Another command is editing the declarations file and did not finish in time."""
 
 
+class UnsafePathError(Exception):
+    """The path to write is a symbolic link or not a regular file, so nothing is written through it."""
+
+
 _LOCK_TIMEOUT_SECONDS = 10.0
 _LOCK_POLL_SECONDS = 0.05
 
@@ -208,10 +212,20 @@ def replace_file(path: str, content: str, *, newline: str | None = None) -> None
 
     An existing file is replaced atomically: the text goes to a temporary file
     beside it, which takes over the file's permissions and then replaces it. A
-    new file is simply created, so the usual umask decides its permissions.
+    new file is created exclusively, so the usual umask decides its permissions
+    and a link planted at the path is never followed.
+
+    Raises:
+        UnsafePathError: The path is a symbolic link or not a regular file.
     """
-    if not os.path.isfile(path):
-        with open(path, "w", encoding="utf-8", newline=newline) as f:
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+        raise UnsafePathError(
+            f"{path} is a symbolic link or not a regular file; nothing was written. "
+            f"Remove it and run the command again."
+        )
+    if not os.path.exists(path):
+        # Exclusive creation never follows a link planted at the path.
+        with open(path, "x", encoding="utf-8", newline=newline) as f:
             f.write(content)
         return
     folder = os.path.dirname(path) or "."
