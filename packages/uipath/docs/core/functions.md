@@ -244,6 +244,19 @@ sdk.buckets.upload(
 )
 ```
 
+To pass a bucket file on without saving it first, open it. It is downloaded as it is read, so a large file uses neither disk nor memory:
+
+```python
+with sdk.buckets.open(
+    name="Invoices",
+    blob_file_path="incoming/acme-001.pdf",
+    folder_path="Shared",
+) as file:
+    extraction = sdk.documents.start_ixp_extraction(
+        project_name="Invoices", tag="live", file=file
+    )
+```
+
 See [Buckets](./buckets.md) for the full API reference.
 
 ### Connections
