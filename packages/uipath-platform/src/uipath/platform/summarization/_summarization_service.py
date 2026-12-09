@@ -35,6 +35,7 @@ from ._evals import (
     drafting_run_ids,
     facts_per_slot,
     items_body,
+    judge_schema,
     sections_body,
     sections_from_prompt,
     summary_bucket,
@@ -880,11 +881,17 @@ class SummarizationService(FolderContext, BaseService):
         bucket: str,
         checklist: Dict[str, Any],
         prompt: Optional[str],
+        output_schema: Optional[Dict[str, Any]],
         coverage_threshold: Optional[float],
         faithfulness_threshold: Optional[float],
         model: Optional[str],
     ) -> Dict[str, Any]:
         settings: Dict[str, Any] = {"checklist": checklist}
+        # The judge reads the answer with the prompt and schema it was written to.
+        if prompt is not None and prompt.strip():
+            settings["prompt"] = prompt
+        if output_schema is not None:
+            settings["outputSchema"] = output_schema
         if coverage_threshold is not None:
             settings["coverageThreshold"] = coverage_threshold
         if faithfulness_threshold is not None:
@@ -935,6 +942,7 @@ class SummarizationService(FolderContext, BaseService):
         *,
         checklist: Union[Checklist, Mapping[str, Any]],
         prompt: Optional[str] = None,
+        output_schema: Union[str, Mapping[str, Any], None] = None,
         coverage_threshold: Optional[float] = None,
         faithfulness_threshold: Optional[float] = None,
         model: Optional[str] = None,
@@ -952,8 +960,12 @@ class SummarizationService(FolderContext, BaseService):
                 says, never says, and how it is written, for example a
                 reviewed `draft_checklist` result.
             prompt (Optional[str]): The prompt the summary was written from.
-                Its Markdown headings become the sections the judge checks
-                the summary's structure against.
+                The judge reads the summary with it, and its Markdown headings
+                become the sections the judge checks the summary's structure
+                against.
+            output_schema (Union[str, Mapping[str, Any], None]): The JSON
+                Schema a JSON summary was written with, as an object or JSON
+                text. The judge reads each value with its field's description.
             coverage_threshold (Optional[float]): The coverage, from 0 to 1,
                 a summary needs to pass. Defaults to the judge's own.
             faithfulness_threshold (Optional[float]): The faithfulness, from
@@ -966,11 +978,12 @@ class SummarizationService(FolderContext, BaseService):
             SummarizationRun: The judge run that was started.
 
         Raises:
-            ValueError: If the checklist cannot be read, or the run is not a
-                successful Summarize run.
+            ValueError: If the checklist or output schema cannot be read, or
+                the run is not a successful Summarize run.
             SummarizationNotEnabledError: If Summarize is not turned on for the tenant.
         """
         body_checklist = checklist_body(checklist)
+        body_schema = judge_schema(output_schema)
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         summary_run = self.retrieve(summary_run_id, folder_key=resolved_folder_key)
         body = self._judge_body(
@@ -978,6 +991,7 @@ class SummarizationService(FolderContext, BaseService):
             summary_bucket(summary_run),
             body_checklist,
             prompt,
+            body_schema,
             coverage_threshold,
             faithfulness_threshold,
             model,
@@ -991,6 +1005,7 @@ class SummarizationService(FolderContext, BaseService):
         *,
         checklist: Union[Checklist, Mapping[str, Any]],
         prompt: Optional[str] = None,
+        output_schema: Union[str, Mapping[str, Any], None] = None,
         coverage_threshold: Optional[float] = None,
         faithfulness_threshold: Optional[float] = None,
         model: Optional[str] = None,
@@ -1002,6 +1017,7 @@ class SummarizationService(FolderContext, BaseService):
         See `start_judgement` for the arguments, return value and errors.
         """
         body_checklist = checklist_body(checklist)
+        body_schema = judge_schema(output_schema)
         resolved_folder_key = await self._resolve_folder_key_async(
             folder_key, folder_path
         )
@@ -1013,6 +1029,7 @@ class SummarizationService(FolderContext, BaseService):
             summary_bucket(summary_run),
             body_checklist,
             prompt,
+            body_schema,
             coverage_threshold,
             faithfulness_threshold,
             model,
@@ -1130,15 +1147,16 @@ class SummarizationService(FolderContext, BaseService):
         """Judge a finished summary against a checklist, and wait for the judgement.
 
         Takes `start_judgement`'s arguments, plus `timeout`. Pass the `prompt`
-        the summary was written from, so the judge checks the summary's
-        sections. If the wait runs out, call `wait_judgement` with the error's
+        the summary was written from, and the `output_schema` of a JSON
+        summary, so the judge reads the summary as it was asked for and
+        checks its sections. If the wait runs out, call `wait_judgement` with the error's
         `run_id` instead of judging again.
 
         Args:
             summary_run_id (str): The id of a successful Summarize run.
             timeout (float): Seconds to wait for the judge run. Defaults to 600.
             **arguments (Unpack[JudgeArguments]): `start_judgement`'s arguments:
-                `checklist` (required), `prompt`, `coverage_threshold`,
+                `checklist` (required), `prompt`, `output_schema`, `coverage_threshold`,
                 `faithfulness_threshold`, `model`, and `folder_key` or `folder_path`.
 
         Returns:

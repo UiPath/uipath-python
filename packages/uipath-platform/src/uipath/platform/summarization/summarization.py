@@ -142,6 +142,13 @@ class ChecklistKeyFact(BaseModel):
     id: str
     text: str
     importance: Literal["mustHave", "niceToHave"]
+    detail: Optional[str] = Field(
+        default=None,
+        description=(
+            "What the fact is about, when the drafter says more than its text."
+            " The judge uses it to tell which statement of the summary is the fact."
+        ),
+    )
     pages: Optional[List[int]] = Field(
         default=None, description="Pages the drafter found it on. The judge ignores it."
     )
@@ -311,6 +318,7 @@ class JudgeArguments(TypedDict, total=False):
 
     checklist: Required[Union[Checklist, Mapping[str, Any]]]
     prompt: Optional[str]
+    output_schema: Union[str, Mapping[str, Any], None]
     coverage_threshold: Optional[float]
     faithfulness_threshold: Optional[float]
     model: Optional[str]

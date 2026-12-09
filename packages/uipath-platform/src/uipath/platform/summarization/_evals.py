@@ -4,6 +4,7 @@ They follow `uip documents summarize judge` and `checklist draft`
 (UiPath/cli#6859), so the SDK and the CLI send and read the same shapes.
 """
 
+import json
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
@@ -145,6 +146,25 @@ def checklist_body(checklist: Union[Checklist, Mapping[str, Any]]) -> Dict[str, 
     if problem is not None:
         raise ValueError(f"The checklist {problem}.")
     return dict(body)
+
+
+def judge_schema(
+    output_schema: Union[str, Mapping[str, Any], None],
+) -> Optional[Dict[str, Any]]:
+    """The output schema as the judge reads it: a JSON object, or None. ValueError if it is not one."""
+    if output_schema is None:
+        return None
+    value: Any = output_schema
+    if isinstance(output_schema, str):
+        if not output_schema.strip():
+            return None
+        try:
+            value = json.loads(output_schema)
+        except ValueError as error:
+            raise ValueError("The output schema is not JSON.") from error
+    if not isinstance(value, Mapping):
+        raise ValueError("The output schema is not a JSON object.")
+    return dict(value)
 
 
 def drafting_run_ids(run_ids: List[str]) -> List[str]:
@@ -316,6 +336,9 @@ def checklist_from_draft(output: Any) -> Checklist:
             "text": text,
             "importance": importance,
         }
+        detail = _text(raw.get("detail"))
+        if detail and detail != text:
+            fact["detail"] = detail
         pages, section = _pages(raw), _section(raw.get("summarySection"))
         if pages:
             fact["pages"] = pages

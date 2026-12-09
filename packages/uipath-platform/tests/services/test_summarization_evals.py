@@ -42,6 +42,11 @@ CHECKLIST: dict[str, Any] = {
     "rubric": [{"id": "r1", "text": "Names both parties.", "kind": "must"}],
 }
 
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"total": {"type": "number", "description": "Invoice total"}},
+}
+
 JUDGE_OUTPUT: dict[str, Any] = {
     "scores": {
         "passed": False,
@@ -66,6 +71,7 @@ DRAFT_OUTPUT: dict[str, Any] = {
             "id": "k9",
             "text": " The invoice total is 1,250.00 EUR. ",
             "importance": "mustHave",
+            "detail": "Grand total, VAT included.",
             "pages": [1, 0, "2"],
             "summarySection": ["Amounts"],
         },
@@ -73,6 +79,7 @@ DRAFT_OUTPUT: dict[str, Any] = {
             "id": "k10",
             "text": "Billed to Northwind.",
             "importance": "niceToHave",
+            "detail": "Billed to Northwind.",
             "page": 2,
         },
         {"text": "", "importance": "mustHave"},
@@ -204,6 +211,7 @@ class TestJudge:
         assert "name" not in processor
         assert json.loads(processor["judgeSettings"]) == {
             "checklist": CHECKLIST,
+            "prompt": PROMPT,
             "coverageThreshold": 0.8,
             "summarySections": [
                 {"path": ["Parties"]},
@@ -211,6 +219,74 @@ class TestJudge:
                 {"path": ["Amounts"]},
             ],
         }
+
+    @pytest.mark.parametrize(
+        "output_schema",
+        [SCHEMA, json.dumps(SCHEMA)],
+        ids=["object", "json text"],
+    )
+    def test_sends_the_output_schema_as_an_object(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        ecs: str,
+        output_schema: Any,
+    ) -> None:
+        _add_run(httpx_mock, ecs, _summary_run())
+        httpx_mock.add_response(
+            url=f"{ecs}/processors/runonce",
+            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
+        )
+
+        service.start_judgement(
+            SUMMARY_RUN_ID,
+            checklist=CHECKLIST,
+            output_schema=output_schema,
+            folder_key=FOLDER_KEY,
+        )
+
+        settings = json.loads(_run_once_body(httpx_mock)["processor"]["judgeSettings"])
+        assert settings == {"checklist": CHECKLIST, "outputSchema": SCHEMA}
+
+    def test_leaves_out_a_blank_prompt_and_schema(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    ) -> None:
+        _add_run(httpx_mock, ecs, _summary_run())
+        httpx_mock.add_response(
+            url=f"{ecs}/processors/runonce",
+            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
+        )
+
+        service.start_judgement(
+            SUMMARY_RUN_ID,
+            checklist=CHECKLIST,
+            prompt="  ",
+            output_schema="",
+            folder_key=FOLDER_KEY,
+        )
+
+        settings = json.loads(_run_once_body(httpx_mock)["processor"]["judgeSettings"])
+        assert settings == {"checklist": CHECKLIST}
+
+    @pytest.mark.parametrize(
+        "output_schema, message",
+        [("{ type:", "is not JSON"), ("[1]", "is not a JSON object")],
+    )
+    def test_refuses_an_output_schema_the_judge_cannot_read(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        output_schema: str,
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            service.start_judgement(
+                SUMMARY_RUN_ID,
+                checklist=CHECKLIST,
+                output_schema=output_schema,
+                folder_key=FOLDER_KEY,
+            )
+        assert httpx_mock.get_requests() == []
 
     def test_sends_a_checklist_model_in_the_judges_shape(
         self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
@@ -550,6 +626,7 @@ class TestDraftChecklist:
                     "id": "f1",
                     "text": "The invoice total is 1,250.00 EUR.",
                     "importance": "mustHave",
+                    "detail": "Grand total, VAT included.",
                     "pages": [1],
                     "summarySection": ["Amounts"],
                 },
