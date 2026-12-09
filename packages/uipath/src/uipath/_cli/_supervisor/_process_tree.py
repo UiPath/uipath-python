@@ -45,7 +45,8 @@ def remove_stale_pipe(pipe_name: str) -> None:
     """
     if sys.platform == "win32":  # pragma: no cover
         return
-    path = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"CoreFxPipe_{pipe_name}")
+    directory = os.environ.get("TMPDIR") or "/tmp"  # NOSONAR: IPC library binds here
+    path = os.path.join(directory, f"CoreFxPipe_{pipe_name}")
     with contextlib.suppress(OSError):
         os.unlink(path)
 
