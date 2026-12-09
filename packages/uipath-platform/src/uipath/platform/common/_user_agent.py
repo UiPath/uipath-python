@@ -43,7 +43,9 @@ def _uipath_package_versions() -> str:
     Packages are `uipath-*` distributions, such as `uipath-platform` or
     `uipath-langchain`, sorted by name. `uipath` itself is left out because
     the first token of the header already carries its version. Reading the
-    installed distributions is slow, so this runs once per process.
+    installed distributions is slow, so the result is cached after the first
+    call. Threads that make their first call at the same time may each read
+    them, which gives the same result.
     """
     versions: dict[str, str] = {}
     for distribution in importlib.metadata.distributions():
