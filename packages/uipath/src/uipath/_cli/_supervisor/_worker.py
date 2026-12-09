@@ -85,8 +85,9 @@ async def serve_worker(
 
     _state.init()
 
-    # Attachment is the first call, not the connection count: a supervisor that
-    # dies right after connecting would otherwise go unnoticed.
+    # Attachment is the first call, not the connection count: a count polled
+    # between a connect and its drop never sees it, and a probe that only connects
+    # must not attach the worker.
     attached = asyncio.Event()
 
     server = IpcServer(

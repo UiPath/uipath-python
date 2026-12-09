@@ -114,7 +114,11 @@ class OutputHub:
         return path
 
     async def aclose(self) -> None:
-        """Let the watched outputs reach their end for a while, then stop reading."""
+        """Let the watched outputs reach their end for a while, then stop reading.
+
+        The lines already queued get up to the same time to be written; this returns
+        even when the writer is stuck.
+        """
         if self._server is not None:
             self._server.close()
             self._server = None

@@ -347,7 +347,9 @@ class ForkFactory:
         Raises:
             TemplateGone: When the template is gone and cannot be restarted, or the
                 factory is closed.
-            WorkerUnavailable: When the template cannot fork or does not answer.
+            WorkerUnavailable: When the template cannot fork or does not answer; a
+                template that does not answer is ended, and the next call starts a
+                new one.
         """
         restarted = False
         while True:
