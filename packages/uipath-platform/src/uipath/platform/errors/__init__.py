@@ -16,6 +16,8 @@ Available exceptions:
 - OperationNotCompleteException: Raised when attempting to get results from an incomplete operation
 - OperationFailedException: Raised when an operation has failed
 - GuardrailValidationTimeoutError: Raised when the guardrails service does not answer a validation in time
+- SummarizationNotEnabledError: Raised when Summarize is not turned on for the tenant
+- SummarizationTimeoutError: Raised when a Summarize run is still running after the wait ran out
 - EnrichedException: Enriched HTTP error with detailed request/response information
 """
 
@@ -35,6 +37,8 @@ from ._ingestion_in_progress_exception import IngestionInProgressException
 from ._operation_failed_exception import OperationFailedException
 from ._operation_not_complete_exception import OperationNotCompleteException
 from ._secret_missing_error import SecretMissingError
+from ._summarization_not_enabled_error import SummarizationNotEnabledError
+from ._summarization_timeout_error import SummarizationTimeoutError
 from ._unsupported_data_source_exception import UnsupportedDataSourceException
 from .datafabric_error_codes import DataFabricErrorCategory
 
@@ -55,5 +59,7 @@ __all__ = [
     "OperationFailedException",
     "OperationNotCompleteException",
     "SecretMissingError",
+    "SummarizationNotEnabledError",
+    "SummarizationTimeoutError",
     "UnsupportedDataSourceException",
 ]
