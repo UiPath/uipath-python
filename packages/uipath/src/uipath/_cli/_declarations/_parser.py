@@ -98,12 +98,17 @@ class ParsedDeclarations:
         project_resources: The ``ProjectResources`` class, when the file has one.
         imports_helper: Whether the file binds the SDK helper as ``resource``
             before the class, where its body calls it at import time.
+        helper_rebound_at: The line where the module or the class binds the
+            name ``resource`` to something else (``resource = "inventory"``),
+            so a declaration added after it would call that instead; ``None``
+            when the name is only the SDK import.
     """
 
     declarations: list[ParsedDeclaration]
     diagnostics: list[str]
     project_resources: ClassInfo | None
     imports_helper: bool
+    helper_rebound_at: int | None = None
 
     @property
     def resources(self) -> list[Declaration]:
@@ -406,6 +411,20 @@ def _call_through_alias(
     return None
 
 
+def _helper_rebound_at(tree: ast.Module) -> int | None:
+    """The first line where ``resource`` is bound to something other than the SDK import, at module level or in ``ProjectResources``."""
+    candidates: list[ast.stmt] = list(tree.body)
+    for statement in tree.body:
+        if isinstance(statement, ast.ClassDef) and statement.name == CLASS_NAME:
+            candidates.extend(statement.body)
+    for statement in candidates:
+        if isinstance(statement, ast.ImportFrom):
+            continue
+        if SDK_HELPER_NAME in _bound_names(statement):
+            return statement.lineno
+    return None
+
+
 def _class_info(tree: ast.Module, lines: list[str]) -> ClassInfo | None:
     for statement in tree.body:
         if isinstance(statement, ast.ClassDef) and statement.name == CLASS_NAME:
@@ -520,4 +539,5 @@ def parse_declarations(source: str, file_name: str) -> ParsedDeclarations:
         imports_helper=_imports_helper(
             tree, project_resources.lineno if project_resources else None
         ),
+        helper_rebound_at=_helper_rebound_at(tree),
     )

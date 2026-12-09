@@ -85,7 +85,7 @@ class Declaration:
     def identity_fields(self) -> tuple[str | None, str | None]:
         """What makes two declarations the same resource beyond the key: a connection's id and connector (its label never identifies it), else name and folder."""
         if self.kind == CONNECTION_KIND:
-            return (self.id, self.type)
+            return ((self.id or "").lower(), self.type)
         return (self.name, self.folder_path)
 
     @property
@@ -100,8 +100,11 @@ class Declaration:
 
 
 def binding_identity(kind: str, key: str) -> str:
-    """``kind:key`` with the kind lowered: Studio Web writes some kinds as ``Asset`` or ``Connection``."""
-    return f"{kind.lower()}:{key}"
+    """``kind:key`` with the kind lowered: Studio Web writes some kinds as ``Asset`` or ``Connection``. A connection's key is its GUID, which compares without case too."""
+    lowered = kind.lower()
+    if lowered == CONNECTION_KIND.lower():
+        key = key.lower()
+    return f"{lowered}:{key}"
 
 
 def resolve_kind(value: str) -> str | None:

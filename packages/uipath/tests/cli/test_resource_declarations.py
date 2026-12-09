@@ -596,6 +596,29 @@ class TestInsert:
         ):
             insert_declaration(source, Declaration(kind="queue", name="B"), FILE)
 
+    @pytest.mark.parametrize(
+        ("source", "line"),
+        [
+            (
+                'from uipath.resources import resource\n\n\nclass ProjectResources:\n    resource = "inventory"\n',
+                5,
+            ),
+            (
+                "from uipath.resources import resource\nresource = None\n\n\nclass ProjectResources:\n    pass\n",
+                2,
+            ),
+        ],
+        ids=["in-class", "at-module-level"],
+    )
+    def test_a_rebound_helper_name_refuses_the_edit(
+        self, source: str, line: int
+    ) -> None:
+        with pytest.raises(
+            DeclarationsFileError,
+            match=rf"{FILE}:{line}: the name `resource` is bound to something other",
+        ):
+            insert_declaration(source, Declaration(kind="queue", name="Review"), FILE)
+
     def test_renders_a_connection_by_id_and_connector(self) -> None:
         line = render_declaration(
             "slack",
@@ -794,6 +817,43 @@ class TestWriteDeclarationsFile:
         ):
             write_declarations_file(file, "a = 1\nc = 3\n")
         assert path.read_text() == "a = 1\nb = 2\n"
+
+    @pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX permissions")
+    def test_rewrites_keep_the_files_permissions(self, tmp_path) -> None:
+        declarations = tmp_path / "uipath_resources.py"
+        declarations.write_text(
+            "from uipath.resources import resource\n\n\nclass ProjectResources:\n    pass\n"
+        )
+        declarations.chmod(0o664)
+        file = DeclarationsFile(
+            path=str(declarations),
+            relative_path="uipath_resources.py",
+            content=declarations.read_text(),
+            exists=True,
+        )
+        write_declarations_file(file, file.content + "# edited\n")
+        assert stat.S_IMODE(declarations.stat().st_mode) == 0o664
+        bindings = tmp_path / "bindings.json"
+        bindings.write_text('{"version": "2.0", "resources": []}')
+        bindings.chmod(0o644)
+        sync_bindings(str(tmp_path))
+        assert stat.S_IMODE(bindings.stat().st_mode) == 0o644
+
+    @pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX permissions")
+    def test_a_new_file_gets_the_umask_default_not_owner_only(self, tmp_path) -> None:
+        path = tmp_path / "uipath_resources.py"
+        file = DeclarationsFile(
+            path=str(path),
+            relative_path="uipath_resources.py",
+            content="",
+            exists=False,
+        )
+        old = os.umask(0o022)
+        try:
+            write_declarations_file(file, "x = 1\n")
+        finally:
+            os.umask(old)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
 
 class TestDeriveBindings:
@@ -1064,6 +1124,35 @@ class TestDeriveBindings:
         assert len(derived.errors) == 1
         assert 'of connector "uipath-teams"' in derived.errors[0]
         assert 'of connector "uipath-slack"' in derived.errors[0]
+
+    def test_connection_ids_compare_without_case(self) -> None:
+        upper = CONNECTION_ID.upper()
+        base = {
+            "version": "2.0",
+            "resources": [
+                {
+                    "resource": "Connection",
+                    "key": upper,
+                    "value": {
+                        "ConnectionId": {
+                            "defaultValue": upper,
+                            "isExpression": False,
+                            "displayName": "Connection",
+                        }
+                    },
+                    "metadata": {"Connector": "uipath-slack"},
+                }
+            ],
+        }
+        declared = [
+            Declaration(
+                kind="connection", name="Slack", type="uipath-slack", id=CONNECTION_ID
+            ),
+            Declaration(kind="connection", name="Slack", type="uipath-slack", id=upper),
+        ]
+        derived = derive_bindings(declared, base)
+        assert (derived.kept, derived.derived, derived.errors) == (0, 1, [])
+        assert [r["key"] for r in derived.document["resources"]] == [CONNECTION_ID]
 
 
 class TestSyncBindings:

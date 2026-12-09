@@ -208,6 +208,12 @@ def insert_declaration(
         return InsertResult(source=source, added=False, attribute=None)
 
     info = _editable_class(parsed, file_name)
+    if parsed.helper_rebound_at is not None:
+        raise DeclarationsFileError(
+            f"{file_name}:{parsed.helper_rebound_at}: the name `{SDK_HELPER_NAME}` is "
+            f"bound to something other than the SDK helper, so a declaration added "
+            f"here would call that instead; rename it, then run the command again."
+        )
     attribute = to_python_identifier(_identifier_source(declaration), info.taken)
     lines = source.split("\n")
     body_start, body_end = info.body_lines

@@ -19,7 +19,7 @@ from typing import Any
 
 from ._model import CONNECTION_KIND, SKILL_BUNDLE_KIND, Declaration, binding_identity
 from ._parser import parse_declarations
-from ._project import bindings_path, read_declarations_file
+from ._project import bindings_path, read_declarations_file, replacement_mode
 
 BINDINGS_FILE_VERSION = "2.0"
 # ``metadata.BindingsVersion`` of a derived entry; Solutions needs at least 2.2 to offer an override.
@@ -220,7 +220,9 @@ def _entry_value(entry: dict[str, Any], field: str) -> str | None:
 def _same_resource(entry: dict[str, Any], declaration: Declaration) -> bool:
     """Whether a hand-written binding names the resource a declaration does, beyond sharing its key: for a connection its id, otherwise its name and folder."""
     if declaration.kind == CONNECTION_KIND:
-        return _entry_value(entry, "ConnectionId") == declaration.id
+        return (_entry_value(entry, "ConnectionId") or "").lower() == (
+            declaration.id or ""
+        ).lower()
     name = _entry_value(entry, "name")
     folder = _entry_value(entry, "folderPath")
     if name is None:
@@ -280,7 +282,7 @@ def serialize_bindings(document: dict[str, Any]) -> str:
 
 
 def write_bindings_file(path: str, content: str) -> None:
-    """Writes ``content`` to ``path`` through a temporary file beside it, so a failed write never leaves a truncated file."""
+    """Writes ``content`` to ``path`` through a temporary file beside it, so a failed write never leaves a truncated file, keeping the file's permissions."""
     folder = os.path.dirname(path) or "."
     handle, temporary = tempfile.mkstemp(
         prefix=".bindings-", suffix=".json.tmp", dir=folder
@@ -288,6 +290,7 @@ def write_bindings_file(path: str, content: str) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as f:
             f.write(content)
+        os.chmod(temporary, replacement_mode(path))
         os.replace(temporary, path)
     except BaseException:
         if os.path.exists(temporary):

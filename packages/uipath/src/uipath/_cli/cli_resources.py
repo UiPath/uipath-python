@@ -640,7 +640,10 @@ def _matching_declarations(
         for candidate in parsed.declarations
         if (kind is None or candidate.declaration.kind == kind)
         and (not name or candidate.declaration.name == name)
-        and (connection_id is None or candidate.declaration.id == connection_id)
+        and (
+            connection_id is None
+            or (candidate.declaration.id or "").lower() == connection_id.lower()
+        )
         and (folder is None or candidate.declaration.folder_path == folder)
     ]
 

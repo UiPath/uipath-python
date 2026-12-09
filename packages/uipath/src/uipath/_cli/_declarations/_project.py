@@ -202,6 +202,15 @@ def _exclusive_lock(
         os.close(handle)
 
 
+def replacement_mode(path: str) -> int:
+    """The permissions a file written in ``path``'s place should carry: the existing file's, else what the umask gives a new file (``mkstemp`` would leave it owner-only)."""
+    if os.path.isfile(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+    current = os.umask(0)
+    os.umask(current)
+    return 0o666 & ~current
+
+
 def write_declarations_file(file: DeclarationsFile, content: str) -> None:
     """Writes ``content`` to the declarations file, creating it when needed.
 
@@ -234,6 +243,7 @@ def write_declarations_file(file: DeclarationsFile, content: str) -> None:
         try:
             with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
+            os.chmod(temporary, replacement_mode(file.path))
             os.replace(temporary, file.path)
         except BaseException:
             if os.path.exists(temporary):
