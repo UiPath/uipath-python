@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -202,21 +203,38 @@ def _exclusive_lock(
         os.close(handle)
 
 
-def replacement_mode(path: str) -> int:
-    """The permissions a file written in ``path``'s place should carry: the existing file's, else what the umask gives a new file (``mkstemp`` would leave it owner-only)."""
-    if os.path.isfile(path):
-        return stat.S_IMODE(os.stat(path).st_mode)
-    current = os.umask(0)
-    os.umask(current)
-    return 0o666 & ~current
+def replace_file(path: str, content: str, *, newline: str | None = None) -> None:
+    """Writes ``content`` to ``path`` without ever leaving it truncated.
+
+    An existing file is replaced atomically: the text goes to a temporary file
+    beside it, which takes over the file's permissions and then replaces it. A
+    new file is simply created, so the usual umask decides its permissions.
+    """
+    if not os.path.isfile(path):
+        with open(path, "w", encoding="utf-8", newline=newline) as f:
+            f.write(content)
+        return
+    folder = os.path.dirname(path) or "."
+    handle, temporary = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}-", suffix=".tmp", dir=folder
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline=newline) as f:
+            f.write(content)
+        shutil.copymode(path, temporary)
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
 
 
 def write_declarations_file(file: DeclarationsFile, content: str) -> None:
     """Writes ``content`` to the declarations file, creating it when needed.
 
-    Under a lock, the file is compared with what the command read, then the
-    text goes to a temporary file beside it that replaces the file. So a
-    failed write never leaves a truncated ``uipath_resources.py``, and of two
+    Under a lock, the file is compared with what the command read, then
+    replaced through a temporary file (see :func:`replace_file`). So a failed
+    write never leaves a truncated ``uipath_resources.py``, and of two
     commands editing it at once the second sees the first's change and stops
     instead of overwriting it.
 
@@ -236,19 +254,7 @@ def write_declarations_file(file: DeclarationsFile, content: str) -> None:
                 f"{file.relative_path} changed while the command ran; nothing was written. "
                 f"Run the command again."
             )
-        folder = os.path.dirname(file.path) or "."
-        handle, temporary = tempfile.mkstemp(
-            prefix=".uipath_resources-", suffix=".py.tmp", dir=folder
-        )
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
-                f.write(content)
-            os.chmod(temporary, replacement_mode(file.path))
-            os.replace(temporary, file.path)
-        except BaseException:
-            if os.path.exists(temporary):
-                os.remove(temporary)
-            raise
+        replace_file(file.path, content, newline="")
 
 
 def bindings_path(root: str) -> str:

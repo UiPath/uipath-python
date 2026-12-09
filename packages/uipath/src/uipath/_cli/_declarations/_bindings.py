@@ -13,13 +13,12 @@ so Solutions and Orchestrator read them as they read theirs.
 
 import json
 import os
-import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
 from ._model import CONNECTION_KIND, SKILL_BUNDLE_KIND, Declaration, binding_identity
 from ._parser import parse_declarations
-from ._project import bindings_path, read_declarations_file, replacement_mode
+from ._project import bindings_path, read_declarations_file, replace_file
 
 BINDINGS_FILE_VERSION = "2.0"
 # ``metadata.BindingsVersion`` of a derived entry; Solutions needs at least 2.2 to offer an override.
@@ -282,20 +281,8 @@ def serialize_bindings(document: dict[str, Any]) -> str:
 
 
 def write_bindings_file(path: str, content: str) -> None:
-    """Writes ``content`` to ``path`` through a temporary file beside it, so a failed write never leaves a truncated file, keeping the file's permissions."""
-    folder = os.path.dirname(path) or "."
-    handle, temporary = tempfile.mkstemp(
-        prefix=".bindings-", suffix=".json.tmp", dir=folder
-    )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.chmod(temporary, replacement_mode(path))
-        os.replace(temporary, path)
-    except BaseException:
-        if os.path.exists(temporary):
-            os.remove(temporary)
-        raise
+    """Writes ``content`` to ``path``, replacing an existing file atomically and keeping its permissions."""
+    replace_file(path, content)
 
 
 def sync_bindings(root: str) -> BindingsSync | None:
