@@ -56,6 +56,7 @@ AGENTHUB_CONFIG_CODED_AGENTS_PLAYGROUND = "codedagentsplayground"
 HEADER_GUARDRAILS_SOURCE = "x-uipath-guardrails-source"
 HEADER_GUARDRAILS_TIMEOUT_MS = "x-uipath-guardrails-timeoutms"
 HEADER_LLMGATEWAY_BYO_CONNECTION_ID = "x-uipath-llmgateway-byoisconnectionid"
+HEADER_LLMGATEWAY_TIMEOUT_SECONDS = "x-uipath-llmgateway-timeoutseconds"
 HEADER_SW_LOCK_KEY = "x-uipath-sw-lockkey"
 HEADER_LICENSING_CONTEXT = "x-uipath-licensing-context"
 

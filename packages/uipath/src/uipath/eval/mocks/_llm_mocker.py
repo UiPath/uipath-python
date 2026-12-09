@@ -30,7 +30,10 @@ from ._mocker import (
     UiPathNoMockFoundError,
     format_exception_message,
 )
-from ._simulation_model import simulation_completion_kwargs
+from ._simulation_model import (
+    SIMULATION_TIMEOUT_SECONDS,
+    simulation_completion_kwargs,
+)
 from ._structured_output import generate_structured_output
 from ._types import (
     ExampleCall,
@@ -120,6 +123,7 @@ class LLMMocker(Mocker):
                 requesting_feature="agents-evaluations",
                 agenthub_config="agentsevals",
                 action_id=eval_set_run_id_context.get(),
+                timeout=SIMULATION_TIMEOUT_SECONDS,
             )
             return_type: Any = func.__annotations__.get("return", None)
             if return_type is None:

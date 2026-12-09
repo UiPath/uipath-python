@@ -19,6 +19,8 @@ import json
 import logging
 from typing import Any
 
+import httpx
+
 from uipath.platform.chat.llm_gateway import RequiredToolChoice
 
 RESPONSE_TOOL_NAME = "submit_tool_response"
@@ -273,6 +275,10 @@ class ResponseFormatStructuredOutput(ToolCallStructuredOutput):
             choices = getattr(response, "choices", None)
             if choices:
                 content = choices[0].message.content
+        except httpx.TimeoutException:
+            # The model did not answer in time; a forced tool call would wait
+            # as long again for the same answer.
+            raise
         except Exception as e:
             logger.info("response_format path failed, falling back to tools: %s", e)
 
