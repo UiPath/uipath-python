@@ -30,7 +30,7 @@ def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]
     base = getattr(sys, "_base_executable", None)
     # In a Windows venv sys.executable is a launcher that runs the real interpreter
     # as its child, which would leave the caller holding the launcher's handle and pid.
-    if (
+    if (  # pragma: no cover
         sys.platform == "win32"
         and base
         and os.path.normcase(base) != os.path.normcase(sys.executable)
@@ -47,7 +47,7 @@ def remove_stale_pipe(pipe_name: str) -> None:
     Args:
         pipe_name: The pipe name the process listened on.
     """
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         return
     path = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"CoreFxPipe_{pipe_name}")
     with contextlib.suppress(OSError):
@@ -227,7 +227,7 @@ class _BaseTree:
         self._transport.close()
 
 
-if sys.platform == "win32":
+if sys.platform == "win32":  # pragma: no cover
     import ctypes
     from ctypes import wintypes
 

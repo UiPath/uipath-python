@@ -417,7 +417,7 @@ class ForkFactory:
         return control
 
     async def _launch(self) -> _Control:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover
             raise TemplateGone("forked workers need Linux")
         ours, theirs = socket.socketpair()
         process: SpawnedTree | None = None

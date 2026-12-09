@@ -96,7 +96,7 @@ class OutputHub:
         """
         if self._path is not None:
             return self._path
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover
             raise RuntimeError("The output socket needs Unix domain sockets")
         directory = tempfile.mkdtemp(prefix="uipath-out-")
         path = os.path.join(directory, _SOCKET_NAME)
@@ -286,7 +286,7 @@ def connect_output(socket_path: str, worker_id: str) -> None:
         socket_path: The path `OutputHub.listen` returned.
         worker_id: The id the hub expects the output under.
     """
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         raise RuntimeError("The output socket needs Unix domain sockets")
     sys.stdout.flush()
     sys.stderr.flush()

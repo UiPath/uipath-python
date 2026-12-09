@@ -130,7 +130,7 @@ def run_worker(pipe_name: str, parent_pid: int | None = None) -> None:
     coro = serve_worker(
         pipe_name, on_detach=_exit_even_if_a_job_is_stuck, parent_pid=parent_pid
     )
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
             runner.run(coro)
     else:
