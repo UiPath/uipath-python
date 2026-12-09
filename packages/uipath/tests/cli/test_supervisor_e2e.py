@@ -944,14 +944,6 @@ async def test_ready_workers_killed_from_outside_do_not_stop_the_next_jobs(
         )
 
         async with RecordingClient(own.pipe_name) as client:
-            for attempt in range(len(victims) + 1):
-                probe_key = job_key(195 + attempt)
-                probe = await client.proxy.RunJob(
-                    run_request(folder(probe_key), probe_key, "sleep", seconds=0.1)
-                )
-                if probe.reason == "completed":
-                    break
-            assert probe.reason == "completed"
             results = await asyncio.gather(
                 *(
                     client.proxy.RunJob(

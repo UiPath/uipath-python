@@ -411,6 +411,14 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+def wait_without_yielding(condition: Callable[[], bool], timeout: float = 30.0) -> None:
+    """Poll `condition()` on this thread, never yielding to the event loop."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        time.sleep(0.001)
+
+
 async def until(
     condition: Callable[[], bool | Awaitable[bool]],
     timeout: float = 30.0,

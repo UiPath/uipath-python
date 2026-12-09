@@ -13,6 +13,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     no_default_event_loop,
     pid_alive,
     read_pid,
+    wait_without_yielding,
 )
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
@@ -273,3 +274,20 @@ async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as
     finally:
         process.kill()
         process.wait()
+
+
+@pytest.mark.timeout(120)
+async def test_a_process_ended_from_outside_is_not_alive_before_the_loop_hears_of_it(
+    tmp_path: Path,
+) -> None:
+    tree = await _start(tmp_path / "child.pid", "stay")
+    try:
+        await read_pid(tmp_path / "child.pid")
+        assert tree.alive()
+
+        helpers.kill_process(tree.pid)
+        wait_without_yielding(lambda: not pid_alive(tree.pid))
+
+        assert tree.alive() is False
+    finally:
+        await _end(tree)

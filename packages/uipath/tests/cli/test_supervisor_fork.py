@@ -30,6 +30,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     settle,
     start_ticks_of,
     until,
+    wait_without_yielding,
     write_module,
 )
 from uipath._cli._supervisor import _app, _fork, _process_tree
@@ -732,7 +733,7 @@ def children_of(pid: int) -> list[int]:
 
 async def until_spawned(spawns: Spawns, count: int) -> None:
     await until(
-        lambda: len(spawns.calls) >= count,
+        lambda: len(spawns.trees) >= count,
         message=f"fewer than {count} templates were started",
     )
 
@@ -1233,3 +1234,50 @@ async def test_the_spawn_factory_is_started_once_when_serving_switches_to_it(
         assert fakes.spawn.started == 1
     finally:
         await pool.aclose()
+
+
+def _forked_tree_of(process: "subprocess.Popen[bytes]") -> ForkedTree:
+    control = types.SimpleNamespace(gone=False, closed=asyncio.Future())
+    tree = ForkedTree(control)  # type: ignore[arg-type]
+    tree.bind(process.pid, start_ticks_of(process.pid))
+    return tree
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_ended_from_outside_is_not_alive_before_the_template_reports_it() -> (
+    None
+):
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True
+    )
+    try:
+        tree = _forked_tree_of(process)
+        assert tree.alive()
+
+        process.kill()
+        wait_without_yielding(lambda: not pid_alive(process.pid))
+
+        assert tree.alive() is False
+    finally:
+        process.kill()
+        process.wait()
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_whose_pid_is_gone_is_not_alive_before_the_template_reports_it() -> (
+    None
+):
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True
+    )
+    try:
+        tree = _forked_tree_of(process)
+        process.kill()
+        process.wait()
+
+        assert tree.alive() is False
+    finally:
+        process.kill()
+        process.wait()

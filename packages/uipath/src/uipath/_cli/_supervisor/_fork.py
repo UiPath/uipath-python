@@ -104,8 +104,8 @@ class ForkedTree:
         """Whether the worker is still running."""
         if self._exited.done():
             return False
-        if not self._control.gone:
-            return True
+        if self.pid <= 0:
+            return not self._control.gone
         return self._running()
 
     def pids(self) -> list[int]:

@@ -13,6 +13,7 @@ _CLI_ENTRY = "from uipath._cli import cli; cli()"
 _KILLED_EXIT_CODE = 137
 _SCAN_MAX_AGE_SECONDS = 0.25
 _ENDED_STATES = "ZX"
+_START_TICKS_INDEX = 19
 
 
 def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]:
@@ -72,6 +73,16 @@ def normalize_exit_code(code: int | None) -> int:
 _monotonic = time.monotonic
 _scan_lock = threading.Lock()
 _scan: tuple[float, dict[int, list[int]]] | None = None
+
+
+def _read_state_and_start(pid: int) -> tuple[str, int] | None:
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            content = stat.read()
+        fields = content[content.rindex(")") + 2 :].split()
+        return fields[0], int(fields[_START_TICKS_INDEX])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _scan_process_groups() -> dict[int, list[int]]:
@@ -224,6 +235,8 @@ if sys.platform == "win32":
     _PROCESS_TERMINATE = 0x0001
     _PROCESS_SET_QUOTA = 0x0100
     _PROCESS_SUSPEND_RESUME = 0x0800
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _STILL_ACTIVE = 259
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
@@ -297,6 +310,10 @@ if sys.platform == "win32":
         ]
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         return kernel32
 
@@ -313,6 +330,17 @@ if sys.platform == "win32":
             super().__init__(transport, protocol)
             self._kernel32 = _load_kernel32()
             self._job: int | None = None
+            self._process: int | None = None
+
+        def alive(self) -> bool:
+            if self._transport.get_returncode() is not None:
+                return False
+            if self._process is None:
+                return True
+            code = wintypes.DWORD()
+            if not self._kernel32.GetExitCodeProcess(self._process, ctypes.byref(code)):
+                return False
+            return code.value == _STILL_ACTIVE
 
         def attach(self) -> None:
             """Put the suspended process in a kill-on-close job, then resume it."""
@@ -333,19 +361,25 @@ if sys.platform == "win32":
             ):
                 raise _win_error("configure the job object")
             handle = kernel32.OpenProcess(
-                _PROCESS_TERMINATE | _PROCESS_SET_QUOTA | _PROCESS_SUSPEND_RESUME,
+                _PROCESS_TERMINATE
+                | _PROCESS_SET_QUOTA
+                | _PROCESS_SUSPEND_RESUME
+                | _PROCESS_QUERY_LIMITED_INFORMATION,
                 False,
                 self.pid,
             )
             if not handle:
                 raise _win_error("open the process")
+            self._process = handle
             try:
                 if not kernel32.AssignProcessToJobObject(job, handle):
                     raise _win_error("assign the process to the job object")
                 if _load_ntdll().NtResumeProcess(handle) < 0:
                     raise OSError("could not resume the process")
-            finally:
+            except BaseException:
+                self._process = None
                 kernel32.CloseHandle(handle)
+                raise
 
         def pids(self) -> list[int]:
             if not self._job or not self.alive():
@@ -377,8 +411,11 @@ if sys.platform == "win32":
 
         def close(self) -> None:
             job, self._job = self._job, None
+            process, self._process = self._process, None
             if job:
                 self._kernel32.CloseHandle(job)
+            if process:
+                self._kernel32.CloseHandle(process)
             self._release()
 
     def _win_error(step: str) -> OSError:
@@ -435,6 +472,25 @@ else:
     import signal
 
     class _PosixTree(_BaseTree):
+        def __init__(
+            self, transport: asyncio.SubprocessTransport, protocol: _Protocol
+        ) -> None:
+            super().__init__(transport, protocol)
+            seen = _read_state_and_start(self.pid)
+            self._start_ticks = seen[1] if seen else None
+
+        def alive(self) -> bool:
+            if self._transport.get_returncode() is not None:
+                return False
+            if self._start_ticks is None:
+                return True
+            seen = _read_state_and_start(self.pid)
+            return (
+                seen is not None
+                and seen[1] == self._start_ticks
+                and seen[0] not in _ENDED_STATES
+            )
+
         def _signal_group(self) -> None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.pid, signal.SIGKILL)
