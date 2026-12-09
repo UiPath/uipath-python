@@ -2,7 +2,6 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -49,17 +48,6 @@ def workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
     return folder
-
-
-@pytest.fixture
-def locked_workspaces(workspaces: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    def locked(path: str) -> None:
-        raise PermissionError(f"{path} is in use")
-
-    monkeypatch.setattr(
-        "uipath.runtime.workspace.workspace.shutil", SimpleNamespace(rmtree=locked)
-    )
-    return workspaces
 
 
 @pytest.fixture
