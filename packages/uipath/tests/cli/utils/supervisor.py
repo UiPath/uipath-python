@@ -460,6 +460,7 @@ class Input:
     name: str = ""
     value: str = ""
     set: bool = False
+    names: str = ""
     directory: str = ""
     count: int = 0
 

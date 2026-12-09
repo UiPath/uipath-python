@@ -1224,6 +1224,80 @@ async def test_the_supervisor_serves_server_info() -> None:
     assert Capability.FORCE_STOP in info.capabilities
 
 
+def test_the_runtime_version_option_is_exported_to_the_environment(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
+
+    result = CliRunner().invoke(
+        cli_server.server,
+        ["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert os.environ["UIPATH_SERVER_RUNTIME_VERSION"] == "9.9.9"
+    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+
+
+def test_the_runtime_version_from_the_variable_alone_is_used(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
+    seen: list[str | None] = []
+    monkeypatch.setattr(
+        _app,
+        "run_supervisor",
+        lambda config: seen.append(os.environ.get("UIPATH_SERVER_RUNTIME_VERSION")),
+    )
+
+    result = CliRunner().invoke(
+        cli_server.server,
+        ["--supervisor", "--ipc-pipe", "p"],
+        env={"UIPATH_SERVER_RUNTIME_VERSION": "8.8.8"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == ["8.8.8"]
+
+
+def test_no_runtime_version_leaves_the_environment_alone(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
+
+    result = invoke(["--supervisor", "--ipc-pipe", "p"])
+
+    assert result.exit_code == 0, result.output
+    assert "UIPATH_SERVER_RUNTIME_VERSION" not in os.environ
+
+
+def test_the_help_lists_the_runtime_version_option() -> None:
+    result = invoke(["--help"])
+
+    assert "--runtime-version" in result.output
+
+
+def test_the_runtime_version_is_put_back_after_the_server_command(
+    calls: _Calls,
+) -> None:
+    name = "UIPATH_SERVER_RUNTIME_VERSION"
+    os.environ.pop(name, None)
+    seen: list[str | None] = []
+    with _restored_runtime_version():
+        result = invoke(
+            ["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"]
+        )
+        seen.append(os.environ.get(name))
+    assert result.exit_code == 0, result.output
+    assert seen == ["9.9.9"]
+    assert name not in os.environ
+
+    os.environ[name] = "3.3.3"
+    with _restored_runtime_version():
+        invoke(["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"])
+    assert os.environ[name] == "3.3.3"
+
+
 @pytest.mark.parametrize(
     "option",
     [
