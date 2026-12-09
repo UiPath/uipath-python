@@ -124,9 +124,12 @@ async def make_pool() -> AsyncIterator[Callable[..., WorkerPool]]:
     pools: list[WorkerPool] = []
 
     def make(
-        factory: FakeFactory, spares: int = 1, reuse_limit: int = 50
+        factory: FakeFactory,
+        spares: int = 1,
+        reuse_limit: int = 50,
+        idle_seconds: float = 60.0,
     ) -> WorkerPool:
-        pool = WorkerPool(factory, spares, reuse_limit)
+        pool = WorkerPool(factory, spares, reuse_limit, idle_seconds=idle_seconds)
         pools.append(pool)
         return pool
 
@@ -298,7 +301,7 @@ async def test_a_ready_worker_that_died_is_skipped(
     factory = FakeFactory()
     pool = make_pool(factory, spares=2)
     await pool.start()
-    dead, alive = factory.workers
+    alive, dead = factory.workers
     fake(dead).exit(1)
 
     worker = await pool.acquire()
@@ -618,3 +621,91 @@ async def test_a_spare_that_dies_right_after_it_starts_is_not_replaced_in_a_loop
 
     assert factory.calls == 2
     assert pool.ready_count == 0
+
+
+async def burst_then_release(pool: WorkerPool, size: int) -> list[Worker]:
+    workers = list(await asyncio.gather(*(pool.acquire() for _ in range(size))))
+    for worker in workers:
+        pool.release(worker, clean=True)
+    return workers
+
+
+async def test_idle_workers_above_the_spares_are_retired_after_the_idle_period(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=1, idle_seconds=0.1)
+    await pool.start()
+
+    workers = await burst_then_release(pool, 4)
+    assert pool.ready_count == 5
+
+    await until(lambda: pool.ready_count == 1)
+    kept = await pool.acquire()
+    assert kept is workers[-1]
+    await until(lambda: all(fake(w).closed for w in workers[:-1]))
+
+
+async def test_a_worker_used_again_before_its_period_is_over_is_kept(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=1, idle_seconds=0.3)
+    await pool.start()
+    first = await pool.acquire()
+    await settle()
+    pool.release(first, clean=True)
+    assert pool.ready_count == 2
+    await asyncio.sleep(0.1)
+
+    used = await pool.acquire()
+    assert used is first
+    pool.release(used, clean=True)
+
+    await until(lambda: pool.ready_count == 1)
+    assert fake(first).closed is False
+    assert (await pool.acquire()) is first
+
+
+async def test_nothing_is_trimmed_at_or_below_the_spares(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=2, idle_seconds=0.05)
+    await pool.start()
+
+    await asyncio.sleep(0.3)
+
+    assert pool.ready_count == 2
+    assert pool._trim_timer is None
+
+
+async def test_closing_the_pool_cancels_the_trim_timer(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=1, idle_seconds=60.0)
+    await pool.start()
+    await burst_then_release(pool, 2)
+    timer = pool._trim_timer
+    assert timer is not None
+
+    await pool.aclose()
+
+    assert timer.cancelled() is True
+    assert pool._trim_timer is None
+
+
+async def test_a_worker_released_as_not_clean_is_replaced_for_waiting_callers(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=0)
+    held = await pool.acquire()
+    factory.delay = 0.1
+    callers = [asyncio.ensure_future(pool.acquire()) for _ in range(2)]
+    await settle()
+
+    pool.release(held, clean=False)
+
+    served = await asyncio.wait_for(asyncio.gather(*callers), 5.0)
+    assert held not in served
+    assert len({w.worker_id for w in served}) == 2
+    assert factory.created == 3

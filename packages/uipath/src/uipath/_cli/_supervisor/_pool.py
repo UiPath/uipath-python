@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 WORKER_START_TIMEOUT_SECONDS = 300.0
 RETIRE_GRACE_SECONDS = 10.0
+IDLE_WORKER_SECONDS = 60.0
 _KILL_CONFIRM_SECONDS = 5.0
 _ATTEMPT_TIMEOUT_SECONDS = 10.0
 _ATTACH_RETRY_SECONDS = 0.05
@@ -73,6 +74,7 @@ class Worker:
     jobs_run: int = 0
     label: str = ""
     single_use: bool = False
+    ready_since: float = 0.0
 
 
 class WorkerUnavailable(RuntimeError):
@@ -171,17 +173,29 @@ async def detach(worker: Worker) -> None:
 class WorkerPool:
     """Keeps idle workers ready, hands one to each caller and takes it back."""
 
-    def __init__(self, factory: WorkerFactory, spares: int, reuse_limit: int) -> None:
+    def __init__(
+        self,
+        factory: WorkerFactory,
+        spares: int,
+        reuse_limit: int,
+        *,
+        idle_seconds: float = IDLE_WORKER_SECONDS,
+    ) -> None:
         """Create a pool.
 
         Args:
             factory: Where workers come from.
             spares: How many idle workers to keep ready.
             reuse_limit: Jobs after which a reusable worker is retired.
+            idle_seconds: How long a ready worker may sit idle before it is retired,
+                when more than `spares` workers are ready. The workers kept are the
+                most recently used ones.
         """
         self._factory = factory
         self._spares = spares
         self._reuse_limit = reuse_limit
+        self._idle_seconds = idle_seconds
+        self._trim_timer: asyncio.TimerHandle | None = None
         self._ready: deque[Worker] = deque()
         self._waiters: deque[asyncio.Future[Worker]] = deque()
         self._creating: set[asyncio.Task[None]] = set()
@@ -271,6 +285,7 @@ class WorkerPool:
         if self._closed:
             return
         self._closed = True
+        self._cancel_trim_timer()
         closed = WorkerUnavailable("the worker pool is closed")
         while self._waiters:
             waiter = self._waiters.popleft()
@@ -290,7 +305,7 @@ class WorkerPool:
 
     def _take_ready(self) -> Worker | None:
         while self._ready:
-            worker = self._ready.popleft()
+            worker = self._ready.pop()
             if worker.tree.alive():
                 return worker
             self._retire(worker)
@@ -308,6 +323,7 @@ class WorkerPool:
             if not waiter.done():
                 waiter.set_result(worker)
                 return
+        worker.ready_since = asyncio.get_running_loop().time()
         self._ready.append(worker)
         self._check_started()
 
@@ -319,9 +335,33 @@ class WorkerPool:
         ):
             self._starting.set_result(None)
 
+    def _cancel_trim_timer(self) -> None:
+        if self._trim_timer is not None:
+            self._trim_timer.cancel()
+            self._trim_timer = None
+
+    def _trim_idle(self) -> None:
+        self._trim_timer = None
+        now = asyncio.get_running_loop().time()
+        while (
+            len(self._ready) > self._spares
+            and now - self._ready[0].ready_since >= self._idle_seconds
+        ):
+            self._retire(self._ready.popleft())
+        self._schedule_trim()
+
+    def _schedule_trim(self) -> None:
+        self._cancel_trim_timer()
+        if self._closed or len(self._ready) <= self._spares:
+            return
+        loop = asyncio.get_running_loop()
+        expiry = self._ready[0].ready_since + self._idle_seconds
+        self._trim_timer = loop.call_at(expiry, self._trim_idle)
+
     def _balance(self) -> None:
         if self._closed:
             return
+        self._schedule_trim()
         missing = (
             self._spares + len(self._waiters) - len(self._ready) - len(self._creating)
         )
