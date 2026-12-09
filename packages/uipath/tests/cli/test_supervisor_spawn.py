@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from tests.cli.test_supervisor_pool import FakeFactory
-from tests.cli.utils.supervisor import FakeTree, connect, gone, settle
+from tests.cli.utils.supervisor import FakeTree, connect, gone, settle, until
 from uipath._cli._supervisor import _output, _spawn
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, WorkerPool, detach
@@ -85,10 +85,7 @@ async def test_a_forgotten_worker_is_not_expected_any_more(
         writer.write(f"{worker_id}\nhello\n".encode())
         await writer.drain()
         writer.close()
-    for _ in range(200):
-        if len(emitted) == 2:
-            break
-        await asyncio.sleep(0.02)
+    await until(lambda: len(emitted) == 2)
     await hub.aclose()
 
     assert sorted(emitted) == ["[job y] hello", "[worker x1] hello"]
@@ -214,6 +211,7 @@ def patch_command(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
     )
 
 
+@pytest.mark.timeout(120)
 async def test_the_worker_is_told_the_supervisors_pid(
     monkeypatch: pytest.MonkeyPatch, hub: OutputHub, spawned: list[SpawnedTree]
 ) -> None:
@@ -251,8 +249,7 @@ async def test_a_cancelled_create_leaves_no_process_behind(
     patch_command(monkeypatch, "import time; print('up', flush=True); time.sleep(600)")
     factory = SpawnFactory(hub)
     task = asyncio.ensure_future(factory.create())
-    while not spawned:
-        await asyncio.sleep(0.01)
+    await until(lambda: bool(spawned))
     pid = spawned[0].pid
     await settle()
     task.cancel()
@@ -298,11 +295,7 @@ class BlockedEmit:
 
 
 async def wait_until(condition: Any) -> None:
-    async def poll() -> None:
-        while not condition():
-            await asyncio.sleep(0.005)
-
-    await asyncio.wait_for(poll(), WAIT)
+    await until(condition, WAIT)
 
 
 async def test_a_writer_that_blocks_does_not_stall_the_loop_and_overflow_is_counted(

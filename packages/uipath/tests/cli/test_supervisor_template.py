@@ -37,6 +37,7 @@ from tests.cli.utils.supervisor import (
     settle,
     start_ticks_of,
     unique_pipe,
+    until,
     with_proxy,
     write_module,
 )
@@ -321,10 +322,7 @@ async def test_a_forked_worker_leads_its_own_process_group(
 ) -> None:
     forked = template.fork("w1", pipe)
 
-    deadline = time.monotonic() + 10
-    while group_of(forked["pid"]) != forked["pid"]:
-        assert time.monotonic() < deadline
-        await asyncio.sleep(0.02)
+    await until(lambda: group_of(forked["pid"]) == forked["pid"], 10)
 
 
 @pytest.mark.timeout(120)
@@ -465,10 +463,7 @@ async def test_a_forked_workers_output_reaches_the_hub_through_the_template(
 
     assert result.reason == "completed"
     marker = f"[job x] marker-{key}"
-    deadline = time.monotonic() + 10
-    while marker not in emitted:
-        assert time.monotonic() < deadline, emitted
-        await asyncio.sleep(0.02)
+    await until(lambda: marker in emitted, 10, str(emitted))
     assert all(line.startswith("[job x] ") for line in emitted)
 
 
@@ -501,10 +496,7 @@ async def hub(emitted: list[str]) -> Any:
 
 
 async def lines_emitted(emitted: list[str], count: int) -> None:
-    deadline = time.monotonic() + 10
-    while len(emitted) < count:
-        assert time.monotonic() < deadline, emitted
-        await asyncio.sleep(0.02)
+    await until(lambda: len(emitted) >= count, 10, str(emitted))
 
 
 def make_worker(worker_id: str, label: str) -> Worker:

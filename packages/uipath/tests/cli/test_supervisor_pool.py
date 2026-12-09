@@ -5,7 +5,13 @@ from typing import Any, cast
 import pytest
 
 from tests.cli.test_supervisor_worker import _serve_in_background
-from tests.cli.utils.supervisor import FakeTree, settle, unique_pipe
+from tests.cli.utils.supervisor import (  # noqa: F401
+    FakeTree,
+    fresh_server_state,
+    settle,
+    unique_pipe,
+    until,
+)
 from uipath._cli._supervisor import _pool
 from uipath._cli._supervisor._pool import (
     JobApiRelay,
@@ -48,6 +54,9 @@ class FakeFactory:
         self.calls = 0
         self.workers: list[Worker] = []
         self.cancelled = 0
+        self.gate: asyncio.Event | None = None
+        self.in_flight = 0
+        self.most_in_flight = 0
         self.started = False
         self.closed = False
         self._failures: list[Exception] = []
@@ -64,12 +73,18 @@ class FakeFactory:
 
     async def create(self) -> Worker:
         self.calls += 1
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
+            if self.gate is not None:
+                await self.gate.wait()
             if self.delay:
                 await asyncio.sleep(self.delay)
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
+        finally:
+            self.in_flight -= 1
         if self._failures:
             raise self._failures.pop(0)
         worker_id, pipe_name = new_worker_identity()
@@ -104,14 +119,6 @@ class Recorder:
 
 def fake(worker: Worker) -> FakeTree:
     return cast(FakeTree, worker.tree)
-
-
-async def until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
-    async def poll() -> None:
-        while not condition():
-            await asyncio.sleep(0.01)
-
-    await asyncio.wait_for(poll(), timeout)
 
 
 @pytest.fixture(autouse=True)
@@ -194,11 +201,14 @@ async def test_acquire_counts_the_jobs_a_worker_has_run(
 async def test_a_burst_creates_workers_side_by_side(
     make_pool: Callable[..., WorkerPool],
 ) -> None:
-    pool = make_pool(FakeFactory(delay=0.2), spares=1)
+    factory = FakeFactory()
+    factory.gate = asyncio.Event()
+    pool = make_pool(factory, spares=1)
 
-    workers = await asyncio.wait_for(
-        asyncio.gather(*(pool.acquire() for _ in range(4))), 1.0
-    )
+    acquiring = asyncio.gather(*(pool.acquire() for _ in range(4)))
+    await until(lambda: factory.most_in_flight >= 4, message="creation is serial")
+    factory.gate.set()
+    workers = await asyncio.wait_for(acquiring, 30)
 
     assert len({w.worker_id for w in workers}) == 4
 
@@ -494,6 +504,7 @@ async def test_attach_times_out_when_nobody_answers(
     assert worker.client is None
 
 
+@pytest.mark.usefixtures("fresh_server_state")
 async def test_attach_and_detach_against_a_real_worker() -> None:
     pipe = unique_pipe("uipath-worker-test")
     thread = _serve_in_background(pipe)

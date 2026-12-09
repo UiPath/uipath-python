@@ -22,12 +22,15 @@ from uipath._cli._server_contract import (
 FORBIDDEN = (
     "aiohttp",
     "uipath._cli._server_core",
+    "uipath._cli._telemetry",
+    "uipath._cli.cli_server_ipc",
     "uipath._cli.cli_run",
     "uipath._cli.cli_debug",
     "uipath._cli.cli_eval",
 )
 
 
+@pytest.mark.timeout(120)
 def test_contract_module_imports_nothing_heavy() -> None:
     code = (
         "import sys, uipath._cli._server_contract;"

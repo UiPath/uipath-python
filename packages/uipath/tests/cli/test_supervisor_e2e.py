@@ -31,6 +31,7 @@ from tests.cli.utils.supervisor import (
     run_request,
     running_supervisor,
     template_pids,
+    until,
     write_module,
 )
 from uipath._cli._server_contract import (
@@ -138,15 +139,6 @@ def folder(tmp_path: Path) -> Folders:
     return Folders(tmp_path)
 
 
-async def eventually(condition: Any, timeout: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(0.05)
-    return True
-
-
 @pytest.mark.timeout(120)
 async def test_jobs_run_side_by_side(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
@@ -231,9 +223,7 @@ async def test_a_job_beyond_capacity_is_refused(
         )
         for n in range(41, 45)
     ]
-    assert await eventually(
-        lambda: all(job_key(n) in client.logs for n in range(41, 45)), 30
-    )
+    await until(lambda: all(job_key(n) in client.logs for n in range(41, 45)), 30)
     fifth = await client.proxy.RunJob(
         run_request(folder(job_key(45)), job_key(45), "sleep", seconds=3)
     )
@@ -554,7 +544,7 @@ async def test_stray_output_is_labelled_with_its_job(
     result = await client.proxy.RunJob(run_request(project, key, "print", stream=False))
     labelled = f"[job {key}] marker-{key}"
     assert result.reason == "completed"
-    assert await eventually(lambda: labelled in supervisor.output())
+    await until(lambda: labelled in supervisor.output())
 
 
 @pytest.mark.timeout(120)
@@ -571,7 +561,7 @@ async def test_server_info_reports_capacity_and_running_jobs(
         )
         for key in keys
     ]
-    assert await eventually(lambda: all(k in client.logs for k in keys), 30)
+    await until(lambda: all(k in client.logs for k in keys), 30)
     info = await client.proxy.GetServerInfo()
     assert (info.workerModel, info.maxConcurrentJobs, info.runningJobs) == (
         worker_model,
@@ -651,7 +641,7 @@ async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
             exit_code = await asyncio.to_thread(own.process.wait, 20)
             await asyncio.gather(running, return_exceptions=True)
         assert exit_code == 0
-        assert await eventually(lambda: "Shutting down" in own.output())
+        await until(lambda: "Shutting down" in own.output())
         assert await gone(pids["worker"], 10) and await gone(pids["child"], 10)
         assert await no_workers_of(own.process.pid, 10)
         for pid in below:
@@ -759,7 +749,7 @@ async def test_jobs_keep_running_after_the_template_is_killed(
                 )
                 for k in keys[:2]
             ]
-            assert await eventually(lambda: all(k in client.logs for k in keys[:2]), 30)
+            await until(lambda: all(k in client.logs for k in keys[:2]), 30)
             (first_template,) = template_pids(own)
             end_process(first_template)
             third = asyncio.ensure_future(
@@ -768,7 +758,7 @@ async def test_jobs_keep_running_after_the_template_is_killed(
                 )
             )
             results = await asyncio.gather(*first_two, third)
-            assert await eventually(lambda: len(template_pids(own)) >= 2, 30)
+            await until(lambda: len(template_pids(own)) >= 2, 30)
             info = await client.proxy.GetServerInfo()
     assert [r.reason for r in results] == ["completed"] * 3
     ready = template_pids(own)

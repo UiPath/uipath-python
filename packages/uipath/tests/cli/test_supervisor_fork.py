@@ -27,6 +27,7 @@ from tests.cli.utils.supervisor import (
     pid_alive,
     settle,
     start_ticks_of,
+    until,
     write_module,
 )
 from uipath._cli._supervisor import _app, _fork, _process_tree
@@ -450,10 +451,7 @@ async def test_the_templates_own_output_is_labelled(
 ) -> None:
     await factory.start()
 
-    for _ in range(200):
-        if any(line.startswith("[fork template] ") for line in emitted):
-            break
-        await asyncio.sleep(0.05)
+    await until(lambda: any(line.startswith("[fork template] ") for line in emitted))
     assert any(line.startswith("[fork template] ") for line in emitted), emitted
 
 
@@ -597,8 +595,7 @@ async def test_start_ends_the_template_when_it_is_cancelled(
     factory: ForkFactory, spawns: Spawns
 ) -> None:
     task = asyncio.ensure_future(factory.start())
-    while not spawns.trees:
-        await asyncio.sleep(0.01)
+    await until(lambda: bool(spawns.trees))
     pid = spawns.trees[0].pid
 
     task.cancel()
@@ -686,11 +683,10 @@ def children_of(pid: int) -> list[int]:
 
 
 async def until_spawned(spawns: Spawns, count: int) -> None:
-    for _ in range(600):
-        if len(spawns.calls) >= count:
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"fewer than {count} templates were started")
+    await until(
+        lambda: len(spawns.calls) >= count,
+        message=f"fewer than {count} templates were started",
+    )
 
 
 @linux_only
@@ -862,11 +858,12 @@ async def test_kill_ends_the_group_of_a_worker_that_is_a_zombie() -> None:
     control = types.SimpleNamespace(gone=True, closed=asyncio.Future())
     tree = ForkedTree(control)  # type: ignore[arg-type]
     try:
-        for _ in range(200):
+
+        def is_zombie() -> bool:
             stat = _fork._read_stat(leader.pid)
-            if stat is not None and stat[0] == "Z":
-                break
-            await asyncio.sleep(0.05)
+            return stat is not None and stat[0] == "Z"
+
+        await until(is_zombie)
         tree.bind(leader.pid, start_ticks_of(leader.pid))
         assert tree.alive() is False
 

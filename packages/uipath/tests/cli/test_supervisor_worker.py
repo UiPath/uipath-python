@@ -12,9 +12,15 @@ from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import unique_pipe, with_proxy
+from tests.cli.utils.supervisor import (  # noqa: F401
+    fresh_server_state,
+    unique_pipe,
+    with_proxy,
+)
 from uipath._cli._supervisor import _template, _worker
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
+
+pytestmark = pytest.mark.usefixtures("fresh_server_state")
 
 
 def _serve_in_background(pipe_name: str, **kwargs: Any) -> threading.Thread:

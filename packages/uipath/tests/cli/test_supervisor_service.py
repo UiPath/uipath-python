@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.cli.utils.supervisor import FakeTree, settle
+from tests.cli.utils.supervisor import FakeTree, settle, until
 from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,
@@ -223,6 +223,51 @@ async def test_a_job_beyond_capacity_is_refused_as_busy(
     assert source.acquire_count == 1
     worker.proxy.finish()
     await outcome(first)
+
+
+async def test_a_burst_of_jobs_asks_for_exactly_max_jobs_workers_and_refuses_the_rest(
+    source: FakeSource,
+) -> None:
+    max_jobs = 3
+    service = SupervisorService(
+        source, max_jobs=max_jobs, stop_timeout=0.2, kill_confirm=0.2
+    )
+    source.acquire_gate = asyncio.Event()
+    runs = [
+        asyncio.ensure_future(service.RunJob(request(f"k{n}")))
+        for n in range(max_jobs + 3)
+    ]
+
+    await until(lambda: sum(run.done() for run in runs) == 3, WAIT)
+    await until(lambda: source.acquire_count == max_jobs, WAIT)
+
+    refused = [run.result() for run in runs if run.done()]
+    assert [(r.exitCode, r.reason) for r in refused] == [(75, "busy")] * 3
+    assert source.acquire_count == max_jobs
+    source.acquire_gate.set()
+    workers = [await asyncio.wait_for(source.handed_out.get(), WAIT) for _ in range(3)]
+    for worker in workers:
+        await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+        worker.proxy.finish()
+    results = [await outcome(run) for run in runs]
+    assert sorted(r.reason for r in results) == ["busy"] * 3 + ["completed"] * 3
+    assert source.acquire_count == max_jobs
+
+
+async def test_two_simultaneous_requests_with_one_job_key_start_one_job(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    first = asyncio.ensure_future(service.RunJob(request("a")))
+    second = asyncio.ensure_future(service.RunJob(request("a")))
+
+    duplicate = await outcome(second)
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+
+    assert duplicate.error is not None and "already running" in duplicate.error
+    assert source.acquire_count == 1
+    worker.proxy.finish()
+    assert (await outcome(first)).reason == "completed"
 
 
 async def test_the_same_job_key_and_resume_version_is_refused_while_it_runs(
@@ -543,14 +588,15 @@ async def test_a_worker_failing_with_an_exception_ends_the_job_failed_and_names_
     source: FakeSource,
 ) -> None:
     source.survives_kill = True
-    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=WAIT)
     run, worker = await start_job(service, source)
+    tree = cast(FakeTree, worker.tree)
     worker.proxy.run_error = ValueError("bad request")
     worker.proxy.run_gate.set()
-    await settle()
-    assert cast(FakeTree, worker.tree).killed is True
+    await until(lambda: tree.killed, WAIT)
     assert await running_jobs(service) == 1
     assert source.released == []
+    tree.exit(137)
     result = await outcome(run)
     assert (result.exitCode, result.reason) == (1, "failed")
     assert result.error is not None
@@ -585,16 +631,17 @@ async def test_a_broken_pipe_with_a_live_worker_ends_the_worker_before_the_key_i
 ) -> None:
     monkeypatch.setattr(_service, "CRASH_EXIT_WAIT_SECONDS", 0.05)
     source.survives_kill = True
-    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.5)
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=WAIT)
     run, worker = await start_job(service, source)
+    tree = cast(FakeTree, worker.tree)
     worker.proxy.run_error = ConnectionError("pipe")
     worker.proxy.run_gate.set()
-    await asyncio.sleep(0.2)
-    assert cast(FakeTree, worker.tree).killed is True
+    await until(lambda: tree.killed, WAIT)
     assert await running_jobs(service) == 1
     assert run.done() is False
     duplicate = await service.RunJob(request("a"))
     assert duplicate.error is not None and "already running" in duplicate.error
+    tree.exit(137)
     result = await outcome(run)
     assert (result.exitCode, result.reason) == (1, "crashed")
     assert source.released == [(worker, False)]
@@ -885,11 +932,16 @@ class Probe:
         return self.values[index]
 
 
-def sampled(source: FakeSource, probe: Probe, kill_confirm: float = 0.2) -> Any:
+def sampled(
+    source: FakeSource,
+    probe: Probe,
+    kill_confirm: float = 0.2,
+    stop_timeout: float = 0.2,
+) -> Any:
     return SupervisorService(
         source,
         max_jobs=2,
-        stop_timeout=0.2,
+        stop_timeout=stop_timeout,
         kill_confirm=kill_confirm,
         memory=probe,
         memory_poll_seconds=0.01,
@@ -934,8 +986,7 @@ async def test_a_job_under_its_limit_completes_and_reports_its_peak(
     probe = Probe(50 * MIB, 100 * MIB, 80 * MIB)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(256))
-    while len(probe.calls) < 3:
-        await asyncio.sleep(0.01)
+    await until(lambda: len(probe.calls) >= 3, WAIT)
     worker.proxy.finish()
     result = await outcome(run)
     assert result.reason == "completed"
@@ -958,7 +1009,7 @@ async def test_without_a_probe_the_limit_is_not_enforced_and_not_advertised(
 ) -> None:
     service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
     run, worker = await start_request(service, source, limited(1))
-    await asyncio.sleep(0.05)
+    await settle()
     worker.proxy.finish()
     result = await outcome(run)
     info = await service.GetServerInfo()
@@ -1000,8 +1051,7 @@ async def test_a_limit_that_is_not_set_is_not_enforced(
     probe = Probe(300 * MIB)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(limit))
-    while len(probe.calls) < 3:
-        await asyncio.sleep(0.01)
+    await until(lambda: len(probe.calls) >= 3, WAIT)
     worker.proxy.finish()
     result = await outcome(run)
     assert result.reason == "completed"
@@ -1016,8 +1066,7 @@ async def test_a_job_killed_on_request_is_not_reported_as_over_its_limit(
     run, worker = await start_request(service, source, limited(256))
     stopping = asyncio.ensure_future(service.StopJob(stop("a", force=True)))
     try:
-        while not cast(FakeTree, worker.tree).killed:
-            await asyncio.sleep(0.01)
+        await until(lambda: cast(FakeTree, worker.tree).killed, WAIT)
     finally:
         gate.set()
     result = await outcome(run)
@@ -1046,8 +1095,7 @@ async def test_sampling_has_stopped_when_the_job_has_ended(
     probe = Probe(10 * MIB)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(256))
-    while len(probe.calls) < 2:
-        await asyncio.sleep(0.01)
+    await until(lambda: len(probe.calls) >= 2, WAIT)
     worker.proxy.finish()
     await outcome(run)
     count = len(probe.calls)
@@ -1074,7 +1122,7 @@ async def test_a_probe_that_fails_does_not_fail_the_job(
     _service.logger.addHandler(records)
     try:
         run, worker = await start_request(service, source, limited(256))
-        await asyncio.sleep(0.1)
+        await until(lambda: len(records.records) >= 1, WAIT)
         worker.proxy.finish()
         result = await outcome(run)
     finally:
@@ -1086,9 +1134,10 @@ async def test_a_probe_that_fails_does_not_fail_the_job(
 
 
 async def test_a_probe_without_an_answer_is_ignored(source: FakeSource) -> None:
-    service = sampled(source, Probe(None))
+    probe = Probe(None)
+    service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(1))
-    await asyncio.sleep(0.05)
+    await until(lambda: len(probe.calls) >= 2, WAIT)
     worker.proxy.finish()
     result = await outcome(run)
     assert result.reason == "completed"
@@ -1098,9 +1147,10 @@ async def test_a_probe_without_an_answer_is_ignored(source: FakeSource) -> None:
 async def test_a_crashed_job_still_reports_its_duration(
     source: FakeSource,
 ) -> None:
-    service = sampled(source, Probe(10 * MIB))
+    probe = Probe(10 * MIB)
+    service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(None))
-    await asyncio.sleep(0.05)
+    await until(lambda: len(probe.calls) >= 1, WAIT)
     cast(FakeTree, worker.tree).exit(9)
     worker.proxy.run_error = EOFError("pipe")
     worker.proxy.run_gate.set()
@@ -1118,7 +1168,16 @@ async def test_a_sample_of_a_worker_without_processes_is_not_a_sample(
     probe = Probe(0)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(256))
-    await asyncio.sleep(0.05)
+    reads: list[int] = []
+    tree = cast(FakeTree, worker.tree)
+    read_pids = tree.pids
+
+    def counting() -> list[int]:
+        reads.append(1)
+        return read_pids()
+
+    cast(Any, tree).pids = counting
+    await until(lambda: len(reads) >= 3, WAIT)
     worker.proxy.finish()
     result = await outcome(run)
     assert result.usage is not None
@@ -1162,8 +1221,7 @@ async def test_a_job_killed_while_its_call_runs_on_is_not_reported_as_over_its_l
     worker.proxy.hold_after_cancel = asyncio.Event()
     stopping = asyncio.ensure_future(service.StopJob(stop("a", force=True)))
     try:
-        while not cast(FakeTree, worker.tree).killed:
-            await asyncio.sleep(0.01)
+        await until(lambda: cast(FakeTree, worker.tree).killed, WAIT)
         await settle()
     finally:
         gate.set()
@@ -1201,8 +1259,7 @@ async def test_a_job_ended_for_its_memory_keeps_its_reason_when_a_forced_stop_fo
     service = sampled(source, Probe(300 * MIB), kill_confirm=WAIT)
     run, worker = await start_request(service, source, limited(256))
     tree = cast(FakeTree, worker.tree)
-    while not tree.killed:
-        await asyncio.sleep(0.01)
+    await until(lambda: tree.killed, WAIT)
     stopping = asyncio.ensure_future(service.StopJob(stop("a", force=True)))
     await asyncio.sleep(0.05)
     assert run.done() is False
@@ -1216,7 +1273,9 @@ async def test_a_job_being_stopped_gracefully_is_ended_for_its_memory(
     source: FakeSource,
 ) -> None:
     gate = threading.Event()
-    service = sampled(source, Probe(300 * MIB, gate=gate), kill_confirm=WAIT)
+    service = sampled(
+        source, Probe(300 * MIB, gate=gate), kill_confirm=WAIT, stop_timeout=WAIT
+    )
     run, worker = await start_request(service, source, limited(256))
     worker.proxy.stop_hangs = True
     stopping = asyncio.ensure_future(service.StopJob(stop("a")))
@@ -1233,8 +1292,7 @@ async def test_sampling_has_stopped_when_the_clients_call_is_cancelled(
     probe = Probe(10 * MIB)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(256))
-    while len(probe.calls) < 2:
-        await asyncio.sleep(0.01)
+    await until(lambda: len(probe.calls) >= 2, WAIT)
     run.cancel()
     await asyncio.gather(run, return_exceptions=True)
     count = len(probe.calls)
@@ -1249,8 +1307,7 @@ async def test_sampling_has_stopped_when_the_server_closes(
     probe = Probe(10 * MIB)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(256))
-    while len(probe.calls) < 2:
-        await asyncio.sleep(0.01)
+    await until(lambda: len(probe.calls) >= 2, WAIT)
     await asyncio.wait_for(service.aclose(), WAIT)
     result = await outcome(run)
     assert result.reason == "killed"
@@ -1265,8 +1322,7 @@ async def test_sampling_has_stopped_when_the_job_fails_unexpectedly(
     probe = Probe(10 * MIB)
     service = sampled(source, probe)
     run, worker = await start_request(service, source, limited(256))
-    while len(probe.calls) < 2:
-        await asyncio.sleep(0.01)
+    await until(lambda: len(probe.calls) >= 2, WAIT)
 
     async def broken(*args: Any) -> Any:
         raise RuntimeError("broken")

@@ -19,6 +19,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Awaitable, Callable, TypeVar
 
+import pytest
 from uipath_ipc import IpcClient, NamedPipeClientTransport
 
 from uipath._cli._job_api import (
@@ -45,6 +46,11 @@ HEAVY = (
     "uipath._cli.cli_run",
     "uipath._cli.cli_debug",
     "uipath._cli.cli_eval",
+    "uipath._cli._job_token",
+    "uipath.agent",
+    "uipath.eval",
+    "uipath.runtime",
+    "uipath.tracing",
 )
 
 _pipe_counter = itertools.count(1)
@@ -349,9 +355,32 @@ async def connect(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter
     return await asyncio.open_unix_connection(path)
 
 
+@pytest.fixture
+def fresh_server_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uipath._cli import _server_core, cli_server_ipc
+    from uipath._cli._server_core import _ServerState
+
+    state = _ServerState()
+    monkeypatch.setattr(_server_core, "_state", state)
+    monkeypatch.setattr(cli_server_ipc, "_state", state)
+
+
 async def settle() -> None:
     for _ in range(20):
         await asyncio.sleep(0)
+
+
+async def until(
+    condition: Callable[[], bool], timeout: float = 30.0, message: str = ""
+) -> None:
+    """Wait until `condition()` holds; fail with `message` once `timeout` passes."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                message or f"the condition did not hold within {timeout} seconds"
+            )
+        await asyncio.sleep(0.01)
 
 
 JOB_SCRIPT = """
