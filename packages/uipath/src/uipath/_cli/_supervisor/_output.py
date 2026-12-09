@@ -5,6 +5,7 @@ import codecs
 import contextlib
 import logging
 import os
+import queue
 import shutil
 import socket
 import sys
@@ -95,7 +96,7 @@ class OutputHub:
         """
         if self._path is not None:
             return self._path
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover
             raise RuntimeError("The output socket needs Unix domain sockets")
         directory = tempfile.mkdtemp(prefix="uipath-out-")
         path = os.path.join(directory, _SOCKET_NAME)
@@ -113,7 +114,11 @@ class OutputHub:
         return path
 
     async def aclose(self) -> None:
-        """Let the watched outputs reach their end for a while, then stop reading."""
+        """Let the watched outputs reach their end for a while, then stop reading.
+
+        The lines already queued get up to the same time to be written; this returns
+        even when the writer is stuck.
+        """
         if self._server is not None:
             self._server.close()
             self._server = None
@@ -123,6 +128,7 @@ class OutputHub:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._stop_writer()
         if self._directory is not None:
             shutil.rmtree(self._directory, ignore_errors=True)
             self._directory = None
@@ -223,10 +229,19 @@ class OutputHub:
         return line.decode("utf-8", errors="replace"), rest
 
     def _line(self, label: Callable[[], str], text: str) -> None:
+        if self._closed:
+            return
         try:
-            self._emit(f"[{label()}] {text}")
+            labelled = f"[{label()}] {text}"
         except Exception:
-            logger.debug("Could not emit a line of worker output", exc_info=True)
+            logger.debug("Could not label a line of worker output", exc_info=True)
+            return
+        self._report_dropped()
+        self._start_writer()
+        try:
+            self._queue.put_nowait(labelled)
+        except queue.Full:
+            self._dropped += 1
 
     async def _pump(
         self, label: Callable[[], str], output: asyncio.StreamReader, head: bytes = b""
@@ -271,7 +286,7 @@ def connect_output(socket_path: str, worker_id: str) -> None:
         socket_path: The path `OutputHub.listen` returned.
         worker_id: The id the hub expects the output under.
     """
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         raise RuntimeError("The output socket needs Unix domain sockets")
     sys.stdout.flush()
     sys.stderr.flush()

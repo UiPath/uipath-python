@@ -314,3 +314,13 @@ def _imported_modules(function: Any) -> set[str]:
             elif node.module is not None:
                 names.add(node.module)
     return names
+
+
+@pytest.mark.parametrize("function", [_worker.serve_worker, _template._fork_worker])
+def test_every_module_a_worker_imports_when_it_starts_is_named_by_the_preload(
+    function: Any,
+) -> None:
+    imported = _imported_modules(function)
+
+    assert imported
+    assert imported <= set(_worker.WORKER_MODULES)

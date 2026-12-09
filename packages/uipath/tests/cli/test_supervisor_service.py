@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -13,16 +13,12 @@ from uipath._cli._server_contract import (
     PythonServerStopJobRequest,
     runtime_version,
 )
-from uipath._cli._supervisor import _process_tree, _service
+from uipath._cli._supervisor import _service
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     KILL_CONFIRM_SECONDS,
 )
 from uipath._cli._supervisor._pool import Worker, WorkerUnavailable
-from uipath._cli._supervisor._process_tree import (
-    forget_process_scan,
-    process_group_members,
-)
 from uipath._cli._supervisor._service import SupervisorService
 
 WAIT = 5.0

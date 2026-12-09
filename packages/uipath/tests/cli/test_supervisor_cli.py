@@ -734,6 +734,7 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
 
 def test_the_fresh_logger_chain_propagates_whatever_ran_before() -> None:
     chain = [logging.getLogger(name) for name in _CHAIN]
+    found = [item.propagate for item in chain]
     for item in chain:
         item.propagate = False
     stream = io.StringIO()
@@ -745,8 +746,8 @@ def test_the_fresh_logger_chain_propagates_whatever_ran_before() -> None:
             inside = [item.propagate for item in chain]
         after = [item.propagate for item in chain]
     finally:
-        for item in chain:
-            item.propagate = True
+        for item, propagates in zip(chain, found, strict=True):
+            item.propagate = propagates
         logging.getLogger("uipath").removeHandler(handler)
 
     assert "a pool message" in stream.getvalue()
