@@ -1,9 +1,8 @@
 import { z } from "zod";
 import { commands, defineWorkflow, repository, TASK_REPOSITORY } from "@ctrlaltship/sdk";
-import { UIPATH_ENV, UIPATH_ENVIRONMENT } from "../../reproduction.js";
+import { LLM_CLIENT_FIX, UIPATH_ENV, UIPATH_ENVIRONMENT } from "../../reproduction.js";
 
 const REPOSITORY = "UiPath/uipath-agents-python";
-const LLM_CLIENT_FIX = "uipath-llm-client @ git+https://github.com/UiPath/uipath-llm-client-python@5bf6228243b1cd8428ec75eb67162310ef6d3a1d";
 const RUN_AGENT =
   "import sys,json,uipath.llm_client as c;print('LLMCLIENT',getattr(c,'__version__','?'),c.__file__);sys.argv=['uipath','run','agent.json',json.dumps({'a':5,'b':3,'operator':'+'})];from uipath._cli import cli;cli()";
 

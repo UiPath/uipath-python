@@ -5,6 +5,7 @@ import {
   input,
   repository,
   RepositorySnapshotSchema,
+  TASK_REPOSITORY,
   when,
   WorkflowResourceNameSchema,
   type RepositorySnapshot,
@@ -107,6 +108,7 @@ export const reviewPullRequest = defineWorkflow({
   },
   stages: Object.values(stages),
   async run(ctx, input) {
+    await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const sourceOutcome = await readPullRequestSource(ctx, stages.source, input);
     if (sourceOutcome.status === "skipped") {
       const outcome = sourceOutcome.reason === "fork" ? "Not reviewed: pull request comes from an external fork" : "Not posted: the pull request changed";
