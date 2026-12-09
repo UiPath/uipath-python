@@ -260,9 +260,13 @@ class SimulationConfig(BaseModel):
 
 
 class ExampleCall(BaseModel):
-    """Example call for a resource containing resource I/O."""
+    """Example call for a resource containing resource I/O.
 
-    id: str = Field(..., alias="id")
+    `id` is optional, as in Agent Builder's agent.json schema: an example
+    call only feeds simulation and mocking prompts, and nothing needs its id.
+    """
+
+    id: str | None = Field(None, alias="id")
     input: str = Field(..., alias="input")
     output: str = Field(..., alias="output")
 
