@@ -1,12 +1,20 @@
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import gone, read_pid
+from tests.cli.utils import supervisor as helpers
+from tests.cli.utils.supervisor import (  # noqa: F401
+    gone,
+    no_default_event_loop,
+    pid_alive,
+    read_pid,
+    wait_without_yielding,
+)
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     normalize_exit_code,

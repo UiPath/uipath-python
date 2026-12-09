@@ -14,7 +14,12 @@ from typing import Any, Iterator
 import pytest
 from click.testing import CliRunner, Result
 
-from tests.cli.utils.supervisor import HEAVY, unique_pipe, with_proxy
+from tests.cli.utils.supervisor import (  # noqa: F401
+    HEAVY,
+    no_default_event_loop,
+    unique_pipe,
+    with_proxy,
+)
 from uipath._cli import _telemetry, cli_server
 from uipath._cli._server_contract import Capability
 from uipath._cli._supervisor import _app, _template, _worker
@@ -974,6 +979,7 @@ async def test_create_source_builds_a_pool_of_spawned_workers() -> None:
     assert pool.ready_count == 0
 
 
+@pytest.mark.timeout(120)
 def test_the_supervisor_process_imports_nothing_heavy() -> None:
     code = (
         "import sys, uipath._cli.cli_server, uipath._cli._supervisor._app;"
@@ -1068,3 +1074,21 @@ async def test_the_supervisor_serves_server_info() -> None:
     )
     assert Capability.CONCURRENT_JOBS in info.capabilities
     assert Capability.FORCE_STOP in info.capabilities
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--client-socket", "/tmp/c"],
+        ["--server-socket", "/tmp/s"],
+        ["--port", "1234"],
+        ["--tcp"],
+    ],
+)
+def test_the_usage_error_for_http_options_names_the_options_to_drop(
+    calls: _Calls, option: list[str]
+) -> None:
+    result = invoke(["--supervisor", "--ipc-pipe", "p", *option])
+
+    assert result.exit_code == 2
+    assert f"drop {option[0]}" in result.output

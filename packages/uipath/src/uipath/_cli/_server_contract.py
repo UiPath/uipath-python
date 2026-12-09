@@ -94,7 +94,7 @@ class PythonServerRunRequest:
     # pre-split list. parse_args accepts both.
     args: str | list[str] | None = None
     workingDirectory: str | None = None
-    environmentVariables: dict[str, str] = field(default_factory=dict)
+    environmentVariables: dict[str, str] = field(default_factory=dict, repr=False)
     streamOutputOverIpc: bool = False
 
 

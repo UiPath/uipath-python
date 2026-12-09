@@ -1,17 +1,18 @@
 import asyncio
+import contextlib
 import json
 import os
 import re
 import sys
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import (
+from tests.cli.utils.supervisor import (  # noqa: F401
     THREAD_MODULE,
     TOKEN_ENV,
     RecordingClient,
@@ -22,12 +23,15 @@ from tests.cli.utils.supervisor import (
     fake_token,
     gone,
     job_key,
+    kill_process,
     make_project,
     names_returning,
+    no_default_event_loop,
     no_workers_of,
     output_path,
     pid_alive,
     read_pids,
+    release_job,
     run_request,
     running_supervisor,
     template_pids,
@@ -53,7 +57,7 @@ logger = logging.getLogger("e2e-eval")
 @dataclass
 class Input:
     name: str
-    seconds: float = 3.0
+    seconds: float = 1.0
     cpu: float = 0.2
 
 
@@ -113,9 +117,29 @@ async def client(supervisor: SupervisorProcess) -> AsyncIterator[RecordingClient
         yield connected
 
 
+@pytest.fixture(autouse=True)
+async def idle_server(request: pytest.FixtureRequest) -> None:
+    if "supervisor" not in request.fixturenames:
+        return
+    supervisor = request.getfixturevalue("supervisor")
+    async with RecordingClient(supervisor.pipe_name) as probe:
+
+        async def idle() -> bool:
+            return (await probe.proxy.GetServerInfo()).runningJobs == 0
+
+        await until(idle, 60, "the server still ran jobs of an earlier test")
+
+
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     return make_project(tmp_path / "project")
+
+
+@pytest.fixture
+def barrier(tmp_path: Path) -> Path:
+    directory = tmp_path / "barrier"
+    directory.mkdir()
+    return directory
 
 
 class Folders:
@@ -134,6 +158,18 @@ class Folders:
 @pytest.fixture
 def folder(tmp_path: Path) -> Folders:
     return Folders(tmp_path)
+
+
+def start_gated(
+    client: RecordingClient, folder: "Folders", key: str
+) -> "asyncio.Future[Any]":
+    return asyncio.ensure_future(
+        client.proxy.RunJob(run_request(folder(key), key, "gate"))
+    )
+
+
+def started(client: RecordingClient, *keys: str) -> Callable[[], bool]:
+    return lambda: all(key in client.logs for key in keys)
 
 
 async def eventually(condition: Any, timeout: float = 15.0) -> bool:
@@ -189,32 +225,34 @@ async def test_force_stop_ends_a_blocked_job_and_its_child_only(
     a_task = asyncio.ensure_future(
         client.proxy.RunJob(run_request(folder(blocked), blocked, "block"))
     )
-    b_task = asyncio.ensure_future(
-        client.proxy.RunJob(
-            run_request(folder(neighbour), neighbour, "sleep", seconds=3)
-        )
-    )
+    b_task = start_gated(client, folder, neighbour)
     pids = await read_pids(folder(blocked), blocked)
+    await until(started(client, neighbour), 30)
     await client.proxy.StopJob(
         PythonServerStopJobRequest(jobKey=blocked, forceStop=True)
     )
-    a, b = await asyncio.gather(a_task, b_task)
-    assert (a.exitCode, a.reason) == (143, "killed") and b.reason == "completed"
+    a = await a_task
+    assert (a.exitCode, a.reason) == (143, "killed")
     assert await gone(pids["worker"], 10) and await gone(pids["child"], 10)
+    assert b_task.done() is False
+    release_job(folder(neighbour), neighbour)
+    assert (await b_task).reason == "completed"
 
 
 @pytest.mark.timeout(120)
 async def test_a_job_that_ends_its_process_is_reported_crashed(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
-    crashed, neighbour = await asyncio.gather(
-        client.proxy.RunJob(run_request(folder(job_key(31)), job_key(31), "exit")),
-        client.proxy.RunJob(
-            run_request(folder(job_key(32)), job_key(32), "sleep", seconds=2)
-        ),
+    crashed_key, neighbour = job_key(31), job_key(32)
+    neighbour_task = start_gated(client, folder, neighbour)
+    await until(started(client, neighbour), 30)
+    crashed = await client.proxy.RunJob(
+        run_request(folder(crashed_key), crashed_key, "exit")
     )
     assert (crashed.exitCode, crashed.reason) == (7, "crashed")
-    assert neighbour.reason == "completed"
+    assert neighbour_task.done() is False
+    release_job(folder(neighbour), neighbour)
+    assert (await neighbour_task).reason == "completed"
 
 
 @pytest.mark.timeout(120)
@@ -262,7 +300,7 @@ async def test_tokens_are_renewed_for_streaming_and_quiet_jobs(
                     folder(key),
                     key,
                     "token",
-                    seconds=3,
+                    seconds=60,
                     stream=stream,
                     env={TOKEN_ENV: fake_token("initial", 3600, 60)},
                 )
@@ -340,7 +378,7 @@ def make_eval_project(folder: Path, item: str) -> Path:
                     {
                         "id": item,
                         "name": item,
-                        "inputs": {"name": item, "seconds": 3.0, "cpu": 0.2},
+                        "inputs": {"name": item, "seconds": 1.0, "cpu": 0.2},
                         "expectedOutput": {"result": item},
                         "evaluationCriterias": {"ExactMatchEvaluator": None},
                     }
@@ -465,7 +503,7 @@ async def test_stray_output_is_labelled_with_its_job(
     result = await client.proxy.RunJob(run_request(project, key, "print", stream=False))
     labelled = f"[job {key}] marker-{key}"
     assert result.reason == "completed"
-    assert await eventually(lambda: labelled in supervisor.output())
+    await until(lambda: labelled in supervisor.output())
 
 
 @pytest.mark.timeout(120)
@@ -562,7 +600,7 @@ async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
             exit_code = await asyncio.to_thread(own.process.wait, 20)
             await asyncio.gather(running, return_exceptions=True)
         assert exit_code == 0
-        assert await eventually(lambda: "Shutting down" in own.output())
+        await until(lambda: "Shutting down" in own.output())
         assert await gone(pids["worker"], 10) and await gone(pids["child"], 10)
         assert await no_workers_of(own.process.pid, 10)
         for pid in below:
