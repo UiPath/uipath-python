@@ -3,6 +3,9 @@
 import asyncio
 import codecs
 import logging
+import queue
+import threading
+import time
 from collections.abc import Callable
 
 from ._pool import Worker
@@ -10,6 +13,7 @@ from ._pool import Worker
 logger = logging.getLogger(__name__)
 
 _CLOSE_WAIT_SECONDS = 5.0
+_MAX_QUEUED_LINES = 10_000
 _READ_BYTES = 65536
 _MAX_LINE_CHARS = 65536
 
@@ -19,15 +23,26 @@ def _print_flushed(line: str) -> None:
 
 
 class OutputHub:
-    """Reads every worker's output to its end and emits it line by line."""
+    """Reads every worker's output to its end and emits it line by line.
+
+    The event loop never writes: labelled lines go into a bounded queue that one daemon
+    thread empties by calling `emit`. A line that finds the queue full is dropped and
+    counted, and the next line that finds room is preceded by a line saying how many
+    were dropped.
+    """
 
     def __init__(self, emit: Callable[[str], None] | None = None) -> None:
         """Create a hub.
 
         Args:
-            emit: Receives each labelled line; defaults to a flushed print.
+            emit: Receives each labelled line, on the hub's writer thread; defaults to
+                a flushed print.
         """
         self._emit = emit or _print_flushed
+        self._queue: queue.Queue[str | None] = queue.Queue(_MAX_QUEUED_LINES)
+        self._writer: threading.Thread | None = None
+        self._dropped = 0
+        self._closed = False
         self._tasks: set[asyncio.Task[None]] = set()
 
     def watch(self, worker: Worker, output: asyncio.StreamReader) -> None:
@@ -42,20 +57,79 @@ class OutputHub:
         task.add_done_callback(self._tasks.discard)
 
     async def aclose(self) -> None:
-        """Let the watched outputs reach their end for a while, then stop reading."""
+        """Let the watched outputs reach their end for a while, then stop reading.
+
+        The lines already queued get up to the same time to be written; this returns
+        even when the writer is stuck.
+        """
         tasks = list(self._tasks)
-        if not tasks:
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=_CLOSE_WAIT_SECONDS)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self._stop_writer()
+
+    async def _stop_writer(self) -> None:
+        if self._closed:
             return
-        _, pending = await asyncio.wait(tasks, timeout=_CLOSE_WAIT_SECONDS)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        self._closed = True
+        self._report_dropped()
+        writer = self._writer
+        if writer is None:
+            return
+        await asyncio.to_thread(self._finish_writer, writer)
+
+    def _finish_writer(self, writer: threading.Thread) -> None:
+        deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
+        try:
+            self._queue.put(None, timeout=_CLOSE_WAIT_SECONDS)
+        except queue.Full:
+            return
+        writer.join(max(0.0, deadline - time.monotonic()))
+
+    def _write_lines(self) -> None:
+        while True:
+            line = self._queue.get()
+            if line is None:
+                return
+            try:
+                self._emit(line)
+            except Exception:
+                logger.debug("Could not emit a line of worker output", exc_info=True)
+
+    def _report_dropped(self) -> None:
+        if not self._dropped:
+            return
+        notice = f"[supervisor] dropped {self._dropped} lines of worker output"
+        try:
+            self._queue.put_nowait(notice)
+        except queue.Full:
+            return
+        self._dropped = 0
+        self._start_writer()
+
+    def _start_writer(self) -> None:
+        if self._writer is None:
+            self._writer = threading.Thread(
+                target=self._write_lines, name="uipath-worker-output", daemon=True
+            )
+            self._writer.start()
 
     def _line(self, worker: Worker, text: str) -> None:
+        if self._closed:
+            return
         try:
-            self._emit(f"[{worker.label}] {text}")
+            labelled = f"[{worker.label}] {text}"
         except Exception:
-            logger.debug("Could not emit a line of worker output", exc_info=True)
+            logger.debug("Could not label a line of worker output", exc_info=True)
+            return
+        self._report_dropped()
+        self._start_writer()
+        try:
+            self._queue.put_nowait(labelled)
+        except queue.Full:
+            self._dropped += 1
 
     async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")

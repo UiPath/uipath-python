@@ -1,15 +1,24 @@
 import asyncio
 import os
+import re
 import sys
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import FakeTree, gone, settle
+from tests.cli.test_supervisor_pool import FakeFactory
+from tests.cli.utils.supervisor import (  # noqa: F401
+    FakeTree,
+    gone,
+    no_default_event_loop,
+    settle,
+    until,
+)
 from uipath._cli._supervisor import _output, _spawn
 from uipath._cli._supervisor._output import OutputHub
-from uipath._cli._supervisor._pool import Worker, detach
+from uipath._cli._supervisor._pool import Worker, WorkerPool, detach
 from uipath._cli._supervisor._process_tree import SpawnedTree, spawn_tree
 from uipath._cli._supervisor._spawn import SpawnFactory
 
@@ -44,6 +53,7 @@ async def test_the_hub_prefixes_each_line_with_the_workers_label(
     reader.feed_data(b"one\ntwo\n")
     reader.feed_eof()
     await settle()
+    await hub.aclose()
     assert emitted == ["[job abc] one", "[job abc] two"]
 
 
@@ -58,6 +68,7 @@ async def test_the_hub_follows_a_label_change(
     reader.feed_data(b"second\n")
     reader.feed_eof()
     await settle()
+    await hub.aclose()
     assert emitted == ["[worker w1] first", "[job abc] second"]
 
 
@@ -68,6 +79,7 @@ async def test_the_hub_keeps_undecodable_bytes(
     reader.feed_data(b"\xff\n")
     reader.feed_eof()
     await settle()
+    await hub.aclose()
     assert emitted == ["[w] �"]
 
 
@@ -78,6 +90,7 @@ async def test_the_hub_survives_a_line_longer_than_the_readers_limit(
     reader.feed_data(b"x" * 200_000 + b"\nafter\n")
     reader.feed_eof()
     await settle()
+    await hub.aclose()
     assert len(emitted) > 2
     assert all(line.startswith("[w] ") for line in emitted)
     assert sum(line.count("x") for line in emitted) == 200_000
@@ -91,6 +104,7 @@ async def test_the_hub_emits_a_last_line_without_a_newline(
     reader.feed_data(b"one\r\ntwo")
     reader.feed_eof()
     await settle()
+    await hub.aclose()
     assert emitted == ["[w] one", "[w] two"]
 
 
@@ -178,6 +192,7 @@ def patch_command(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
     )
 
 
+@pytest.mark.timeout(120)
 async def test_the_worker_is_told_the_supervisors_pid(
     monkeypatch: pytest.MonkeyPatch, hub: OutputHub, spawned: list[SpawnedTree]
 ) -> None:
@@ -215,8 +230,7 @@ async def test_a_cancelled_create_leaves_no_process_behind(
     patch_command(monkeypatch, "import time; print('up', flush=True); time.sleep(600)")
     factory = SpawnFactory(hub)
     task = asyncio.ensure_future(factory.create())
-    while not spawned:
-        await asyncio.sleep(0.01)
+    await until(lambda: bool(spawned))
     pid = spawned[0].pid
     await settle()
     task.cancel()
@@ -242,3 +256,169 @@ async def test_start_up_output_carries_the_workers_label(
     assert emitted[0].endswith("] booting")
     assert not emitted[0].startswith("[] ")
     assert emitted[0].startswith("[worker ")
+
+
+WAIT = 10.0
+
+
+class BlockedEmit:
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.lines: list[str] = []
+        self.threads: list[int] = []
+
+    def __call__(self, line: str) -> None:
+        self.entered.set()
+        self.threads.append(threading.get_ident())
+        self.release.wait(WAIT)
+        self.lines.append(line)
+
+
+async def wait_until(condition: Any) -> None:
+    await until(condition, WAIT)
+
+
+async def test_a_writer_that_blocks_does_not_stall_the_loop_and_overflow_is_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_output, "_MAX_QUEUED_LINES", 5)
+    blocked = BlockedEmit()
+    hub = OutputHub(blocked)
+    worker = make_worker("w")
+    reader = watched(hub, worker)
+    reader.feed_data("".join(f"line {i}\n" for i in range(100)).encode())
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.005)
+
+    beat = asyncio.ensure_future(ticker())
+    try:
+        await asyncio.wait_for(asyncio.to_thread(blocked.entered.wait, WAIT), WAIT)
+        seen = ticks
+        await wait_until(lambda: ticks >= seen + 5)
+        blocked.release.set()
+        await wait_until(hub._queue.empty)
+        reader.feed_data(b"after\n")
+        reader.feed_eof()
+        await hub.aclose()
+    finally:
+        beat.cancel()
+        blocked.release.set()
+
+    notices = [line for line in blocked.lines if line.startswith("[supervisor] ")]
+    normal = [line for line in blocked.lines if line.startswith("[w] ")]
+    assert len(notices) == 1
+    match = re.fullmatch(
+        r"\[supervisor\] dropped (\d+) lines of worker output", notices[0]
+    )
+    assert match is not None
+    dropped = int(match.group(1))
+    assert dropped > 0
+    assert len(normal) + dropped == 101
+    assert normal[-1] == "[w] after"
+    assert blocked.lines.index(notices[0]) == len(blocked.lines) - 2
+    numbers = [int(line.split()[-1]) for line in normal[:-1]]
+    assert numbers == sorted(numbers)
+    assert threading.get_ident() not in blocked.threads
+
+
+async def test_the_lines_of_one_worker_keep_their_order(emitted: list[str]) -> None:
+    hub = OutputHub(emitted.append)
+    reader = watched(hub, make_worker("w"))
+    reader.feed_data("".join(f"line {i}\n" for i in range(2000)).encode())
+    reader.feed_eof()
+    await hub.aclose()
+
+    assert emitted == [f"[w] line {i}" for i in range(2000)]
+
+
+async def test_closing_the_hub_returns_when_the_writer_is_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_output, "_CLOSE_WAIT_SECONDS", 0.2)
+    blocked = BlockedEmit()
+    hub = OutputHub(blocked)
+    reader = watched(hub, make_worker("w"))
+    reader.feed_data(b"one\ntwo\nthree\n")
+    reader.feed_eof()
+    await asyncio.wait_for(asyncio.to_thread(blocked.entered.wait, WAIT), WAIT)
+    try:
+        await asyncio.wait_for(hub.aclose(), 5.0)
+    finally:
+        blocked.release.set()
+
+
+async def test_a_lines_label_is_taken_when_the_line_is_read() -> None:
+    blocked = BlockedEmit()
+    hub = OutputHub(blocked)
+    worker = make_worker("job a")
+    reader = watched(hub, worker)
+    reader.feed_data(b"one\n")
+    await asyncio.wait_for(asyncio.to_thread(blocked.entered.wait, WAIT), WAIT)
+    reader.feed_data(b"two\n")
+    await settle()
+    worker.label = "worker w1"
+    blocked.release.set()
+    reader.feed_eof()
+    await hub.aclose()
+
+    assert blocked.lines == ["[job a] one", "[job a] two"]
+
+
+async def test_closing_the_hub_twice_is_harmless(emitted: list[str]) -> None:
+    hub = OutputHub(emitted.append)
+    reader = watched(hub, make_worker("w"))
+    reader.feed_data(b"one\n")
+    reader.feed_eof()
+    await hub.aclose()
+    await hub.aclose()
+
+    assert emitted == ["[w] one"]
+
+
+TAIL_PROGRAM = (
+    "import os, sys\n"
+    "for i in range(50):\n"
+    "    print('last', i)\n"
+    "sys.stdout.flush()\n"
+    "os._exit(3)\n"
+)
+
+
+@pytest.mark.timeout(120)
+async def test_the_last_lines_of_a_retired_worker_that_died_are_printed(
+    hub: OutputHub, emitted: list[str], spawned: list[SpawnedTree]
+) -> None:
+    tree = await spawn_tree([sys.executable, "-c", TAIL_PROGRAM], None)
+    spawned.append(tree)
+    worker = Worker("w1", "pipe-w1", tree, label="worker w1")
+    hub.watch(worker, tree.output)
+    pool = WorkerPool(FakeFactory(), 0, 50)
+
+    pool.release(worker, clean=False)
+    await pool.aclose()
+    await hub.aclose()
+
+    assert emitted == [f"[worker w1] last {i}" for i in range(50)]
+
+
+@pytest.mark.timeout(120)
+async def test_the_last_lines_of_a_worker_that_failed_to_start_are_printed(
+    monkeypatch: pytest.MonkeyPatch,
+    hub: OutputHub,
+    emitted: list[str],
+    spawned: list[SpawnedTree],
+) -> None:
+    patch_command(monkeypatch, TAIL_PROGRAM)
+    with pytest.raises(RuntimeError):
+        await SpawnFactory(hub).create()
+    await hub.aclose()
+
+    assert [line.split("] ", 1)[1] for line in emitted] == [
+        f"last {i}" for i in range(50)
+    ]

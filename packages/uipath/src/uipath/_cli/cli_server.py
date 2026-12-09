@@ -16,7 +16,14 @@ from ._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
-from ._supervisor._config import SUPERVISOR_ENV, SupervisorConfig
+from ._supervisor._config import (
+    DEFAULT_MAX_JOBS,
+    DEFAULT_SPARES,
+    MAX_JOBS_ENV,
+    SPARES_ENV,
+    SUPERVISOR_ENV,
+    SupervisorConfig,
+)
 from ._utils._console import ConsoleLogger
 
 if TYPE_CHECKING:
@@ -188,19 +195,21 @@ async def start_ipc_server(pipe_name: str) -> None:
     is_flag=True,
     envvar=SUPERVISOR_ENV,
     help="Run each job in a worker process of its own. Serves the IPC channel "
-    f"only, so it needs --ipc-pipe (also switched on by ${SUPERVISOR_ENV}).",
+    f"only, so it needs --ipc-pipe (default: off; also switched on by ${SUPERVISOR_ENV}).",
 )
 @click.option(
     "--max-jobs",
     type=int,
     default=None,
-    help="With --supervisor: how many jobs may run at once.",
+    help="With --supervisor: how many jobs may run at once "
+    f"(default: {DEFAULT_MAX_JOBS}; ${MAX_JOBS_ENV}).",
 )
 @click.option(
     "--spares",
     type=int,
     default=None,
-    help="With --supervisor: how many idle workers to keep ready.",
+    help="With --supervisor: how many idle workers to keep ready "
+    f"(default: {DEFAULT_SPARES}; ${SPARES_ENV}).",
 )
 @click.option("--worker", is_flag=True, hidden=True)
 @click.option("--parent-pid", type=int, default=None, hidden=True)
@@ -224,9 +233,17 @@ def server(
         and click.get_current_context().get_parameter_source("supervisor")
         == ParameterSource.COMMANDLINE
     )
-    http_option_given = any(
-        (client_socket is not None, server_socket is not None, port is not None, tcp)
-    )
+    http_options_given = [
+        name
+        for name, given in (
+            ("--client-socket", client_socket is not None),
+            ("--server-socket", server_socket is not None),
+            ("--port", port is not None),
+            ("--tcp", tcp),
+        )
+        if given
+    ]
+    http_option_given = bool(http_options_given)
     if worker:
         if switched_on_by_flag:
             raise click.UsageError("--worker cannot be combined with --supervisor")
@@ -250,6 +267,8 @@ def server(
         elif http_option_given:
             reason = "--supervisor serves the IPC channel only"
         if reason is not None and switched_on_by_flag:
+            if http_option_given:
+                reason = f"{reason}; drop {', '.join(http_options_given)}"
             raise click.UsageError(reason)
         if reason is not None:
             console.warning(

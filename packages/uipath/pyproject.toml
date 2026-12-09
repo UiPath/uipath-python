@@ -153,6 +153,8 @@ asyncio_mode = "auto"
 [tool.coverage.run]
 source = ["src"]
 relative_files = true
+patch = ["subprocess"]
+sigterm = true
 omit = [
   "*/tests/*",
   "*/__pycache__/*",
