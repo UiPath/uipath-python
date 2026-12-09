@@ -22,7 +22,7 @@ from ._server_core import (
     parse_args,
     stop_execution,
 )
-from ._server_job_settings import job_environment
+from ._server_job_settings import job_environment, malformed_job
 from ._utils._console import ConsoleLogger
 
 console = ConsoleLogger()

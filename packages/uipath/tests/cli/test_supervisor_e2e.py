@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import json
 import os
 import re
@@ -590,6 +589,7 @@ async def test_a_supervisor_without_spares_lists_job_scope_before_any_job(
     assert "job-scope" in info.capabilities
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_typed_job_sees_its_settings_as_environment(
     client: RecordingClient, project: Path
@@ -600,7 +600,7 @@ async def test_a_typed_job_sees_its_settings_as_environment(
         key,
         "envs",
         names="UIPATH_TENANT_ID,X,UIPATH_JOB_KEY",
-        job=PythonJobSettings(tenantId="t"),
+        job=PythonJobSettings(tenantId=SHARED_TENANT),
         userVariables={"X": "1"},
     )
 
@@ -609,11 +609,12 @@ async def test_a_typed_job_sees_its_settings_as_environment(
 
     assert result.reason == "completed"
     seen = client.results[key].outputArguments["variables"]
-    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == ("t", "1")
+    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == (SHARED_TENANT, "1")
     assert seen["UIPATH_JOB_KEY"] == request.jobKey
     assert "typed-job" in info.capabilities
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime(
     project: Path, worker_model: str

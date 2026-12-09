@@ -1,8 +1,13 @@
 """Turns a typed job description into the environment a job runs with."""
 
-from ._server_contract import PythonJobSettings, PythonServerRunRequest
+from ._server_contract import (
+    JobEndReason,
+    PythonJobSettings,
+    PythonServerRunJobResult,
+    PythonServerRunRequest,
+)
 
-__all__ = ["job_environment"]
+__all__ = ["job_environment", "malformed_job"]
 
 _EARLY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("organizationId", ("UIPATH_ORGANIZATION_ID",)),
@@ -66,14 +71,35 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
 
     Without a typed description this is the request's ``environmentVariables``. With one it
     is a new dict: ``environmentVariables``, then the description's settings, then
-    ``userVariables``, then the settings a user variable may not override.
+    ``userVariables``, then the settings a user variable may not override. A map that
+    arrives as null counts as empty.
     """
     job = request.job
     if job is None:
         return request.environmentVariables
     return {
-        **request.environmentVariables,
+        **(request.environmentVariables or {}),
         **_early(request, job),
-        **request.userVariables,
+        **(request.userVariables or {}),
         **_late(job),
     }
+
+
+def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult | None:
+    """Answer for a request whose ``job`` is present but is not a job description.
+
+    Args:
+        request: The request to check.
+
+    Returns:
+        A failed result naming the problem, or None when ``job`` is absent or a
+        description.
+    """
+    job = request.job
+    if job is None or isinstance(job, PythonJobSettings):
+        return None
+    return PythonServerRunJobResult(
+        1,
+        f"The 'job' field is not a job description (got {type(job).__name__})",
+        JobEndReason.FAILED,
+    )
