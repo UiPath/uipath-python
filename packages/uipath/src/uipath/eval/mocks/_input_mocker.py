@@ -14,7 +14,10 @@ from uipath.platform.chat import UiPathLlmChatService
 from .._execution_context import eval_set_run_id_context
 from ._mock_context import cache_manager_context
 from ._mocker import UiPathInputMockingError, format_exception_message
-from ._simulation_model import simulation_completion_kwargs
+from ._simulation_model import (
+    SIMULATION_TIMEOUT_SECONDS,
+    simulation_completion_kwargs,
+)
 from ._structured_output import coerce_to_schema, generate_structured_output
 from ._types import (
     InputMockingStrategy,
@@ -109,6 +112,7 @@ async def generate_llm_input(
             requesting_feature="agents-evaluations",
             agenthub_config="agentsevals",
             action_id=eval_set_run_id_context.get(),
+            timeout=SIMULATION_TIMEOUT_SECONDS,
         )
         cache_manager = cache_manager_context.get()
 

@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 
 [options]
@@ -1134,7 +1134,7 @@ dev = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.51"
+version = "0.3.52"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
