@@ -2,8 +2,9 @@
 // workflow runs the test itself. The copy is evidence only and is never taken into the review's worktree.
 import { commands, repository, type RepositorySnapshot, type Workspace, type WorkflowContext } from "@ctrlaltship/sdk";
 import { questionInvestigator, reproducer } from "../../agents.js";
-import { NO_UIPATH_INSTRUCTIONS, UIPATH_ENVIRONMENT, UIPATH_ENV, UIPATH_REPRODUCTION_INSTRUCTIONS } from "../../reproduction.js";
+import { NO_UIPATH_INSTRUCTIONS, UIPATH_ENVIRONMENT, UIPATH_ENV, UIPATH_REPRODUCTION_INSTRUCTIONS, uipathUnavailableInstructions } from "../../reproduction.js";
 import { PULL_REQUEST_REPRODUCER_INSTRUCTIONS } from "../../shared/review-instructions.js";
+import { uipathReady } from "../../shared/uipath-ready.js";
 import type { CombinedFinding, TrustedGuidanceFile } from "./model.js";
 import { ReproducerOutputSchema, type FindingReproduction } from "./reproduction-model.js";
 import { applyReproductions, judgeReproduction, readTestRun, selectForReproduction } from "./reproduction-judge.js";
@@ -24,6 +25,7 @@ export async function reproduceFindings(
 ): Promise<CombinedFinding[]> {
   const chosen = selectForReproduction(findings);
   if (chosen.length === 0) return [...findings];
+  const access = await uipathAccess(ctx, snapshot, uipath);
   const attempts = await ctx.each(
     "reproduce",
     chosen,
@@ -33,7 +35,7 @@ export async function reproduceFindings(
       maxItems: chosen.length,
       display: { title: "Reproduce findings", detail: "Show each important finding with a failing test." },
     },
-    (ctx, finding) => reproduceOne(ctx, snapshot, trustedGuidance, finding, uipath),
+    (ctx, finding) => reproduceOne(ctx, snapshot, trustedGuidance, finding, access),
   );
   const reproductions = new Map(chosen.map((finding, index) => [finding.id, attempts[index] as FindingReproduction]));
   const applied = applyReproductions(findings, reproductions);
@@ -41,12 +43,27 @@ export async function reproduceFindings(
   return applied;
 }
 
+interface UipathAccess {
+  readonly uipath: boolean;
+  readonly instructions: string;
+}
+
+/** A trusted pull request gets real UiPath runs only once UiPath accepts the runner's login. */
+async function uipathAccess(ctx: WorkflowContext, snapshot: RepositorySnapshot, trusted: boolean): Promise<UipathAccess> {
+  if (!trusted) return { uipath: false, instructions: NO_UIPATH_INSTRUCTIONS };
+  const copy = await ctx.settle("uipath-copy", repository.copy({ snapshot, worktree: "uipath-ready" }), { hidden: true });
+  const ready = copy.status === "failed" ? { ready: false as const, reason: copy.message } : await uipathReady(ctx, copy.value.workspace);
+  return ready.ready
+    ? { uipath: true, instructions: UIPATH_REPRODUCTION_INSTRUCTIONS }
+    : { uipath: false, instructions: uipathUnavailableInstructions(ready.reason) };
+}
+
 async function reproduceOne(
   ctx: WorkflowContext,
   snapshot: RepositorySnapshot,
   trustedGuidance: readonly TrustedGuidanceFile[],
   finding: CombinedFinding,
-  uipath: boolean,
+  { uipath, instructions }: UipathAccess,
 ): Promise<FindingReproduction> {
   const copy = await ctx.settle("copy", repository.copy({ snapshot, worktree: `repro-${finding.id}`.slice(0, 40) }), { hidden: true });
   if (copy.status === "failed") return judgeReproduction(copy, null);
@@ -56,7 +73,7 @@ async function reproduceOne(
     "reproduce-finding",
     agent.run({
       workspace,
-      instructions: { text: `${PULL_REQUEST_REPRODUCER_INSTRUCTIONS} ${uipath ? UIPATH_REPRODUCTION_INSTRUCTIONS : NO_UIPATH_INSTRUCTIONS}` },
+      instructions: { text: `${PULL_REQUEST_REPRODUCER_INSTRUCTIONS} ${instructions}` },
       evidence: {
         trustedGuidance,
         finding: {

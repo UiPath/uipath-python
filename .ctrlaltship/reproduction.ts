@@ -23,3 +23,8 @@ export const UIPATH_REPRODUCTION_INSTRUCTIONS = [
 
 export const NO_UIPATH_INSTRUCTIONS =
   "A real uipath run is not available for this pull request: write and run unit tests only. A finding that needs a real run gets verdict could-not-run, with that reason in notes.";
+
+/** For a trusted pull request when UiPath did not accept the runner's login. */
+export function uipathUnavailableInstructions(reason: string): string {
+  return `A real uipath run is not available: ${reason} Write and run unit tests only. A finding that needs a real run gets verdict could-not-run, with that reason in notes.`;
+}
