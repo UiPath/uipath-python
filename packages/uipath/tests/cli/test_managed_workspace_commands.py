@@ -651,3 +651,28 @@ def test_run_stopped_again_while_closing_ends_cleanup(
         _invoke("run", runner, temp_dir, factory)
 
     assert not factory.disposed
+
+
+@pytest.mark.parametrize("command", ["run", "debug"])
+def test_suspended_job_stays_suspended_when_cleanup_fails(
+    command: str,
+    runner: CliRunner,
+    temp_dir: str,
+    workspaces: Path,
+    sdk: FakeSdk,
+    job_env: None,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    runtime = FileRuntime(
+        write="draft",
+        status=UiPathRuntimeStatus.SUSPENDED,
+        close_error="runtime close failed",
+    )
+    factory = WorkspaceFactory(runtime, storage=MemoryStorage())
+
+    result = _invoke(command, runner, temp_dir, factory)
+
+    assert result.exit_code == 0, result.output
+    assert _uploaded(sdk) == [b"draft"]
+    assert "runtime close failed" in cleanup_log.text
+    assert factory.disposed

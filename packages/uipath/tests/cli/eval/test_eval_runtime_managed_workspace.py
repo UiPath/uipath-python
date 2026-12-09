@@ -189,6 +189,35 @@ async def test_eval_item_keeps_a_faulted_result_when_cleanup_fails(
     assert "runtime close failed" in cleanup_log.text
 
 
+async def test_eval_item_keeps_a_suspended_result_when_cleanup_fails(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    workspaces: Path,
+    cleanup_log: pytest.LogCaptureFixture,
+) -> None:
+    context = await _eval_context()
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(
+            FileRuntime(
+                write="draft",
+                status=UiPathRuntimeStatus.SUSPENDED,
+                close_error="runtime close failed",
+            ),
+            storage=MemoryStorage(),
+        ),
+        trace_manager,
+        EventBus(),
+    )
+
+    output = await eval_runtime.execute_runtime(
+        context.evaluation_set.evaluations[0], str(uuid.uuid4())
+    )
+
+    assert output.result.status == UiPathRuntimeStatus.SUSPENDED
+    assert "runtime close failed" in cleanup_log.text
+
+
 async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
