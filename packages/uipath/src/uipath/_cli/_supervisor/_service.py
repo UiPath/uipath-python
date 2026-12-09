@@ -82,6 +82,11 @@ class _Job:
     finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+def _read_outcome(call: "asyncio.Future[Any]") -> None:
+    if not call.cancelled():
+        call.exception()
+
+
 def _stopped() -> PythonServerRunJobResult:
     return PythonServerRunJobResult(
         EXIT_CODE_STOPPED, "Stopped on request", JobEndReason.STOPPED
@@ -229,6 +234,8 @@ class SupervisorService(IPythonRuntimeServer):
         job.stop_requested = True
         worker = job.worker
         if worker is None:
+            if job.acquiring is not None:
+                job.acquiring.cancel()
             return True
         if not request.forceStop and await self._stop_gracefully(job, worker):
             return True
@@ -271,6 +278,8 @@ class SupervisorService(IPythonRuntimeServer):
         finally:
             job.acquiring = None
         if pending.cancelled():
+            if job.stop_requested and not self._closing:
+                return _stopped()
             return _failed("The server is shutting down")
         error = pending.exception()
         if error is not None:
@@ -429,6 +438,7 @@ class SupervisorService(IPythonRuntimeServer):
         self, job: _Job, name: str, error: Exception
     ) -> PythonServerRunJobResult:
         logger.exception("Job %s failed in the supervisor", name)
+        self._discard_call(job)
         try:
             if job.worker is not None and not job.released:
                 await self._end_worker(job.worker, name)
@@ -492,9 +502,21 @@ class SupervisorService(IPythonRuntimeServer):
         job.ending.set()
         try:
             worker.tree.kill()
+        except Exception:
+            logger.warning(
+                "Killing the worker of job %s failed",
+                run_id(job.request.jobKey, job.request.resumeVersion),
+                exc_info=True,
+            )
         finally:
-            if job.call is not None:
-                job.call.cancel()
+            self._discard_call(job)
+
+    def _discard_call(self, job: _Job) -> None:
+        call = job.call
+        if call is None:
+            return
+        call.cancel()
+        call.add_done_callback(_read_outcome)
 
     async def _kill(self, job: _Job, worker: Worker) -> bool:
         self._kill_now(job, worker)
@@ -508,8 +530,7 @@ class SupervisorService(IPythonRuntimeServer):
         worker = job.worker
         assert worker is not None
         worker.relay.target = None
-        if job.call is not None:
-            job.call.cancel()
+        self._discard_call(job)
         task = asyncio.ensure_future(self._end_vanished(job, worker))
         self._sequences.add(task)
         task.add_done_callback(self._sequences.discard)

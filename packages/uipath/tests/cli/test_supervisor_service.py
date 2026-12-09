@@ -56,6 +56,8 @@ class FakeWorkerProxy:
         self.stop_error: BaseException | None = None
         self.stop_requests: list[PythonServerStopJobRequest] = []
         self.hold_after_cancel: asyncio.Event | None = None
+        self.error_after_cancel: BaseException | None = None
+        self.cancelled = False
 
     def finish(self, exit_code: int = 0, error: str | None = None) -> None:
         self.run_result = PythonServerRunJobResult(exit_code, error)
@@ -67,8 +69,11 @@ class FakeWorkerProxy:
         try:
             await self.run_gate.wait()
         except asyncio.CancelledError:
+            self.cancelled = True
             if self.hold_after_cancel is not None:
                 await self.hold_after_cancel.wait()
+            if self.error_after_cancel is not None:
+                raise self.error_after_cancel from None
             raise
         if self.run_error is not None:
             raise self.run_error
@@ -270,23 +275,6 @@ async def test_an_early_stop_of_an_empty_key_never_matches_a_job(
     run, worker = await start_job(service, source, "")
     worker.proxy.finish()
     assert (await outcome(run)).reason == "completed"
-
-
-async def test_a_stop_while_the_worker_is_being_acquired_ends_the_job_and_returns_the_worker_clean(
-    service: SupervisorService, source: FakeSource
-) -> None:
-    source.acquire_gate = asyncio.Event()
-    run = asyncio.ensure_future(service.RunJob(request("a")))
-    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
-    assert await service.StopJob(stop("a")) is True
-    source.acquire_gate.set()
-    result = await outcome(run)
-    assert (result.exitCode, result.reason) == (143, "stopped")
-    worker = source.workers[0]
-    assert source.released == [(worker, True)]
-    assert worker.proxy.run_requests == []
-    assert cast(FakeTree, worker.tree).killed is False
-    assert await running_jobs(service) == 0
 
 
 async def test_a_pool_that_has_no_worker_fails_the_job_and_names_the_cause(
@@ -1313,3 +1301,128 @@ async def test_a_job_that_is_not_a_description_is_answered_before_admission(
 
     assert result.reason == "failed"
     assert source.acquire_count == 0
+
+
+def raising_kill(tree: FakeTree) -> None:
+    def kill() -> None:
+        tree.killed = True
+        raise OSError("cannot signal")
+
+    tree.kill = kill  # type: ignore[method-assign]
+
+
+async def test_closing_kills_every_job_even_when_one_kill_raises(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    first, first_worker = await start_job(service, source, "a")
+    second, second_worker = await start_job(service, source, "b")
+    raising_kill(cast(FakeTree, first_worker.tree))
+    collector = _Collector()
+    _service.logger.addHandler(collector)
+    try:
+        await asyncio.wait_for(service.aclose(), WAIT)
+    finally:
+        _service.logger.removeHandler(collector)
+
+    assert cast(FakeTree, second_worker.tree).killed is True
+    assert await running_jobs(service) == 0
+    assert {id(w) for w, _ in source.released} == {id(first_worker), id(second_worker)}
+    assert (await outcome(second)).reason == "killed"
+    kills = [r for r in collector.records if r.getMessage().startswith("Killing")]
+    assert len(kills) == 1
+    assert kills[0].getMessage() == "Killing the worker of job a failed"
+    assert kills[0].levelno == logging.WARNING
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_a_stop_ends_a_job_that_waits_for_a_worker(
+    service: SupervisorService, source: FakeSource, force: bool
+) -> None:
+    source.acquire_gate = asyncio.Event()
+    run = asyncio.ensure_future(service.RunJob(request("a")))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+
+    assert await asyncio.wait_for(service.StopJob(stop("a", force=force)), WAIT) is True
+
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (143, "stopped")
+    assert source.acquire_cancelled == 1
+    assert await running_jobs(service) == 0
+    assert source.released == []
+
+
+async def test_a_worker_handed_out_as_the_stop_arrives_goes_back_clean(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    source.acquire_gate = asyncio.Event()
+    run = asyncio.ensure_future(service.RunJob(request("a")))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+    source.acquire_gate.set()
+    await asyncio.sleep(0)
+
+    assert await service.StopJob(stop("a")) is True
+
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (143, "stopped")
+    assert len(source.released) == 1
+    assert source.released[0][1] is True
+    assert source.released[0][0].proxy.run_requests == []
+    assert await running_jobs(service) == 0
+
+
+async def test_a_wait_cancelled_by_closing_is_still_answered_as_shutting_down(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    source.acquire_gate = asyncio.Event()
+    run = asyncio.ensure_future(service.RunJob(request("a")))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+    closing = asyncio.ensure_future(service.aclose())
+    await service.StopJob(stop("a"))
+    await asyncio.wait_for(closing, WAIT)
+
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error == "The server is shutting down"
+
+
+def its_call(service: SupervisorService, key: str = "a") -> "asyncio.Future[Any]":
+    call = service._jobs[(key, None)].call
+    assert call is not None
+    return call
+
+
+def exception_was_read(call: "asyncio.Future[Any]") -> bool:
+    return call.done() and not call._log_traceback
+
+
+async def test_a_call_that_fails_after_the_client_left_is_read(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source)
+    call = its_call(service)
+    worker.proxy.error_after_cancel = RuntimeError("broken as the client left")
+    run.cancel()
+    await settle()
+    await asyncio.wait_for(service.aclose(), WAIT)
+
+    assert exception_was_read(call)
+
+
+async def test_a_call_left_behind_by_an_unexpected_failure_is_cancelled(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = sampled(source, Probe(0))
+    calls: list["asyncio.Future[Any]"] = []
+
+    def broken(job: Any, *args: Any) -> Any:
+        calls.append(job.call)
+        raise RuntimeError("cannot sample")
+
+    monkeypatch.setattr(service, "_sample", broken)
+
+    result = await asyncio.wait_for(service.RunJob(request("a")), WAIT)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert len(calls) == 1
+    assert calls[0].cancelled() is True
+    assert await running_jobs(service) == 0
