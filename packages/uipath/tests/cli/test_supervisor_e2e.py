@@ -713,7 +713,43 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(
-                run_request(project, key, "block", seconds=1)
+                run_request(project, key, "block", seconds=0.2)
+            )
+            pids = await read_pids(project, key)
+            assert result.reason == "completed"
+            assert await gone(pids["child"], 20)
+            assert await gone(pids["worker"], 20)
+
+
+@pytest.mark.timeout(120)
+async def test_a_child_left_behind_by_a_finished_job_ends_with_the_default_reuse_limit(
+    project: Path, worker_model: str
+) -> None:
+    key = job_key(162)
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, key, "block", seconds=0.2)
+            )
+            pids = await read_pids(project, key)
+            assert result.reason == "completed"
+            assert await gone(pids["child"], 20)
+            assert await gone(pids["worker"], 20)
+
+
+@pytest.mark.timeout(120)
+async def test_a_child_started_just_before_its_job_ends_does_not_outlive_its_worker(
+    project: Path, worker_model: str
+) -> None:
+    key = job_key(163)
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, key, "block", seconds=0.01)
             )
             pids = await read_pids(project, key)
             assert result.reason == "completed"
@@ -845,8 +881,8 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
     assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
     start = baseline.usage.peakMemoryMb
     a_key, b_key = job_key(172), job_key(173)
-    started = time.monotonic()
-    a, b = await asyncio.gather(
+    started_at = time.monotonic()
+    a_task = asyncio.ensure_future(
         client.proxy.RunJob(
             run_request(
                 folder(a_key),
@@ -856,10 +892,14 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
                 mib=400,
                 job=PythonJobSettings(memoryLimitMb=start + 200),
             )
-        ),
-        client.proxy.RunJob(run_request(folder(b_key), b_key, "sleep", seconds=3)),
+        )
     )
-    a_elapsed = time.monotonic() - started
+    b_task = start_gated(client, folder, b_key)
+    a = await a_task
+    a_elapsed = time.monotonic() - started_at
+    assert b_task.done() is False
+    release_job(folder(b_key), b_key)
+    b = await b_task
     info = await client.proxy.GetServerInfo()
     assert (a.exitCode, a.reason) == (137, "memory_limit")
     assert b.reason == "completed"
@@ -894,3 +934,47 @@ async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neig
     assert other.done() is False
     release_job(folder(neighbour), neighbour)
     assert (await other).reason == "completed"
+
+
+@pytest.mark.timeout(120)
+async def test_ready_workers_killed_from_outside_do_not_stop_the_next_jobs(
+    folder: Folders, barrier: Path, worker_model: str
+) -> None:
+    keys = [job_key(191), job_key(192)]
+    with running_supervisor(
+        max_jobs=2, spares=2, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+
+        def ready_workers() -> list[int]:
+            if worker_model == "spawn":
+                return worker_pids_of(own.process.pid)
+            templates = template_pids(own)
+            return descendants_of(templates[0]) if templates else []
+
+        await until(lambda: len(ready_workers()) >= 2, 60)
+        victims = set(ready_workers())
+        for pid in victims:
+            with contextlib.suppress(OSError):
+                kill_process(pid)
+        await until(
+            lambda: not any(pid_alive(pid) for pid in victims),
+            30,
+            "the killed ready workers are still alive",
+        )
+
+        async with RecordingClient(own.pipe_name) as client:
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(
+                            folder(key),
+                            key,
+                            "barrier",
+                            directory=str(barrier),
+                            count=2,
+                        )
+                    )
+                    for key in keys
+                )
+            )
+    assert [r.reason for r in results] == ["completed"] * 2

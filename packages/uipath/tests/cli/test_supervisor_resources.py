@@ -1,14 +1,16 @@
-import asyncio
 import os
 import subprocess
 import sys
-import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
-from tests.cli.utils.supervisor import ScanClock
+from tests.cli.utils.supervisor import (  # noqa: F401
+    ScanClock,
+    no_default_event_loop,
+    until,
+)
 from uipath._cli._supervisor import _process_tree, _resources
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
@@ -33,8 +35,9 @@ ALLOCATING_CHILD = """
 import os, sys, time
 
 directory = sys.argv[1]
+deadline = time.time() + 100
 open(os.path.join(directory, "ready"), "w").close()
-while not os.path.exists(os.path.join(directory, "trigger")):
+while not os.path.exists(os.path.join(directory, "trigger")) and time.time() < deadline:
     time.sleep(0.02)
 size = 200 * 1024 * 1024
 block = bytearray(size)
@@ -53,13 +56,36 @@ child = subprocess.Popen(
         sys.executable,
         "-c",
         "import os, sys, time\\n"
-        "while not os.path.exists(os.path.join(sys.argv[1], 'end-child')):\\n"
+        "end = time.time() + 100\\n"
+        "while time.time() < end and not os.path.exists("
+        "os.path.join(sys.argv[1], 'end-child')):\\n"
         "    time.sleep(0.02)",
         directory,
     ]
 )
 open(os.path.join(directory, "ready"), "w").close()
 child.wait()
+time.sleep(600)
+"""
+
+
+FORKING_PARENT = """
+import os, sys, time
+
+directory = sys.argv[1]
+size = 100 * 1024 * 1024
+block = bytearray(size)
+for offset in range(0, size, 4096):
+    block[offset] = 1
+child = os.fork()
+if child == 0:
+    open(os.path.join(directory, "child"), "w").write(str(os.getpid()))
+    deadline = time.time() + 100
+    while not os.path.exists(os.path.join(directory, "trigger")) and time.time() < deadline:
+        time.sleep(0.02)
+    for offset in range(0, size, 4096):
+        block[offset] = 2
+    open(os.path.join(directory, "done"), "w").close()
 time.sleep(600)
 """
 
@@ -77,14 +103,6 @@ def python_command(script: str, directory: Path) -> tuple[list[str], dict[str, s
 async def start(script: str, directory: Path) -> SpawnedTree:
     command, env = python_command(script, directory)
     return await spawn_tree(command, env)
-
-
-async def until(condition: Callable[[], bool], timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("the condition did not hold in time")
-        await asyncio.sleep(0.05)
 
 
 async def until_exists(path: Path) -> None:
@@ -320,3 +338,27 @@ def test_the_poll_interval_is_half_a_second() -> None:
 
 def test_the_scan_is_reused_for_half_the_poll_interval() -> None:
     assert _process_tree._SCAN_MAX_AGE_SECONDS == MEMORY_POLL_SECONDS / 2
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_pages_a_forked_child_shares_with_its_parent_are_not_private(
+    tmp_path: Path, trees: list[SpawnedTree]
+) -> None:
+    tree = await start(FORKING_PARENT, tmp_path)
+    trees.append(tree)
+    await until(
+        lambda: (
+            (tmp_path / "child").exists() and (tmp_path / "child").stat().st_size > 0
+        )
+    )
+    child = int((tmp_path / "child").read_text())
+
+    shared = private_bytes([child])
+    (tmp_path / "trigger").touch()
+    await until_exists(tmp_path / "done")
+    written = private_bytes([child])
+
+    assert shared is not None and written is not None
+    assert shared < 30 * 1024 * 1024
+    assert written > 80 * 1024 * 1024

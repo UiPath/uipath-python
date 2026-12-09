@@ -302,39 +302,41 @@ async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_workers_pids_hold_the_worker(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
     forget_process_scan()
 
     assert worker.tree.pids() == [worker.tree.pid]
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_worker_is_listed_when_the_kept_scan_predates_it(
-    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+    shared_factory: ForkFactory,
+    shared_workers: list[Worker],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await factory.start()
     monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
     forget_process_scan()
     process_group_members(os.getpid())
 
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     assert worker.tree.pids() == [worker.tree.pid]
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_workers_pids_are_empty_after_it_exited(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     worker.tree.kill()
     assert await worker.tree.wait(10) == 137
