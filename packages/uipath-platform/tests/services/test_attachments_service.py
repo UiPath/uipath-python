@@ -1,7 +1,9 @@
 import asyncio
+import io
 import json
 import os
 import shutil
+import threading
 import uuid
 from typing import TYPE_CHECKING, Any, Generator, Tuple
 
@@ -1371,3 +1373,98 @@ class TestBlobTransfers:
 
         assert (tmp_path / "sync.md").read_bytes() == b"draft"
         assert (tmp_path / "async.md").read_bytes() == b"draft"
+
+    async def test_a_failed_blob_transfer_does_not_restore_a_local_copy(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+        temp_attachments_dir: str,
+        local_attachment_file: Tuple[uuid.UUID, str, str],
+    ) -> None:
+        key, _, _ = local_attachment_file
+        service._temp_dir = temp_attachments_dir
+        blob_url = "https://acct.blob.core.windows.net/c/attachment-404-draft"
+        blob_uri_response["BlobFileAccess"]["Uri"] = blob_url
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=f"{attachment_api}({key})", method="GET", json=blob_uri_response
+            )
+            httpx_mock.add_response(url=blob_url, method="GET", status_code=503)
+        sync_destination = tmp_path / "sync.md"
+        async_destination = tmp_path / "async.md"
+
+        with pytest.raises(Exception) as sync_raised:
+            service.download(key=key, destination_path=str(sync_destination))
+        with pytest.raises(Exception) as async_raised:
+            await service.download_async(
+                key=key, destination_path=str(async_destination)
+            )
+
+        assert "503" in str(sync_raised.value.__cause__)
+        assert "503" in str(async_raised.value.__cause__)
+        assert not sync_destination.exists()
+        assert not async_destination.exists()
+
+    async def test_a_failed_delete_does_not_remove_the_local_copy(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        temp_attachments_dir: str,
+    ) -> None:
+        key = uuid.UUID("40404040-4040-4040-4040-404040404040")
+        local_copy = os.path.join(temp_attachments_dir, f"{key}_draft.md")
+        with open(local_copy, "w") as file:
+            file.write("draft")
+        service._temp_dir = temp_attachments_dir
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=f"{attachment_api}({key})", method="DELETE", status_code=400
+            )
+
+        with pytest.raises(Exception) as sync_raised:
+            service.delete(key=key)
+        with pytest.raises(Exception) as async_raised:
+            await service.delete_async(key=key)
+
+        assert "400" in str(sync_raised.value.__cause__)
+        assert "400" in str(async_raised.value.__cause__)
+        assert os.path.exists(local_copy)
+
+    async def test_upload_async_reads_the_source_file_off_the_event_loop(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source_file = tmp_path / "draft.md"
+        source_file.write_bytes(b"draft")
+        opened_on: list[threading.Thread] = []
+        real_open = io.open
+
+        def recording_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(file) == str(source_file):
+                opened_on.append(threading.current_thread())
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", recording_open)
+        httpx_mock.add_response(
+            url=attachment_api, method="POST", json=blob_uri_response
+        )
+        httpx_mock.add_response(
+            url=blob_uri_response["BlobFileAccess"]["Uri"],
+            method="PUT",
+            status_code=201,
+        )
+
+        await service.upload_async(name="draft.md", source_path=str(source_file))
+
+        assert opened_on
+        assert threading.current_thread() not in opened_on
+        assert httpx_mock.get_requests()[-1].content == b"draft"

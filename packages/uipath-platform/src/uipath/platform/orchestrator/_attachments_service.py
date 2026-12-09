@@ -22,6 +22,7 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
+from ..errors import EnrichedException
 
 
 def _upload_attachment_input_processor(inputs: dict[str, Any]) -> dict[str, Any]:
@@ -35,6 +36,14 @@ def _upload_attachment_input_processor(inputs: dict[str, Any]) -> dict[str, Any]
         else:
             processed_inputs["content"] = "<Redacted Binary Content>"
     return processed_inputs
+
+
+def _is_not_found(error: Exception) -> bool:
+    if isinstance(error, EnrichedException):
+        return error.status_code == 404
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code == 404
+    return False
 
 
 def _raise_for_blob_status(response: Response) -> None:
@@ -312,7 +321,7 @@ class AttachmentsService(FolderContext, BaseService):
             return attachment_name
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
@@ -434,7 +443,7 @@ class AttachmentsService(FolderContext, BaseService):
             return attachment_name
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
@@ -710,19 +719,18 @@ class AttachmentsService(FolderContext, BaseService):
 
         if source_path:
             # Upload from file
-            with open(source_path, "rb") as file:
-                file_content = file.read()
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    await self.request_async(
-                        "PUT", upload_uri, headers=headers, content=file_content
-                    )
-                else:
-                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                        _raise_for_blob_status(
-                            await client.put(
-                                upload_uri, headers=headers, content=file_content
-                            )
+            file_content = await anyio.Path(source_path).read_bytes()
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                await self.request_async(
+                    "PUT", upload_uri, headers=headers, content=file_content
+                )
+            else:
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    _raise_for_blob_status(
+                        await client.put(
+                            upload_uri, headers=headers, content=file_content
                         )
+                    )
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -911,7 +919,7 @@ class AttachmentsService(FolderContext, BaseService):
             )
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
@@ -983,7 +991,7 @@ class AttachmentsService(FolderContext, BaseService):
             )
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
