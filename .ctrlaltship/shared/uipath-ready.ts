@@ -7,12 +7,17 @@ const WAIT_MS = 30_000;
 const DEADLINE_MINUTES = 30;
 const MOST_OTHERS = 3;
 
+export const UIPATH_READY_STAGE = {
+  id: "uipath-ready",
+  title: "UiPath ready",
+  detail: "Check that UiPath accepts the runner's login. Allow uipath in the Inbox when it asks.",
+};
+
 export type UipathReadiness = { readonly ready: true } | { readonly ready: false; readonly reason: string };
 
 /** Checks UiPath from the uipath environment until it accepts the runner's login, the check stops, or the deadline. */
 export function uipathReady(ctx: WorkflowContext, workspace: Workspace): Promise<UipathReadiness> {
-  const display = { title: "UiPath ready", detail: "Check that UiPath accepts the runner's login. Allow uipath in the Inbox when it asks.", group: true };
-  return ctx.stage("uipath-ready", display, async (ctx) => {
+  return ctx.stage(UIPATH_READY_STAGE.id, { ...UIPATH_READY_STAGE, group: true }, async (ctx) => {
     const deadline = (await ctx.now()) + DEADLINE_MINUTES * 60_000;
     let others = 0;
     for (let attempt = 1; ; attempt += 1) {

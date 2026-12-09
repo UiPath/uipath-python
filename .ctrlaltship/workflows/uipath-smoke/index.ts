@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { commands, defineWorkflow, repository, TASK_REPOSITORY } from "@ctrlaltship/sdk";
 import { LLM_CLIENT_FIX, UIPATH_ENV, UIPATH_ENVIRONMENT } from "../../reproduction.js";
-import { uipathReady } from "../../shared/uipath-ready.js";
+import { UIPATH_READY_STAGE, uipathReady } from "../../shared/uipath-ready.js";
 
 const REPOSITORY = "UiPath/uipath-agents-python";
 const RUN_AGENT =
@@ -12,6 +12,7 @@ export const uipathSmoke = defineWorkflow({
   display: { title: "UiPath smoke test", detail: "Runs the calculator example with uipath run in the uipath container environment." },
   inputs: z.object({ connection: z.string().default("github") }),
   needs: { connections: ["github"], environments: [UIPATH_ENVIRONMENT] },
+  stages: [UIPATH_READY_STAGE],
   async run(ctx) {
     await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const checkout = repository.checkout({ repository: REPOSITORY, revision: { branch: "main" }, access: "write" });

@@ -25,6 +25,7 @@ import { verifySuggestions } from "./operations.js";
 import { reproduceFindings } from "./reproducer.js";
 import { readPullRequestAuthorAssociation } from "./reproduction-operations.js";
 import { mayUseUipath } from "../../shared/reproduction-trust.js";
+import { UIPATH_READY_STAGE } from "../../shared/uipath-ready.js";
 import { postedReview, selectThreadsToAutoResolve, type BuiltPostedReview } from "./posted-review.js";
 import { describePublishedReview, describeReviewSnapshot, presentReviews } from "./presentation.js";
 import { buildReviewAssignments, collapseShardedReviews, type ReviewerSpecialist, type ReviewPassAssignment } from "./sharding.js";
@@ -106,7 +107,7 @@ export const reviewPullRequest = defineWorkflow({
     ],
     environments: [when(equals(input("reproduce"), true), UIPATH_ENVIRONMENT)],
   },
-  stages: Object.values(stages),
+  stages: [...Object.values(stages), { ...UIPATH_READY_STAGE, optional: true }],
   async run(ctx, input) {
     await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const sourceOutcome = await readPullRequestSource(ctx, stages.source, input);
