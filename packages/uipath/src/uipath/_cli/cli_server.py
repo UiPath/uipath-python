@@ -257,6 +257,27 @@ def server(
         if given
     ]
     http_option_given = bool(http_options_given)
+    if fork_template:
+        if control_fd is None:
+            raise click.UsageError("--fork-template needs --control-fd")
+        if worker:
+            raise click.UsageError("--fork-template cannot be combined with --worker")
+        if switched_on_by_flag:
+            raise click.UsageError(
+                "--fork-template cannot be combined with --supervisor"
+            )
+        if http_option_given:
+            raise click.UsageError(
+                "--fork-template serves no HTTP: drop --client-socket, "
+                "--server-socket, --port and --tcp"
+            )
+        if not _fork_template_supported():
+            raise click.UsageError("--fork-template is supported on Linux only")
+        from ._supervisor._template import run_template
+
+        _ensure_runtime_initialized()
+        run_template(control_fd, output_socket)
+        return
     if worker:
         if switched_on_by_flag:
             raise click.UsageError("--worker cannot be combined with --supervisor")

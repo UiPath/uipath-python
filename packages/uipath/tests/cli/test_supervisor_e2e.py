@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 from tests.cli.utils.supervisor import (  # noqa: F401
+    THREAD_MODULE,
     TOKEN_ENV,
     RecordingClient,
     SupervisorProcess,
@@ -23,6 +25,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     job_key,
     kill_process,
     make_project,
+    names_returning,
     no_default_event_loop,
     no_workers_of,
     output_path,
@@ -31,7 +34,8 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     release_job,
     run_request,
     running_supervisor,
-    until,
+    template_pids,
+    write_module,
 )
 from uipath._cli._server_contract import (
     PythonServerRunRequest,

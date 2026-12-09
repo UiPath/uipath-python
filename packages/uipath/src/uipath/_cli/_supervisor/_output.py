@@ -4,7 +4,11 @@ import asyncio
 import codecs
 import contextlib
 import logging
-import queue
+import os
+import shutil
+import socket
+import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -53,7 +57,11 @@ class OutputHub:
         self._queued_chars = 0
         self._chars_lock = threading.Lock()
         self._closed = False
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._expected: dict[str, Worker] = {}
+        self._server: asyncio.AbstractServer | None = None
+        self._directory: str | None = None
+        self._path: str | None = None
 
     def watch(self, worker: Worker, output: asyncio.StreamReader) -> None:
         """Emit `[<label>] <line>` for each line of `output` until it ends.
@@ -110,18 +118,20 @@ class OutputHub:
         return path
 
     async def aclose(self) -> None:
-        """Let the watched outputs reach their end for a while, then stop reading.
-
-        The lines already queued get up to the same time to be written; this returns
-        even when the writer is stuck.
-        """
+        """Let the watched outputs reach their end for a while, then stop reading."""
+        if self._server is not None:
+            self._server.close()
+            self._server = None
         tasks = list(self._tasks)
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=_CLOSE_WAIT_SECONDS)
             for task in pending:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self._stop_writer()
+        if self._directory is not None:
+            shutil.rmtree(self._directory, ignore_errors=True)
+            self._directory = None
+            self._path = None
 
     async def _stop_writer(self) -> None:
         if self._closed:
@@ -196,9 +206,7 @@ class OutputHub:
             self._queued_chars += len(text)
             return True
 
-    async def _pump(
-        self, label: Callable[[], str], output: asyncio.StreamReader, head: bytes = b""
-    ) -> None:
+    async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
         decoder = codecs.getincrementaldecoder(WORKER_OUTPUT_ENCODING)(errors="replace")
         pending = ""
         pending_label: str | None = None

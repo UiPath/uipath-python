@@ -2,12 +2,14 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 from uipath_ipc import NamedPipeClientTransport, NamedPipeServerTransport
 
+from tests.cli.utils import supervisor as helpers
 from tests.cli.utils.supervisor import (  # noqa: F401
     gone,
     no_default_event_loop,

@@ -74,6 +74,7 @@ class Worker:
     proxy: Any = None
     jobs_run: int = 0
     label: str = ""
+    single_use: bool = False
     ready_since: float = 0.0
     capabilities: frozenset[str] = frozenset()
 
