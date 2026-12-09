@@ -36,6 +36,17 @@ def _upload_attachment_input_processor(inputs: dict[str, Any]) -> dict[str, Any]
     return processed_inputs
 
 
+def _raise_for_blob_status(response: Response) -> None:
+    if response.is_success:
+        return
+    url = response.request.url.copy_with(query=None)
+    raise httpx.HTTPStatusError(
+        f"Blob storage returned {response.status_code} for {url}",
+        request=response.request,
+        response=response,
+    )
+
+
 class AttachmentsService(FolderContext, BaseService):
     """Service for managing UiPath attachments.
 
@@ -282,18 +293,18 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             }
 
-            with open(destination_path, "wb") as file:
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    response = self.request(
-                        "GET", download_uri, headers=headers, stream=True
-                    )
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                response = self.request("GET", download_uri, headers=headers)
+                with open(destination_path, "wb") as file:
                     for chunk in response.iter_bytes(chunk_size=8192):
                         file.write(chunk)
-                else:
-                    with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        with client.stream(
-                            "GET", download_uri, headers=headers
-                        ) as response:
+            else:
+                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                    with client.stream(
+                        "GET", download_uri, headers=headers
+                    ) as response:
+                        _raise_for_blob_status(response)
+                        with open(destination_path, "wb") as file:
                             for chunk in response.iter_bytes(chunk_size=8192):
                                 file.write(chunk)
 
@@ -400,18 +411,20 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             }
 
-            with open(destination_path, "wb") as file:
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    response = await self.request_async(
-                        "GET", download_uri, headers=headers, stream=True
-                    )
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                response = await self.request_async(
+                    "GET", download_uri, headers=headers
+                )
+                with open(destination_path, "wb") as file:
                     async for chunk in response.aiter_bytes(chunk_size=8192):
                         file.write(chunk)
-                else:
-                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                        async with client.stream(
-                            "GET", download_uri, headers=headers
-                        ) as response:
+            else:
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    async with client.stream(
+                        "GET", download_uri, headers=headers
+                    ) as response:
+                        _raise_for_blob_status(response)
+                        with open(destination_path, "wb") as file:
                             async for chunk in response.aiter_bytes(chunk_size=8192):
                                 file.write(chunk)
 
@@ -560,7 +573,11 @@ class AttachmentsService(FolderContext, BaseService):
                     )
                 else:
                     with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        client.put(upload_uri, headers=headers, content=file_content)
+                        _raise_for_blob_status(
+                            client.put(
+                                upload_uri, headers=headers, content=file_content
+                            )
+                        )
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -571,7 +588,9 @@ class AttachmentsService(FolderContext, BaseService):
                 self.request("PUT", upload_uri, headers=headers, content=content)
             else:
                 with httpx.Client(**get_httpx_client_kwargs()) as client:
-                    client.put(upload_uri, headers=headers, content=content)
+                    _raise_for_blob_status(
+                        client.put(upload_uri, headers=headers, content=content)
+                    )
 
         return attachment_key
 
@@ -696,7 +715,11 @@ class AttachmentsService(FolderContext, BaseService):
                     )
                 else:
                     with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        client.put(upload_uri, headers=headers, content=file_content)
+                        _raise_for_blob_status(
+                            client.put(
+                                upload_uri, headers=headers, content=file_content
+                            )
+                        )
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -709,7 +732,9 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             else:
                 with httpx.Client(**get_httpx_client_kwargs()) as client:
-                    client.put(upload_uri, headers=headers, content=content)
+                    _raise_for_blob_status(
+                        client.put(upload_uri, headers=headers, content=content)
+                    )
 
         return attachment_key
 

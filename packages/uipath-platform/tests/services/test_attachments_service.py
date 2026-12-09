@@ -1207,3 +1207,129 @@ def test_attachments_service_conforms_to_attachments_protocol(
 
     conforming: AttachmentsProtocol = service
     assert isinstance(conforming, AttachmentsProtocol)
+
+
+class TestBlobTransfers:
+    @pytest.fixture
+    def attachment_api(self, base_url: str, org: str, tenant: str) -> str:
+        return f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments"
+
+    @pytest.mark.parametrize("source", ["content", "file"])
+    async def test_upload_raises_when_the_blob_rejects_it(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+        source: str,
+    ) -> None:
+        source_file = tmp_path / "draft.md"
+        source_file.write_text("draft")
+        arguments: dict[str, Any] = (
+            {"content": "draft"}
+            if source == "content"
+            else {"source_path": str(source_file)}
+        )
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=attachment_api, method="POST", json=blob_uri_response
+            )
+            httpx_mock.add_response(
+                url=blob_uri_response["BlobFileAccess"]["Uri"],
+                method="PUT",
+                status_code=403,
+            )
+
+        with pytest.raises(Exception, match="403"):
+            service.upload(name="draft.md", **arguments)
+        with pytest.raises(Exception, match="403"):
+            await service.upload_async(name="draft.md", **arguments)
+
+    async def test_download_raises_without_writing_the_error_body(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        key = uuid.UUID(blob_uri_response["Id"])
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=f"{attachment_api}({key})", method="GET", json=blob_uri_response
+            )
+            httpx_mock.add_response(
+                url=blob_uri_response["BlobFileAccess"]["Uri"],
+                method="GET",
+                status_code=403,
+                content=b"<Error>AuthorizationFailure</Error>",
+            )
+        sync_destination = tmp_path / "sync.md"
+        async_destination = tmp_path / "async.md"
+
+        with pytest.raises(Exception) as sync_raised:
+            service.download(key=key, destination_path=str(sync_destination))
+        with pytest.raises(Exception) as async_raised:
+            await service.download_async(
+                key=key, destination_path=str(async_destination)
+            )
+
+        assert "403" in str(sync_raised.value.__cause__)
+        assert "403" in str(async_raised.value.__cause__)
+        assert not sync_destination.exists()
+        assert not async_destination.exists()
+
+    async def test_a_failed_upload_does_not_reveal_the_blob_signature(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+    ) -> None:
+        signed = (
+            "https://acct.blob.core.windows.net/c/draft.md?sv=2024&sp=cw&sig=SECRETSIG"
+        )
+        blob_uri_response["BlobFileAccess"]["Uri"] = signed
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=attachment_api, method="POST", json=blob_uri_response
+            )
+            httpx_mock.add_response(url=signed, method="PUT", status_code=503)
+
+        with pytest.raises(Exception) as sync_raised:
+            service.upload(name="draft.md", content="draft")
+        with pytest.raises(Exception) as async_raised:
+            await service.upload_async(name="draft.md", content="draft")
+
+        for raised in (sync_raised, async_raised):
+            assert "503" in str(raised.value)
+            assert "SECRETSIG" not in str(raised.value)
+
+    async def test_download_restores_a_blob_that_needs_auth(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        key = uuid.UUID(blob_uri_response["Id"])
+        blob_uri_response["BlobFileAccess"]["RequiresAuth"] = True
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=f"{attachment_api}({key})", method="GET", json=blob_uri_response
+            )
+            httpx_mock.add_response(
+                url=blob_uri_response["BlobFileAccess"]["Uri"],
+                method="GET",
+                content=b"draft",
+            )
+
+        service.download(key=key, destination_path=str(tmp_path / "sync.md"))
+        await service.download_async(
+            key=key, destination_path=str(tmp_path / "async.md")
+        )
+
+        assert (tmp_path / "sync.md").read_bytes() == b"draft"
+        assert (tmp_path / "async.md").read_bytes() == b"draft"
