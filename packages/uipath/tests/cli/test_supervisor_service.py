@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import subprocess
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
@@ -9,6 +11,9 @@ import pytest
 
 from tests.cli.utils.supervisor import (  # noqa: F401
     FakeTree,
+    ScanClock,
+    end_group,
+    gone,
     no_default_event_loop,
     settle,
     until,
@@ -22,12 +27,16 @@ from uipath._cli._server_contract import (
     PythonServerStopJobRequest,
     runtime_version,
 )
-from uipath._cli._supervisor import _service
+from uipath._cli._supervisor import _process_tree, _service
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     KILL_CONFIRM_SECONDS,
 )
 from uipath._cli._supervisor._pool import Worker, WorkerUnavailable
+from uipath._cli._supervisor._process_tree import (
+    forget_process_scan,
+    process_group_members,
+)
 from uipath._cli._supervisor._service import SupervisorService
 
 WAIT = 5.0
@@ -1591,6 +1600,54 @@ async def test_processes_that_were_there_before_the_job_are_not_left_behind_by_i
 
     assert result.reason == "completed"
     assert source.released == [(worker, True)]
+
+
+class GroupTree(FakeTree):
+    def pids(self) -> list[int]:
+        return process_group_members(self.pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process groups are Linux")
+async def test_a_process_started_after_the_kept_scan_is_left_behind_by_the_job(
+    service: SupervisorService,
+    source: FakeSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = (
+        "import subprocess, sys, time; sys.stdin.readline(); "
+        "child = subprocess.Popen(['sleep', '60']); "
+        "print(child.pid, flush=True); time.sleep(60)"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert leader.stdin is not None and leader.stdout is not None
+    child_pid: int | None = None
+    try:
+        monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
+        forget_process_scan()
+        source.make_tree = lambda: GroupTree(pid=leader.pid)
+        run, worker = await start_job(service, source)
+        leader.stdin.write(b"go\n")
+        leader.stdin.flush()
+        child_pid = int(leader.stdout.readline())
+        worker.proxy.finish()
+
+        result = await outcome(run)
+
+        assert result.reason == "completed"
+        assert source.released == [(worker, False)]
+    finally:
+        forget_process_scan()
+        end_group(leader.pid)
+        leader.wait()
+        leader.stdin.close()
+        leader.stdout.close()
+        if child_pid is not None:
+            assert await gone(child_pid, 10)
 
 
 async def test_the_tree_is_read_in_a_thread_before_and_after_the_job(

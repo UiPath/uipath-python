@@ -713,7 +713,7 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(
-                run_request(project, key, "block", seconds=1)
+                run_request(project, key, "block", seconds=0.2)
             )
             pids = await read_pids(project, key)
             assert result.reason == "completed"
@@ -731,7 +731,25 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_the_default_reuse
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(
-                run_request(project, key, "block", seconds=1)
+                run_request(project, key, "block", seconds=0.2)
+            )
+            pids = await read_pids(project, key)
+            assert result.reason == "completed"
+            assert await gone(pids["child"], 20)
+            assert await gone(pids["worker"], 20)
+
+
+@pytest.mark.timeout(120)
+async def test_a_child_started_just_before_its_job_ends_does_not_outlive_its_worker(
+    project: Path, worker_model: str
+) -> None:
+    key = job_key(163)
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, key, "block", seconds=0.01)
             )
             pids = await read_pids(project, key)
             assert result.reason == "completed"
