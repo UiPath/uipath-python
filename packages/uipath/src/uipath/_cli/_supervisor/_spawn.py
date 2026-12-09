@@ -3,7 +3,7 @@
 import os
 
 from ._output import OutputHub
-from ._pool import Worker, attach, new_worker_identity
+from ._pool import Worker, attach, new_worker_identity, read_output_to_end
 from ._process_tree import remove_stale_pipe, server_command, spawn_tree
 
 
@@ -55,8 +55,11 @@ class SpawnFactory:
             await attach(worker)
         except BaseException:
             tree.kill()
-            tree.close()
-            remove_stale_pipe(pipe_name)
+            try:
+                await read_output_to_end(tree)
+            finally:
+                tree.close()
+                remove_stale_pipe(pipe_name)
             raise
         return worker
 

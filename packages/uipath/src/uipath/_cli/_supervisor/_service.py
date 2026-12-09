@@ -71,6 +71,11 @@ class _Job:
     finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+def _read_outcome(call: "asyncio.Future[Any]") -> None:
+    if not call.cancelled():
+        call.exception()
+
+
 def _stopped() -> PythonServerRunJobResult:
     return PythonServerRunJobResult(
         EXIT_CODE_STOPPED, "Stopped on request", JobEndReason.STOPPED
@@ -192,6 +197,8 @@ class SupervisorService(IPythonRuntimeServer):
         job.stop_requested = True
         worker = job.worker
         if worker is None:
+            if job.acquiring is not None:
+                job.acquiring.cancel()
             return True
         if not request.forceStop and await self._stop_gracefully(job, worker):
             return True
@@ -234,6 +241,8 @@ class SupervisorService(IPythonRuntimeServer):
         finally:
             job.acquiring = None
         if pending.cancelled():
+            if job.stop_requested and not self._closing:
+                return _stopped()
             return _failed("The server is shutting down")
         error = pending.exception()
         if error is not None:
