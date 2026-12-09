@@ -318,6 +318,28 @@ class TestSkippingAndEdgeCases:
         d = _details(_precision(["cat", "dog"]).evaluate(results))
         assert d.n_total == 3 and d.n_scored == 1 and d.n_skipped == 2
 
+    def test_non_string_labels_match_their_str_form(self) -> None:
+        # ExactMatch justifications hold JSON values, so a boolean output
+        # arrives as True; it must still match the "true" class.
+        results = [
+            EvaluationResultDto(
+                score=1.0,
+                details=BaseEvaluatorJustification(
+                    expected=True, actual=True
+                ).model_dump(),
+            ),
+            EvaluationResultDto(
+                score=0.0,
+                details=BaseEvaluatorJustification(
+                    expected=False, actual=True
+                ).model_dump(),
+            ),
+        ]
+        d = _details(_precision(["true", "false"]).evaluate(results))
+        assert d.n_scored == 2 and d.n_skipped == 0
+        assert _pc(d)["true"].tp == 1
+        assert _pc(d)["true"].fp == 1
+
     def test_case_insensitive(self) -> None:
         results = [_result("Cat", "CAT"), _result("DOG", "dog")]
         d = _details(_precision(["cat", "dog"]).evaluate(results))

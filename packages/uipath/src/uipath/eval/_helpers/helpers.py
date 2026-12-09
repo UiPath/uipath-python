@@ -1,11 +1,18 @@
 """Helper functions for evaluation process."""
 
 import functools
+import json
+import logging
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
+
+from pydantic import JsonValue
+from pydantic_core import to_json
 
 from ..models import ErrorEvaluationResult, EvaluationResult
+
+logger = logging.getLogger(__name__)
 
 
 def is_empty_value(value: Any) -> bool:
@@ -35,6 +42,17 @@ def is_empty_value(value: Any) -> bool:
     return False
 
 
+def to_json_value(value: Any) -> JsonValue:
+    """Return a JSON-compatible copy of value for an evaluator justification.
+
+    Models are dumped, tuples and sets become lists, NaN and infinity become
+    null, and anything the JSON encoder cannot represent falls back to ``str()``.
+    """
+    return cast(
+        JsonValue, json.loads(to_json(value, fallback=str, inf_nan_mode="null"))
+    )
+
+
 def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
     """Decorator to track evaluation metrics and handle errors gracefully."""
 
@@ -44,9 +62,9 @@ def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
         try:
             result = await func(*args, **kwargs)
         except Exception as e:
-            result = ErrorEvaluationResult(
-                details="Exception thrown by evaluator: {}".format(e),
-                evaluation_time=time.time() - start_time,
+            logger.warning("Evaluator raised an exception", exc_info=True)
+            result = ErrorEvaluationResult.from_exception(
+                e, evaluation_time=time.time() - start_time
             )
         end_time = time.time()
         execution_time = end_time - start_time
