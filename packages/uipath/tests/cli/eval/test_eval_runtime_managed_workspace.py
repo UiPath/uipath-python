@@ -218,6 +218,40 @@ async def test_eval_item_keeps_a_suspended_result_when_cleanup_fails(
     assert "runtime close failed" in cleanup_log.text
 
 
+class StoppedWhileClosingRuntime(FileRuntime):
+    async def dispose(self) -> None:
+        await super().dispose()
+        raise asyncio.CancelledError()
+
+
+async def test_eval_item_stopped_while_closing_keeps_the_stop_when_the_delete_fails(
+    sdk: FakeSdk,
+    trace_manager: UiPathTraceManager,
+    workspaces: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def locked(path: str) -> None:
+        raise PermissionError(f"{path} is in use")
+
+    monkeypatch.setattr(
+        "uipath.runtime.workspace.workspace.shutil", SimpleNamespace(rmtree=locked)
+    )
+    context = await _eval_context()
+    eval_runtime = UiPathEvalRuntime(
+        context,
+        WorkspaceFactory(
+            StoppedWhileClosingRuntime(write="draft"), storage=MemoryStorage()
+        ),
+        trace_manager,
+        EventBus(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await eval_runtime.execute_runtime(
+            context.evaluation_set.evaluations[0], str(uuid.uuid4())
+        )
+
+
 async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
