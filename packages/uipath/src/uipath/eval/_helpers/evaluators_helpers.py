@@ -639,7 +639,7 @@ def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
     if isinstance(workload_output, str):
         return workload_output
     try:
-        return json.dumps(workload_output)
+        return json.dumps(workload_output, ensure_ascii=False)
     except (TypeError, ValueError):
         return str(workload_output)
 

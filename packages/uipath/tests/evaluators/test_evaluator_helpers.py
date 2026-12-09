@@ -1303,6 +1303,11 @@ class TestTraceToStrAgentOutput:
 
         assert history.strip() == "Agent Output:\nArgentina"
 
+    def test_non_ascii_output_stays_readable(self) -> None:
+        history = trace_to_str([], workload_output={"answer": "¿cómo estás?"})
+
+        assert '"answer": "¿cómo estás?"' in history
+
     def test_output_omitted_when_not_supplied(self) -> None:
         history = trace_to_str([self._web_search_span()])
 
