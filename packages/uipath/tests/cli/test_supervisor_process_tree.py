@@ -265,6 +265,8 @@ async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as
 ):
     process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
+        # Windows reuses pids; an earlier test may have recorded this one.
+        helpers._first_seen.pop(process.pid, None)
         assert pid_alive(process.pid) is True
 
         helpers._first_seen[process.pid] = time.time() - 3600
