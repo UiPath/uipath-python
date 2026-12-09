@@ -7,6 +7,7 @@ import click
 from dotenv import dotenv_values, load_dotenv
 
 from uipath._cli._utils._context import CliContext
+from uipath._cli._utils._httpx_no_proxy_patch import remove_unsupported_no_proxy_entries
 from uipath._utils._logs import setup_logging
 from uipath.platform.constants import DOTENV_FILE, ENV_JOB_KEY
 
@@ -132,6 +133,7 @@ def _warn_dotenv_conflicts(dotenv_path: str) -> None:
 
 
 load_environment_variables()
+remove_unsupported_no_proxy_entries()
 add_cwd_to_path()
 
 

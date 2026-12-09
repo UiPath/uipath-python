@@ -3,6 +3,7 @@
 import math
 from typing import Any, Tuple
 
+from .._helpers._edit_distance import levenshtein_distance
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -157,7 +158,7 @@ class JsonSimilarityEvaluator(
         total = 1.0
         if not expected_string and not actual_string:
             return 1.0, total
-        distance = self._levenshtein(expected_string, actual_string)
+        distance = levenshtein_distance(expected_string, actual_string)
         max_length = max(len(expected_string), len(actual_string))
         similarity = 1.0 - (distance / max_length) if max_length else 1.0
         similarity = max(0.0, min(1.0, similarity))
@@ -171,30 +172,6 @@ class JsonSimilarityEvaluator(
         if isinstance(token_node, list):
             return sum(self._count_leaves(child_value) for child_value in token_node)
         return 1.0
-
-    def _levenshtein(self, source_text: str, target_text: str) -> int:
-        if not source_text:
-            return len(target_text)
-        if not target_text:
-            return len(source_text)
-        source_len, target_len = len(source_text), len(target_text)
-        distance_matrix = [[0] * (target_len + 1) for _ in range(source_len + 1)]
-        for row_idx in range(source_len + 1):
-            distance_matrix[row_idx][0] = row_idx
-        for col_idx in range(target_len + 1):
-            distance_matrix[0][col_idx] = col_idx
-        for row_idx in range(1, source_len + 1):
-            for col_idx in range(1, target_len + 1):
-                substitution_cost = (
-                    0 if source_text[row_idx - 1] == target_text[col_idx - 1] else 1
-                )
-                distance_matrix[row_idx][col_idx] = min(
-                    distance_matrix[row_idx - 1][col_idx] + 1,  # deletion
-                    distance_matrix[row_idx][col_idx - 1] + 1,  # insertion
-                    distance_matrix[row_idx - 1][col_idx - 1]
-                    + substitution_cost,  # substitution
-                )
-        return distance_matrix[source_len][target_len]
 
     def _is_number(self, value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool)

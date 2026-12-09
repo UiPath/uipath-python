@@ -4,6 +4,8 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import version
+from logging import Logger
 from queue import Empty, Queue
 from unittest.mock import MagicMock, patch
 
@@ -714,6 +716,52 @@ class TestTelemetryClient:
         """Clean up after each test."""
         _TelemetryClient._initialized = False
 
+    def test_emitted_method_event(self, monkeypatch):
+        from uipath.telemetry import _track
+
+        provider = MagicMock()
+        monkeypatch.setattr(_track, "_logger", Logger(__name__))
+        monkeypatch.setenv("UIPATH_TELEMETRY_DISABLED", "false")
+        monkeypatch.setenv("UIPATH_TELEMETRY_ENABLED", "true")
+        monkeypatch.setenv("UIPATH_TENANT_ID", "tenant")
+        monkeypatch.setenv("UIPATH_ORGANIZATION_ID", "org")
+        monkeypatch.setenv("UIPATH_URL", "https://example.com")
+        monkeypatch.setattr(_track, "_get_project_key", lambda: "project")
+        with (
+            patch(
+                "uipath._cli._utils._common.get_claim_from_token", return_value="user"
+            ),
+            patch(
+                "opentelemetry.instrumentation.logging.handler.get_logger_provider",
+                return_value=provider,
+            ),
+        ):
+            _TelemetryClient._track_method(
+                "example",
+                {
+                    "custom": "value",
+                    "code.file.path": "private.py",
+                    "code.function.name": "private",
+                    "code.line.number": 42,
+                },
+            )
+
+        emit = provider.get_logger.return_value.emit
+        emit.assert_called_once()
+        (event,) = emit.call_args.args
+        assert event.body == "Sdk.Example"
+        assert event.attributes == {
+            "custom": "value",
+            "APPLICATION_INSIGHTS_EVENT_MARKER_ATTRIBUTE": True,
+            "CloudTenantId": "tenant",
+            "CloudOrganizationId": "org",
+            "CloudUrl": "https://example.com",
+            "ApplicationName": "UiPath.Sdk",
+            "SdkVersion": version("uipath"),
+            "CloudUserId": "user",
+            "ProjectKey": "project",
+        }
+
     def test_is_enabled_default_true(self):
         """Test that telemetry is enabled by default."""
         with patch.dict(os.environ, {}, clear=True):
@@ -738,6 +786,33 @@ class TestTelemetryClient:
 
         with patch.dict(os.environ, {"UIPATH_TELEMETRY_ENABLED": "False"}):
             assert _TelemetryClient._is_enabled() is False
+
+    def test_is_enabled_false_when_telemetry_disabled(self):
+        """UIPATH_TELEMETRY_DISABLED=true turns telemetry off."""
+        with patch.dict(os.environ, {"UIPATH_TELEMETRY_DISABLED": "true"}, clear=True):
+            assert _TelemetryClient._is_enabled() is False
+
+    def test_disabled_wins_over_enabled(self):
+        """UIPATH_TELEMETRY_DISABLED=true wins over UIPATH_TELEMETRY_ENABLED=true."""
+        env = {"UIPATH_TELEMETRY_DISABLED": "True", "UIPATH_TELEMETRY_ENABLED": "true"}
+        with patch.dict(os.environ, env, clear=True):
+            assert _TelemetryClient._is_enabled() is False
+
+    def test_disabled_not_true_keeps_telemetry_on(self):
+        """Any other UIPATH_TELEMETRY_DISABLED value leaves the default in place."""
+        for value in ("false", "", "0"):
+            with patch.dict(
+                os.environ, {"UIPATH_TELEMETRY_DISABLED": value}, clear=True
+            ):
+                assert _TelemetryClient._is_enabled() is True
+
+    def test_track_event_sends_nothing_when_telemetry_disabled(self):
+        """No event reaches the App Insights client when telemetry is disabled."""
+        with patch.dict(os.environ, {"UIPATH_TELEMETRY_DISABLED": "true"}, clear=True):
+            with patch.object(_AppInsightsEventClient, "track_event") as mock_track:
+                _TelemetryClient.track_event("test_event", {"key": "value"})
+
+                mock_track.assert_not_called()
 
     @patch.object(_TelemetryClient, "_is_enabled", return_value=False)
     def test_track_event_disabled(self, mock_is_enabled):
