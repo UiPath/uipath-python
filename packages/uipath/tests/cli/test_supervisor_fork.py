@@ -27,6 +27,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     names_returning,
     no_default_event_loop,
     pid_alive,
+    python_path_with,
     settle,
     start_ticks_of,
     until,
@@ -254,7 +255,7 @@ def preload_in_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             f"{module_name}_loader",
             names_returning(module_name),
         )
-        monkeypatch.setenv("PYTHONPATH", str(directory))
+        monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
 
     return install
 

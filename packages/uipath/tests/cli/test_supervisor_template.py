@@ -32,6 +32,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     names_returning,
     no_default_event_loop,
     pid_alive,
+    python_path_with,
     read_pids,
     run_request,
     running_template,
@@ -184,7 +185,7 @@ def test_the_template_reports_a_preload_that_starts_a_thread(
         names_returning("tpl_thread_module"),
     )
 
-    started = start_template({"PYTHONPATH": str(directory)})
+    started = start_template({"PYTHONPATH": python_path_with(directory)})
 
     assert started.ready["threads"] == 2
 
@@ -209,7 +210,7 @@ def test_a_connection_error_in_the_preload_ends_the_template_with_its_traceback(
         "--fork-template", "--control-fd", str(child_end.fileno())
     )
     env = dict(base_env if base_env is not None else os.environ)
-    env["PYTHONPATH"] = str(directory)
+    env["PYTHONPATH"] = python_path_with(directory)
     try:
         process = subprocess.Popen(
             command,
@@ -249,7 +250,7 @@ def test_a_module_marked_not_fork_safe_is_left_out(
         names_returning("tpl_thread_module"),
     )
 
-    started = start_template({"PYTHONPATH": str(directory)})
+    started = start_template({"PYTHONPATH": python_path_with(directory)})
 
     assert started.ready["threads"] == 1
 
@@ -269,7 +270,10 @@ def test_a_module_named_in_the_environment_is_left_out(
     )
 
     started = start_template(
-        {"PYTHONPATH": str(directory), NOT_FORK_SAFE_ENV: "tpl_thread_module"}
+        {
+            "PYTHONPATH": python_path_with(directory),
+            NOT_FORK_SAFE_ENV: "tpl_thread_module",
+        }
     )
 
     assert started.ready["threads"] == 1
@@ -376,7 +380,7 @@ def test_a_fork_that_fails_is_reported_and_the_template_keeps_serving(
         "tpl_fail_loader",
         names_returning("tpl_fail_one_fork"),
     )
-    started = start_template({"PYTHONPATH": str(directory)})
+    started = start_template({"PYTHONPATH": python_path_with(directory)})
 
     failed = started.request_fork("w1", pipe)
     forked = started.fork("w2", pipe)

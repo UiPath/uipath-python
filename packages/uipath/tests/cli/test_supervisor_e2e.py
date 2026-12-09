@@ -324,7 +324,7 @@ async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
         spares=1,
         env={
             "UIPATH_SERVER_WORKER_MODEL": worker_model,
-            "UIPATH_SERVER_STOP_TIMEOUT_SECONDS": "2",
+            "UIPATH_SERVER_STOP_TIMEOUT_SECONDS": "1",
         },
     ) as own:
         first = RecordingClient(own.pipe_name)
@@ -347,7 +347,7 @@ async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
                 result = await second.proxy.RunJob(resend)
                 if "already running" in (result.error or ""):
                     refused.append(result)
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.1)
                     continue
                 worker_alive_when_accepted = pid_alive(first_worker)
                 accepted = result
@@ -652,12 +652,13 @@ async def test_workers_do_not_outlive_a_killed_supervisor(
     folder: Folders, worker_model: str
 ) -> None:
     key = job_key(151)
+    mode = "block" if worker_model == "fork" or not on_linux else "hold"
     with running_supervisor(
         max_jobs=2, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             running = asyncio.ensure_future(
-                client.proxy.RunJob(run_request(folder(key), key, "block"))
+                client.proxy.RunJob(run_request(folder(key), key, mode))
             )
             pids = await read_pids(folder(key), key)
             below = descendants_of(own.process.pid) if on_linux else []
@@ -842,7 +843,7 @@ async def test_an_unsafe_preload_makes_the_server_use_spares(
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(
-                run_request(project, job_key(261), "sleep", seconds=1)
+                run_request(project, job_key(261), "sleep", seconds=0.2)
             )
             info = await client.proxy.GetServerInfo()
     assert result.reason == "completed"

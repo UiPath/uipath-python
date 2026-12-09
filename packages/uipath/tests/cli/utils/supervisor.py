@@ -208,6 +208,12 @@ def end_group(pid: int) -> None:
     os.killpg(pid, signal.SIGKILL)
 
 
+def python_path_with(directory: Path) -> str:
+    """`PYTHONPATH` that finds modules in `directory` and keeps what is inherited."""
+    inherited = os.environ.get("PYTHONPATH")
+    return os.pathsep.join(part for part in (str(directory), inherited) if part)
+
+
 def write_module(directory: Path, name: str, source: str) -> None:
     (directory / f"{name}.py").write_text(textwrap.dedent(source))
 
@@ -487,7 +493,10 @@ async def hold(input: Input) -> dict:
         json.dump({"worker": os.getpid(), "child": child.pid}, f)
     os.replace(path + ".tmp", path)
     logger.info("%s start pid=%s", input.key, os.getpid())
-    await asyncio.sleep(input.seconds or 600)
+    try:
+        await asyncio.sleep(input.seconds or 600)
+    finally:
+        child.kill()
     return {"pid": os.getpid()}
 
 
