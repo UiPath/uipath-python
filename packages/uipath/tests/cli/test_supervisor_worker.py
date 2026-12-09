@@ -1,16 +1,27 @@
+import ast
 import asyncio
+import inspect
+import json
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import unique_pipe, with_proxy
-from uipath._cli._supervisor import _worker
+from tests.cli.utils.supervisor import (  # noqa: F401
+    fresh_server_state,
+    no_default_event_loop,
+    unique_pipe,
+    with_proxy,
+)
+from uipath._cli._supervisor import _template, _worker
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
+
+pytestmark = pytest.mark.usefixtures("fresh_server_state")
 
 
 def _serve_in_background(pipe_name: str, **kwargs: Any) -> threading.Thread:
@@ -225,3 +236,91 @@ async def test_run_worker_passes_the_parent_pid_on(
     assert received["pipe_name"] == "p"
     assert received["parent_pid"] == 4242
     assert received["on_detach"] is _worker._exit_even_if_a_job_is_stuck
+
+
+SERVING_SCRIPT = """
+import asyncio
+import json
+import os
+import sys
+import time
+
+from uipath._cli._supervisor._process_tree import remove_stale_pipe
+from uipath._cli._supervisor._worker import import_worker_modules, serve_worker
+
+pipe = sys.argv[1]
+PIPE_ROOT = chr(92) * 2 + "." + chr(92) + "pipe" + chr(92)
+path = (
+    PIPE_ROOT + pipe
+    if sys.platform == "win32"
+    else os.path.join(os.environ.get("TMPDIR") or "/tmp", "CoreFxPipe_" + pipe)
+)
+import_worker_modules()
+before = set(sys.modules)
+
+
+async def main() -> None:
+    task = asyncio.ensure_future(serve_worker(pipe, attach_timeout=60))
+    deadline = time.monotonic() + 60
+    while not os.path.exists(path):
+        assert time.monotonic() < deadline, "the worker never served"
+        assert not task.done(), "the worker stopped"
+        await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+asyncio.run(main())
+added = sorted(
+    name
+    for name in set(sys.modules) - before
+    if name.split(".")[0] in ("uipath", "uipath_ipc")
+)
+remove_stale_pipe(pipe)
+print(json.dumps(added))
+"""
+
+
+@pytest.mark.timeout(120)
+def test_a_worker_imports_nothing_of_its_own_once_the_preload_function_ran(
+    pipe: str,
+) -> None:
+    command, env = server_command()
+    interpreter = command[0]
+    result = subprocess.run(
+        [interpreter, "-c", SERVING_SCRIPT, pipe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=100,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == []
+
+
+def _imported_modules(function: Any) -> set[str]:
+    package = function.__module__.rsplit(".", 1)[0]
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                names.add(f"{package}.{node.module}")
+            elif node.module is not None:
+                names.add(node.module)
+    return names
+
+
+@pytest.mark.parametrize("function", [_worker.serve_worker, _template._fork_worker])
+def test_every_module_a_worker_imports_when_it_starts_is_named_by_the_preload(
+    function: Any,
+) -> None:
+    imported = _imported_modules(function)
+
+    assert imported
+    assert imported <= set(_worker.WORKER_MODULES)

@@ -2734,7 +2734,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.15.23"
+version = "2.15.24"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },

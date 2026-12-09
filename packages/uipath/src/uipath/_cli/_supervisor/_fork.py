@@ -98,8 +98,8 @@ class ForkedTree:
         """Whether the worker is still running."""
         if self._exited.done():
             return False
-        if not self._control.gone:
-            return True
+        if self.pid <= 0:
+            return not self._control.gone
         return self._running()
 
     def kill(self) -> None:
@@ -335,7 +335,9 @@ class ForkFactory:
         Raises:
             TemplateGone: When the template is gone and cannot be restarted, or the
                 factory is closed.
-            WorkerUnavailable: When the template cannot fork or does not answer.
+            WorkerUnavailable: When the template cannot fork or does not answer; a
+                template that does not answer is ended, and the next call starts a
+                new one.
         """
         restarted = False
         while True:
@@ -403,7 +405,7 @@ class ForkFactory:
         return control
 
     async def _launch(self) -> _Control:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover
             raise TemplateGone("forked workers need Linux")
         ours, theirs = socket.socketpair()
         process: SpawnedTree | None = None
@@ -484,7 +486,7 @@ class ForkFactory:
         self._output.expect(worker)
         try:
             await control.send({"op": "fork", "workerId": worker_id, "pipe": pipe_name})
-            await self._answered(answer)
+            await self._answered(answer, control)
             await attach(worker)
         except BaseException:
             answer.cancel()
@@ -495,10 +497,13 @@ class ForkFactory:
             raise
         return worker
 
-    async def _answered(self, answer: "asyncio.Future[dict[str, Any] | None]") -> None:
+    async def _answered(
+        self, answer: "asyncio.Future[dict[str, Any] | None]", control: _Control
+    ) -> None:
         try:
             event = await asyncio.wait_for(answer, FORK_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
+            control.terminate()
             raise WorkerUnavailable(
                 f"the fork template did not answer within {FORK_TIMEOUT_SECONDS:g}s"
             ) from None

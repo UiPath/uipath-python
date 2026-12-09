@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextlib
+import inspect
 import itertools
 import json
 import os
@@ -19,6 +20,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Awaitable, Callable, TypeVar
 
+import pytest
 from uipath_ipc import IpcClient, NamedPipeClientTransport
 
 from uipath._cli._job_api import (
@@ -45,6 +47,11 @@ HEAVY = (
     "uipath._cli.cli_run",
     "uipath._cli.cli_debug",
     "uipath._cli.cli_eval",
+    "uipath._cli._job_token",
+    "uipath.agent",
+    "uipath.eval",
+    "uipath.runtime",
+    "uipath.tracing",
 )
 
 _pipe_counter = itertools.count(1)
@@ -75,7 +82,30 @@ async def with_proxy(
             await client.aclose()
 
 
+_first_seen: dict[int, float] = {}
+_FILETIME_UNIX_EPOCH = 116444736000000000
+_CLOCK_SLACK_SECONDS = 0.1
+
+
+def note_pid(pid: int) -> int:
+    """Remember when the helpers first met `pid`, so a recycled pid can be told apart."""
+    _first_seen.setdefault(pid, time.time())
+    return pid
+
+
+def _windows_process_created_at(kernel32: Any, handle: int) -> float | None:
+    from ctypes import byref, c_void_p, wintypes
+
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not kernel32.GetProcessTimes(c_void_p(handle), *(byref(t) for t in times)):
+        return None
+    ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    return (ticks - _FILETIME_UNIX_EPOCH) / 1e7
+
+
 def pid_alive(pid: int) -> bool:
+    note_pid(pid)
+    seen = _first_seen[pid]
     if sys.platform == "win32":
         import ctypes
 
@@ -86,7 +116,10 @@ def pid_alive(pid: int) -> bool:
             return False
         code = ctypes.c_uint32()
         kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+        created = _windows_process_created_at(kernel32, handle)
         kernel32.CloseHandle(ctypes.c_void_p(handle))
+        if created is not None and created > seen + _CLOCK_SLACK_SECONDS:
+            return False
         return code.value == 259
     try:
         with open(f"/proc/{pid}/status") as f:
@@ -111,7 +144,7 @@ async def read_pid(path: Path, timeout: float = 10.0) -> int:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            return int(path.read_text())
+            return note_pid(int(path.read_text()))
         except (OSError, ValueError):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"no pid in {path}") from None
@@ -157,6 +190,12 @@ def end_group(pid: int) -> None:
     if sys.platform == "win32":
         raise RuntimeError("process groups are a Linux matter here")
     os.killpg(pid, signal.SIGKILL)
+
+
+def python_path_with(directory: Path) -> str:
+    """`PYTHONPATH` that finds modules in `directory` and keeps what is inherited."""
+    inherited = os.environ.get("PYTHONPATH")
+    return os.pathsep.join(part for part in (str(directory), inherited) if part)
 
 
 def write_module(directory: Path, name: str, source: str) -> None:
@@ -321,6 +360,13 @@ def end_process(pid: int) -> None:
     os.kill(pid, signal.SIGKILL)
 
 
+def kill_process(pid: int) -> None:
+    if sys.platform == "win32":
+        os.kill(pid, signal.SIGTERM)
+    else:
+        os.kill(pid, signal.SIGKILL)
+
+
 def group_of(pid: int) -> int:
     if sys.platform == "win32":
         raise RuntimeError("process groups are a Linux matter here")
@@ -333,9 +379,57 @@ async def connect(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter
     return await asyncio.open_unix_connection(path)
 
 
+@pytest.fixture(autouse=True, scope="session")
+def no_default_event_loop() -> None:
+    # pytest-asyncio creates the main thread's default loop on demand when none was
+    # ever set and never closes it; the next asyncio.run drops it unclosed.
+    asyncio.set_event_loop(None)
+
+
+@pytest.fixture
+def fresh_server_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uipath._cli import _server_core, cli_server_ipc
+    from uipath._cli._server_core import _ServerState
+
+    state = _ServerState()
+    monkeypatch.setattr(_server_core, "_state", state)
+    monkeypatch.setattr(cli_server_ipc, "_state", state)
+
+
 async def settle() -> None:
     for _ in range(20):
         await asyncio.sleep(0)
+
+
+def wait_without_yielding(condition: Callable[[], bool], timeout: float = 30.0) -> None:
+    """Poll `condition()` on this thread, never yielding to the event loop."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        time.sleep(0.001)
+
+
+async def until(
+    condition: Callable[[], bool | Awaitable[bool]],
+    timeout: float = 30.0,
+    message: str = "",
+) -> None:
+    """Wait until `condition()` holds; fail with `message` once `timeout` passes.
+
+    The condition may be a plain function or a coroutine function.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        holds = condition()
+        if inspect.isawaitable(holds):
+            holds = await holds
+        if holds:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                message or f"the condition did not hold within {timeout} seconds"
+            )
+        await asyncio.sleep(0.01)
 
 
 JOB_SCRIPT = """
@@ -363,6 +457,8 @@ class Input:
     value: str = ""
     set: bool = False
     names: str = ""
+    directory: str = ""
+    count: int = 0
 
 
 async def sleep(input: Input) -> dict:
@@ -372,7 +468,43 @@ async def sleep(input: Input) -> dict:
     return {"pid": os.getpid()}
 
 
+async def hold(input: Input) -> dict:
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"]
+    )
+    path = "pids-" + input.key + ".json"
+    with open(path + ".tmp", "w") as f:
+        json.dump({"worker": os.getpid(), "child": child.pid}, f)
+    os.replace(path + ".tmp", path)
+    logger.info("%s start pid=%s", input.key, os.getpid())
+    try:
+        await asyncio.sleep(input.seconds or 600)
+    finally:
+        child.kill()
+    return {"pid": os.getpid()}
+
+
 def main(input: Input) -> dict:
+    if input.mode == "barrier":
+        open(os.path.join(input.directory, input.key), "w").close()
+        logger.info("%s start pid=%s", input.key, os.getpid())
+        deadline = time.time() + (input.seconds or 60)
+        while len(os.listdir(input.directory)) < input.count:
+            if time.time() > deadline:
+                raise RuntimeError(
+                    "%d of %d jobs ran at once"
+                    % (len(os.listdir(input.directory)), input.count)
+                )
+            time.sleep(0.02)
+        return {"pid": os.getpid()}
+    if input.mode == "gate":
+        logger.info("%s start pid=%s", input.key, os.getpid())
+        deadline = time.time() + (input.seconds or 120)
+        while not os.path.exists("release-" + input.key):
+            if time.time() > deadline:
+                raise RuntimeError("the job was never released")
+            time.sleep(0.02)
+        return {"pid": os.getpid()}
     if input.mode == "block":
         child = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(600)"]
@@ -405,12 +537,15 @@ def main(input: Input) -> dict:
     if input.mode == "big":
         return {"data": "x" * (input.mib * 1024 * 1024)}
     if input.mode == "token":
-        time.sleep(input.seconds)
-        payload = os.environ["UNATTENDED_USER_ACCESS_TOKEN"].split(".")[1]
-        claims = json.loads(
-            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-        )
-        return {"subject": claims["sub"]}
+        deadline = time.time() + (input.seconds or 60)
+        while True:
+            payload = os.environ["UNATTENDED_USER_ACCESS_TOKEN"].split(".")[1]
+            claims = json.loads(
+                base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+            )
+            if claims["sub"].startswith("renewed-for-") or time.time() > deadline:
+                return {"subject": claims["sub"]}
+            time.sleep(0.05)
     if input.mode == "print":
         print("marker-" + input.key, flush=True)
         return {"pid": os.getpid()}
@@ -419,7 +554,7 @@ def main(input: Input) -> dict:
 
 TOKEN_ENV = "UNATTENDED_USER_ACCESS_TOKEN"
 
-_ASYNC_MODES = {"sleep"}
+_ASYNC_MODES = {"sleep", "hold"}
 
 
 def job_key(n: int) -> str:
@@ -430,9 +565,21 @@ def make_project(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "main.py").write_text(JOB_SCRIPT)
     (root / "uipath.json").write_text(
-        json.dumps({"functions": {"main": "main.py:main", "sleep": "main.py:sleep"}})
+        json.dumps(
+            {
+                "functions": {
+                    "main": "main.py:main",
+                    "sleep": "main.py:sleep",
+                    "hold": "main.py:hold",
+                }
+            }
+        )
     )
     return root
+
+
+def release_job(project: Path, key: str) -> None:
+    (project / f"release-{key}").write_text("")
 
 
 def output_path(project: Path, key: str) -> Path:
@@ -444,7 +591,9 @@ async def read_pids(project: Path, key: str, timeout: float = 30.0) -> dict[str,
     path = project / f"pids-{key}.json"
     while True:
         try:
-            return {k: int(v) for k, v in json.loads(path.read_text()).items()}
+            return {
+                k: note_pid(int(v)) for k, v in json.loads(path.read_text()).items()
+            }
         except (OSError, ValueError):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"no pids in {path}") from None
@@ -468,7 +617,7 @@ def run_request(
     input_file.write_text(
         json.dumps({"key": key, "mode": mode, "seconds": seconds, **extra})
     )
-    entry = "sleep" if mode in _ASYNC_MODES else "main"
+    entry = mode if mode in _ASYNC_MODES else "main"
     return PythonServerRunRequest(
         jobKey=key,
         resumeVersion=resume_version,
