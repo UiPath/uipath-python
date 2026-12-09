@@ -397,12 +397,16 @@ def test_run_disposes_the_governed_runtime_when_storage_setup_fails(
 def test_debug_keeps_the_cancellation_when_a_later_cleanup_step_fails(
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    runtime = FileRuntime(write="draft", status=UiPathRuntimeStatus.SUSPENDED)
+    runtime = FileRuntime(
+        write="draft",
+        status=UiPathRuntimeStatus.SUSPENDED,
+        close_error="runtime close failed",
+    )
     factory = WorkspaceFactory(runtime, storage=MemoryStorage())
     bridge = CancelledDisconnectBridge()
 
@@ -410,62 +414,69 @@ def test_debug_keeps_the_cancellation_when_a_later_cleanup_step_fails(
         _invoke_debug(runner, temp_dir, factory, bridge=bridge)
 
     assert runtime.disposed
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" in cleanup_log.text
 
 
-def test_run_reports_the_agent_error_when_workspace_cleanup_also_fails(
+def test_run_reports_the_agent_error_when_cleanup_also_fails(
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    runtime = FileRuntime(write="draft", fail="agent failed")
+    runtime = FileRuntime(
+        write="draft", fail="agent failed", close_error="runtime close failed"
+    )
     factory = WorkspaceFactory(runtime, storage=MemoryStorage())
 
     with runner.isolated_filesystem(temp_dir=temp_dir):
         result = _invoke_run(runner, factory, "{}")
 
     assert "agent failed" in result.output
-    assert "is in use" not in result.output
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" not in result.output
+    assert "runtime close failed" in cleanup_log.text
     assert runtime.disposed
     assert factory.disposed
 
 
-def test_run_disposes_the_factory_when_workspace_cleanup_fails(
+def test_run_disposes_the_factory_when_the_runtime_fails_to_close(
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
 ) -> None:
-    factory = WorkspaceFactory(FileRuntime(write="draft"), storage=MemoryStorage())
+    factory = WorkspaceFactory(
+        FileRuntime(write="draft", close_error="runtime close failed"),
+        storage=MemoryStorage(),
+    )
 
     with runner.isolated_filesystem(temp_dir=temp_dir):
         result = _invoke_run(runner, factory, "{}")
 
-    assert "is in use" in result.output
+    assert "runtime close failed" in result.output
     assert factory.disposed
 
 
-def test_debug_reports_the_agent_error_when_workspace_cleanup_also_fails(
+def test_debug_reports_the_agent_error_when_cleanup_also_fails(
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    runtime = FileRuntime(write="draft", fail="agent failed")
+    runtime = FileRuntime(
+        write="draft", fail="agent failed", close_error="runtime close failed"
+    )
     factory = WorkspaceFactory(runtime, storage=MemoryStorage())
 
     result = _invoke_debug(runner, temp_dir, factory)
 
     assert "agent failed" in result.output
-    assert "is in use" not in result.output
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" not in result.output
+    assert "runtime close failed" in cleanup_log.text
     assert runtime.disposed
     assert factory.disposed
 
@@ -508,23 +519,23 @@ def test_job_uploads_and_cleans_up_the_workspace_once(
 
 
 @pytest.mark.parametrize("command", ["run", "debug"])
-def test_stopped_job_stays_stopped_when_workspace_cleanup_fails(
+def test_stopped_job_stays_stopped_when_cleanup_fails(
     command: str,
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    runtime = StoppedRuntime(write="draft")
+    runtime = StoppedRuntime(write="draft", close_error="runtime close failed")
     factory = WorkspaceFactory(runtime, storage=MemoryStorage())
 
     with pytest.raises(asyncio.CancelledError):
         _invoke(command, runner, temp_dir, factory)
 
     assert runtime.disposed
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" in cleanup_log.text
 
 
 def test_debug_reports_the_agent_error_when_the_factory_fails_to_close(
@@ -549,12 +560,12 @@ def test_debug_reports_the_agent_error_when_the_factory_fails_to_close(
 def test_run_stopped_while_closing_the_factory_keeps_an_earlier_cleanup_failure(
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    runtime = FileRuntime(write="draft")
+    runtime = FileRuntime(write="draft", close_error="runtime close failed")
     factory = FactoryStoppedWhileClosing(runtime, storage=MemoryStorage())
 
     with pytest.raises(asyncio.CancelledError):
@@ -562,7 +573,7 @@ def test_run_stopped_while_closing_the_factory_keeps_an_earlier_cleanup_failure(
 
     assert runtime.disposed
     assert factory.disposed
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" in cleanup_log.text
 
 
 @pytest.mark.parametrize("command", ["run", "debug"])
@@ -602,22 +613,26 @@ def test_run_stopped_while_closing_the_runtime_still_closes_the_factory(
 
 
 @pytest.mark.parametrize("command", ["run", "debug"])
-def test_faulted_job_keeps_its_result_when_workspace_cleanup_fails(
+def test_faulted_job_keeps_its_result_when_cleanup_fails(
     command: str,
     runner: CliRunner,
     temp_dir: str,
-    locked_workspaces: Path,
+    workspaces: Path,
     sdk: FakeSdk,
     job_env: None,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
-    runtime = FileRuntime(write="draft", status=UiPathRuntimeStatus.FAULTED)
+    runtime = FileRuntime(
+        write="draft",
+        status=UiPathRuntimeStatus.FAULTED,
+        close_error="runtime close failed",
+    )
     factory = WorkspaceFactory(runtime, storage=MemoryStorage())
 
     result = _invoke(command, runner, temp_dir, factory)
 
-    assert "is in use" not in result.output
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" not in result.output
+    assert "runtime close failed" in cleanup_log.text
     assert factory.disposed
 
 

@@ -117,10 +117,12 @@ class FileRuntime:
         write: str | None = None,
         status: UiPathRuntimeStatus = UiPathRuntimeStatus.SUCCESSFUL,
         fail: str | None = None,
+        close_error: str | None = None,
     ) -> None:
         self.write = write
         self.status = status
         self.fail = fail
+        self.close_error = close_error
         self.workspace_path: Path | None = None
         self.resumed: bool | None = None
         self.disposals = 0
@@ -162,6 +164,8 @@ class FileRuntime:
 
     async def dispose(self) -> None:
         self.disposals += 1
+        if self.close_error is not None:
+            raise RuntimeError(self.close_error)
 
 
 class StoppedRuntime(FileRuntime):

@@ -133,14 +133,16 @@ async def test_eval_set_run_carries_the_factory_agent_type(
     assert [event.agent_type for event in created] == ["uipath_coded"]
 
 
-async def test_eval_item_keeps_the_agent_error_when_workspace_cleanup_also_fails(
+async def test_eval_item_keeps_the_agent_error_when_cleanup_also_fails(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
-    locked_workspaces: Path,
+    workspaces: Path,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
     context = await _eval_context()
-    runtime = FileRuntime(write="draft", fail="agent failed")
+    runtime = FileRuntime(
+        write="draft", fail="agent failed", close_error="runtime close failed"
+    )
     eval_runtime = UiPathEvalRuntime(
         context,
         WorkspaceFactory(runtime, storage=MemoryStorage()),
@@ -155,20 +157,24 @@ async def test_eval_item_keeps_the_agent_error_when_workspace_cleanup_also_fails
 
     assert str(raised.value.root_exception) == "agent failed"
     assert runtime.disposed
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" in cleanup_log.text
 
 
-async def test_eval_item_keeps_a_faulted_result_when_workspace_cleanup_fails(
+async def test_eval_item_keeps_a_faulted_result_when_cleanup_fails(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
-    locked_workspaces: Path,
+    workspaces: Path,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
     context = await _eval_context()
     eval_runtime = UiPathEvalRuntime(
         context,
         WorkspaceFactory(
-            FileRuntime(write="draft", status=UiPathRuntimeStatus.FAULTED),
+            FileRuntime(
+                write="draft",
+                status=UiPathRuntimeStatus.FAULTED,
+                close_error="runtime close failed",
+            ),
             storage=MemoryStorage(),
         ),
         trace_manager,
@@ -180,7 +186,7 @@ async def test_eval_item_keeps_a_faulted_result_when_workspace_cleanup_fails(
     )
 
     assert output.result.status == UiPathRuntimeStatus.FAULTED
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" in cleanup_log.text
 
 
 async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
@@ -227,11 +233,11 @@ async def test_eval_item_stopped_during_workspace_cleanup_reports_the_stop(
 async def test_eval_item_stopped_while_running_stays_stopped_when_cleanup_fails(
     sdk: FakeSdk,
     trace_manager: UiPathTraceManager,
-    locked_workspaces: Path,
+    workspaces: Path,
     cleanup_log: pytest.LogCaptureFixture,
 ) -> None:
     context = await _eval_context()
-    runtime = StoppedRuntime(write="draft")
+    runtime = StoppedRuntime(write="draft", close_error="runtime close failed")
     eval_runtime = UiPathEvalRuntime(
         context,
         WorkspaceFactory(runtime, storage=MemoryStorage()),
@@ -245,7 +251,7 @@ async def test_eval_item_stopped_while_running_stays_stopped_when_cleanup_fails(
         )
 
     assert runtime.disposed
-    assert "is in use" in cleanup_log.text
+    assert "runtime close failed" in cleanup_log.text
 
 
 class StoppedSlowClosingRuntime(StoppedRuntime, SlowClosingRuntime):
