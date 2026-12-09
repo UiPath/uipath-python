@@ -354,6 +354,7 @@ class SupervisorService(IPythonRuntimeServer):
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)
+        before = None if worker.single_use else await self._read_tree(worker, name)
         job.started_at = time.perf_counter()
         call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
         job.call = call
@@ -370,6 +371,37 @@ class SupervisorService(IPythonRuntimeServer):
                 )
         self._finish(job, clean=clean and not job.killed)
         return result
+
+    async def _read_tree(self, worker: Worker, name: str) -> frozenset[int] | None:
+        try:
+            return frozenset(await asyncio.to_thread(worker.tree.pids))
+        except Exception:
+            logger.warning(
+                "Reading the processes of the worker of job %s failed",
+                name,
+                exc_info=True,
+            )
+            return None
+
+    async def _left_processes(
+        self, worker: Worker, before: frozenset[int] | None, name: str
+    ) -> bool:
+        if before is None:
+            return True
+        # The memory samplers' kept scan can predate a process the job started last.
+        forget_process_scan()
+        after = await self._read_tree(worker, name)
+        if after is None:
+            return True
+        left = after - before
+        if left:
+            logger.info(
+                "Job %s left %d %s behind",
+                name,
+                len(left),
+                "process" if len(left) == 1 else "processes",
+            )
+        return bool(left)
 
     def _with_usage(
         self, job: _Job, result: PythonServerRunJobResult
@@ -622,8 +654,7 @@ class SupervisorService(IPythonRuntimeServer):
         worker = job.worker
         assert worker is not None
         worker.relay.target = None
-        if job.call is not None:
-            job.call.cancel()
+        self._discard_call(job)
         task = asyncio.ensure_future(self._end_vanished(job, worker))
         self._sequences.add(task)
         task.add_done_callback(self._sequences.discard)

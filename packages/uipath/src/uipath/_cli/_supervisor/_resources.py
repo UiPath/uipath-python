@@ -55,7 +55,7 @@ def _linux_private_bytes(pid: int) -> int:
         return 0
 
 
-if sys.platform == "win32":
+if sys.platform == "win32":  # pragma: no cover
     import ctypes
     from ctypes import wintypes
 
