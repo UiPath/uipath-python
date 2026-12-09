@@ -14,6 +14,7 @@ import pytest
 
 from tests.cli.utils.supervisor import (  # noqa: F401
     fresh_server_state,
+    no_default_event_loop,
     unique_pipe,
     with_proxy,
 )

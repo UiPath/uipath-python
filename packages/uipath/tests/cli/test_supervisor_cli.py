@@ -14,7 +14,12 @@ from typing import Any, Iterator
 import pytest
 from click.testing import CliRunner, Result
 
-from tests.cli.utils.supervisor import HEAVY, unique_pipe, with_proxy
+from tests.cli.utils.supervisor import (  # noqa: F401
+    HEAVY,
+    no_default_event_loop,
+    unique_pipe,
+    with_proxy,
+)
 from uipath._cli import _telemetry, cli_server
 from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (

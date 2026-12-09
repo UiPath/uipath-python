@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import (
+from tests.cli.utils.supervisor import (  # noqa: F401
     FAIL_ONE_FORK_MODULE,
     THREAD_MODULE,
     FakeTree,
@@ -30,6 +30,7 @@ from tests.cli.utils.supervisor import (
     job_key,
     make_project,
     names_returning,
+    no_default_event_loop,
     pid_alive,
     read_pids,
     run_request,

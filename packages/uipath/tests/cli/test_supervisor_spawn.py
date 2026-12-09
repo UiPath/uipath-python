@@ -9,7 +9,14 @@ from typing import Any
 import pytest
 
 from tests.cli.test_supervisor_pool import FakeFactory
-from tests.cli.utils.supervisor import FakeTree, connect, gone, settle, until
+from tests.cli.utils.supervisor import (  # noqa: F401
+    FakeTree,
+    connect,
+    gone,
+    no_default_event_loop,
+    settle,
+    until,
+)
 from uipath._cli._supervisor import _output, _spawn
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, WorkerPool, detach

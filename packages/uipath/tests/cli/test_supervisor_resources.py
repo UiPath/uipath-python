@@ -6,7 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.cli.utils.supervisor import ScanClock, until
+from tests.cli.utils.supervisor import (  # noqa: F401
+    ScanClock,
+    no_default_event_loop,
+    until,
+)
 from uipath._cli._supervisor import _process_tree, _resources
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,

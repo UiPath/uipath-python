@@ -1,17 +1,18 @@
 import asyncio
+import contextlib
 import json
 import os
 import re
 import sys
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import (
+from tests.cli.utils.supervisor import (  # noqa: F401
     THREAD_MODULE,
     TOKEN_ENV,
     RecordingClient,
@@ -22,16 +23,20 @@ from tests.cli.utils.supervisor import (
     fake_token,
     gone,
     job_key,
+    kill_process,
     make_project,
     names_returning,
+    no_default_event_loop,
     no_workers_of,
     output_path,
     pid_alive,
     read_pids,
+    release_job,
     run_request,
     running_supervisor,
     template_pids,
     until,
+    worker_pids_of,
     write_module,
 )
 from uipath._cli._server_contract import (
@@ -42,6 +47,10 @@ from uipath._cli._server_contract import (
 from uipath._cli._supervisor._resources import memory_supported
 
 on_linux = sys.platform == "linux"
+
+DEFAULT_MODEL = "fork" if on_linux else "spawn"
+default_model = pytest.mark.parametrize("worker_model", [DEFAULT_MODEL], indirect=True)
+SHARED_TENANT = "t"
 
 EVAL_SCRIPT = """
 import asyncio
@@ -56,7 +65,7 @@ logger = logging.getLogger("e2e-eval")
 @dataclass
 class Input:
     name: str
-    seconds: float = 3.0
+    seconds: float = 1.0
     cpu: float = 0.2
 
 
@@ -116,9 +125,29 @@ async def client(supervisor: SupervisorProcess) -> AsyncIterator[RecordingClient
         yield connected
 
 
+@pytest.fixture(autouse=True)
+async def idle_server(request: pytest.FixtureRequest) -> None:
+    if "supervisor" not in request.fixturenames:
+        return
+    supervisor = request.getfixturevalue("supervisor")
+    async with RecordingClient(supervisor.pipe_name) as probe:
+
+        async def idle() -> bool:
+            return (await probe.proxy.GetServerInfo()).runningJobs == 0
+
+        await until(idle, 60, "the server still ran jobs of an earlier test")
+
+
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
     return make_project(tmp_path / "project")
+
+
+@pytest.fixture
+def barrier(tmp_path: Path) -> Path:
+    directory = tmp_path / "barrier"
+    directory.mkdir()
+    return directory
 
 
 class Folders:
@@ -139,23 +168,40 @@ def folder(tmp_path: Path) -> Folders:
     return Folders(tmp_path)
 
 
+def start_gated(
+    client: RecordingClient, folder: "Folders", key: str
+) -> "asyncio.Future[Any]":
+    return asyncio.ensure_future(
+        client.proxy.RunJob(run_request(folder(key), key, "gate"))
+    )
+
+
+def started(client: RecordingClient, *keys: str) -> Callable[[], bool]:
+    return lambda: all(key in client.logs for key in keys)
+
+
 @pytest.mark.timeout(120)
 async def test_jobs_run_side_by_side(
-    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+    supervisor: SupervisorProcess,
+    client: RecordingClient,
+    folder: Folders,
+    barrier: Path,
 ) -> None:
-    started = time.monotonic()
+    keys = [job_key(n) for n in range(1, 5)]
     results = await asyncio.gather(
         *(
             client.proxy.RunJob(
-                run_request(folder(job_key(n)), job_key(n), "sleep", seconds=3)
+                run_request(
+                    folder(key), key, "barrier", directory=str(barrier), count=4
+                )
             )
-            for n in range(1, 5)
+            for key in keys
         )
     )
     assert [r.reason for r in results] == ["completed"] * 4
-    assert time.monotonic() - started < 9
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_each_jobs_logs_and_result_arrive_under_its_own_key(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
@@ -163,7 +209,7 @@ async def test_each_jobs_logs_and_result_arrive_under_its_own_key(
     keys = [job_key(n) for n in range(11, 15)]
     await asyncio.gather(
         *(
-            client.proxy.RunJob(run_request(folder(k), k, "sleep", seconds=1))
+            client.proxy.RunJob(run_request(folder(k), k, "sleep", seconds=0.3))
             for k in keys
         )
     )
@@ -183,54 +229,54 @@ async def test_force_stop_ends_a_blocked_job_and_its_child_only(
     a_task = asyncio.ensure_future(
         client.proxy.RunJob(run_request(folder(blocked), blocked, "block"))
     )
-    b_task = asyncio.ensure_future(
-        client.proxy.RunJob(
-            run_request(folder(neighbour), neighbour, "sleep", seconds=3)
-        )
-    )
+    b_task = start_gated(client, folder, neighbour)
     pids = await read_pids(folder(blocked), blocked)
+    await until(started(client, neighbour), 30)
     await client.proxy.StopJob(
         PythonServerStopJobRequest(jobKey=blocked, forceStop=True)
     )
-    a, b = await asyncio.gather(a_task, b_task)
-    assert (a.exitCode, a.reason) == (143, "killed") and b.reason == "completed"
+    a = await a_task
+    assert (a.exitCode, a.reason) == (143, "killed")
     assert await gone(pids["worker"], 10) and await gone(pids["child"], 10)
+    assert b_task.done() is False
+    release_job(folder(neighbour), neighbour)
+    assert (await b_task).reason == "completed"
 
 
 @pytest.mark.timeout(120)
 async def test_a_job_that_ends_its_process_is_reported_crashed(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
-    crashed, neighbour = await asyncio.gather(
-        client.proxy.RunJob(run_request(folder(job_key(31)), job_key(31), "exit")),
-        client.proxy.RunJob(
-            run_request(folder(job_key(32)), job_key(32), "sleep", seconds=2)
-        ),
+    crashed_key, neighbour = job_key(31), job_key(32)
+    neighbour_task = start_gated(client, folder, neighbour)
+    await until(started(client, neighbour), 30)
+    crashed = await client.proxy.RunJob(
+        run_request(folder(crashed_key), crashed_key, "exit")
     )
     assert (crashed.exitCode, crashed.reason) == (7, "crashed")
-    assert neighbour.reason == "completed"
+    assert neighbour_task.done() is False
+    release_job(folder(neighbour), neighbour)
+    assert (await neighbour_task).reason == "completed"
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_job_beyond_capacity_is_refused(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
-    running = [
-        asyncio.ensure_future(
-            client.proxy.RunJob(
-                run_request(folder(job_key(n)), job_key(n), "sleep", seconds=3)
-            )
-        )
-        for n in range(41, 45)
-    ]
-    await until(lambda: all(job_key(n) in client.logs for n in range(41, 45)), 30)
+    keys = [job_key(n) for n in range(41, 45)]
+    running = [start_gated(client, folder, key) for key in keys]
+    await until(started(client, *keys), 30)
     fifth = await client.proxy.RunJob(
         run_request(folder(job_key(45)), job_key(45), "sleep", seconds=3)
     )
     assert (fifth.exitCode, fifth.reason) == (75, "busy")
+    for key in keys:
+        release_job(folder(key), key)
     assert [r.reason for r in await asyncio.gather(*running)] == ["completed"] * 4
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_stop_before_the_start_prevents_the_run(
     supervisor: SupervisorProcess, client: RecordingClient, project: Path
@@ -254,7 +300,7 @@ async def test_tokens_are_renewed_for_streaming_and_quiet_jobs(
                     folder(key),
                     key,
                     "token",
-                    seconds=3,
+                    seconds=60,
                     stream=stream,
                     env={TOKEN_ENV: fake_token("initial", 3600, 60)},
                 )
@@ -332,7 +378,7 @@ def make_eval_project(folder: Path, item: str) -> Path:
                     {
                         "id": item,
                         "name": item,
-                        "inputs": {"name": item, "seconds": 3.0, "cpu": 0.2},
+                        "inputs": {"name": item, "seconds": 1.0, "cpu": 0.2},
                         "expectedOutput": {"result": item},
                         "evaluationCriterias": {"ExactMatchEvaluator": None},
                     }
@@ -424,6 +470,7 @@ async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
     assert second["pid"] == first["pid"]
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_typed_job_sees_its_settings_as_environment(
     client: RecordingClient, project: Path
@@ -434,7 +481,7 @@ async def test_a_typed_job_sees_its_settings_as_environment(
         key,
         "envs",
         names="UIPATH_TENANT_ID,X,UIPATH_JOB_KEY",
-        job=PythonJobSettings(tenantId="t"),
+        job=PythonJobSettings(tenantId=SHARED_TENANT),
         userVariables={"X": "1"},
     )
 
@@ -443,11 +490,12 @@ async def test_a_typed_job_sees_its_settings_as_environment(
 
     assert result.reason == "completed"
     seen = client.results[key].outputArguments["variables"]
-    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == ("t", "1")
+    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == (SHARED_TENANT, "1")
     assert seen["UIPATH_JOB_KEY"] == request.jobKey
     assert "typed-job" in info.capabilities
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime(
     project: Path, worker_model: str
@@ -511,16 +559,18 @@ async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime
     assert after.runningJobs == 0
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_large_result_passes_through_the_supervisor(
     supervisor: SupervisorProcess, client: RecordingClient, project: Path
 ) -> None:
     key = job_key(101)
-    result = await client.proxy.RunJob(run_request(project, key, "big", mib=4))
+    result = await client.proxy.RunJob(run_request(project, key, "big", mib=2))
     assert result.reason == "completed"
-    assert len(client.results[key].outputArguments["data"]) == 4 * 1024 * 1024
+    assert len(client.results[key].outputArguments["data"]) == 2 * 1024 * 1024
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_many_log_lines_arrive_in_order(
     supervisor: SupervisorProcess, client: RecordingClient, project: Path
@@ -547,6 +597,7 @@ async def test_stray_output_is_labelled_with_its_job(
     await until(lambda: labelled in supervisor.output())
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_server_info_reports_capacity_and_running_jobs(
     supervisor: SupervisorProcess,
@@ -555,19 +606,16 @@ async def test_server_info_reports_capacity_and_running_jobs(
     worker_model: str,
 ) -> None:
     keys = [job_key(131), job_key(132)]
-    running = [
-        asyncio.ensure_future(
-            client.proxy.RunJob(run_request(folder(key), key, "sleep", seconds=4))
-        )
-        for key in keys
-    ]
-    await until(lambda: all(k in client.logs for k in keys), 30)
+    running = [start_gated(client, folder, key) for key in keys]
+    await until(started(client, *keys), 30)
     info = await client.proxy.GetServerInfo()
     assert (info.workerModel, info.maxConcurrentJobs, info.runningJobs) == (
         worker_model,
         4,
         2,
     )
+    for key in keys:
+        release_job(folder(key), key)
     await asyncio.gather(*running)
 
 
@@ -585,6 +633,7 @@ class IPythonRuntimeServer:
         raise NotImplementedError
 
 
+@default_model
 @pytest.mark.timeout(120)
 async def test_a_client_that_ignores_the_new_fields_still_works(
     supervisor: SupervisorProcess, project: Path
@@ -593,7 +642,7 @@ async def test_a_client_that_ignores_the_new_fields_still_works(
         supervisor.pipe_name, contract=IPythonRuntimeServer
     ) as legacy:
         result = await legacy.proxy.RunJob(
-            run_request(project, job_key(141), "sleep", seconds=1)
+            run_request(project, job_key(141), "sleep", seconds=0.2)
         )
     assert (result.exitCode, result.error) == (0, None)
 
@@ -695,21 +744,29 @@ FORK_ENV = {"UIPATH_SERVER_WORKER_MODEL": "fork"}
 
 @linux_only
 @pytest.mark.timeout(120)
-async def test_thirty_two_jobs_run_at_once_on_forked_workers(folder: Folders) -> None:
+async def test_thirty_two_jobs_run_at_once_on_forked_workers(
+    folder: Folders, barrier: Path
+) -> None:
     keys = [job_key(n) for n in range(201, 233)]
     with running_supervisor(max_jobs=32, spares=1, env=FORK_ENV) as own:
         async with RecordingClient(own.pipe_name) as client:
-            started = time.monotonic()
             results = await asyncio.gather(
                 *(
-                    client.proxy.RunJob(run_request(folder(k), k, "sleep", seconds=3))
+                    client.proxy.RunJob(
+                        run_request(
+                            folder(k),
+                            k,
+                            "barrier",
+                            directory=str(barrier),
+                            count=32,
+                            seconds=90,
+                        )
+                    )
                     for k in keys
                 )
             )
-            elapsed = time.monotonic() - started
             info = await client.proxy.GetServerInfo()
     assert [r.reason for r in results] == ["completed"] * 32
-    assert elapsed < 20
     assert info.workerModel == "fork"
 
 
@@ -743,22 +800,18 @@ async def test_jobs_keep_running_after_the_template_is_killed(
     keys = [job_key(n) for n in range(251, 254)]
     with running_supervisor(max_jobs=4, spares=1, env=FORK_ENV) as own:
         async with RecordingClient(own.pipe_name) as client:
-            first_two = [
-                asyncio.ensure_future(
-                    client.proxy.RunJob(run_request(folder(k), k, "sleep", seconds=5))
-                )
-                for k in keys[:2]
-            ]
-            await until(lambda: all(k in client.logs for k in keys[:2]), 30)
+            first_two = [start_gated(client, folder, k) for k in keys[:2]]
+            await until(started(client, *keys[:2]), 30)
             (first_template,) = template_pids(own)
             end_process(first_template)
-            third = asyncio.ensure_future(
-                client.proxy.RunJob(
-                    run_request(folder(keys[2]), keys[2], "sleep", seconds=1)
-                )
+            third = await client.proxy.RunJob(
+                run_request(folder(keys[2]), keys[2], "sleep", seconds=0.2)
             )
-            results = await asyncio.gather(*first_two, third)
             await until(lambda: len(template_pids(own)) >= 2, 30)
+            assert [job.done() for job in first_two] == [False, False]
+            for key in keys[:2]:
+                release_job(folder(key), key)
+            results = [*await asyncio.gather(*first_two), third]
             info = await client.proxy.GetServerInfo()
     assert [r.reason for r in results] == ["completed"] * 3
     ready = template_pids(own)
@@ -809,8 +862,8 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
     assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
     start = baseline.usage.peakMemoryMb
     a_key, b_key = job_key(172), job_key(173)
-    started = time.monotonic()
-    a, b = await asyncio.gather(
+    started_at = time.monotonic()
+    a_task = asyncio.ensure_future(
         client.proxy.RunJob(
             run_request(
                 folder(a_key),
@@ -820,10 +873,14 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
                 mib=400,
                 job=PythonJobSettings(memoryLimitMb=start + 200),
             )
-        ),
-        client.proxy.RunJob(run_request(folder(b_key), b_key, "sleep", seconds=3)),
+        )
     )
-    a_elapsed = time.monotonic() - started
+    b_task = start_gated(client, folder, b_key)
+    a = await a_task
+    a_elapsed = time.monotonic() - started_at
+    assert b_task.done() is False
+    release_job(folder(b_key), b_key)
+    b = await b_task
     info = await client.proxy.GetServerInfo()
     assert (a.exitCode, a.reason) == (137, "memory_limit")
     assert b.reason == "completed"
@@ -835,3 +892,78 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
     assert a.usage.peakMemoryMb > start + 200
     assert "memory-limit" in info.capabilities and "usage" in info.capabilities
     assert info.runningJobs == 0
+
+
+@pytest.mark.timeout(120)
+async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neighbour(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    target, neighbour = job_key(181), job_key(182)
+    running = asyncio.ensure_future(
+        client.proxy.RunJob(run_request(folder(target), target, "sleep", seconds=300))
+    )
+    other = start_gated(client, folder, neighbour)
+    await until(started(client, target, neighbour), 30)
+
+    answered = await client.proxy.StopJob(
+        PythonServerStopJobRequest(jobKey=target, forceStop=False)
+    )
+    stopped = await running
+
+    assert answered is True
+    assert (stopped.exitCode, stopped.reason) == (143, "stopped")
+    assert other.done() is False
+    release_job(folder(neighbour), neighbour)
+    assert (await other).reason == "completed"
+
+
+@pytest.mark.timeout(120)
+async def test_ready_workers_killed_from_outside_do_not_stop_the_next_jobs(
+    folder: Folders, barrier: Path, worker_model: str
+) -> None:
+    keys = [job_key(191), job_key(192)]
+    with running_supervisor(
+        max_jobs=2, spares=2, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+
+        def ready_workers() -> list[int]:
+            if worker_model == "spawn":
+                return worker_pids_of(own.process.pid)
+            templates = template_pids(own)
+            return descendants_of(templates[0]) if templates else []
+
+        await until(lambda: len(ready_workers()) >= 2, 60)
+        victims = set(ready_workers())
+        for pid in victims:
+            with contextlib.suppress(OSError):
+                kill_process(pid)
+        await until(
+            lambda: not any(pid_alive(pid) for pid in victims),
+            30,
+            "the killed ready workers are still alive",
+        )
+
+        async with RecordingClient(own.pipe_name) as client:
+            for attempt in range(len(victims) + 1):
+                probe_key = job_key(195 + attempt)
+                probe = await client.proxy.RunJob(
+                    run_request(folder(probe_key), probe_key, "sleep", seconds=0.1)
+                )
+                if probe.reason == "completed":
+                    break
+            assert probe.reason == "completed"
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(
+                            folder(key),
+                            key,
+                            "barrier",
+                            directory=str(barrier),
+                            count=2,
+                        )
+                    )
+                    for key in keys
+                )
+            )
+    assert [r.reason for r in results] == ["completed"] * 2

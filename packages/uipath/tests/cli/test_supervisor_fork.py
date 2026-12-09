@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 
-from tests.cli.utils.supervisor import (
+from tests.cli.utils.supervisor import (  # noqa: F401
     FAIL_ONE_FORK_MODULE,
     HANG_MODULE,
     THREAD_MODULE,
@@ -24,6 +25,7 @@ from tests.cli.utils.supervisor import (
     gone,
     group_of,
     names_returning,
+    no_default_event_loop,
     pid_alive,
     settle,
     start_ticks_of,
@@ -75,11 +77,15 @@ import os
 import time
 
 _real_fork = os.fork
+_marker = os.environ.get("FORK_DELAY_MARKER")
 
 
 def _fork():
     time.sleep(2)
-    return _real_fork()
+    pid = _real_fork()
+    if pid and _marker:
+        open(_marker, "w").close()
+    return pid
 
 
 os.fork = _fork
@@ -95,8 +101,9 @@ import time
 control = socket.socket(fileno=int(sys.argv[1]))
 ready = {"event": "ready", "pid": os.getpid(), "threads": 1, "sockets": 0}
 control.sendall(json.dumps(ready).encode() + b"\\n")
-control.sendall(b"x" * 200000 if sys.argv[2] == "long" else b"not json")
-control.sendall(b"\\n")
+if sys.argv[2] != "quiet":
+    control.sendall(b"x" * 200000 if sys.argv[2] == "long" else b"not json")
+    control.sendall(b"\\n")
 time.sleep(3600)
 """
 
@@ -205,6 +212,36 @@ async def factory(hub: RecordingHub, spawns: Spawns) -> AsyncIterator[ForkFactor
 
 
 @pytest.fixture
+def short_close_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_fork, "_CLOSE_GRACE_SECONDS", 0.3)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def shared_factory() -> AsyncIterator[ForkFactory]:
+    hub = OutputHub(lambda line: None)
+    factory = ForkFactory(hub)
+    await factory.start()
+    yield factory
+    await factory.aclose()
+    await hub.aclose()
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def shared_workers() -> AsyncIterator[list[Worker]]:
+    created: list[Worker] = []
+    yield created
+    for worker in created:
+        await detach(worker)
+        worker.tree.kill()
+        await worker.tree.wait(10)
+        worker.tree.close()
+        remove_stale_pipe(worker.pipe_name)
+
+
+on_the_shared_template = pytest.mark.asyncio(loop_scope="module")
+
+
+@pytest.fixture
 def preload_in_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     def install(module_name: str, source: str) -> None:
         directory = tmp_path / "mods"
@@ -232,28 +269,28 @@ async def start_unix_process() -> subprocess.Popen[bytes]:
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_worker_serves_and_is_single_use(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     assert await worker.proxy.Register() is True
-    assert factory.reusable is False
-    assert factory.model == "fork"
+    assert shared_factory.reusable is False
+    assert shared_factory.model == "fork"
     assert worker.single_use is True
     assert worker.label == f"worker {worker.worker_id}"
     assert group_of(worker.tree.pid) == worker.tree.pid
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     worker.tree.kill()
 
@@ -263,39 +300,41 @@ async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_workers_pids_hold_the_worker(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
     forget_process_scan()
 
     assert worker.tree.pids() == [worker.tree.pid]
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_worker_is_listed_when_the_kept_scan_predates_it(
-    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+    shared_factory: ForkFactory,
+    shared_workers: list[Worker],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await factory.start()
     monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
     forget_process_scan()
     process_group_members(os.getpid())
 
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     assert worker.tree.pids() == [worker.tree.pid]
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_workers_pids_are_empty_after_it_exited(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     worker.tree.kill()
     assert await worker.tree.wait(10) == 137
@@ -305,12 +344,12 @@ async def test_a_forked_workers_pids_are_empty_after_it_exited(
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_wait_returns_when_the_worker_exits_while_the_template_runs(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
     started = time.monotonic()
 
     worker.tree.kill()
@@ -321,24 +360,24 @@ async def test_wait_returns_when_the_worker_exits_while_the_template_runs(
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_wait_gives_up_while_the_worker_runs(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
 
     assert await worker.tree.wait(0.2) is None
     assert worker.tree.alive() is True
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_kill_leaves_a_recycled_pid_alone(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
     await detach(worker)
     assert await worker.tree.wait(30) is not None
     unrelated = await start_unix_process()
@@ -357,12 +396,12 @@ async def test_kill_leaves_a_recycled_pid_alone(
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_kill_leaves_a_process_with_other_start_ticks_alone(
-    factory: ForkFactory, workers: list[Worker]
+    shared_factory: ForkFactory, shared_workers: list[Worker]
 ) -> None:
-    await factory.start()
-    worker = await new_worker(factory, workers)
+    worker = await new_worker(shared_factory, shared_workers)
     real_pid = worker.tree.pid
     unrelated = await start_unix_process()
     try:
@@ -410,8 +449,14 @@ async def test_the_template_starts_with_one_blas_thread_unless_told_otherwise(
     expected: str,
     factory: ForkFactory,
     spawns: Spawns,
+    short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def fake_command(*args: str) -> tuple[list[str], None]:
+        fd = args[args.index("--control-fd") + 1]
+        return [sys.executable, "-c", FAKE_TEMPLATE, fd, "quiet"], None
+
+    monkeypatch.setattr(_fork, "server_command", fake_command)
     if inherited is None:
         monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
     else:
@@ -551,6 +596,7 @@ async def test_a_fork_the_template_never_answers_is_unavailable_not_gone(
     hub: RecordingHub,
     spawns: Spawns,
     preload_in_template: Any,
+    short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     preload_in_template("fork_block", BLOCK_FORK_MODULE)
@@ -570,6 +616,7 @@ async def test_a_template_that_does_not_answer_a_fork_is_ended_and_replaced_by_t
     factory: ForkFactory,
     spawns: Spawns,
     preload_in_template: Any,
+    short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     preload_in_template("fork_block", BLOCK_FORK_MODULE)
@@ -646,6 +693,7 @@ async def test_an_unreadable_event_is_treated_as_the_template_being_gone(
     kind: str,
     factory: ForkFactory,
     spawns: Spawns,
+    short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
     logs: LogCapture,
 ) -> None:
@@ -693,8 +741,10 @@ async def until_spawned(spawns: Spawns, count: int) -> None:
 @pytest.mark.timeout(120)
 async def test_a_create_waiting_for_its_fork_when_the_factory_closes_ends_with_template_gone(
     factory: ForkFactory,
+    hub: RecordingHub,
     spawns: Spawns,
     preload_in_template: Any,
+    short_close_grace: None,
     logs: LogCapture,
 ) -> None:
     preload_in_template("fork_block", BLOCK_FORK_MODULE)
@@ -702,7 +752,8 @@ async def test_a_create_waiting_for_its_fork_when_the_factory_closes_ends_with_t
         await factory.start()
         pid = factory.template_pid
         creating = asyncio.ensure_future(factory.create())
-        await asyncio.sleep(1)
+        await until(lambda: bool(hub.expected_ids))
+        await settle()
 
         await factory.aclose()
         with pytest.raises(TemplateGone):
@@ -774,6 +825,7 @@ async def test_a_start_that_finishes_after_close_leaves_no_template(
 @pytest.mark.timeout(120)
 async def test_a_template_that_dies_while_a_create_waits_is_restarted_for_it(
     factory: ForkFactory,
+    hub: RecordingHub,
     workers: list[Worker],
     spawns: Spawns,
     preload_in_template: Any,
@@ -785,7 +837,8 @@ async def test_a_template_that_dies_while_a_create_waits_is_restarted_for_it(
     await factory.start()
     first_template = factory.template_pid
     creating = asyncio.ensure_future(factory.create())
-    await asyncio.sleep(1)
+    await until(lambda: bool(hub.expected_ids))
+    await settle()
     assert creating.done() is False
 
     end_process(first_template)
@@ -803,19 +856,24 @@ async def test_a_create_cancelled_while_it_waits_gets_its_late_worker_ended(
     factory: ForkFactory,
     hub: RecordingHub,
     preload_in_template: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    forked = tmp_path / "forked"
+    monkeypatch.setenv("FORK_DELAY_MARKER", str(forked))
     preload_in_template("fork_delay", DELAY_FORK_MODULE)
     await factory.start()
     template = factory.template_pid
     creating = asyncio.ensure_future(factory.create())
-    await asyncio.sleep(0.5)
+    await until(lambda: bool(hub.expected_ids))
+    await settle()
 
     creating.cancel()
     with pytest.raises(asyncio.CancelledError):
         await creating
-    await asyncio.sleep(4)
+    await until(forked.exists, 30, "the delayed fork never happened")
+    await until(lambda: children_of(template) == [], 30, "the late worker lives")
 
-    assert children_of(template) == []
     assert len(hub.forgotten) == 1
     assert hub.expected_ids == []
 
@@ -837,7 +895,6 @@ async def test_a_fork_not_answered_in_time_ends_the_template_so_no_late_worker_a
         await factory.create()
 
     assert await gone(template, 30)
-    await asyncio.sleep(3)
     assert hub.expected_ids == []
 
 

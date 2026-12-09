@@ -1,12 +1,19 @@
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.cli.utils.supervisor import gone, read_pid
+from tests.cli.utils import supervisor as helpers
+from tests.cli.utils.supervisor import (  # noqa: F401
+    gone,
+    no_default_event_loop,
+    pid_alive,
+    read_pid,
+)
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     normalize_exit_code,
@@ -248,3 +255,21 @@ async def test_a_descriptor_outside_pass_fds_is_not_inherited() -> None:
 async def test_pass_fds_is_refused_on_windows() -> None:
     with pytest.raises(ValueError, match="pass_fds"):
         await spawn_tree([sys.executable, "-c", "pass"], pass_fds=(3,))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows hands pids out again")
+@pytest.mark.timeout(120)
+async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as_gone() -> (
+    None
+):
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert pid_alive(process.pid) is True
+
+        helpers._first_seen[process.pid] = time.time() - 3600
+
+        assert pid_alive(process.pid) is False
+        assert await gone(process.pid, 1) is True
+    finally:
+        process.kill()
+        process.wait()

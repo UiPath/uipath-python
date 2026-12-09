@@ -7,7 +7,12 @@ from typing import Any, cast
 
 import pytest
 
-from tests.cli.utils.supervisor import FakeTree, settle, until
+from tests.cli.utils.supervisor import (  # noqa: F401
+    FakeTree,
+    no_default_event_loop,
+    settle,
+    until,
+)
 from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,

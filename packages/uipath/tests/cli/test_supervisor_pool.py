@@ -8,6 +8,7 @@ from tests.cli.test_supervisor_worker import _serve_in_background
 from tests.cli.utils.supervisor import (  # noqa: F401
     FakeTree,
     fresh_server_state,
+    no_default_event_loop,
     settle,
     unique_pipe,
     until,
