@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -27,7 +27,28 @@ from ..errors import (
 )
 from ..orchestrator._attachments_service import AttachmentsService
 from ..orchestrator._folder_service import FolderService
+from ._evals import (
+    DEFAULT_DRAFTING_MODEL,
+    DRAFT_REQUEST_TYPE,
+    JUDGE_REQUEST_TYPE,
+    checklist_body,
+    drafting_run_ids,
+    facts_per_slot,
+    items_body,
+    judge_schema,
+    sections_body,
+    sections_from_prompt,
+    summary_bucket,
+    to_checklist_draft,
+    to_judgement,
+)
 from .summarization import (
+    Checklist,
+    ChecklistDraft,
+    ChecklistItem,
+    DraftChecklistArguments,
+    JudgeArguments,
+    Judgement,
     SummarizationRun,
     SummarizeArguments,
     Summary,
@@ -52,6 +73,8 @@ _VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*
 _MARKER_KEY = re.compile(r"^\d+$")
 
 _RUN_NAME = "Summarize run"
+_JUDGE_RUN_NAME = "Judge run"
+_DRAFT_RUN_NAME = "Checklist drafting run"
 
 
 def _ecs_url(path: str) -> Endpoint:
@@ -184,7 +207,7 @@ def _to_summary(run: SummarizationRun, output: Any) -> Summary:
     )
 
 
-def _require_successful(run: SummarizationRun) -> None:
+def _require_successful(run: SummarizationRun, run_name: str) -> None:
     if run.is_successful:
         return
     if run.is_finished:
@@ -192,18 +215,27 @@ def _require_successful(run: SummarizationRun) -> None:
             operation_id=run.run_id,
             status=run.status,
             error=run.failure_reason or "ECS gave no reason.",
-            operation_name=_RUN_NAME,
+            operation_name=run_name,
         )
     raise OperationNotCompleteException(
-        operation_id=run.run_id, status=run.status, operation_name=_RUN_NAME
+        operation_id=run.run_id, status=run.status, operation_name=run_name
     )
+
+
+def _refuse_redirect(run_id: str, error: EnrichedException) -> None:
+    """Refuse a redirect from a proxied output, which carries the caller's token."""
+    if 300 <= error.status_code < 400:
+        raise ValueError(
+            f"The output of run '{run_id}' redirected to another location, "
+            "so the SDK will not send its token there."
+        ) from error
 
 
 def _parse_output(run_id: str, response: httpx.Response) -> Any:
     try:
         return response.json()
     except ValueError as e:
-        raise ValueError(f"The output of {_RUN_NAME} '{run_id}' is not JSON.") from e
+        raise ValueError(f"The output of run '{run_id}' is not JSON.") from e
 
 
 class SummarizationService(FolderContext, BaseService):
@@ -431,16 +463,8 @@ class SummarizationService(FolderContext, BaseService):
             model=model,
             page_range=page_range,
         )
-        try:
-            response = self.request(
-                spec.method, spec.endpoint, json=spec.json, headers=spec.headers
-            )
-        except EnrichedException as e:
-            not_enabled = _not_enabled(e)
-            if not_enabled is not None:
-                raise not_enabled from e
-            raise
-        run = SummarizationRun.model_validate(response.json())
+        assert isinstance(spec.json, dict)
+        run = self._start_run_once(spec.json, resolved_folder_key)
         run.attachment_id = str(attachment_id)
         return run
 
@@ -486,16 +510,8 @@ class SummarizationService(FolderContext, BaseService):
             model=model,
             page_range=page_range,
         )
-        try:
-            response = await self.request_async(
-                spec.method, spec.endpoint, json=spec.json, headers=spec.headers
-            )
-        except EnrichedException as e:
-            not_enabled = _not_enabled(e)
-            if not_enabled is not None:
-                raise not_enabled from e
-            raise
-        run = SummarizationRun.model_validate(response.json())
+        assert isinstance(spec.json, dict)
+        run = await self._start_run_once_async(spec.json, resolved_folder_key)
         run.attachment_id = str(attachment_id)
         return run
 
@@ -547,62 +563,88 @@ class SummarizationService(FolderContext, BaseService):
 
     # --- retrieve_result ---
 
-    def _read_summary(self, run: SummarizationRun, folder_key: str) -> Summary:
+    def _read_output(self, run_id: str, folder_key: str) -> Any:
+        """Download the JSON output a finished run published."""
         headers = self._headers(folder_key)
         access = self.request(
-            "GET", _run_url(run.run_id, "/getreaduri"), headers=headers
+            "GET", _run_url(run_id, "/getreaduri"), headers=headers
         ).json()
-        uri, proxied = self._read_uri(run.run_id, access)
+        uri, proxied = self._read_uri(run_id, access)
         if proxied:
             try:
                 response = self.request(
                     "GET", uri, headers=headers, follow_redirects=False
                 )
             except EnrichedException as e:
-                # A proxied read carries the caller's token, so a redirect is
-                # refused rather than followed.
-                if 300 <= e.status_code < 400:
-                    raise ValueError(
-                        f"The output of run '{run.run_id}' redirected to another "
-                        "location, so the SDK will not send its token there."
-                    ) from e
+                _refuse_redirect(run_id, e)
                 raise
         else:
             # A signed storage URI is read with no credentials.
             with httpx.Client(**get_httpx_client_kwargs()) as client:
                 response = client.get(uri)
                 response.raise_for_status()
-        return _to_summary(run, _parse_output(run.run_id, response))
+        return _parse_output(run_id, response)
 
-    async def _read_summary_async(
-        self, run: SummarizationRun, folder_key: str
-    ) -> Summary:
+    async def _read_output_async(self, run_id: str, folder_key: str) -> Any:
+        """Asynchronous version of `_read_output`."""
         headers = self._headers(folder_key)
         access = (
             await self.request_async(
-                "GET", _run_url(run.run_id, "/getreaduri"), headers=headers
+                "GET", _run_url(run_id, "/getreaduri"), headers=headers
             )
         ).json()
-        uri, proxied = self._read_uri(run.run_id, access)
+        uri, proxied = self._read_uri(run_id, access)
         if proxied:
             try:
                 response = await self.request_async(
                     "GET", uri, headers=headers, follow_redirects=False
                 )
             except EnrichedException as e:
-                # A proxied read carries the caller's token, so a redirect is
-                # refused rather than followed.
-                if 300 <= e.status_code < 400:
-                    raise ValueError(
-                        f"The output of run '{run.run_id}' redirected to another "
-                        "location, so the SDK will not send its token there."
-                    ) from e
+                _refuse_redirect(run_id, e)
                 raise
         else:
             async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
                 response = await client.get(uri)
                 response.raise_for_status()
-        return _to_summary(run, _parse_output(run.run_id, response))
+        return _parse_output(run_id, response)
+
+    def _finished_run(
+        self, run_id: str, folder_key: str, timeout: float, run_name: str
+    ) -> SummarizationRun:
+        """Poll a run until it finishes, and return it if it succeeded.
+
+        `timeout=0` checks once. Checks are `polling_interval` apart, and none
+        starts after the deadline.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            run = self.retrieve(run_id, folder_key=folder_key)
+            if run.is_finished:
+                _require_successful(run, run_name)
+                return run
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SummarizationTimeoutError(
+                    run_id, run.status, timeout, run_name=run_name
+                )
+            time.sleep(min(self.polling_interval, remaining))
+
+    async def _finished_run_async(
+        self, run_id: str, folder_key: str, timeout: float, run_name: str
+    ) -> SummarizationRun:
+        """Asynchronous version of `_finished_run`."""
+        deadline = time.monotonic() + timeout
+        while True:
+            run = await self.retrieve_async(run_id, folder_key=folder_key)
+            if run.is_finished:
+                _require_successful(run, run_name)
+                return run
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SummarizationTimeoutError(
+                    run_id, run.status, timeout, run_name=run_name
+                )
+            await asyncio.sleep(min(self.polling_interval, remaining))
 
     @traced(name="summarization_retrieve_result", run_type="uipath")
     def retrieve_result(
@@ -628,8 +670,8 @@ class SummarizationService(FolderContext, BaseService):
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         run = self.retrieve(run_id, folder_key=resolved_folder_key)
-        _require_successful(run)
-        return self._read_summary(run, resolved_folder_key)
+        _require_successful(run, _RUN_NAME)
+        return _to_summary(run, self._read_output(run_id, resolved_folder_key))
 
     @traced(name="summarization_retrieve_result_async", run_type="uipath")
     async def retrieve_result_async(
@@ -647,8 +689,10 @@ class SummarizationService(FolderContext, BaseService):
             folder_key, folder_path
         )
         run = await self.retrieve_async(run_id, folder_key=resolved_folder_key)
-        _require_successful(run)
-        return await self._read_summary_async(run, resolved_folder_key)
+        _require_successful(run, _RUN_NAME)
+        return _to_summary(
+            run, await self._read_output_async(run_id, resolved_folder_key)
+        )
 
     # --- wait ---
 
@@ -680,17 +724,8 @@ class SummarizationService(FolderContext, BaseService):
             OperationFailedException: If the run failed or was cancelled.
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
-        deadline = time.monotonic() + timeout
-        while True:
-            run = self.retrieve(run_id, folder_key=resolved_folder_key)
-            if run.is_finished:
-                _require_successful(run)
-                return self._read_summary(run, resolved_folder_key)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SummarizationTimeoutError(run_id, run.status, timeout)
-            # Never sleep past the deadline, so no check starts after it.
-            time.sleep(min(self.polling_interval, remaining))
+        run = self._finished_run(run_id, resolved_folder_key, timeout, _RUN_NAME)
+        return _to_summary(run, self._read_output(run_id, resolved_folder_key))
 
     @traced(name="summarization_wait_async", run_type="uipath")
     async def wait_async(
@@ -708,16 +743,12 @@ class SummarizationService(FolderContext, BaseService):
         resolved_folder_key = await self._resolve_folder_key_async(
             folder_key, folder_path
         )
-        deadline = time.monotonic() + timeout
-        while True:
-            run = await self.retrieve_async(run_id, folder_key=resolved_folder_key)
-            if run.is_finished:
-                _require_successful(run)
-                return await self._read_summary_async(run, resolved_folder_key)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SummarizationTimeoutError(run_id, run.status, timeout)
-            await asyncio.sleep(min(self.polling_interval, remaining))
+        run = await self._finished_run_async(
+            run_id, resolved_folder_key, timeout, _RUN_NAME
+        )
+        return _to_summary(
+            run, await self._read_output_async(run_id, resolved_folder_key)
+        )
 
     # --- summarize ---
 
@@ -807,3 +838,638 @@ class SummarizationService(FolderContext, BaseService):
         )
         run = await self.start_async(**arguments, folder_key=folder_key)
         return await self.wait_async(run.run_id, timeout=timeout, folder_key=folder_key)
+
+    # --- Judge and checklist drafting ---
+
+    def _start_run_once(
+        self, body: Dict[str, Any], folder_key: str
+    ) -> SummarizationRun:
+        try:
+            response = self.request(
+                "POST",
+                _ecs_url("processors/runonce"),
+                json=body,
+                headers=self._headers(folder_key),
+            )
+        except EnrichedException as e:
+            not_enabled = _not_enabled(e)
+            if not_enabled is not None:
+                raise not_enabled from e
+            raise
+        return SummarizationRun.model_validate(response.json())
+
+    async def _start_run_once_async(
+        self, body: Dict[str, Any], folder_key: str
+    ) -> SummarizationRun:
+        try:
+            response = await self.request_async(
+                "POST",
+                _ecs_url("processors/runonce"),
+                json=body,
+                headers=self._headers(folder_key),
+            )
+        except EnrichedException as e:
+            not_enabled = _not_enabled(e)
+            if not_enabled is not None:
+                raise not_enabled from e
+            raise
+        return SummarizationRun.model_validate(response.json())
+
+    @staticmethod
+    def _judge_body(
+        summary_run_id: str,
+        bucket: str,
+        checklist: Dict[str, Any],
+        prompt: Optional[str],
+        output_schema: Optional[Dict[str, Any]],
+        coverage_threshold: Optional[float],
+        faithfulness_threshold: Optional[float],
+        model: Optional[str],
+    ) -> Dict[str, Any]:
+        settings: Dict[str, Any] = {"checklist": checklist}
+        # The judge reads the answer with the prompt and schema it was written to.
+        if prompt is not None and prompt.strip():
+            settings["prompt"] = prompt
+        if output_schema is not None:
+            settings["outputSchema"] = output_schema
+        if coverage_threshold is not None:
+            settings["coverageThreshold"] = coverage_threshold
+        if faithfulness_threshold is not None:
+            settings["faithfulnessThreshold"] = faithfulness_threshold
+        sections = sections_from_prompt(prompt) if prompt is not None else []
+        if sections:
+            settings["summarySections"] = sections_body(sections)
+        processor: Dict[str, Any] = {
+            "@odata.type": JUDGE_REQUEST_TYPE,
+            "summaryRunId": summary_run_id,
+            # ECS takes the judge's settings as a JSON string.
+            "judgeSettings": json.dumps(settings),
+        }
+        if model is not None:
+            processor["modelOverride"] = model
+        return {"processor": processor, "digitizerBucketId": bucket}
+
+    @staticmethod
+    def _draft_body(
+        run_ids: List[str],
+        bucket: str,
+        prompt: Optional[str],
+        model: Optional[str],
+        items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]] = None,
+        max_facts_per_slot: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        processor: Dict[str, Any] = {
+            "@odata.type": DRAFT_REQUEST_TYPE,
+            "model": model or DEFAULT_DRAFTING_MODEL,
+            "runIds": run_ids,
+        }
+        if items:
+            processor["items"] = items_body(items)
+        if max_facts_per_slot is not None:
+            processor["maxFactsPerSlot"] = max_facts_per_slot
+        if prompt is not None:
+            processor["prompt"] = prompt
+            sections = sections_from_prompt(prompt)
+            if sections:
+                processor["sections"] = sections_body(sections)
+        # The drafter reads the first run's digitization; every run is of one document.
+        return {"processor": processor, "digitizerBucketId": bucket}
+
+    @traced(name="summarization_start_judgement", run_type="uipath")
+    def start_judgement(
+        self,
+        summary_run_id: str,
+        *,
+        checklist: Union[Checklist, Mapping[str, Any]],
+        prompt: Optional[str] = None,
+        output_schema: Union[str, Mapping[str, Any], None] = None,
+        coverage_threshold: Optional[float] = None,
+        faithfulness_threshold: Optional[float] = None,
+        model: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> SummarizationRun:
+        """Start judging a finished summary against a checklist, without waiting.
+
+        The judge reads the pages the Summarize run read, so the document is
+        not uploaded or digitized again. Every call starts a new judge run.
+
+        Args:
+            summary_run_id (str): The id of a successful Summarize run.
+            checklist (Union[Checklist, Mapping[str, Any]]): What a good summary
+                says, never says, and how it is written, for example a
+                reviewed `draft_checklist` result.
+            prompt (Optional[str]): The prompt the summary was written from.
+                The judge reads the summary with it, and its Markdown headings
+                become the sections the judge checks the summary's structure
+                against.
+            output_schema (Union[str, Mapping[str, Any], None]): The JSON
+                Schema a JSON summary was written with, as an object or JSON
+                text. The judge reads each value with its field's description.
+            coverage_threshold (Optional[float]): The coverage, from 0 to 1,
+                a summary needs to pass. Defaults to the judge's own.
+            faithfulness_threshold (Optional[float]): The faithfulness, from
+                0 to 1, a summary needs to pass. Defaults to the judge's own.
+            model (Optional[str]): A model to judge with instead of the default.
+            folder_key (Optional[str]): The key of the folder the Summarize run is in.
+            folder_path (Optional[str]): The path of the folder the Summarize run is in.
+
+        Returns:
+            SummarizationRun: The judge run that was started.
+
+        Raises:
+            ValueError: If the checklist or output schema cannot be read, or
+                the run is not a successful Summarize run.
+            SummarizationNotEnabledError: If Summarize is not turned on for the tenant.
+        """
+        body_checklist = checklist_body(checklist)
+        body_schema = judge_schema(output_schema)
+        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
+        summary_run = self.retrieve(summary_run_id, folder_key=resolved_folder_key)
+        body = self._judge_body(
+            summary_run_id,
+            summary_bucket(summary_run),
+            body_checklist,
+            prompt,
+            body_schema,
+            coverage_threshold,
+            faithfulness_threshold,
+            model,
+        )
+        return self._start_run_once(body, resolved_folder_key)
+
+    @traced(name="summarization_start_judgement_async", run_type="uipath")
+    async def start_judgement_async(
+        self,
+        summary_run_id: str,
+        *,
+        checklist: Union[Checklist, Mapping[str, Any]],
+        prompt: Optional[str] = None,
+        output_schema: Union[str, Mapping[str, Any], None] = None,
+        coverage_threshold: Optional[float] = None,
+        faithfulness_threshold: Optional[float] = None,
+        model: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> SummarizationRun:
+        """Asynchronously start judging a finished summary against a checklist.
+
+        See `start_judgement` for the arguments, return value and errors.
+        """
+        body_checklist = checklist_body(checklist)
+        body_schema = judge_schema(output_schema)
+        resolved_folder_key = await self._resolve_folder_key_async(
+            folder_key, folder_path
+        )
+        summary_run = await self.retrieve_async(
+            summary_run_id, folder_key=resolved_folder_key
+        )
+        body = self._judge_body(
+            summary_run_id,
+            summary_bucket(summary_run),
+            body_checklist,
+            prompt,
+            body_schema,
+            coverage_threshold,
+            faithfulness_threshold,
+            model,
+        )
+        return await self._start_run_once_async(body, resolved_folder_key)
+
+    @traced(name="summarization_retrieve_judgement", run_type="uipath")
+    def retrieve_judgement(
+        self,
+        run_id: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Judgement:
+        """Read the judgement of a finished judge run, without waiting for it.
+
+        Args:
+            run_id (str): The judge run's id, from `start_judgement`.
+            folder_key (Optional[str]): The key of the folder the run is in.
+            folder_path (Optional[str]): The path of the folder the run is in.
+
+        Returns:
+            Judgement: Whether the summary passed, its scores, and the ids of what failed.
+
+        Raises:
+            OperationNotCompleteException: If the run is still running.
+            OperationFailedException: If the run failed or was cancelled.
+        """
+        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
+        run = self.retrieve(run_id, folder_key=resolved_folder_key)
+        _require_successful(run, _JUDGE_RUN_NAME)
+        return to_judgement(run, self._read_output(run_id, resolved_folder_key))
+
+    @traced(name="summarization_retrieve_judgement_async", run_type="uipath")
+    async def retrieve_judgement_async(
+        self,
+        run_id: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Judgement:
+        """Asynchronously read the judgement of a finished judge run.
+
+        See `retrieve_judgement` for the arguments, return value and errors.
+        """
+        resolved_folder_key = await self._resolve_folder_key_async(
+            folder_key, folder_path
+        )
+        run = await self.retrieve_async(run_id, folder_key=resolved_folder_key)
+        _require_successful(run, _JUDGE_RUN_NAME)
+        return to_judgement(
+            run, await self._read_output_async(run_id, resolved_folder_key)
+        )
+
+    @traced(name="summarization_wait_judgement", run_type="uipath")
+    def wait_judgement(
+        self,
+        run_id: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Judgement:
+        """Wait for a judge run to finish, then read its judgement.
+
+        Args:
+            run_id (str): The judge run's id, from `start_judgement`.
+            timeout (float): Seconds to wait before giving up. Defaults to 600.
+            folder_key (Optional[str]): The key of the folder the run is in.
+            folder_path (Optional[str]): The path of the folder the run is in.
+
+        Returns:
+            Judgement: Whether the summary passed, its scores, and the ids of what failed.
+
+        Raises:
+            SummarizationTimeoutError: If the run is still running after `timeout`.
+                The run keeps going: wait for it again by its `run_id`.
+            OperationFailedException: If the run failed or was cancelled.
+        """
+        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
+        run = self._finished_run(run_id, resolved_folder_key, timeout, _JUDGE_RUN_NAME)
+        return to_judgement(run, self._read_output(run_id, resolved_folder_key))
+
+    @traced(name="summarization_wait_judgement_async", run_type="uipath")
+    async def wait_judgement_async(
+        self,
+        run_id: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Judgement:
+        """Asynchronously wait for a judge run to finish, then read its judgement.
+
+        See `wait_judgement` for the arguments, return value and errors.
+        """
+        resolved_folder_key = await self._resolve_folder_key_async(
+            folder_key, folder_path
+        )
+        run = await self._finished_run_async(
+            run_id, resolved_folder_key, timeout, _JUDGE_RUN_NAME
+        )
+        return to_judgement(
+            run, await self._read_output_async(run_id, resolved_folder_key)
+        )
+
+    @traced(name="summarization_judge", run_type="uipath")
+    def judge(
+        self,
+        summary_run_id: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        **arguments: Unpack[JudgeArguments],
+    ) -> Judgement:
+        """Judge a finished summary against a checklist, and wait for the judgement.
+
+        Takes `start_judgement`'s arguments, plus `timeout`. Pass the `prompt`
+        the summary was written from, and the `output_schema` of a JSON
+        summary, so the judge reads the summary as it was asked for and
+        checks its sections. If the wait runs out, call `wait_judgement` with the error's
+        `run_id` instead of judging again.
+
+        Args:
+            summary_run_id (str): The id of a successful Summarize run.
+            timeout (float): Seconds to wait for the judge run. Defaults to 600.
+            **arguments (Unpack[JudgeArguments]): `start_judgement`'s arguments:
+                `checklist` (required), `prompt`, `output_schema`, `coverage_threshold`,
+                `faithfulness_threshold`, `model`, and `folder_key` or `folder_path`.
+
+        Returns:
+            Judgement: Whether the summary passed, its scores, and the ids of what failed.
+
+        Raises:
+            ValueError: If the checklist cannot be read, or the run is not a
+                successful Summarize run.
+            SummarizationNotEnabledError: If Summarize is not turned on for the tenant.
+            SummarizationTimeoutError: If the judge run is still running after `timeout`.
+            OperationFailedException: If the judge run failed or was cancelled.
+
+        Examples:
+            ```python
+            from pathlib import Path
+
+            from uipath.platform import UiPath
+
+            sdk = UiPath()
+            prompt = Path("invoice-prompt.md").read_text()
+            summary = sdk.summarization.summarize(
+                prompt=prompt, source_path="invoice.pdf", folder_path="Finance"
+            )
+            draft = sdk.summarization.draft_checklist(
+                [summary.run_id], prompt=prompt, folder_path="Finance"
+            )
+            # Have a person review draft.checklist and add forbidden claims first.
+            judgement = sdk.summarization.judge(
+                summary.run_id,
+                checklist=draft.checklist,
+                prompt=prompt,
+                folder_path="Finance",
+            )
+            print(judgement.passed, judgement.scores, judgement.must_have_missed)
+            ```
+        """
+        folder_key = self._resolve_folder_key(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
+        )
+        run = self.start_judgement(summary_run_id, **arguments, folder_key=folder_key)
+        return self.wait_judgement(run.run_id, timeout=timeout, folder_key=folder_key)
+
+    @traced(name="summarization_judge_async", run_type="uipath")
+    async def judge_async(
+        self,
+        summary_run_id: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        **arguments: Unpack[JudgeArguments],
+    ) -> Judgement:
+        """Asynchronously judge a finished summary against a checklist, and wait.
+
+        See `judge` for the arguments, return value and errors.
+        """
+        folder_key = await self._resolve_folder_key_async(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
+        )
+        run = await self.start_judgement_async(
+            summary_run_id, **arguments, folder_key=folder_key
+        )
+        return await self.wait_judgement_async(
+            run.run_id, timeout=timeout, folder_key=folder_key
+        )
+
+    @traced(name="summarization_start_checklist_draft", run_type="uipath")
+    def start_checklist_draft(
+        self,
+        run_ids: List[str],
+        *,
+        prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]] = None,
+        max_facts_per_slot: Optional[int] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> SummarizationRun:
+        """Start drafting a checklist from finished Summarize runs, without waiting.
+
+        The drafter reads the runs' summaries and the document's pages, and
+        writes the key facts and rubric a good summary meets. It writes no
+        forbidden claims: a person adds those when reviewing the draft.
+
+        Args:
+            run_ids (List[str]): One to five successful Summarize runs, all of
+                the same document. More runs give the drafter more to compare.
+            prompt (Optional[str]): The prompt the summaries were written from.
+                The drafter takes its rubric from it and places each fact
+                under one of its Markdown headings.
+            model (Optional[str]): A model to draft with. Defaults to Summarize's own.
+            items (Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]]): A
+                prompt checklist: items every document's checklist fills, each
+                with an `id` and `text`, such as an earlier draft's
+                `checklist.items`. The drafter fills them by id and returns what
+                the prompt asks for that they don't cover as new items.
+            max_facts_per_slot (Optional[int]): How many facts the draft keeps
+                for each item, 1 to 10, from its most telling values. Defaults
+                to the drafter's 3.
+            folder_key (Optional[str]): The key of the folder the runs are in.
+            folder_path (Optional[str]): The path of the folder the runs are in.
+
+        Returns:
+            SummarizationRun: The drafting run that was started.
+
+        Raises:
+            ValueError: If there are no runs or more than five, or one is not a
+                successful Summarize run, or an item has no id or text, repeats
+                an id, or there are more than 60, or `max_facts_per_slot` isn't
+                a whole number from 1 to 10.
+            SummarizationNotEnabledError: If Summarize is not turned on for the tenant.
+        """
+        unique_run_ids = drafting_run_ids(run_ids)
+        max_facts_per_slot = facts_per_slot(max_facts_per_slot)
+        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
+        buckets = [
+            summary_bucket(self.retrieve(run_id, folder_key=resolved_folder_key))
+            for run_id in unique_run_ids
+        ]
+        body = self._draft_body(
+            unique_run_ids, buckets[0], prompt, model, items, max_facts_per_slot
+        )
+        return self._start_run_once(body, resolved_folder_key)
+
+    @traced(name="summarization_start_checklist_draft_async", run_type="uipath")
+    async def start_checklist_draft_async(
+        self,
+        run_ids: List[str],
+        *,
+        prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        items: Optional[Sequence[Union[ChecklistItem, Mapping[str, Any]]]] = None,
+        max_facts_per_slot: Optional[int] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> SummarizationRun:
+        """Asynchronously start drafting a checklist from finished Summarize runs.
+
+        See `start_checklist_draft` for the arguments, return value and errors.
+        """
+        unique_run_ids = drafting_run_ids(run_ids)
+        max_facts_per_slot = facts_per_slot(max_facts_per_slot)
+        resolved_folder_key = await self._resolve_folder_key_async(
+            folder_key, folder_path
+        )
+        runs = await asyncio.gather(
+            *(
+                self.retrieve_async(run_id, folder_key=resolved_folder_key)
+                for run_id in unique_run_ids
+            )
+        )
+        buckets = [summary_bucket(run) for run in runs]
+        body = self._draft_body(
+            unique_run_ids, buckets[0], prompt, model, items, max_facts_per_slot
+        )
+        return await self._start_run_once_async(body, resolved_folder_key)
+
+    @traced(name="summarization_retrieve_checklist_draft", run_type="uipath")
+    def retrieve_checklist_draft(
+        self,
+        run_id: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> ChecklistDraft:
+        """Read the checklist a finished drafting run wrote, without waiting for it.
+
+        Args:
+            run_id (str): The drafting run's id, from `start_checklist_draft`.
+            folder_key (Optional[str]): The key of the folder the run is in.
+            folder_path (Optional[str]): The path of the folder the run is in.
+
+        Returns:
+            ChecklistDraft: The drafted checklist, for a person to review.
+
+        Raises:
+            OperationNotCompleteException: If the run is still running.
+            OperationFailedException: If the run failed or was cancelled.
+        """
+        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
+        run = self.retrieve(run_id, folder_key=resolved_folder_key)
+        _require_successful(run, _DRAFT_RUN_NAME)
+        return to_checklist_draft(run, self._read_output(run_id, resolved_folder_key))
+
+    @traced(name="summarization_retrieve_checklist_draft_async", run_type="uipath")
+    async def retrieve_checklist_draft_async(
+        self,
+        run_id: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> ChecklistDraft:
+        """Asynchronously read the checklist a finished drafting run wrote.
+
+        See `retrieve_checklist_draft` for the arguments, return value and errors.
+        """
+        resolved_folder_key = await self._resolve_folder_key_async(
+            folder_key, folder_path
+        )
+        run = await self.retrieve_async(run_id, folder_key=resolved_folder_key)
+        _require_successful(run, _DRAFT_RUN_NAME)
+        return to_checklist_draft(
+            run, await self._read_output_async(run_id, resolved_folder_key)
+        )
+
+    @traced(name="summarization_wait_checklist_draft", run_type="uipath")
+    def wait_checklist_draft(
+        self,
+        run_id: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> ChecklistDraft:
+        """Wait for a drafting run to finish, then read its checklist.
+
+        Args:
+            run_id (str): The drafting run's id, from `start_checklist_draft`.
+            timeout (float): Seconds to wait before giving up. Defaults to 600.
+            folder_key (Optional[str]): The key of the folder the run is in.
+            folder_path (Optional[str]): The path of the folder the run is in.
+
+        Returns:
+            ChecklistDraft: The drafted checklist, for a person to review.
+
+        Raises:
+            SummarizationTimeoutError: If the run is still running after `timeout`.
+                The run keeps going: wait for it again by its `run_id`.
+            OperationFailedException: If the run failed or was cancelled.
+        """
+        resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
+        run = self._finished_run(run_id, resolved_folder_key, timeout, _DRAFT_RUN_NAME)
+        return to_checklist_draft(run, self._read_output(run_id, resolved_folder_key))
+
+    @traced(name="summarization_wait_checklist_draft_async", run_type="uipath")
+    async def wait_checklist_draft_async(
+        self,
+        run_id: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> ChecklistDraft:
+        """Asynchronously wait for a drafting run to finish, then read its checklist.
+
+        See `wait_checklist_draft` for the arguments, return value and errors.
+        """
+        resolved_folder_key = await self._resolve_folder_key_async(
+            folder_key, folder_path
+        )
+        run = await self._finished_run_async(
+            run_id, resolved_folder_key, timeout, _DRAFT_RUN_NAME
+        )
+        return to_checklist_draft(
+            run, await self._read_output_async(run_id, resolved_folder_key)
+        )
+
+    @traced(name="summarization_draft_checklist", run_type="uipath")
+    def draft_checklist(
+        self,
+        run_ids: List[str],
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        **arguments: Unpack[DraftChecklistArguments],
+    ) -> ChecklistDraft:
+        """Draft a checklist from finished Summarize runs, and wait for it.
+
+        Takes `start_checklist_draft`'s arguments, plus `timeout`. Have a
+        person review the draft, and add forbidden claims, before judging with
+        it. If the wait runs out, call `wait_checklist_draft` with the error's
+        `run_id`.
+
+        Args:
+            run_ids (List[str]): One to five successful Summarize runs of the same document.
+            timeout (float): Seconds to wait for the drafting run. Defaults to 600.
+            **arguments (Unpack[DraftChecklistArguments]): `start_checklist_draft`'s
+                arguments: `prompt`, `model`, `items`, `max_facts_per_slot`, and
+                `folder_key` or `folder_path`.
+
+        Returns:
+            ChecklistDraft: The drafted checklist, for a person to review.
+
+        Raises:
+            ValueError: If there are no runs or more than five, or one is not a
+                successful Summarize run.
+            SummarizationNotEnabledError: If Summarize is not turned on for the tenant.
+            SummarizationTimeoutError: If the drafting run is still running after `timeout`.
+            OperationFailedException: If the drafting run failed or was cancelled.
+        """
+        folder_key = self._resolve_folder_key(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
+        )
+        run = self.start_checklist_draft(run_ids, **arguments, folder_key=folder_key)
+        return self.wait_checklist_draft(
+            run.run_id, timeout=timeout, folder_key=folder_key
+        )
+
+    @traced(name="summarization_draft_checklist_async", run_type="uipath")
+    async def draft_checklist_async(
+        self,
+        run_ids: List[str],
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        **arguments: Unpack[DraftChecklistArguments],
+    ) -> ChecklistDraft:
+        """Asynchronously draft a checklist from finished Summarize runs, and wait.
+
+        See `draft_checklist` for the arguments, return value and errors.
+        """
+        folder_key = await self._resolve_folder_key_async(
+            arguments.pop("folder_key", None), arguments.pop("folder_path", None)
+        )
+        run = await self.start_checklist_draft_async(
+            run_ids, **arguments, folder_key=folder_key
+        )
+        return await self.wait_checklist_draft_async(
+            run.run_id, timeout=timeout, folder_key=folder_key
+        )
