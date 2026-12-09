@@ -41,6 +41,14 @@ def seconds_left(value: str) -> float:
         return -1.0
 
 
+def keep_private() -> None:
+    for path in [ENV, *(HERE / ".uipath").rglob("*"), HERE / ".uipath"]:
+        try:
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        except OSError:
+            pass
+
+
 def run_auth(extra, timeout, interactive) -> None:
     quiet = None if interactive else subprocess.DEVNULL
     process = subprocess.Popen(
@@ -57,6 +65,7 @@ def run_auth(extra, timeout, interactive) -> None:
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+    keep_private()
 
 
 def renew() -> None:
@@ -112,6 +121,7 @@ def login() -> int:
 
 
 def main() -> int:
+    os.umask(0o077)
     if sys.argv[1:] == ["--login"]:
         return login()
     if sys.argv[1:]:
