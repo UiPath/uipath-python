@@ -409,7 +409,6 @@ async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
 
 
 @linux_only
-@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_a_forked_workers_pids_hold_the_worker(
     factory: ForkFactory, workers: list[Worker]
@@ -452,6 +451,7 @@ async def test_a_forked_workers_pids_are_empty_after_it_exited(
 
 
 @linux_only
+@on_the_shared_template
 @pytest.mark.timeout(120)
 async def test_wait_returns_when_the_worker_exits_while_the_template_runs(
     shared_factory: ForkFactory, shared_workers: list[Worker]

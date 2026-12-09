@@ -23,6 +23,8 @@ if sys.flags.ignore_environment:
         stream.reconfigure(encoding="{WORKER_OUTPUT_ENCODING}", errors=stream.errors)
 """
 _KILLED_EXIT_CODE = 137
+_SCAN_MAX_AGE_SECONDS = 0.25
+_ENDED_STATES = "ZX"
 _START_TICKS_INDEX = 19
 
 

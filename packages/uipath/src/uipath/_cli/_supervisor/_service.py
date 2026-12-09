@@ -36,6 +36,7 @@ from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
 from ._pool import Worker
+from ._process_tree import forget_process_scan
 from ._resources import MEMORY_POLL_SECONDS
 
 logger = logging.getLogger(__name__)
