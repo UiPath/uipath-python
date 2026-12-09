@@ -13,6 +13,7 @@ _CLI_ENTRY = "from uipath._cli import cli; cli()"
 _KILLED_EXIT_CODE = 137
 _SCAN_MAX_AGE_SECONDS = 0.25
 _ENDED_STATES = "ZX"
+_START_TICKS_INDEX = 19
 
 
 def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]:
@@ -29,7 +30,7 @@ def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]
     base = getattr(sys, "_base_executable", None)
     # In a Windows venv sys.executable is a launcher that runs the real interpreter
     # as its child, which would leave the caller holding the launcher's handle and pid.
-    if (
+    if (  # pragma: no cover
         sys.platform == "win32"
         and base
         and os.path.normcase(base) != os.path.normcase(sys.executable)
@@ -46,7 +47,7 @@ def remove_stale_pipe(pipe_name: str) -> None:
     Args:
         pipe_name: The pipe name the process listened on.
     """
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         return
     path = os.path.join(os.environ.get("TMPDIR") or "/tmp", f"CoreFxPipe_{pipe_name}")
     with contextlib.suppress(OSError):
@@ -216,7 +217,7 @@ class _BaseTree:
         self._transport.close()
 
 
-if sys.platform == "win32":
+if sys.platform == "win32":  # pragma: no cover
     import ctypes
     from ctypes import wintypes
 
@@ -224,6 +225,8 @@ if sys.platform == "win32":
     _PROCESS_TERMINATE = 0x0001
     _PROCESS_SET_QUOTA = 0x0100
     _PROCESS_SUSPEND_RESUME = 0x0800
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _STILL_ACTIVE = 259
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
@@ -297,6 +300,10 @@ if sys.platform == "win32":
         ]
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         return kernel32
 
@@ -313,6 +320,17 @@ if sys.platform == "win32":
             super().__init__(transport, protocol)
             self._kernel32 = _load_kernel32()
             self._job: int | None = None
+            self._process: int | None = None
+
+        def alive(self) -> bool:
+            if self._transport.get_returncode() is not None:
+                return False
+            if self._process is None:
+                return True
+            code = wintypes.DWORD()
+            if not self._kernel32.GetExitCodeProcess(self._process, ctypes.byref(code)):
+                return False
+            return code.value == _STILL_ACTIVE
 
         def attach(self) -> None:
             """Put the suspended process in a kill-on-close job, then resume it."""
@@ -333,19 +351,25 @@ if sys.platform == "win32":
             ):
                 raise _win_error("configure the job object")
             handle = kernel32.OpenProcess(
-                _PROCESS_TERMINATE | _PROCESS_SET_QUOTA | _PROCESS_SUSPEND_RESUME,
+                _PROCESS_TERMINATE
+                | _PROCESS_SET_QUOTA
+                | _PROCESS_SUSPEND_RESUME
+                | _PROCESS_QUERY_LIMITED_INFORMATION,
                 False,
                 self.pid,
             )
             if not handle:
                 raise _win_error("open the process")
+            self._process = handle
             try:
                 if not kernel32.AssignProcessToJobObject(job, handle):
                     raise _win_error("assign the process to the job object")
                 if _load_ntdll().NtResumeProcess(handle) < 0:
                     raise OSError("could not resume the process")
-            finally:
+            except BaseException:
+                self._process = None
                 kernel32.CloseHandle(handle)
+                raise
 
         def pids(self) -> list[int]:
             if not self._job or not self.alive():
@@ -377,8 +401,11 @@ if sys.platform == "win32":
 
         def close(self) -> None:
             job, self._job = self._job, None
+            process, self._process = self._process, None
             if job:
                 self._kernel32.CloseHandle(job)
+            if process:
+                self._kernel32.CloseHandle(process)
             self._release()
 
     def _win_error(step: str) -> OSError:

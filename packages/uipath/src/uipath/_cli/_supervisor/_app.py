@@ -143,7 +143,7 @@ def _cancel_on_sigterm() -> Iterator[Callable[[], bool]]:
         A function telling whether SIGTERM was what cancelled the task.
     """
     fired = False
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         yield lambda: fired
         return
     loop = asyncio.get_running_loop()
@@ -252,7 +252,7 @@ def run_supervisor(config: SupervisorConfig) -> None:
     _show_supervisor_logs()
     coro = start_supervisor(config)
     try:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # pragma: no cover
             with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
                 runner.run(coro)
         else:

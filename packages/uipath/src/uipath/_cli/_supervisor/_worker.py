@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import os
 import signal
 import sys
@@ -12,6 +13,25 @@ ATTACH_TIMEOUT_SECONDS = 300.0
 _POLL_SECONDS = 0.1
 _PARENT_POLL_SECONDS = 0.5
 _EXIT_GRACE_SECONDS = STOP_GRACE_SECONDS
+
+WORKER_MODULES = (
+    "uipath_ipc",
+    "uipath._cli._job_api",
+    "uipath._cli._server_core",
+    "uipath._cli.cli_server_ipc",
+    "uipath._cli._supervisor._output",
+)
+
+
+def import_worker_modules() -> None:
+    """Import every module a worker needs to serve.
+
+    The fork template calls this once, so a forked worker imports nothing between the
+    fork and serving. A module that `serve_worker` or the template's fork step imports
+    must be named in `WORKER_MODULES`.
+    """
+    for name in WORKER_MODULES:
+        importlib.import_module(name)
 
 
 async def _wait_for_attach(
@@ -65,8 +85,9 @@ async def serve_worker(
 
     _state.init()
 
-    # Attachment is the first call, not the connection count: a supervisor that
-    # dies right after connecting would otherwise go unnoticed.
+    # Attachment is the first call, not the connection count: a count polled
+    # between a connect and its drop never sees it, and a probe that only connects
+    # must not attach the worker.
     attached = asyncio.Event()
 
     server = IpcServer(
@@ -109,7 +130,7 @@ def run_worker(pipe_name: str, parent_pid: int | None = None) -> None:
     coro = serve_worker(
         pipe_name, on_detach=_exit_even_if_a_job_is_stuck, parent_pid=parent_pid
     )
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover
         with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
             runner.run(coro)
     else:

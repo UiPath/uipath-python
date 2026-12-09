@@ -14,7 +14,12 @@ from typing import Any, Iterator
 import pytest
 from click.testing import CliRunner, Result
 
-from tests.cli.utils.supervisor import HEAVY, unique_pipe, with_proxy
+from tests.cli.utils.supervisor import (  # noqa: F401
+    HEAVY,
+    no_default_event_loop,
+    unique_pipe,
+    with_proxy,
+)
 from uipath._cli import _telemetry, cli_server
 from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
@@ -797,6 +802,7 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
 
 def test_the_fresh_logger_chain_propagates_whatever_ran_before() -> None:
     chain = [logging.getLogger(name) for name in _CHAIN]
+    found = [item.propagate for item in chain]
     for item in chain:
         item.propagate = False
     stream = io.StringIO()
@@ -808,8 +814,8 @@ def test_the_fresh_logger_chain_propagates_whatever_ran_before() -> None:
             inside = [item.propagate for item in chain]
         after = [item.propagate for item in chain]
     finally:
-        for item in chain:
-            item.propagate = True
+        for item, propagates in zip(chain, found, strict=True):
+            item.propagate = propagates
         logging.getLogger("uipath").removeHandler(handler)
 
     assert "a pool message" in stream.getvalue()
@@ -1042,6 +1048,7 @@ async def test_create_source_builds_a_pool_of_spawned_workers() -> None:
     assert pool.ready_count == 0
 
 
+@pytest.mark.timeout(120)
 def test_the_supervisor_process_imports_nothing_heavy() -> None:
     code = (
         "import sys, uipath._cli.cli_server, uipath._cli._supervisor._app;"
@@ -1210,3 +1217,40 @@ def test_the_runtime_version_is_put_back_after_the_server_command(
     with _restored_runtime_version():
         invoke(["--supervisor", "--ipc-pipe", "p", "--runtime-version", "9.9.9"])
     assert os.environ[name] == "3.3.3"
+
+
+@pytest.mark.parametrize(
+    ("option", "environment_variable", "default"),
+    [
+        ("--supervisor", "UIPATH_SERVER_SUPERVISOR", "off"),
+        ("--max-jobs", "UIPATH_SERVER_MAX_JOBS", "8"),
+        ("--spares", "UIPATH_SERVER_SPARES", "1"),
+        ("--runtime-version", "UIPATH_SERVER_RUNTIME_VERSION", "installed"),
+    ],
+)
+def test_the_help_of_a_supervisor_option_names_its_default_and_variable(
+    option: str, environment_variable: str, default: str
+) -> None:
+    param = next(p for p in cli_server.server.params if option in p.opts)
+    entry = getattr(param, "help", None) or ""
+
+    assert f"${environment_variable}" in entry
+    assert f"default: {default}" in entry
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--client-socket", "/tmp/c"],
+        ["--server-socket", "/tmp/s"],
+        ["--port", "1234"],
+        ["--tcp"],
+    ],
+)
+def test_the_usage_error_for_http_options_names_the_options_to_drop(
+    calls: _Calls, option: list[str]
+) -> None:
+    result = invoke(["--supervisor", "--ipc-pipe", "p", *option])
+
+    assert result.exit_code == 2
+    assert f"drop {option[0]}" in result.output

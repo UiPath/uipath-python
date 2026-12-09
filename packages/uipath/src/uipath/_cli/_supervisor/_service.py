@@ -29,9 +29,11 @@ from uipath._cli._server_contract import (
     run_id,
     runtime_version,
 )
+from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
 from ._pool import Worker
+from ._process_tree import forget_process_scan
 from ._resources import MEMORY_POLL_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,11 @@ class _Job:
     over_limit: str | None = None
     ending: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _read_outcome(call: "asyncio.Future[Any]") -> None:
+    if not call.cancelled():
+        call.exception()
 
 
 def _stopped() -> PythonServerRunJobResult:
@@ -163,6 +170,9 @@ class SupervisorService(IPythonRuntimeServer):
         self, request: PythonServerRunRequest, *, message: Any = None
     ) -> PythonServerRunJobResult:
         """Run a job on a worker and report how it ended."""
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
         if self._admission is not None:
             refusal = self._admission.refusal(request)
             if refusal is not None:
@@ -225,6 +235,8 @@ class SupervisorService(IPythonRuntimeServer):
         job.stop_requested = True
         worker = job.worker
         if worker is None:
+            if job.acquiring is not None:
+                job.acquiring.cancel()
             return True
         if not request.forceStop and await self._stop_gracefully(job, worker):
             return True
@@ -267,6 +279,8 @@ class SupervisorService(IPythonRuntimeServer):
         finally:
             job.acquiring = None
         if pending.cancelled():
+            if job.stop_requested and not self._closing:
+                return _stopped()
             return _failed("The server is shutting down")
         error = pending.exception()
         if error is not None:

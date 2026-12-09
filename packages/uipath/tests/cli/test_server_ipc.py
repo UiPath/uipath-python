@@ -992,3 +992,15 @@ def _server_core_request(**fields: Any) -> Any:
     from uipath._cli._server_contract import PythonServerRunRequest
 
     return PythonServerRunRequest(**{"jobKey": "job-1", "command": "run", **fields})
+
+
+@pytest.mark.parametrize("value", ["text", ["a"], 3])
+async def test_todays_server_answers_a_job_that_is_not_a_description(
+    value: Any,
+) -> None:
+    service = PythonRuntimeService()
+
+    result = await service.RunJob(_server_core_request(job=value))
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "'job'" in result.error

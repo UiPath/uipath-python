@@ -5,7 +5,14 @@ from typing import Any, cast
 import pytest
 
 from tests.cli.test_supervisor_worker import _serve_in_background
-from tests.cli.utils.supervisor import FakeTree, settle, unique_pipe
+from tests.cli.utils.supervisor import (  # noqa: F401
+    FakeTree,
+    fresh_server_state,
+    no_default_event_loop,
+    settle,
+    unique_pipe,
+    until,
+)
 from uipath._cli._supervisor import _pool
 from uipath._cli._supervisor._pool import (
     JobApiRelay,
@@ -48,6 +55,9 @@ class FakeFactory:
         self.calls = 0
         self.workers: list[Worker] = []
         self.cancelled = 0
+        self.gate: asyncio.Event | None = None
+        self.in_flight = 0
+        self.most_in_flight = 0
         self.started = False
         self.closed = False
         self._failures: list[Exception] = []
@@ -64,12 +74,18 @@ class FakeFactory:
 
     async def create(self) -> Worker:
         self.calls += 1
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
+            if self.gate is not None:
+                await self.gate.wait()
             if self.delay:
                 await asyncio.sleep(self.delay)
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
+        finally:
+            self.in_flight -= 1
         if self._failures:
             raise self._failures.pop(0)
         worker_id, pipe_name = new_worker_identity()
@@ -106,14 +122,6 @@ def fake(worker: Worker) -> FakeTree:
     return cast(FakeTree, worker.tree)
 
 
-async def until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
-    async def poll() -> None:
-        while not condition():
-            await asyncio.sleep(0.01)
-
-    await asyncio.wait_for(poll(), timeout)
-
-
 @pytest.fixture(autouse=True)
 def short_grace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_pool, "RETIRE_GRACE_SECONDS", 0.05)
@@ -124,9 +132,12 @@ async def make_pool() -> AsyncIterator[Callable[..., WorkerPool]]:
     pools: list[WorkerPool] = []
 
     def make(
-        factory: FakeFactory, spares: int = 1, reuse_limit: int = 50
+        factory: FakeFactory,
+        spares: int = 1,
+        reuse_limit: int = 50,
+        idle_seconds: float = 60.0,
     ) -> WorkerPool:
-        pool = WorkerPool(factory, spares, reuse_limit)
+        pool = WorkerPool(factory, spares, reuse_limit, idle_seconds=idle_seconds)
         pools.append(pool)
         return pool
 
@@ -191,11 +202,14 @@ async def test_acquire_counts_the_jobs_a_worker_has_run(
 async def test_a_burst_creates_workers_side_by_side(
     make_pool: Callable[..., WorkerPool],
 ) -> None:
-    pool = make_pool(FakeFactory(delay=0.2), spares=1)
+    factory = FakeFactory()
+    factory.gate = asyncio.Event()
+    pool = make_pool(factory, spares=1)
 
-    workers = await asyncio.wait_for(
-        asyncio.gather(*(pool.acquire() for _ in range(4))), 1.0
-    )
+    acquiring = asyncio.gather(*(pool.acquire() for _ in range(4)))
+    await until(lambda: factory.most_in_flight >= 4, message="creation is serial")
+    factory.gate.set()
+    workers = await asyncio.wait_for(acquiring, 30)
 
     assert len({w.worker_id for w in workers}) == 4
 
@@ -298,7 +312,7 @@ async def test_a_ready_worker_that_died_is_skipped(
     factory = FakeFactory()
     pool = make_pool(factory, spares=2)
     await pool.start()
-    dead, alive = factory.workers
+    alive, dead = factory.workers
     fake(dead).exit(1)
 
     worker = await pool.acquire()
@@ -491,6 +505,7 @@ async def test_attach_times_out_when_nobody_answers(
     assert worker.client is None
 
 
+@pytest.mark.usefixtures("fresh_server_state")
 async def test_attach_and_detach_against_a_real_worker() -> None:
     pipe = unique_pipe("uipath-worker-test")
     thread = _serve_in_background(pipe)
@@ -618,3 +633,135 @@ async def test_a_spare_that_dies_right_after_it_starts_is_not_replaced_in_a_loop
 
     assert factory.calls == 2
     assert pool.ready_count == 0
+
+
+async def burst_then_release(pool: WorkerPool, size: int) -> list[Worker]:
+    workers = list(await asyncio.gather(*(pool.acquire() for _ in range(size))))
+    for worker in workers:
+        pool.release(worker, clean=True)
+    return workers
+
+
+async def test_idle_workers_above_the_spares_are_retired_after_the_idle_period(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=1, idle_seconds=0.1)
+    await pool.start()
+
+    workers = await burst_then_release(pool, 4)
+    assert pool.ready_count == 5
+
+    await until(lambda: pool.ready_count == 1)
+    kept = await pool.acquire()
+    assert kept is workers[-1]
+    await until(lambda: all(fake(w).closed for w in workers[:-1]))
+
+
+async def test_a_worker_used_again_before_its_period_is_over_is_kept(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=1, idle_seconds=0.3)
+    await pool.start()
+    first = await pool.acquire()
+    await settle()
+    pool.release(first, clean=True)
+    assert pool.ready_count == 2
+    await asyncio.sleep(0.1)
+
+    used = await pool.acquire()
+    assert used is first
+    pool.release(used, clean=True)
+
+    await until(lambda: pool.ready_count == 1)
+    assert fake(first).closed is False
+    assert (await pool.acquire()) is first
+
+
+async def test_nothing_is_trimmed_at_or_below_the_spares(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=2, idle_seconds=0.05)
+    await pool.start()
+
+    await asyncio.sleep(0.3)
+
+    assert pool.ready_count == 2
+    assert pool._trim_timer is None
+
+
+async def test_closing_the_pool_cancels_the_trim_timer(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=1, idle_seconds=60.0)
+    await pool.start()
+    await burst_then_release(pool, 2)
+    timer = pool._trim_timer
+    assert timer is not None
+
+    await pool.aclose()
+
+    assert timer.cancelled() is True
+    assert pool._trim_timer is None
+
+
+async def test_a_worker_released_as_not_clean_is_replaced_for_waiting_callers(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=0)
+    held = await pool.acquire()
+    factory.delay = 0.1
+    callers = [asyncio.ensure_future(pool.acquire()) for _ in range(2)]
+    await settle()
+
+    pool.release(held, clean=False)
+
+    served = await asyncio.wait_for(asyncio.gather(*callers), 5.0)
+    assert held not in served
+    assert len({w.worker_id for w in served}) == 2
+    assert factory.created == 3
+
+
+class OutputTree(FakeTree):
+    def __init__(self) -> None:
+        super().__init__(pid=5000)
+        self.output = asyncio.StreamReader()
+        self.ended_when_closed: bool | None = None
+
+    def close(self) -> None:
+        self.ended_when_closed = self.output.at_eof()
+        super().close()
+
+
+def output_worker() -> tuple[Worker, OutputTree]:
+    tree = OutputTree()
+    worker = Worker("w-out", "pipe-out", cast(Any, tree))
+    worker.client = FakeClient(tree, True)
+    return worker, tree
+
+
+async def test_the_output_of_a_retired_worker_is_read_to_its_end_before_its_tree_closes(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=0)
+    worker, tree = output_worker()
+    asyncio.get_running_loop().call_later(0.2, tree.output.feed_eof)
+
+    pool.release(worker, clean=False)
+    await until(lambda: tree.closed)
+
+    assert tree.ended_when_closed is True
+
+
+async def test_an_output_that_never_ends_holds_the_close_for_a_bounded_time(
+    make_pool: Callable[..., WorkerPool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_pool, "OUTPUT_DRAIN_SECONDS", 0.1)
+    pool = make_pool(FakeFactory(), spares=0)
+    worker, tree = output_worker()
+
+    pool.release(worker, clean=False)
+    await until(lambda: tree.closed)
+
+    assert tree.ended_when_closed is False

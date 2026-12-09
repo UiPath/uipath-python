@@ -22,12 +22,15 @@ from uipath._cli._server_contract import (
 FORBIDDEN = (
     "aiohttp",
     "uipath._cli._server_core",
+    "uipath._cli._telemetry",
+    "uipath._cli.cli_server_ipc",
     "uipath._cli.cli_run",
     "uipath._cli.cli_debug",
     "uipath._cli.cli_eval",
 )
 
 
+@pytest.mark.timeout(120)
 def test_contract_module_imports_nothing_heavy() -> None:
     code = (
         "import sys, uipath._cli._server_contract;"
@@ -182,3 +185,21 @@ def test_runtime_version_is_unknown_without_the_distribution(
     monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
     monkeypatch.setattr(importlib.metadata, "version", missing)
     assert runtime_version() == "unknown"
+
+
+def test_a_repr_never_shows_a_secret() -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    request = PythonServerRunRequest(
+        jobKey="k",
+        environmentVariables={"E": "env-secret"},
+        userVariables={"U": "user-secret"},
+        job=PythonJobSettings(tenantId="t1", userAccessToken="token-secret"),
+    )
+
+    shown = repr(request)
+
+    assert "t1" in shown
+    for secret in ("env-secret", "user-secret", "token-secret"):
+        assert secret not in shown
+        assert secret not in repr(request.job)
