@@ -62,6 +62,8 @@ Uses **click** framework. Commands are organized as `cli_<command>.py` files.
 | `cli_register.py` | `register` | Register resource |
 | `cli_debug.py` | `debug` | Debug execution |
 
+The design of the `server` command is described in `src/uipath/_cli/SERVER_ARCHITECTURE.md`.
+
 Sub-commands: `services/cli_assets.py` (asset management), `services/cli_buckets.py` (bucket management).
 
 ## Agent Framework (`src/uipath/agent/`)
