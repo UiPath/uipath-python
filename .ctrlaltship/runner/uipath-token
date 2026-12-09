@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Prints a UiPath access token for the Ctrl Alt Ship runner, renewing it when it ends soon."""
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ENV = HERE / ".env"
+LOCK = HERE / ".refreshing"
+SETTINGS = HERE / "settings.json"
+RENEW_BEFORE_SECONDS = 300
+RENEW_TIMEOUT_SECONDS = 10
+LOCK_STALE_SECONDS = 30
+DOMAIN_FLAGS = {"alpha": ["--alpha"], "staging": ["--staging"], "cloud": []}
+NO_BROWSER = "/usr/bin/true"
+UIPATH_AUTH = ["uvx", "--from", "uipath", "uipath", "auth"]
+
+
+def token() -> str:
+    try:
+        lines = ENV.read_text().splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        if line.startswith("UIPATH_ACCESS_TOKEN="):
+            return line.split("=", 1)[1].strip().strip("\"'")
+    return ""
+
+
+def seconds_left(value: str) -> float:
+    try:
+        payload = value.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return float(claims["exp"]) - time.time()
+    except Exception:
+        return -1.0
+
+
+def run_auth(extra, timeout, interactive) -> None:
+    quiet = None if interactive else subprocess.DEVNULL
+    process = subprocess.Popen(
+        UIPATH_AUTH + extra,
+        cwd=HERE,
+        env={**os.environ, **({} if interactive else {"BROWSER": NO_BROWSER})},
+        stdin=None if interactive else subprocess.DEVNULL,
+        stdout=sys.stderr if interactive else quiet,
+        stderr=None if interactive else quiet,
+        start_new_session=not interactive,
+    )
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def renew() -> None:
+    if not (HERE / ".uipath").is_dir():
+        return
+    deadline = time.time() + RENEW_TIMEOUT_SECONDS
+    while True:
+        try:
+            LOCK.mkdir()
+            break
+        except FileExistsError:
+            try:
+                if time.time() - LOCK.stat().st_mtime > LOCK_STALE_SECONDS:
+                    LOCK.rmdir()
+                    continue
+            except OSError:
+                continue
+            if time.time() >= deadline:
+                return
+            time.sleep(0.2)
+            if seconds_left(token()) >= RENEW_BEFORE_SECONDS:
+                return
+    try:
+        if seconds_left(token()) < RENEW_BEFORE_SECONDS:
+            run_auth([], max(1.0, deadline - time.time()), interactive=False)
+    except OSError:
+        pass
+    finally:
+        try:
+            LOCK.rmdir()
+        except OSError:
+            pass
+
+
+def login() -> int:
+    try:
+        domain = json.loads(SETTINGS.read_text()).get("domain", "cloud")
+    except (OSError, ValueError):
+        domain = "cloud"
+    if domain not in DOMAIN_FLAGS:
+        print(f"Unknown domain {domain!r} in {SETTINGS}.", file=sys.stderr)
+        return 1
+    try:
+        run_auth(DOMAIN_FLAGS[domain], None, interactive=True)
+    except OSError as error:
+        print(f"Could not start the uipath CLI: {error.strerror}.", file=sys.stderr)
+        return 1
+    if seconds_left(token()) <= 0:
+        print("Login did not give a usable token.", file=sys.stderr)
+        return 1
+    print(f"Signed in: the token ends in {int(seconds_left(token()))} s.", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--login"]:
+        return login()
+    if sys.argv[1:]:
+        print(f"Usage: {Path(__file__).resolve()} [--login]", file=sys.stderr)
+        return 2
+    if seconds_left(token()) < RENEW_BEFORE_SECONDS:
+        renew()
+    value = token()
+    if seconds_left(value) <= 0:
+        print(f"Sign the runner in to UiPath: run {Path(__file__).resolve()} --login.", file=sys.stderr)
+        return 1
+    sys.stdout.write(value)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

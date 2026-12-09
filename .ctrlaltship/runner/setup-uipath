@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Sets up UiPath sign-in on a Ctrl Alt Ship runner: the helper, its settings and the runner's connection."""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOSTS = {"alpha": "alpha.uipath.com", "staging": "staging.uipath.com", "cloud": "cloud.uipath.com"}
+HELPER_PATH = ".ctrlaltship/runner/uipath-token"
+CLI_ENTRY = Path("apps/cli/src/cli.ts")
+
+
+def write_atomic(path: Path, data: bytes, mode: int) -> None:
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def install_helper(login_folder: Path, ref: str, domain: str) -> Path:
+    source = subprocess.run(
+        ["git", "-C", str(Path(__file__).resolve().parent), "show", f"{ref}:{HELPER_PATH}"],
+        capture_output=True,
+    )
+    if source.returncode != 0:
+        sys.exit(f"Cannot read {HELPER_PATH} from {ref}: {source.stderr.decode().strip()}")
+    for folder in (login_folder.parent, login_folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+    helper = login_folder / "uipath-token"
+    write_atomic(helper, source.stdout, 0o700)
+    write_atomic(login_folder / "settings.json", (json.dumps({"domain": domain}) + "\n").encode(), 0o600)
+    return helper
+
+
+def update_connection(home: Path, helper: Path, domain: str, product_ids: list) -> bool:
+    file = home / "workflow-connections.json"
+    connections = json.loads(file.read_text()) if file.exists() else {}
+    before = json.dumps(connections, sort_keys=True)
+    entry = connections.get("uipath", {})
+    products = list(entry.get("products", []))
+    products += [product for product in product_ids if product not in products]
+    if not products:
+        sys.exit("Give at least one --product-id.")
+    entry.update(
+        url=f"https://{HOSTS[domain]}",
+        products=products,
+        headers={**entry.get("headers", {}), "Authorization": {"command": [str(helper)], "prefix": "Bearer "}},
+        inside={**entry.get("inside", {}), "env": sorted({*entry.get("inside", {}).get("env", []), "UIPATH_ACCESS_TOKEN"})},
+    )
+    connections["uipath"] = entry
+    changed = json.dumps(connections, sort_keys=True) != before
+    if changed or not file.exists():
+        write_atomic(file, (json.dumps(connections, indent=2) + "\n").encode(), 0o600)
+    file.chmod(0o600)
+    return changed
+
+
+def can_print_token(helper: Path) -> bool:
+    return subprocess.run([str(helper)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def ctrl_command():
+    if shutil.which("ctrl"):
+        return ["ctrl"], None
+    repo = Path(os.environ.get("CTRLALTSHIP_REPO", "~/devel/ctrl-alt-ship")).expanduser()
+    if (repo / CLI_ENTRY).exists() and shutil.which("bun"):
+        return ["bun", "run", "ctrl"], repo
+    return None, None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", default=os.environ.get("CTRLALTSHIP_HOME", "~/.ctrlaltship"))
+    parser.add_argument("--product-id", action="append", default=[])
+    parser.add_argument("--domain", choices=sorted(HOSTS), default="cloud")
+    parser.add_argument("--ref", default="origin/main")
+    parser.add_argument("--no-login", action="store_true")
+    args = parser.parse_args()
+
+    home = Path(args.home).expanduser().resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    helper = install_helper(home / "logins" / "uipath", args.ref, args.domain)
+    changed = update_connection(home, helper, args.domain, args.product_id)
+    print(f"Helper: {helper}")
+
+    if not args.no_login and not can_print_token(helper):
+        subprocess.run([str(helper), "--login"])
+        if not can_print_token(helper):
+            print("Not signed in yet.", file=sys.stderr)
+
+    check = ["connection", "check", "uipath", "--home", str(home)]
+    ctrl, cwd = ctrl_command()
+    if ctrl:
+        subprocess.run([*ctrl, *check], cwd=cwd)
+    else:
+        print(f"Run: ctrl {' '.join(check)}")
+    if changed:
+        print("The connection changed: restart the Ctrl Alt Ship runner.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
