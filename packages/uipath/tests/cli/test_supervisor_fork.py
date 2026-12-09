@@ -568,6 +568,31 @@ async def test_a_fork_the_template_never_answers_is_unavailable_not_gone(
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_a_template_that_does_not_answer_a_fork_is_ended_and_replaced_by_the_next_create(
+    factory: ForkFactory,
+    spawns: Spawns,
+    preload_in_template: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preload_in_template("fork_block", BLOCK_FORK_MODULE)
+    monkeypatch.setattr(_fork, "FORK_TIMEOUT_SECONDS", 0.5)
+    await factory.start()
+    first = spawns.trees[0]
+
+    with pytest.raises(WorkerUnavailable):
+        await factory.create()
+    assert await first.wait(30) is not None
+    assert len(spawns.calls) == 1
+
+    with pytest.raises(WorkerUnavailable):
+        await factory.create()
+
+    assert len(spawns.calls) == 2
+    assert factory.template_pid == spawns.trees[1].pid
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_start_ends_the_template_when_it_is_cancelled(
     factory: ForkFactory, spawns: Spawns
 ) -> None:
@@ -801,7 +826,7 @@ async def test_a_create_cancelled_while_it_waits_gets_its_late_worker_ended(
 
 @linux_only
 @pytest.mark.timeout(120)
-async def test_a_fork_answered_after_the_timeout_gets_its_late_worker_ended(
+async def test_a_fork_not_answered_in_time_ends_the_template_so_no_late_worker_appears(
     factory: ForkFactory,
     hub: RecordingHub,
     preload_in_template: Any,
@@ -814,9 +839,9 @@ async def test_a_fork_answered_after_the_timeout_gets_its_late_worker_ended(
 
     with pytest.raises(WorkerUnavailable):
         await factory.create()
-    await asyncio.sleep(4)
 
-    assert children_of(template) == []
+    assert await gone(template, 30)
+    await asyncio.sleep(3)
     assert hub.expected_ids == []
 
 

@@ -3,6 +3,7 @@ import contextlib
 import itertools
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -42,7 +43,7 @@ from tests.cli.utils.supervisor import (
 from uipath._cli._supervisor import _output
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker
-from uipath._cli._supervisor._process_tree import remove_stale_pipe
+from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
 from uipath._cli._supervisor._template import (
     NOT_FORK_SAFE_ENV,
     NOT_FORK_SAFE_GROUP,
@@ -162,6 +163,7 @@ def test_the_template_reports_one_thread_and_no_sockets(
     template: TemplateProcess,
 ) -> None:
     assert (template.ready["threads"], template.ready["sockets"]) == (1, 0)
+    assert template.ready["workerModulesLoaded"] is True
     assert template.ready["pid"] == template.process.pid
     assert template.ready["preloadSeconds"] >= 0
 
@@ -183,6 +185,46 @@ def test_the_template_reports_a_preload_that_starts_a_thread(
     started = start_template({"PYTHONPATH": str(directory)})
 
     assert started.ready["threads"] == 2
+
+
+@pytest.mark.timeout(120)
+def test_a_connection_error_in_the_preload_ends_the_template_with_its_traceback(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "mods"
+    directory.mkdir()
+    write_module(
+        directory, "tpl_refused_module", "raise ConnectionError('preload refused')"
+    )
+    fake_distribution(
+        directory,
+        "uipath.preload",
+        "tpl_refused_loader",
+        names_returning("tpl_refused_module"),
+    )
+    parent_end, child_end = socket.socketpair()
+    command, base_env = server_command(
+        "--fork-template", "--control-fd", str(child_end.fileno())
+    )
+    env = dict(base_env if base_env is not None else os.environ)
+    env["PYTHONPATH"] = str(directory)
+    try:
+        process = subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            pass_fds=[child_end.fileno()],
+        )
+        child_end.close()
+        output, _ = process.communicate(timeout=100)
+    finally:
+        parent_end.close()
+        child_end.close()
+
+    assert process.returncode not in (0, None)
+    assert b"ConnectionError: preload refused" in output
 
 
 @pytest.mark.timeout(120)
