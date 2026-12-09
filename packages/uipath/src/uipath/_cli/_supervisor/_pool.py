@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 WORKER_START_TIMEOUT_SECONDS = 300.0
 RETIRE_GRACE_SECONDS = 10.0
 IDLE_WORKER_SECONDS = 60.0
+OUTPUT_DRAIN_SECONDS = 1.0
 _KILL_CONFIRM_SECONDS = 5.0
 _ATTEMPT_TIMEOUT_SECONDS = 10.0
 _ATTACH_RETRY_SECONDS = 0.05
@@ -159,6 +160,24 @@ async def attach(worker: Worker, timeout: float = WORKER_START_TIMEOUT_SECONDS) 
         raise
     worker.client, worker.proxy = client, proxy
     worker.label = f"worker {worker.worker_id}"
+
+
+async def read_output_to_end(tree: ProcessTree) -> None:
+    """Give a spawned tree's output up to `OUTPUT_DRAIN_SECONDS` to be read to its end.
+
+    Closing the tree discards whatever was not read yet, which would lose the last lines
+    of a worker that died. A tree without an `output` of its own returns at once.
+    """
+    output = getattr(tree, "output", None)
+    if not isinstance(output, asyncio.StreamReader):
+        return
+
+    async def reached_end() -> None:
+        while not output.at_eof():
+            await asyncio.sleep(0.01)
+
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(reached_end(), OUTPUT_DRAIN_SECONDS)
 
 
 async def detach(worker: Worker) -> None:
@@ -422,10 +441,13 @@ class WorkerPool:
             )
         finally:
             try:
-                tree.close()
-                remove_stale_pipe(worker.pipe_name)
-            except Exception:
-                logger.warning(
-                    "Failed to clean up worker %s", worker.worker_id, exc_info=True
-                )
-            worker.relay.target = None
+                await read_output_to_end(tree)
+            finally:
+                try:
+                    tree.close()
+                    remove_stale_pipe(worker.pipe_name)
+                except Exception:
+                    logger.warning(
+                        "Failed to clean up worker %s", worker.worker_id, exc_info=True
+                    )
+                worker.relay.target = None

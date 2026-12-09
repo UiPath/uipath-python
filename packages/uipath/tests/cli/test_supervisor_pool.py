@@ -709,3 +709,47 @@ async def test_a_worker_released_as_not_clean_is_replaced_for_waiting_callers(
     assert held not in served
     assert len({w.worker_id for w in served}) == 2
     assert factory.created == 3
+
+
+class OutputTree(FakeTree):
+    def __init__(self) -> None:
+        super().__init__(pid=5000)
+        self.output = asyncio.StreamReader()
+        self.ended_when_closed: bool | None = None
+
+    def close(self) -> None:
+        self.ended_when_closed = self.output.at_eof()
+        super().close()
+
+
+def output_worker() -> tuple[Worker, OutputTree]:
+    tree = OutputTree()
+    worker = Worker("w-out", "pipe-out", cast(Any, tree))
+    worker.client = FakeClient(tree, True)
+    return worker, tree
+
+
+async def test_the_output_of_a_retired_worker_is_read_to_its_end_before_its_tree_closes(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(), spares=0)
+    worker, tree = output_worker()
+    asyncio.get_running_loop().call_later(0.2, tree.output.feed_eof)
+
+    pool.release(worker, clean=False)
+    await until(lambda: tree.closed)
+
+    assert tree.ended_when_closed is True
+
+
+async def test_an_output_that_never_ends_holds_the_close_for_a_bounded_time(
+    make_pool: Callable[..., WorkerPool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_pool, "OUTPUT_DRAIN_SECONDS", 0.1)
+    pool = make_pool(FakeFactory(), spares=0)
+    worker, tree = output_worker()
+
+    pool.release(worker, clean=False)
+    await until(lambda: tree.closed)
+
+    assert tree.ended_when_closed is False
