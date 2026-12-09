@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.common import _user_agent
 
 
 @pytest.fixture
@@ -36,6 +37,8 @@ def config(base_url: str, org: str, tenant: str, secret: str) -> UiPathApiConfig
 def version(monkeypatch: pytest.MonkeyPatch) -> str:
     test_version = "1.0.0"
     monkeypatch.setattr(importlib.metadata, "version", lambda _: test_version)
+    # The other uipath packages' versions depend on what's installed.
+    monkeypatch.setattr(_user_agent, "_uipath_package_versions", lambda: "")
     return test_version
 
 

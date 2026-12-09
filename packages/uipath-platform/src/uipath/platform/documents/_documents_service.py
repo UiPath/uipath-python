@@ -25,6 +25,7 @@ from ..common._bindings import resource_override
 from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext
+from ..common._job_context import header_job_key
 from ..common._models import Endpoint
 from ..errors import OperationFailedException, OperationNotCompleteException
 from .documents import (
@@ -238,8 +239,11 @@ class _DocumentsServiceBase(FolderContext, BaseService):
         self.polling_timeout = polling_timeout
 
     def _get_common_headers(self) -> Dict[str, str]:
+        # The job key, when the code runs in an Orchestrator job, lets DU tie a
+        # call to the job that made it.
         return {
             "X-UiPath-Internal-ConsumptionSourceType": "CodedAgents",
+            **header_job_key(),
         }
 
     def _request_json(self, method: str, url: Endpoint, **kwargs: Any) -> Any:
