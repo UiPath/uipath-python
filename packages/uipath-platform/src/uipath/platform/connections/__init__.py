@@ -13,6 +13,14 @@ from .connections import (
     ConnectionTokenType,
     EventArguments,
 )
+from .execution_types import (
+    ExecuteActivityResult,
+    ExecuteFile,
+    ExecuteHttpResult,
+    ExecuteMethod,
+    ExecutePage,
+    ExecuteResult,
+)
 
 __all__ = [
     "ConnectionsService",
@@ -23,4 +31,10 @@ __all__ = [
     "ConnectionToken",
     "ConnectionTokenType",
     "EventArguments",
+    "ExecuteActivityResult",
+    "ExecuteFile",
+    "ExecuteHttpResult",
+    "ExecuteMethod",
+    "ExecutePage",
+    "ExecuteResult",
 ]

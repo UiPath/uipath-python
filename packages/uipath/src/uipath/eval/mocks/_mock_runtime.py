@@ -23,6 +23,7 @@ from .._execution_context import (
 )
 from ._mock_context import mocker_context, mocking_context
 from ._mocker_factory import MockerFactory
+from ._simulation_model import simulation_model_settings
 from ._types import (
     LLMMockingStrategy,
     MockingContext,
@@ -41,9 +42,8 @@ def build_mocking_context(
 ) -> MockingContext | None:
     """Build a MockingContext from a validated SimulationConfig.
 
-    When the simulation falls back to the agent's model, the agent's max tokens
-    go with it, so the simulated tool output is not cut off at the chat
-    service's default.
+    Without a model in the config, the simulation uses the agent's model and
+    its max tokens (capped, see ``simulation_model_settings``).
     """
     if not config.enabled:
         return None
@@ -75,7 +75,7 @@ def build_mocking_context(
     model = (
         ModelSettings(model=config.model)
         if config.model
-        else ModelSettings(model=agent_model, maxTokens=agent_max_tokens)
+        else simulation_model_settings(agent_model, agent_max_tokens)
         if agent_model
         else None
     )
@@ -109,7 +109,7 @@ def build_mocking_context_from_dict(
     Args:
         simulation_data: Parsed simulation config (same schema as simulation.json).
         agent_model: Optional agent model name to use as fallback.
-        agent_max_tokens: Optional agent max tokens, used with agent_model.
+        agent_max_tokens: Optional max tokens of the agent, used with agent_model.
 
     Returns:
         MockingContext if valid and enabled, None otherwise.
