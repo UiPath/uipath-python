@@ -1199,6 +1199,25 @@ def test_the_runtime_version_is_put_back_after_the_server_command(
 
 
 @pytest.mark.parametrize(
+    ("option", "environment_variable", "default"),
+    [
+        ("--supervisor", "UIPATH_SERVER_SUPERVISOR", "off"),
+        ("--max-jobs", "UIPATH_SERVER_MAX_JOBS", "8"),
+        ("--spares", "UIPATH_SERVER_SPARES", "1"),
+        ("--runtime-version", "UIPATH_SERVER_RUNTIME_VERSION", "installed"),
+    ],
+)
+def test_the_help_of_a_supervisor_option_names_its_default_and_variable(
+    option: str, environment_variable: str, default: str
+) -> None:
+    param = next(p for p in cli_server.server.params if option in p.opts)
+    entry = getattr(param, "help", None) or ""
+
+    assert f"${environment_variable}" in entry
+    assert f"default: {default}" in entry
+
+
+@pytest.mark.parametrize(
     "option",
     [
         ["--client-socket", "/tmp/c"],

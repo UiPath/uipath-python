@@ -74,7 +74,12 @@ class JobEndReason:
 
 
 class Capability:
-    """Feature names a server lists in ``PythonServerInfo.capabilities``."""
+    """Feature names a server lists in ``PythonServerInfo.capabilities``.
+
+    A client must check ``TYPED_JOB`` before it sends ``PythonServerRunRequest.job``: a
+    server without it ignores ``job`` and runs the request with ``environmentVariables``
+    alone, without any error.
+    """
 
     COMPLETION_REASON = "completion-reason"
     CONCURRENT_JOBS = "concurrent-jobs"
@@ -98,7 +103,7 @@ class PythonJobSettings:
     traceId: str | None = None
     parentSpanId: str | None = None
     rootSpanId: str | None = None
-    userAccessToken: str | None = None
+    userAccessToken: str | None = field(default=None, repr=False)
     packageId: str | None = None
     packageVersion: str | None = None
     processKey: str | None = None
@@ -120,7 +125,13 @@ class PythonJobSettings:
 
 @dataclass
 class PythonServerRunRequest:
-    """camelCase fields match the wire keys."""
+    """camelCase fields match the wire keys.
+
+    ``job`` is understood only by a server whose ``GetServerInfo`` lists
+    ``Capability.TYPED_JOB``. Send it only to such a server: one without that capability
+    ignores ``job`` and ``userVariables`` and runs the request with
+    ``environmentVariables`` alone.
+    """
 
     jobKey: str = ""
     resumeVersion: int | None = None
@@ -132,7 +143,7 @@ class PythonServerRunRequest:
     environmentVariables: dict[str, str] = field(default_factory=dict, repr=False)
     streamOutputOverIpc: bool = False
     job: PythonJobSettings | None = None
-    userVariables: dict[str, str] = field(default_factory=dict)
+    userVariables: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass

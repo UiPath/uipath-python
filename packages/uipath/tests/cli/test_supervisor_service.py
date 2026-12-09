@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -16,16 +16,12 @@ from uipath._cli._server_contract import (
     PythonServerStopJobRequest,
     runtime_version,
 )
-from uipath._cli._supervisor import _process_tree, _service
+from uipath._cli._supervisor import _service
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     KILL_CONFIRM_SECONDS,
 )
 from uipath._cli._supervisor._pool import Worker, WorkerUnavailable
-from uipath._cli._supervisor._process_tree import (
-    forget_process_scan,
-    process_group_members,
-)
 from uipath._cli._supervisor._service import SupervisorService
 
 WAIT = 5.0
@@ -892,6 +888,35 @@ async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
     text = collector.records[0].getMessage()
     assert "b-4" in text and "tenant_mismatch" in text
     assert "TOKEN-VALUE" not in text
+
+
+@pytest.mark.parametrize("value", ["text", ["a"], 3])
+async def test_a_job_that_is_not_a_description_is_answered_without_a_worker(
+    service: SupervisorService, source: FakeSource, value: Any
+) -> None:
+    bad = PythonServerRunRequest(jobKey="a", job=value)
+
+    result = await service.RunJob(bad)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "'job'" in result.error
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+async def test_a_job_that_is_not_a_description_is_answered_before_admission(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, admission=Admission(runtime_version())
+    )
+
+    result = await service.RunJob(
+        PythonServerRunRequest(jobKey="a", job=cast(Any, "text"))
+    )
+
+    assert result.reason == "failed"
+    assert source.acquire_count == 0
 
 
 @pytest.mark.parametrize("force", [False, True])

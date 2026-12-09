@@ -222,7 +222,7 @@ async def start_ipc_server(pipe_name: str) -> None:
     default=None,
     envvar=RUNTIME_VERSION_ENV,
     help="The version this server reports, and the one a resumed job must have "
-    "started on (default: the installed uipath version).",
+    f"started on (default: installed uipath version; ${RUNTIME_VERSION_ENV}).",
 )
 @click.option("--worker", is_flag=True, hidden=True)
 @click.option("--fork-template", is_flag=True, hidden=True)
