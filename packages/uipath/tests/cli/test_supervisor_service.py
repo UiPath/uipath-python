@@ -870,6 +870,21 @@ async def test_a_resume_from_another_runtime_is_refused_without_a_worker(
     assert source.acquire_count == 0
 
 
+async def test_a_memory_limit_of_the_wrong_type_is_answered_without_a_worker(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    bad = PythonServerRunRequest(
+        jobKey="a",
+        job=PythonJobSettings(memoryLimitMb="512"),  # type: ignore[arg-type]
+    )
+
+    result = await service.RunJob(bad)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
 class _Collector(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.WARNING)
