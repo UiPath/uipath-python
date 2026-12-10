@@ -748,7 +748,9 @@ class TestWriteDeclarationsFile:
         with pytest.raises(UnsafePathError, match="symbolic link"):
             write_declarations_file(file, "x = 1\n")
         assert not target.exists()
-        target.write_text("keep me\n")
+        # newline="": on Windows text mode writes "\r\n", so the file would no
+        # longer match the content read and be refused for that, not as a link.
+        target.write_text("keep me\n", newline="")
         file = DeclarationsFile(
             path=str(link),
             relative_path="uipath_resources.py",
