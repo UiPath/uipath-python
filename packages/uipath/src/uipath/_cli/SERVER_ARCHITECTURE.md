@@ -61,13 +61,13 @@ exist on Linux only.
 **What runs in which process.** A hook that runs around each job
 (`register_job_scope_provider`, `_server_core.py`) is entered by the process that runs the job:
 the inline server, or a worker. A provider registered in the supervisor process is never entered,
-because the supervisor runs no job. Workers and the template start with the supervisor's
-environment as it is at that moment, and the supervised server has no way yet to give them a
-setting the supervisor does not have itself. A component that registers its per-job hook in the
-process it is switched on in, and that removes the variable that switched it on, is therefore
-registered in the supervisor only: a supervised server does not apply it per job. Governance is
-such a component, so a supervised server must not run governed jobs until workers can be given
-their own settings.
+because the supervisor runs no job. A spare worker and the template start with the supervisor's
+environment as it is when they are started, and a forked worker has the template's; the
+supervised server has no way yet to give them a setting the supervisor does not have itself. A
+component that registers its per-job hook in the process it is switched on in, and that removes
+the variable that switched it on, is therefore registered in the supervisor only: a supervised
+server does not apply it per job. Governance is such a component, so a supervised server must
+not run governed jobs until workers can be given their own settings.
 
 ## 3. Transports
 
@@ -234,7 +234,8 @@ behavior it announces, and should ignore capability strings it does not know.
 1. **Malformed job.** A `job` that is not a description fails the request (`failed`, exit code 1).
    So does a description with a member that is not of its declared type and, when `job` is
    present, an `environmentVariables` or `userVariables` that is not a map of strings to strings.
-   The `error` names the member and the type that arrived, never a value.
+   The `error` names the member and, when the member itself is of the wrong type, the type that
+   arrived; it never carries a value.
 2. **Admission** (`Admission`, `_server_admission.py`). A request without `job` is never refused.
    A resumed attempt whose `job.runtimeVersion` differs from the server's runtime version is
    refused as `runtime_mismatch`. The server's runtime version is `--runtime-version`, else
@@ -253,11 +254,12 @@ behavior it announces, and should ignore capability strings it does not know.
    supervisor keeps no queue of jobs that wait for room. Staying within the limit is the client's
    part; `GetServerInfo` reports `maxConcurrentJobs` and `runningJobs`, and a job answered `busy`
    was not started.
-4. **Getting a worker.** The server is pinned to the request's tenant (step 2), the job enters the
-   job table and takes a worker from the `WorkerPool`: an idle one, or the next one that becomes
-   ready. If no worker can be created the answer is `failed`: a creation that fails fails the job
-   that has waited longest, unless as many creations are still under way as jobs are waiting.
-   A stop that arrives during this wait cancels it and ends the job as `stopped`.
+4. **Getting a worker.** A request that names a tenant now pins the server to it (step 2),
+   whether or not a worker is then obtained. The job enters the job table and takes a worker from
+   the `WorkerPool`: an idle one, or the next one that becomes ready. If no worker can be created
+   the answer is `failed`: a creation that fails fails the job that has waited longest, unless as
+   many creations are still under way as jobs are waiting. A stop that arrives during this wait
+   cancels it and ends the job as `stopped`.
 5. **Environment.** The worker receives the request unchanged and builds the job's environment
    (`job_environment`, `_server_job_settings.py`) on top of the environment the worker started
    with. Later sources override earlier ones: `environmentVariables`; then the settings of `job`
@@ -265,10 +267,9 @@ behavior it announces, and should ignore capability strings it does not know.
    then `projectId` and the governance settings, which a user variable cannot override. The three
    governance variables are never taken from `userVariables`, also when `job` leaves them unset.
    Every other user variable is applied: it overrides the settings of `job`, those that identify
-   the job's tenant and user included (`UIPATH_URL`, `UIPATH_ACCESS_TOKEN`, `UIPATH_TENANT_ID`), as
-   a job's own variables do when the job executor starts a process for a job itself. Without
-   `job`, only `environmentVariables` is applied. The worker then changes to `workingDirectory`
-   and, after the job, restores its environment and directory.
+   the job's tenant and user included (`UIPATH_URL`, `UIPATH_ACCESS_TOKEN`, `UIPATH_TENANT_ID`).
+   Without `job`, only `environmentVariables` is applied. The worker then changes to
+   `workingDirectory` and, after the job, restores its environment and directory.
 6. **Output.** The worker's standard output and error are not sent to the client: the supervisor
    prints them line by line, each prefixed `[job <name>]`, `[worker <id>]` or `[fork template]`
    (`OutputHub`). The job's logs, its result and its access-token renewals travel over
