@@ -52,7 +52,8 @@ def _early(request: PythonServerRunRequest, job: PythonJobSettings) -> dict[str,
     for field_name, names in _EARLY_FIELDS:
         _put(env, getattr(job, field_name), *names)
     _put(env, request.jobKey, "UIPATH_JOB_KEY")
-    env["UIPATH_IS_DEBUG"] = str(bool(job.isDebug))
+    if job.isDebug is not None:
+        env["UIPATH_IS_DEBUG"] = str(job.isDebug)
     return env
 
 
