@@ -11,7 +11,7 @@ export const reviewers = [
 export const securityReviewer = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only" });
 
 export const questionInvestigator = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "write" });
-export const reproducer = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "write", environment: "uipath" });
+export const reproducer = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write", environment: "uipath" });
 
 /**
  * Development's builder changes files. Its tester runs and builds the product with its tool's full powers and a browser
