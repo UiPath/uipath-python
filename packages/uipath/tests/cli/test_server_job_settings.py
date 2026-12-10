@@ -119,10 +119,7 @@ def test_empty_values_set_nothing() -> None:
         jobKey=KEY, job=PythonJobSettings(tenantName="", folderKey=None)
     )
 
-    assert job_environment(request) == {
-        "UIPATH_JOB_KEY": KEY,
-        "UIPATH_IS_DEBUG": "False",
-    }
+    assert job_environment(request) == {"UIPATH_JOB_KEY": KEY}
 
 
 def test_an_empty_job_key_sets_nothing() -> None:
@@ -254,3 +251,146 @@ def test_a_job_that_is_not_a_description_is_reported(value: object) -> None:
 def test_a_description_and_a_missing_job_are_not_reported() -> None:
     assert malformed_job(PythonServerRunRequest(job=PythonJobSettings())) is None
     assert malformed_job(PythonServerRunRequest()) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "kind", "type_name"),
+    [
+        ("memoryLimitMb", "512", "an integer", "str"),
+        ("memoryLimitMb", True, "an integer", "bool"),
+        ("isDebug", "yes", "a boolean", "str"),
+        ("governanceEnabled", 1, "a boolean", "int"),
+        ("tenantId", 7, "a string", "int"),
+    ],
+)
+def test_a_description_field_of_the_wrong_type_is_reported(
+    field: str, value: object, kind: str, type_name: str
+) -> None:
+    job = PythonJobSettings(**{field: value})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error == f"The 'job.{field}' field must be {kind} (got {type_name})"
+
+
+@pytest.mark.parametrize(
+    "field", [f.name for f in dataclasses.fields(PythonJobSettings)]
+)
+def test_every_description_field_is_type_checked(field: str) -> None:
+    job = PythonJobSettings(**{field: object()})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert refusal.error is not None
+    assert refusal.error.startswith(f"The 'job.{field}' field must be")
+
+
+@pytest.mark.parametrize("map_name", ["environmentVariables", "userVariables"])
+@pytest.mark.parametrize(
+    ("value", "suffix"),
+    [
+        (["a"], " (got list)"),
+        ({"A": 1}, ""),
+        ({1: "a"}, ""),
+    ],
+)
+def test_a_variable_map_that_is_not_a_map_of_strings_is_reported(
+    map_name: str, value: object, suffix: str
+) -> None:
+    request = PythonServerRunRequest(job=PythonJobSettings(), **{map_name: value})  # type: ignore[arg-type]
+
+    refusal = malformed_job(request)
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert (
+        refusal.error
+        == f"The '{map_name}' field must be a map of strings to strings{suffix}"
+    )
+
+
+def test_the_report_of_a_wrong_type_carries_no_value() -> None:
+    token = PythonServerRunRequest(
+        job=PythonJobSettings(userAccessToken=12345678)  # type: ignore[arg-type]
+    )
+    variable = PythonServerRunRequest(
+        job=PythonJobSettings(),
+        userVariables={"SECRET_NAME": 987654},  # type: ignore[dict-item]
+    )
+
+    texts = [malformed_job(token), malformed_job(variable)]
+
+    for refusal in texts:
+        assert refusal is not None and refusal.error is not None
+        for forbidden in ("12345678", "987654", "SECRET_NAME"):
+            assert forbidden not in refusal.error
+
+
+def test_the_maps_are_not_checked_without_a_description() -> None:
+    request = PythonServerRunRequest(job=None, userVariables=["a"])  # type: ignore[arg-type]
+
+    assert malformed_job(request) is None
+
+
+def test_a_description_with_well_typed_fields_is_not_reported() -> None:
+    request = PythonServerRunRequest(
+        job=PythonJobSettings(tenantId="t", isDebug=False, memoryLimitMb=512),
+        environmentVariables={"A": "1"},
+        userVariables={"B": "2"},
+    )
+
+    assert malformed_job(request) is None
+
+
+def test_a_description_without_is_debug_leaves_the_variable_alone() -> None:
+    kept = job_environment(
+        PythonServerRunRequest(
+            environmentVariables={"UIPATH_IS_DEBUG": "True"}, job=PythonJobSettings()
+        )
+    )
+    absent = job_environment(
+        PythonServerRunRequest(environmentVariables={}, job=PythonJobSettings())
+    )
+
+    assert kept["UIPATH_IS_DEBUG"] == "True"
+    assert "UIPATH_IS_DEBUG" not in absent
+
+
+def test_is_debug_is_written_as_true_or_false() -> None:
+    on = job_environment(PythonServerRunRequest(job=PythonJobSettings(isDebug=True)))
+    off = job_environment(PythonServerRunRequest(job=PythonJobSettings(isDebug=False)))
+
+    assert on["UIPATH_IS_DEBUG"] == "True"
+    assert off["UIPATH_IS_DEBUG"] == "False"
+
+
+def test_a_user_variable_never_sets_a_governance_setting() -> None:
+    request = PythonServerRunRequest(
+        environmentVariables={"UIPATH_GOVERNANCE_ENABLED": "true"},
+        job=PythonJobSettings(tenantId="t"),
+        userVariables={
+            "UIPATH_GOVERNANCE_ENABLED": "false",
+            "uipath_governance_dir": "/x",
+            "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces": "false",
+            "OTHER": "1",
+        },
+    )
+
+    env = job_environment(request)
+
+    assert env["UIPATH_GOVERNANCE_ENABLED"] == "true"
+    assert env["OTHER"] == "1"
+    assert "uipath_governance_dir" not in env
+    assert "UIPATH_GOVERNANCE_DIR" not in env
+    assert "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces" not in env
+
+
+def test_a_user_variable_still_sets_the_project_id_the_description_leaves_out() -> None:
+    request = PythonServerRunRequest(
+        job=PythonJobSettings(), userVariables={"UIPATH_PROJECT_ID": "p"}
+    )
+
+    assert job_environment(request)["UIPATH_PROJECT_ID"] == "p"

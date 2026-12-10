@@ -73,8 +73,10 @@ class FakeWorkerProxy:
         self.error_after_cancel: BaseException | None = None
         self.cancelled = False
 
-    def finish(self, exit_code: int = 0, error: str | None = None) -> None:
-        self.run_result = PythonServerRunJobResult(exit_code, error)
+    def finish(
+        self, exit_code: int = 0, error: str | None = None, reason: str | None = None
+    ) -> None:
+        self.run_result = PythonServerRunJobResult(exit_code, error, reason)
         self.run_gate.set()
 
     async def RunJob(self, request: PythonServerRunRequest) -> PythonServerRunJobResult:
@@ -215,6 +217,20 @@ async def test_a_workers_exit_code_decides_the_reason_and_its_error_is_kept(
         "from the worker",
     )
     assert await running_jobs(service) == 0
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "reason"),
+    [(78, "runtime_mismatch"), (75, "busy"), (137, "memory_limit")],
+)
+async def test_a_workers_own_reason_is_passed_on(
+    service: SupervisorService, source: FakeSource, exit_code: int, reason: str
+) -> None:
+    run, worker = await start_job(service, source)
+    worker.proxy.finish(exit_code, "from the worker", reason)
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (exit_code, reason)
+    assert source.released == [(worker, False)]
 
 
 @pytest.mark.parametrize(("exit_code", "clean"), [(0, True), (1, True), (143, False)])
@@ -858,7 +874,7 @@ async def test_a_refused_job_leaves_the_early_stops_alone(
     source: FakeSource,
 ) -> None:
     admission = Admission("1")
-    admission.refusal(typed_request("seed", "t1"))
+    admission.admit(typed_request("seed", "t1"))
     service = SupervisorService(
         source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
     )
@@ -887,6 +903,59 @@ async def test_a_resume_from_another_runtime_is_refused_without_a_worker(
     assert source.acquire_count == 0
 
 
+async def test_a_memory_limit_of_the_wrong_type_is_answered_without_a_worker(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    bad = PythonServerRunRequest(
+        jobKey="a",
+        job=PythonJobSettings(memoryLimitMb="512"),  # type: ignore[arg-type]
+    )
+
+    result = await service.RunJob(bad)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [("busy", "busy"), ("duplicate", "failed"), ("stopped", "stopped")],
+)
+async def test_a_typed_request_answered_without_running_does_not_pin_its_tenant(
+    source: FakeSource, case: str, reason: str
+) -> None:
+    service = SupervisorService(
+        source,
+        max_jobs=1 if case == "busy" else 2,
+        stop_timeout=0.2,
+        kill_confirm=0.2,
+        admission=Admission("1"),
+    )
+    occupant = None
+    if case != "stopped":
+        occupant = asyncio.ensure_future(service.RunJob(request("x")))
+        held = await asyncio.wait_for(source.handed_out.get(), WAIT)
+        await asyncio.wait_for(held.proxy.run_started.wait(), WAIT)
+    else:
+        await service.StopJob(stop("a"))
+
+    answered = await service.RunJob(
+        typed_request("x" if case == "duplicate" else "a", "a")
+    )
+
+    assert answered.reason == reason
+    if occupant is not None:
+        held.proxy.finish()
+        await outcome(occupant)
+    other = asyncio.ensure_future(service.RunJob(typed_request("b", "b")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+    result = await outcome(other)
+    assert (result.exitCode, result.reason) == (0, "completed")
+
+
 class _Collector(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.WARNING)
@@ -900,7 +969,7 @@ async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
     source: FakeSource,
 ) -> None:
     admission = Admission("1")
-    admission.refusal(typed_request("seed", "t1"))
+    admission.admit(typed_request("seed", "t1"))
     service = SupervisorService(
         source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
     )

@@ -223,8 +223,8 @@ The evaluator returns a `NumericEvaluationResult` with:
 
 - **score** (`float`): 1.0 for match, 0.0 for mismatch
 - **details** (`BaseEvaluatorJustification`): Structured justification containing:
-    - `expected` (`str`): The expected output value (after case normalization if applicable)
-    - `actual` (`str`): The actual output value (after case normalization if applicable)
+    - `expected` (JSON value): The expected output value as JSON (object, array, string, number, boolean or null), before case normalization
+    - `actual` (JSON value): The actual output value as JSON, before case normalization
 
 ## Best Practices
 
