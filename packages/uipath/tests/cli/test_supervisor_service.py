@@ -841,7 +841,7 @@ async def test_a_refused_job_leaves_the_early_stops_alone(
     source: FakeSource,
 ) -> None:
     admission = Admission("1")
-    admission.refusal(typed_request("seed", "t1"))
+    admission.admit(typed_request("seed", "t1"))
     service = SupervisorService(
         source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
     )
@@ -885,6 +885,44 @@ async def test_a_memory_limit_of_the_wrong_type_is_answered_without_a_worker(
     assert await running_jobs(service) == 0
 
 
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [("busy", "busy"), ("duplicate", "failed"), ("stopped", "stopped")],
+)
+async def test_a_typed_request_answered_without_running_does_not_pin_its_tenant(
+    source: FakeSource, case: str, reason: str
+) -> None:
+    service = SupervisorService(
+        source,
+        max_jobs=1 if case == "busy" else 2,
+        stop_timeout=0.2,
+        kill_confirm=0.2,
+        admission=Admission("1"),
+    )
+    occupant = None
+    if case != "stopped":
+        occupant = asyncio.ensure_future(service.RunJob(request("x")))
+        held = await asyncio.wait_for(source.handed_out.get(), WAIT)
+        await asyncio.wait_for(held.proxy.run_started.wait(), WAIT)
+    else:
+        await service.StopJob(stop("a"))
+
+    answered = await service.RunJob(
+        typed_request("x" if case == "duplicate" else "a", "a")
+    )
+
+    assert answered.reason == reason
+    if occupant is not None:
+        held.proxy.finish()
+        await outcome(occupant)
+    other = asyncio.ensure_future(service.RunJob(typed_request("b", "b")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+    result = await outcome(other)
+    assert (result.exitCode, result.reason) == (0, "completed")
+
+
 class _Collector(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.WARNING)
@@ -898,7 +936,7 @@ async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
     source: FakeSource,
 ) -> None:
     admission = Admission("1")
-    admission.refusal(typed_request("seed", "t1"))
+    admission.admit(typed_request("seed", "t1"))
     service = SupervisorService(
         source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
     )

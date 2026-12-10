@@ -177,6 +177,8 @@ class SupervisorService(IPythonRuntimeServer):
                 f"The server is at capacity ({self._max_jobs} jobs)",
                 JobEndReason.BUSY,
             )
+        if self._admission is not None:
+            self._admission.admit(request)
         table_key = key if request.jobKey else (uuid.uuid4().hex, None)
         job = _Job(request, table_key)
         self._jobs[table_key] = job

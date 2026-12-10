@@ -960,20 +960,47 @@ async def test_todays_server_refuses_a_resume_from_another_runtime() -> None:
     assert result.error is not None and "1.0.0" in result.error
 
 
-async def test_todays_server_refuses_another_tenant() -> None:
+async def test_todays_server_refuses_another_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli import cli_server_ipc
     from uipath._cli._server_admission import Admission
     from uipath._cli._server_contract import PythonJobSettings
 
+    async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ExitCode": 0, "Error": None}
+
+    monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
     service = PythonRuntimeService(Admission("2.0.0"))
-    first = _server_core_request(
-        command="does_not_exist", job=PythonJobSettings(tenantId="t1")
-    )
+    first = _server_core_request(job=PythonJobSettings(tenantId="t1"))
     other = _server_core_request(job=PythonJobSettings(tenantId="t2"))
 
     await service.RunJob(first)
     result = await service.RunJob(other)
 
     assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+
+
+async def test_todays_server_does_not_pin_a_request_it_answers_without_running() -> (
+    None
+):
+    from uipath._cli._server_admission import Admission
+    from uipath._cli._server_contract import PythonJobSettings
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    first = _server_core_request(
+        command="does_not_exist", job=PythonJobSettings(tenantId="a")
+    )
+    other = _server_core_request(
+        command="does_not_exist", job=PythonJobSettings(tenantId="b")
+    )
+
+    answered = await service.RunJob(first)
+    result = await service.RunJob(other)
+
+    assert answered.reason == "failed"
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "Unknown command" in result.error
 
 
 async def test_an_untyped_resume_is_not_refused() -> None:
