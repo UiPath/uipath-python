@@ -1,7 +1,8 @@
 import json
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
 from pytest_httpx import HTTPXMock
@@ -13,9 +14,11 @@ from uipath.eval.mocks._mock_runtime import (
     clear_execution_context,
     set_execution_context,
 )
+from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
 from uipath.eval.mocks._simulation_model import (
     SIMULATION_MAX_TOKENS,
     SIMULATION_MODEL_ENV,
+    SIMULATION_TIMEOUT_SECONDS,
     get_agent_max_tokens,
     simulation_completion_kwargs,
     simulation_model_settings,
@@ -184,3 +187,100 @@ def test_tool_simulation_sends_env_model(
     assert request is not None
     assert request.headers["X-UiPath-LlmGateway-NormalizedApi-ModelName"] == BYOM_MODEL
     assert json.loads(request.content)["max_tokens"] == SIMULATION_MAX_TOKENS
+
+
+# --- the simulation call waits for a slow model instead of resending (PC-5780) --
+
+_COMPLETIONS_URL = (
+    "https://example.com/llm/api/chat/completions?api-version=2024-08-01-preview"
+)
+
+
+def _simulate_web_search(
+    httpx_mock: HTTPXMock, monkeypatch: MonkeyPatch
+) -> Callable[..., str]:
+    """Set up a tool simulation of ``web_search`` and return the tool."""
+    monkeypatch.setenv("UIPATH_URL", "https://example.com")
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "1234567890")
+    monkeypatch.setenv(SIMULATION_MODEL_ENV, BYOM_MODEL)
+    monkeypatch.setattr(CacheManager, "get", lambda *args, **kwargs: None)
+    monkeypatch.setattr(CacheManager, "set", lambda *args, **kwargs: None)
+
+    @mockable()
+    def web_search(*args, **kwargs) -> str:
+        raise NotImplementedError()
+
+    for service in ("agenthub_", "orchestrator_"):
+        httpx_mock.add_response(
+            url=f"https://example.com/{service}/llm/api/capabilities", json={}
+        )
+    httpx_mock.add_response(
+        url="https://example.com/llm/api/discovery",
+        json=[{"modelName": BYOM_MODEL, "modelDetails": {}}],
+    )
+    set_execution_context(
+        MockingContext(
+            strategy=LLMMockingStrategy(
+                prompt="",
+                tools_to_simulate=[ToolSimulation(name="web_search")],
+            ),
+            name="debug-simulation",
+        ),
+        MagicMock(),
+        "test-execution-id",
+    )
+    return web_search
+
+
+@pytest.mark.httpx_mock(assert_all_responses_were_requested=False)
+def test_tool_simulation_waits_the_simulation_timeout(
+    httpx_mock: HTTPXMock, monkeypatch: MonkeyPatch
+):
+    web_search = _simulate_web_search(httpx_mock, monkeypatch)
+    httpx_mock.add_response(
+        url=_COMPLETIONS_URL,
+        json={
+            "id": "response-id",
+            "object": "",
+            "created": 0,
+            "model": BYOM_MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "ai", "content": '"ok"', "tool_calls": None},
+                    "finish_reason": "EOS",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    try:
+        assert web_search() == "ok"
+    finally:
+        clear_execution_context()
+
+    request = httpx_mock.get_request(method="POST")
+    assert request is not None
+    assert request.extensions["timeout"]["read"] == SIMULATION_TIMEOUT_SECONDS
+    assert request.headers["x-uipath-llmgateway-timeoutseconds"] == "895"
+
+
+@pytest.mark.httpx_mock(assert_all_responses_were_requested=False)
+def test_tool_simulation_does_not_resend_a_timed_out_call(
+    httpx_mock: HTTPXMock, monkeypatch: MonkeyPatch
+):
+    """One timed-out call fails the simulation, with a message that says what
+    timed out: no resends, and no forced-tool-call fallback that would wait as
+    long again."""
+    web_search = _simulate_web_search(httpx_mock, monkeypatch)
+    httpx_mock.add_exception(httpx.ReadTimeout(""), url=_COMPLETIONS_URL)
+    try:
+        with pytest.raises(UiPathMockResponseGenerationError) as exc_info:
+            web_search()
+    finally:
+        clear_execution_context()
+
+    assert len(httpx_mock.get_requests(method="POST")) == 1
+    assert str(exc_info.value) == (
+        f"ReadTimeout: LLM Gateway did not answer within 895 s (model {BYOM_MODEL})"
+    )

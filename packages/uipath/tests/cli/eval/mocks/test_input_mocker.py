@@ -6,6 +6,7 @@ from pytest_httpx import HTTPXMock
 
 from uipath.eval.mocks._cache_manager import CacheManager
 from uipath.eval.mocks._input_mocker import generate_llm_input
+from uipath.eval.mocks._simulation_model import SIMULATION_TIMEOUT_SECONDS
 from uipath.eval.mocks._types import InputMockingStrategy, ModelSettings
 from uipath.eval.models.evaluation_set import (
     EvaluationItem,
@@ -126,6 +127,10 @@ async def test_generate_llm_input_with_model_settings(
     body = json.loads(chat_completion_requests[0].content.decode("utf-8"))
     assert "response_format" in body
     assert "tools" not in body
+
+    # The input simulation waits as long as a tool simulation (PC-5780).
+    timeout = chat_completion_requests[0].extensions["timeout"]
+    assert timeout["read"] == SIMULATION_TIMEOUT_SECONDS
 
 
 # --- non-object results are rejected with an actionable error (SRE-655743) --
