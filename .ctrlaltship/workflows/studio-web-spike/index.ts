@@ -39,10 +39,11 @@ export const studioWebSpike = defineWorkflow({
 
 function studioWebInstructions(org: string): string {
   return [
-    `Use your browser. Open https://alpha.uipath.com/${org}/studio_/ and sign in. The account for this alpha test is in ${UIPATH_ACCOUNT_FILE}, as lines of NAME=value: UIPATH_SIGN_IN_EMAIL and UIPATH_SIGN_IN_PASSWORD. Read the file once, type the values into the sign-in form, and never print, repeat, save or write the password anywhere else, including your answer, notes and screenshots. If an organization picker shows, pick ${org}.`,
+    `Run "node .uipath/studio-web-browser.mjs" in the background and wait until it prints a line starting "studio-web-browser: ready". The line has cdp=<url> and playwright=<folder>. The script signs in to https://alpha.uipath.com/${org}/studio_/ for you. If it exits instead, return signedIn false and the message it printed. Never open, read, print or copy ${UIPATH_ACCOUNT_FILE}, and never type a password.`,
+    "Drive the signed-in browser only with your own Node scripts: require playwright-core from the printed playwright folder, call chromium.connectOverCDP(<cdp>), and use browser.contexts()[0] and its first page (context.pages()[0]). Never create a new context: it has no session. Disconnect at the end of a script without closing the browser. Take screenshots with page.screenshot into your folder for artefacts.",
     "Open an existing agent project. Do not create, change or delete any project, solution or other resource.",
     "Start one Debug run of that agent in the cloud. If it needs input, give a simple valid input; if you cannot, try another agent. Wait until the run finishes.",
-    "Save a screenshot of the finished run in your folder for artefacts.",
+    "Save a screenshot of the finished run.",
     "Return signedIn, project (its name), debugFinished, output (the run's output or error text) and notes: anything that blocked you, such as a page that did not load or a request that failed.",
   ].join(" ");
 }

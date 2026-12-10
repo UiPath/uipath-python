@@ -35,5 +35,5 @@ export const lead = defineAgent({ harness: "claude-code", model: "opus", effort:
 export const crewBuilder = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "write" });
 export const crewReviewer = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "read-only" });
 
-/** The Studio Web tester: the reproducer with a browser, for findings a person would check in Studio Web. */
-export const studioWebTester = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write", environment: "uipath", browser: true });
+/** The Studio Web tester: the reproducer that drives its own signed-in browser, for findings a person would check in Studio Web. */
+export const studioWebTester = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write", environment: "uipath" });
