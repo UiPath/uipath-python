@@ -90,6 +90,43 @@ def pydantic_to_dict_safe(obj: Any) -> Any:
     return obj  # Return other types as is
 
 
+# Bounds for the run history in a simulator prompt (~25K tokens in all).
+MAX_RUN_HISTORY_CHARS = 100_000
+MAX_RUN_HISTORY_VALUE_CHARS = 10_000
+
+# Spans whose input is the conversation so far (OpenInference and low-code runtime kinds).
+_CONVERSATION_SPAN_KINDS = frozenset({"LLM", "CHAIN", "AGENT", "EMBEDDING", "RERANKER"})
+_CONVERSATION_SPAN_TYPES = frozenset(
+    {
+        "agentRun",
+        "agentDefinition",
+        "completion",
+        "llmCall",
+        "llm_call",
+        "chain_execution",
+    }
+)
+
+
+# The SDK's own chat service spans (@traced on UiPathLlmChatService.chat_completions).
+_SDK_LLM_SPAN_NAMES = frozenset({"LLM call"})
+
+
+def _is_conversation_span(name: str, attributes: dict[str, Any]) -> bool:
+    return (
+        attributes.get("openinference.span.kind") in _CONVERSATION_SPAN_KINDS
+        or attributes.get("span_type") in _CONVERSATION_SPAN_TYPES
+        or (attributes.get("run_type") == "uipath" and name in _SDK_LLM_SPAN_NAMES)
+    )
+
+
+def _truncate(value: str) -> str:
+    if len(value) <= MAX_RUN_HISTORY_VALUE_CHARS:
+        return value
+    dropped = len(value) - MAX_RUN_HISTORY_VALUE_CHARS
+    return f"{value[:MAX_RUN_HISTORY_VALUE_CHARS]}... [truncated {dropped} characters]"
+
+
 class LLMMocker(Mocker):
     """LLM Based Mocker."""
 
@@ -234,11 +271,14 @@ class LLMMocker(Mocker):
 
     @staticmethod
     def spans_to_llm_context(spans: list[ReadableSpan]) -> str:
-        """Convert spans to a formatted conversation history string suitable for LLM context.
+        """Convert spans to a run history string for the simulator prompt.
 
-        Includes function calls (including LLM calls) with their inputs and outputs.
+        Includes tool and function calls with their inputs and outputs. LLM,
+        chain and agent-run spans are left out: their input is the whole message
+        list, so each one would repeat the system prompt and every earlier turn.
+        Values and the whole history are capped; the newest steps are kept.
         """
-        history = []
+        entries = []
         for span in spans:
             attributes = dict(span.attributes) if span.attributes else {}
 
@@ -248,13 +288,30 @@ class LLMMocker(Mocker):
 
             if not input_value or not output_value or telemetry_filter == "drop":
                 continue
+            if _is_conversation_span(span.name, attributes):
+                continue
 
-            history.append(f"Function: {span.name}")
-            history.append(f"Input: {input_value}")
-            history.append(f"Output: {output_value}")
-            history.append("")
+            entries.append(
+                f"Function: {span.name}\n"
+                f"Input: {_truncate(str(input_value))}\n"
+                f"Output: {_truncate(str(output_value))}\n"
+            )
 
-        if not history:
+        if not entries:
             return "(empty)"
 
-        return "\n".join(history)
+        kept: list[str] = []
+        size = 0
+        for entry in reversed(entries):
+            # +1 for the newline that joins entries.
+            if size + len(entry) + 1 > MAX_RUN_HISTORY_CHARS:
+                break
+            kept.append(entry)
+            size += len(entry) + 1
+        kept.reverse()
+
+        omitted = len(entries) - len(kept)
+        if omitted:
+            kept.insert(0, f"({omitted} earlier steps omitted to fit the size limit)\n")
+
+        return "\n".join(kept)
