@@ -2,7 +2,8 @@ import { z } from "zod";
 import { defineWorkflow, repository, TASK_REPOSITORY } from "@ctrlaltship/sdk";
 import { studioWebTester } from "../../agents.js";
 import { UIPATH_ENVIRONMENT } from "../../reproduction.js";
-import { readUipathAccount, UIPATH_ACCOUNT_CONNECTION, type UipathAccount } from "../../shared/uipath-account.js";
+import { UIPATH_ACCOUNT_CONNECTION } from "../../shared/uipath-account.js";
+import { UIPATH_ACCOUNT_FILE, writeUipathAccountFile } from "../../shared/uipath-account-file.js";
 
 const StudioWebOutputSchema = z.object({
   signedIn: z.boolean(),
@@ -20,13 +21,14 @@ export const studioWebSpike = defineWorkflow({
   async run(ctx) {
     await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const { workspace } = await ctx.step("source", repository.checkout({ repository: "UiPath/uipath-agents-python", revision: { branch: "main" }, access: "write" }));
-    const account = await ctx.step("uipath-account", readUipathAccount({ connection: UIPATH_ACCOUNT_CONNECTION }), { hidden: true });
+    const account = await writeUipathAccountFile(ctx, workspace);
+    if (!account.written) return { signedIn: false, project: "", debugFinished: false, output: "", notes: account.reason };
     const agent = await ctx.agent("tester", { profile: studioWebTester, title: "Studio Web tester", asks: "deny" });
     return ctx.step(
       "debug-in-studio-web",
       agent.run({
         workspace,
-        instructions: { text: studioWebInstructions(account) },
+        instructions: { text: studioWebInstructions(account.org) },
         output: StudioWebOutputSchema,
         budget: { wallTimeSeconds: 1800, idleSeconds: 600 },
       }),
@@ -35,10 +37,9 @@ export const studioWebSpike = defineWorkflow({
   },
 });
 
-function studioWebInstructions(account: UipathAccount): string {
-  const org = account.UIPATH_SIGN_IN_ORG;
+function studioWebInstructions(org: string): string {
   return [
-    `Use your browser. Open https://alpha.uipath.com/${org}/studio_/ and sign in with email ${account.UIPATH_SIGN_IN_EMAIL} and password ${account.UIPATH_SIGN_IN_PASSWORD}. This is an alpha test account for reproductions. If an organization picker shows, pick ${org}.`,
+    `Use your browser. Open https://alpha.uipath.com/${org}/studio_/ and sign in. The account for this alpha test is in ${UIPATH_ACCOUNT_FILE}, as lines of NAME=value: UIPATH_SIGN_IN_EMAIL and UIPATH_SIGN_IN_PASSWORD. Read the file once, type the values into the sign-in form, and never print, repeat, save or write the password anywhere else, including your answer, notes and screenshots. If an organization picker shows, pick ${org}.`,
     "Open an existing agent project. Do not create, change or delete any project, solution or other resource.",
     "Start one Debug run of that agent in the cloud. If it needs input, give a simple valid input; if you cannot, try another agent. Wait until the run finishes.",
     "Save a screenshot of the finished run in your folder for artefacts.",
