@@ -1,11 +1,13 @@
 import { z } from "zod";
-import { commands, defineWorkflow, repository, TASK_REPOSITORY } from "@ctrlaltship/sdk";
+import { CommandResultSchema, commands, defineWorkflow, repository, TASK_REPOSITORY, type Settled } from "@ctrlaltship/sdk";
 import { reproducer } from "../../agents.js";
 import { LLM_CLIENT_FIX, UIPATH_ENV, UIPATH_ENVIRONMENT, UIPATH_REPRODUCTION_INSTRUCTIONS } from "../../reproduction.js";
 import { UIPATH_READY_STAGE, uipathReady } from "../../shared/uipath-ready.js";
 
 const AGENTS_REPOSITORY = "UiPath/uipath-agents-python";
 const LANGCHAIN_REPOSITORY = "UiPath/uipath-langchain-python";
+
+const PROBE = "ls -la /ctrlaltship/products; for d in /ctrlaltship/products/*; do touch \"$d/.probe\" 2>&1 && echo \"writable $d\"; done; true";
 
 const SpikeOutputSchema = z.object({
   argv: z.array(z.string().max(2000)).min(1).max(40),
@@ -38,12 +40,15 @@ export const multiRepoSpike = defineWorkflow({
       { display: { title: "Run with checkouts", detail: "The agent chooses how to run the calculator with the checked-out uipath-langchain." } },
     );
     const run = await ctx.settle("rerun", commands.run({ workspace, argv: turn.argv, environment: UIPATH_ENVIRONMENT, env: UIPATH_ENV, timeoutSeconds: 900 }));
-    return {
-      agent: turn,
-      rerun: run.status === "failed" ? { status: run.status, message: run.message } : { status: run.status, ok: run.value.ok, exit: run.value.execution.exit.code ?? null, output: run.value.output.slice(-4000) },
-    };
+    const probe = await ctx.settle("probe", commands.run({ workspace, argv: ["sh", "-c", PROBE], environment: UIPATH_ENVIRONMENT, timeoutSeconds: 120 }));
+    return { agent: turn, rerun: summary(run), probe: summary(probe) };
   },
 });
+
+function summary(run: Settled<z.output<typeof CommandResultSchema>>) {
+  if (run.status === "failed") return { status: run.status, message: run.message };
+  return { status: run.status, ok: run.value.ok, exit: run.value.execution.exit.code ?? null, output: run.value.output.slice(-4000) };
+}
 
 function spikeInstructions(agentsPath: string, langchainPath: string): string {
   return [
@@ -52,7 +57,7 @@ function spikeInstructions(agentsPath: string, langchainPath: string): string {
     "Goal: run examples/calculator with uipath run, with the checked-out uipath-langchain in place of the released package, and show that the run used it.",
     "Decide by yourself how to do it, for example uv run --with <path>, or a copy of the checkout in your working copy if uv cannot build from a read-only folder.",
     `Keep the --with "${LLM_CLIENT_FIX}" pin.`,
-    "The final command must print uipath_langchain.__file__ before the run and then run the calculator with input a=5, b=3, operator +. A python -c that imports uipath_langchain, prints __file__, sets sys.argv and calls uipath._cli.cli() is one way.",
+    "The final command must print uipath_langchain.__file__ before the run, run the calculator with input a=5, b=3, operator +, and print uipath_langchain.__file__ again as the last line of its output, for example with atexit. A python -c that imports uipath_langchain, prints __file__, sets sys.argv and calls uipath._cli.cli() is one way.",
     "Run it yourself until it works. Then return argv: the argument array of that final command. The workflow runs it again in a new sandbox in your working copy, with no shell, so put any file it needs in your working copy.",
     "Return langchainPath: the folder of uipath_langchain that the run printed. Return copied: true if you copied the checkout.",
     "In notes, say briefly: whether the checkout was at the path given above, whether it was writable, whether uv could build from it, and anything that failed.",
