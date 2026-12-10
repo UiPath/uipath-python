@@ -4,21 +4,14 @@ import { defineAgent } from "@ctrlaltship/sdk";
 export const investigator = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only" });
 export const reviewers = [
   { id: "architecture", profile: investigator },
-  { id: "correctness", profile: defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "read-only" }) },
+  { id: "correctness", profile: investigator },
 ];
 
 /** Optional specialist pass for pull request reviews when the coordinator asks for dedicated security scrutiny. */
 export const securityReviewer = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only" });
 
-/**
- * Ask an agent's investigator, the one its workflow always runs: Claude Code on Opus 5.5 at high effort, with its tool's
- * full powers, so it may install, build and run the tests to check what it finds. It works on a snapshot of the source:
- * whatever it changes is put back, and none of it is kept.
- */
-export const questionInvestigator = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write" });
-
-/** The reproducer: `questionInvestigator`, run in the `uipath` container environment where a real `uipath run` signs in with a stand-in. */
-export const reproducer = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write", environment: "uipath" });
+export const questionInvestigator = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "write" });
+export const reproducer = defineAgent({ harness: "codex", model: "gpt-6.1-sol", effort: "high", access: "write", environment: "uipath" });
 
 /**
  * Development's builder changes files. Its tester runs and builds the product with its tool's full powers and a browser
@@ -36,4 +29,4 @@ export const crewBuilder = defineAgent({ harness: "codex", model: "gpt-6.1-sol",
 export const crewReviewer = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "read-only" });
 
 /** The Studio Web tester: the reproducer that drives its own signed-in browser, for findings a person would check in Studio Web. */
-export const studioWebTester = defineAgent({ harness: "claude-code", model: "opus", effort: "high", access: "write", environment: "uipath" });
+export const studioWebTester = reproducer;
