@@ -64,7 +64,9 @@ def test_a_server_of_unknown_version_refuses_a_resume_that_names_one() -> None:
 def test_the_first_tenant_is_pinned_and_another_is_refused() -> None:
     admission = Admission("2.0.0")
 
-    assert admission.refusal(typed(organizationId="o", tenantId="T1")) is None
+    first = typed(organizationId="o", tenantId="T1")
+    assert admission.refusal(first) is None
+    admission.admit(first)
     result = admission.refusal(typed(organizationId="o", tenantId="t2"))
 
     assert result is not None
@@ -74,7 +76,7 @@ def test_the_first_tenant_is_pinned_and_another_is_refused() -> None:
 
 def test_another_organization_with_the_same_tenant_is_refused() -> None:
     admission = Admission("2.0.0")
-    admission.refusal(typed(organizationId="o1", tenantId="t"))
+    admission.admit(typed(organizationId="o1", tenantId="t"))
 
     result = admission.refusal(typed(organizationId="o2", tenantId="t"))
 
@@ -82,12 +84,23 @@ def test_another_organization_with_the_same_tenant_is_refused() -> None:
     assert result.reason == "tenant_mismatch"
 
 
-def test_a_missing_organization_compares_as_empty() -> None:
+def test_a_missing_organization_does_not_refuse_the_same_tenant() -> None:
     admission = Admission("2.0.0")
-    admission.refusal(typed(tenantId="t"))
+    admission.admit(typed(tenantId="t"))
 
-    assert admission.refusal(typed(organizationId="", tenantId="t")) is None
-    assert admission.refusal(typed(organizationId="o", tenantId="t")) is not None
+    assert admission.refusal(typed(organizationId="o", tenantId="t")) is None
+    admission.admit(typed(organizationId="o", tenantId="t"))
+    result = admission.refusal(typed(organizationId="o2", tenantId="t"))
+
+    assert result is not None
+    assert result.reason == "tenant_mismatch"
+
+
+def test_checking_a_request_pins_nothing() -> None:
+    admission = Admission("2.0.0")
+
+    assert admission.refusal(typed(organizationId="o", tenantId="a")) is None
+    assert admission.refusal(typed(organizationId="o", tenantId="b")) is None
 
 
 def test_a_refused_request_does_not_pin() -> None:
@@ -101,6 +114,7 @@ def test_a_refused_request_does_not_pin() -> None:
 
     assert refused is not None
     assert admission.refusal(typed(organizationId="o", tenantId="b")) is None
+    admission.admit(typed(organizationId="o", tenantId="b"))
     assert admission.refusal(typed(organizationId="o", tenantId="a")) is not None
 
 
@@ -121,8 +135,11 @@ def test_a_typed_request_without_a_tenant_neither_pins_nor_is_refused() -> None:
     admission = Admission("2.0.0")
 
     assert admission.refusal(typed(organizationId="o")) is None
+    admission.admit(typed(organizationId="o"))
     assert admission.refusal(typed(organizationId="o", tenantId="")) is None
+    admission.admit(typed(organizationId="o", tenantId=""))
     assert admission.refusal(typed(organizationId="o", tenantId="t1")) is None
+    admission.admit(typed(organizationId="o", tenantId="t1"))
     assert admission.refusal(typed(organizationId="o")) is None
     assert admission.refusal(typed(organizationId="o", tenantId="t2")) is not None
 
@@ -130,7 +147,7 @@ def test_a_typed_request_without_a_tenant_neither_pins_nor_is_refused() -> None:
 def test_the_refusal_texts_name_both_sides() -> None:
     admission = Admission("2.0.0")
     runtime = admission.refusal(typed(resume_version=1, runtimeVersion="1.5.0"))
-    admission.refusal(typed(organizationId="orgA", tenantId="tenA"))
+    admission.admit(typed(organizationId="orgA", tenantId="tenA"))
     tenant = admission.refusal(typed(organizationId="orgB", tenantId="tenB"))
 
     assert runtime is not None and runtime.error is not None
