@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { CommandResultSchema, commands, defineWorkflow, repository, TASK_REPOSITORY, type Settled } from "@ctrlaltship/sdk";
 import { reproducer } from "../../agents.js";
-import { LLM_CLIENT_FIX, UIPATH_ENV, UIPATH_ENVIRONMENT, UIPATH_REPRODUCTION_INSTRUCTIONS } from "../../reproduction.js";
-import { UIPATH_READY_STAGE, uipathReady } from "../../shared/uipath-ready.js";
+import { LLM_CLIENT_FIX, UIPATH_ENVIRONMENT, UIPATH_REPRODUCTION_INSTRUCTIONS } from "../../reproduction.js";
+import { UIPATH_ACCOUNT_CONNECTION } from "../../shared/uipath-account.js";
+import { uipathSignIn } from "../../shared/uipath-sign-in.js";
 
 const AGENTS_REPOSITORY = "UiPath/uipath-agents-python";
 const LANGCHAIN_REPOSITORY = "UiPath/uipath-langchain-python";
@@ -20,14 +21,13 @@ export const multiRepoSpike = defineWorkflow({
   id: "multi-repo-spike",
   display: { title: "Multi-repository spike", detail: "Runs the calculator example with a checked-out uipath-langchain instead of the released package." },
   inputs: z.object({ langchainBranch: z.string().default("main") }),
-  needs: { connections: ["github"], environments: [UIPATH_ENVIRONMENT] },
-  stages: [UIPATH_READY_STAGE],
+  needs: { connections: ["github", UIPATH_ACCOUNT_CONNECTION], connectionValues: [UIPATH_ACCOUNT_CONNECTION], environments: [UIPATH_ENVIRONMENT] },
   async run(ctx, input) {
     await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const langchain = await ctx.step("langchain", repository.checkout({ repository: LANGCHAIN_REPOSITORY, revision: { branch: input.langchainBranch }, access: "read-only" }));
     const { workspace } = await ctx.step("agents", repository.checkout({ repository: AGENTS_REPOSITORY, revision: { branch: "main" }, access: "write" }));
-    const ready = await uipathReady(ctx, workspace);
-    if (!ready.ready) throw new Error(ready.reason);
+    const signIn = await uipathSignIn(ctx, workspace);
+    if (!signIn.signedIn) throw new Error(signIn.reason);
     const agent = await ctx.agent("reproducer", { profile: reproducer, title: "Reproducer", asks: "deny" });
     const turn = await ctx.step(
       "run-with-checkouts",
@@ -39,7 +39,7 @@ export const multiRepoSpike = defineWorkflow({
       }),
       { display: { title: "Run with checkouts", detail: "The agent chooses how to run the calculator with the checked-out uipath-langchain." } },
     );
-    const run = await ctx.settle("rerun", commands.run({ workspace, argv: turn.argv, environment: UIPATH_ENVIRONMENT, env: UIPATH_ENV, timeoutSeconds: 900 }));
+    const run = await ctx.settle("rerun", commands.run({ workspace, argv: turn.argv, environment: UIPATH_ENVIRONMENT, timeoutSeconds: 900 }));
     const probe = await ctx.settle("probe", commands.run({ workspace, argv: ["sh", "-c", PROBE], environment: UIPATH_ENVIRONMENT, timeoutSeconds: 120 }));
     return { agent: turn, rerun: summary(run), probe: summary(probe) };
   },

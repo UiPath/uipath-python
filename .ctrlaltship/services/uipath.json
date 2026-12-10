@@ -1,7 +1,0 @@
-{
-  "id": "uipath",
-  "name": "UiPath dogfooding tenant",
-  "connection": "uipath",
-  "hosts": ["alpha.uipath.com"],
-  "allow": [{ "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], "path": "/unifiedruntimedogfooding/DefaultTenant/**" }]
-}
