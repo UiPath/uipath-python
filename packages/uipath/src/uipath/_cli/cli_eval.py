@@ -356,6 +356,10 @@ def eval(
     """
     set_llm_concurrency(max_llm_concurrency)
 
+    if score_request_file and score_request_attachment:
+        raise click.UsageError(
+            "Use either --score-request-file or --score-request-attachment, not both."
+        )
     if score_request_file or score_request_attachment:
         from ._evals._score_only import run_score_only
 

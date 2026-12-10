@@ -28,20 +28,35 @@ from ._models import (
 logger = logging.getLogger(__name__)
 
 
-def _ensure_schema_inside(evaluator: dict[str, Any], evaluators_dir: Path) -> None:
-    """Reject a custom evaluator whose source would resolve outside evaluators_dir."""
+def _pin_schema_inside(
+    evaluator: dict[str, Any], evaluators_dir: Path
+) -> dict[str, Any]:
+    """Resolve a custom evaluator's source under evaluators_dir and pin it as an absolute path.
+
+    The request may come from an Orchestrator attachment, so its schema is untrusted. The factory would
+    try the path relative to the working directory first, so it only ever gets a path resolved here.
+    """
     schema = evaluator.get("evaluatorSchema") or ""
     if not schema.startswith(CUSTOM_EVALUATOR_PREFIX):
-        return
-    file_part = schema[len(CUSTOM_EVALUATOR_PREFIX) :].rsplit(":", 1)[0]
+        return evaluator
+    file_part, _, class_name = schema[len(CUSTOM_EVALUATOR_PREFIX) :].rpartition(":")
+    refused = ValueError(
+        f"evaluatorSchema '{schema}' must point to a file under {evaluators_dir}"
+    )
+    relative = Path(file_part)
+    if not file_part or relative.is_absolute() or ".." in relative.parts:
+        raise refused
     root = evaluators_dir.resolve()
-    candidates = [(root / file_part).resolve(), (root / "custom" / file_part).resolve()]
-    if Path(file_part).is_absolute() or not all(
-        c.is_relative_to(root) for c in candidates
-    ):
-        raise ValueError(
-            f"evaluatorSchema '{schema}' must point to a file under {evaluators_dir}"
-        )
+    for candidate in (root / relative, root / "custom" / relative):
+        if candidate.is_file():
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root):
+                raise refused
+            return {
+                **evaluator,
+                "evaluatorSchema": f"{CUSTOM_EVALUATOR_PREFIX}{resolved}:{class_name}",
+            }
+    raise ValueError(f"evaluatorSchema '{schema}': no such file under {evaluators_dir}")
 
 
 def _with_expected_values(
@@ -126,8 +141,9 @@ def _error_result(
 def _load(
     evaluator: dict[str, Any], evaluators_dir: Path
 ) -> GenericBaseEvaluator[Any, Any, Any]:
-    _ensure_schema_inside(evaluator, evaluators_dir)
-    return EvaluatorFactory.create_evaluator(evaluator, evaluators_dir)
+    return EvaluatorFactory.create_evaluator(
+        _pin_schema_inside(evaluator, evaluators_dir), evaluators_dir
+    )
 
 
 async def score_request(

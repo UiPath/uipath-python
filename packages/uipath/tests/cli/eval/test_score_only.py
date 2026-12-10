@@ -1,11 +1,18 @@
 import json
+import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
 from uipath._cli.cli_eval import eval as eval_command
-from uipath.eval.scoring import ScoringRequest, score_request
+from uipath.eval.scoring import (
+    ScoringRequest,
+    ScoringResponse,
+    ScoringResult,
+    score_request,
+)
 
 CUSTOM_EVALUATOR = """
 from uipath.eval.evaluators import BaseEvaluationCriteria, BaseEvaluator, BaseEvaluatorConfig
@@ -66,7 +73,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _request(*evaluators: dict) -> ScoringRequest:
+def _request(*evaluators: dict[str, Any]) -> ScoringRequest:
     return ScoringRequest.model_validate(
         {
             "evaluators": list(evaluators),
@@ -106,7 +113,7 @@ def _request(*evaluators: dict) -> ScoringRequest:
     )
 
 
-def _by_key(response) -> dict[tuple[str, str], object]:
+def _by_key(response: ScoringResponse) -> dict[tuple[str, str], ScoringResult]:
     return {(r.eval_item_id, r.evaluator_id): r for r in response.results}
 
 
@@ -131,6 +138,9 @@ async def test_scores_custom_and_builtin_evaluators_side_by_side(project: Path):
     [
         "file://../../outside.py:CorrectOperatorEvaluator",
         "file:///etc/passwd.py:CorrectOperatorEvaluator",
+        # Exists relative to the working directory (the project root), which the factory would try first.
+        "file://outside.py:CorrectOperatorEvaluator",
+        "file://custom/../custom/correct_operator.py:CorrectOperatorEvaluator",
     ],
 )
 async def test_refuses_evaluator_source_outside_the_evaluators_folder(
@@ -147,8 +157,27 @@ async def test_refuses_evaluator_source_outside_the_evaluators_folder(
     custom = results[("item-1", "correct-operator")]
     assert custom.error is not None
     assert custom.error.code == "EvaluatorLoadFailed"
-    assert "must point to a file under" in custom.error.message
+    assert "under" in custom.error.message
     assert results[("item-1", "exact-match")].score == 1.0
+
+
+async def test_a_symlink_out_of_the_evaluators_folder_is_refused(project: Path):
+    (project / "outside.py").write_text(CUSTOM_EVALUATOR)
+    (project / "evaluations" / "evaluators" / "custom" / "linked.py").symlink_to(
+        project / "outside.py"
+    )
+    config = {
+        **CUSTOM_CONFIG,
+        "evaluatorSchema": "file://linked.py:CorrectOperatorEvaluator",
+    }
+
+    response = await score_request(
+        _request(config, EXACT_MATCH_CONFIG), project / "evaluations" / "evaluators"
+    )
+
+    custom = _by_key(response)[("item-1", "correct-operator")]
+    assert custom.error is not None
+    assert "must point to a file under" in custom.error.message
 
 
 async def test_a_custom_evaluator_that_fails_to_import_only_fails_its_own_results(
@@ -224,7 +253,7 @@ def test_cli_attachment_mode_puts_only_the_results_attachment_id_in_the_job_outp
     )
     request_key = "11111111-1111-4111-8111-111111111111"
     results_key = "22222222-2222-4222-8222-222222222222"
-    uploads: list[dict] = []
+    uploads: list[dict[str, Any]] = []
 
     class FakeAttachments:
         async def download_async(self, *, key, destination_path, **_):
@@ -251,6 +280,25 @@ def test_cli_attachment_mode_puts_only_the_results_attachment_id_in_the_job_outp
     assert len(uploads[0]["content"]["results"]) == 4
     envelope = json.loads((project / "__uipath" / "output.json").read_text())
     assert envelope["output"] == {"resultsAttachmentId": results_key}
+
+
+def test_cli_refuses_both_request_sources(project: Path):
+    (project / "request.json").write_text(
+        _request(CUSTOM_CONFIG).model_dump_json(by_alias=True)
+    )
+
+    result = CliRunner().invoke(
+        eval_command,
+        [
+            "--score-request-file",
+            "request.json",
+            "--score-request-attachment",
+            str(uuid.uuid4()),
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "not both" in result.output
 
 
 def test_span_ids_may_be_hex_strings():
