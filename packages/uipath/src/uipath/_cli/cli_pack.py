@@ -392,6 +392,11 @@ def pack(root, nolock):
     config = get_project_config(root)
     validate_config(config)
 
+    # The bindings a package carries are derived from uipath_resources.py.
+    from .cli_resources import regenerate_bindings
+
+    regenerate_bindings(root)
+
     with console.spinner("Packaging project ..."):
         try:
             # Handle uv operations before packaging, unless nolock is specified
