@@ -39,7 +39,7 @@ export const studioWebSpike = defineWorkflow({
 
 function studioWebInstructions(org: string): string {
   return [
-    `Run "node .uipath/studio-web-browser.mjs" in the background and wait until it prints a line starting "studio-web-browser: ready". The line has cdp=<url> and playwright=<folder>. The script signs in to https://alpha.uipath.com/${org}/studio_/ for you. If it exits instead, return signedIn false and the message it printed. Never open, read, print or copy ${UIPATH_ACCOUNT_FILE}, and never type a password.`,
+    `Run "node .uipath/studio-web-browser.mjs" in the background, with its output in a file, and wait until the file has a line starting "studio-web-browser: ready" (pgrep is not installed; check the process with kill -0). The line has cdp=<url> and playwright=<folder>. The script signs in to https://alpha.uipath.com/${org}/studio_/ for you. If it exits instead, return signedIn false and the message it printed. Never open, read, print or copy ${UIPATH_ACCOUNT_FILE}, and never type a password.`,
     "Drive the signed-in browser only with your own Node scripts: require playwright-core from the printed playwright folder, call chromium.connectOverCDP(<cdp>), and use browser.contexts()[0] and its first page (context.pages()[0]). Never create a new context: it has no session. Disconnect at the end of a script without closing the browser. Take screenshots with page.screenshot into your folder for artefacts.",
     "Open an existing agent project. Do not create, change or delete any project, solution or other resource.",
     "Start one Debug run of that agent in the cloud. If it needs input, give a simple valid input; if you cannot, try another agent. Wait until the run finishes.",
