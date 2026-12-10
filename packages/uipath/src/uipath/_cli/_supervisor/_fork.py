@@ -11,6 +11,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._linux_proc import ENDED_STATES, read_state_and_start
 from ._output import OutputHub
 from ._pool import Worker, WorkerUnavailable, attach, new_worker_identity
 from ._process_tree import SpawnedTree, remove_stale_pipe, server_command, spawn_tree
@@ -24,9 +25,6 @@ _CLOSE_GRACE_SECONDS = 5.0
 _REAP_SECONDS = 5.0
 _EVENT_LIMIT_BYTES = 65536
 _POLL_SECONDS = 0.05
-_START_TICKS_FIELD = 22
-_FIELDS_BEFORE_STATE = 2
-_ENDED_STATES = "ZX"
 
 
 class TemplateNotForkSafe(RuntimeError):
@@ -39,32 +37,6 @@ class TemplateGone(RuntimeError):
 
 class _ControlLost(Exception):
     pass
-
-
-def parse_start_ticks(stat: str) -> int:
-    """Read the start time of a process from the content of its `/proc/<pid>/stat`.
-
-    Args:
-        stat: The file's content.
-
-    Returns:
-        Field 22, the start time in clock ticks since boot.
-    """
-    return int(_stat_fields(stat)[_START_TICKS_FIELD - _FIELDS_BEFORE_STATE - 1])
-
-
-def _stat_fields(stat: str) -> list[str]:
-    # The command name may contain spaces and parentheses, so count from the last one.
-    return stat[stat.rindex(")") + 2 :].split()
-
-
-def _read_stat(pid: int) -> tuple[str, int] | None:
-    try:
-        with open(f"/proc/{pid}/stat") as stat:
-            content = stat.read()
-        return _stat_fields(content)[0], parse_start_ticks(content)
-    except (OSError, ValueError, IndexError):
-        return None
 
 
 class ForkedTree:
@@ -152,12 +124,12 @@ class ForkedTree:
 
     def _holds_pid(self) -> bool:
         # A zombie still holds its pid, so its group id cannot have been reused.
-        stat = _read_stat(self.pid) if self.pid > 0 else None
+        stat = read_state_and_start(self.pid) if self.pid > 0 else None
         return stat is not None and stat[1] == self._start_ticks
 
     def _running(self) -> bool:
-        stat = _read_stat(self.pid)
-        return self._holds_pid() and stat is not None and stat[0] not in _ENDED_STATES
+        stat = read_state_and_start(self.pid)
+        return self._holds_pid() and stat is not None and stat[0] not in ENDED_STATES
 
 
 @dataclass

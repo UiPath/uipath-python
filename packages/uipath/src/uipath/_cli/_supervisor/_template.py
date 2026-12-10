@@ -18,6 +18,7 @@ import time
 import traceback
 from typing import Any
 
+from ._linux_proc import parse_start_ticks
 from ._process_tree import normalize_exit_code
 from ._worker import WORKER_MODULES, import_worker_modules, run_worker
 
@@ -25,8 +26,6 @@ NOT_FORK_SAFE_GROUP = "uipath.preload.not_fork_safe"
 NOT_FORK_SAFE_ENV = "UIPATH_SERVER_NOT_FORK_SAFE_MODULES"
 
 _REAP_INTERVAL_SECONDS = 0.1
-_START_TICKS_FIELD = 22
-_FIELDS_BEFORE_STATE = 2
 
 
 def not_fork_safe_modules() -> frozenset[str]:
@@ -79,9 +78,7 @@ def _open_sockets(control_fd: int) -> int:
 def _start_ticks(pid: int) -> int:
     with open(f"/proc/{pid}/stat") as stat:
         content = stat.read()
-    # The command name may contain spaces and parentheses, so count from the last one.
-    fields = content[content.rindex(")") + 2 :].split()
-    return int(fields[_START_TICKS_FIELD - _FIELDS_BEFORE_STATE - 1])
+    return parse_start_ticks(content)
 
 
 def _send(control: socket.socket, event: dict[str, Any]) -> None:
