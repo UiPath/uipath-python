@@ -354,6 +354,28 @@ async def test_a_failed_spare_does_not_fail_a_later_job(
     assert worker.proxy is not None
 
 
+async def test_a_failed_spare_does_not_fail_a_job_another_creation_serves(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=1)
+    await pool.start()
+    first_gate = asyncio.Event()
+    factory.gate = first_gate
+    factory.fail_next(RuntimeError("flaky"))
+    first_job_worker = await pool.acquire()
+    second_job = asyncio.ensure_future(pool.acquire())
+    await settle()
+    assert factory.in_flight == 2
+
+    factory.gate = asyncio.Event()
+    first_gate.set()
+    worker = await second_job
+
+    assert worker is not first_job_worker
+    assert pool.ready_count == 0
+
+
 async def test_a_failed_spare_is_not_retried_by_itself(
     make_pool: Callable[..., WorkerPool],
 ) -> None:
