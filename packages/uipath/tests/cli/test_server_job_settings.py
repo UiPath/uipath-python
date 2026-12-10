@@ -254,3 +254,95 @@ def test_a_job_that_is_not_a_description_is_reported(value: object) -> None:
 def test_a_description_and_a_missing_job_are_not_reported() -> None:
     assert malformed_job(PythonServerRunRequest(job=PythonJobSettings())) is None
     assert malformed_job(PythonServerRunRequest()) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "kind", "type_name"),
+    [
+        ("memoryLimitMb", "512", "an integer", "str"),
+        ("memoryLimitMb", True, "an integer", "bool"),
+        ("isDebug", "yes", "a boolean", "str"),
+        ("governanceEnabled", 1, "a boolean", "int"),
+        ("tenantId", 7, "a string", "int"),
+    ],
+)
+def test_a_description_field_of_the_wrong_type_is_reported(
+    field: str, value: object, kind: str, type_name: str
+) -> None:
+    job = PythonJobSettings(**{field: value})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error == f"The 'job.{field}' field must be {kind} (got {type_name})"
+
+
+@pytest.mark.parametrize(
+    "field", [f.name for f in dataclasses.fields(PythonJobSettings)]
+)
+def test_every_description_field_is_type_checked(field: str) -> None:
+    job = PythonJobSettings(**{field: object()})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert refusal.error is not None
+    assert refusal.error.startswith(f"The 'job.{field}' field must be")
+
+
+@pytest.mark.parametrize("map_name", ["environmentVariables", "userVariables"])
+@pytest.mark.parametrize(
+    ("value", "suffix"),
+    [
+        (["a"], " (got list)"),
+        ({"A": 1}, ""),
+        ({1: "a"}, ""),
+    ],
+)
+def test_a_variable_map_that_is_not_a_map_of_strings_is_reported(
+    map_name: str, value: object, suffix: str
+) -> None:
+    request = PythonServerRunRequest(job=PythonJobSettings(), **{map_name: value})  # type: ignore[arg-type]
+
+    refusal = malformed_job(request)
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert (
+        refusal.error
+        == f"The '{map_name}' field must be a map of strings to strings{suffix}"
+    )
+
+
+def test_the_report_of_a_wrong_type_carries_no_value() -> None:
+    token = PythonServerRunRequest(
+        job=PythonJobSettings(userAccessToken=12345678)  # type: ignore[arg-type]
+    )
+    variable = PythonServerRunRequest(
+        job=PythonJobSettings(),
+        userVariables={"SECRET_NAME": 987654},  # type: ignore[dict-item]
+    )
+
+    texts = [malformed_job(token), malformed_job(variable)]
+
+    for refusal in texts:
+        assert refusal is not None and refusal.error is not None
+        for forbidden in ("12345678", "987654", "SECRET_NAME"):
+            assert forbidden not in refusal.error
+
+
+def test_the_maps_are_not_checked_without_a_description() -> None:
+    request = PythonServerRunRequest(job=None, userVariables=["a"])  # type: ignore[arg-type]
+
+    assert malformed_job(request) is None
+
+
+def test_a_description_with_well_typed_fields_is_not_reported() -> None:
+    request = PythonServerRunRequest(
+        job=PythonJobSettings(tenantId="t", isDebug=False, memoryLimitMb=512),
+        environmentVariables={"A": "1"},
+        userVariables={"B": "2"},
+    )
+
+    assert malformed_job(request) is None

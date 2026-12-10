@@ -1,5 +1,8 @@
 """Turns a typed job description into the environment a job runs with."""
 
+from dataclasses import fields
+from typing import get_args, get_type_hints
+
 from ._server_contract import (
     JobEndReason,
     PythonJobSettings,
@@ -66,6 +69,32 @@ def _late(job: PythonJobSettings) -> dict[str, str]:
     return env
 
 
+_KIND_WORDS: dict[type, str] = {
+    str: "a string",
+    bool: "a boolean",
+    int: "an integer",
+}
+
+
+def _failed(error: str) -> PythonServerRunJobResult:
+    return PythonServerRunJobResult(1, error, JobEndReason.FAILED)
+
+
+def _field_kinds() -> list[tuple[str, type]]:
+    hints = get_type_hints(PythonJobSettings)
+    kinds: list[tuple[str, type]] = []
+    for field in fields(PythonJobSettings):
+        kind = next(a for a in get_args(hints[field.name]) if a is not type(None))
+        kinds.append((field.name, kind))
+    return kinds
+
+
+def _is_of_kind(value: object, kind: type) -> bool:
+    if kind is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, kind)
+
+
 def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     """Environment a job runs with.
 
@@ -86,20 +115,44 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
 
 
 def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult | None:
-    """Answer for a request whose ``job`` is present but is not a job description.
+    """Answer for a request whose ``job`` is present but unusable.
+
+    A job is unusable when it is not a job description, when a field of the description
+    is not of its declared type, or when ``environmentVariables`` or ``userVariables``
+    is not a map of strings to strings. Nothing is checked when ``job`` is absent. The
+    text names fields and type names only, never a value.
 
     Args:
         request: The request to check.
 
     Returns:
-        A failed result naming the problem, or None when ``job`` is absent or a
-        description.
+        A failed result naming the problem, or None when ``job`` is absent or usable.
     """
     job = request.job
-    if job is None or isinstance(job, PythonJobSettings):
+    if job is None:
         return None
-    return PythonServerRunJobResult(
-        1,
-        f"The 'job' field is not a job description (got {type(job).__name__})",
-        JobEndReason.FAILED,
-    )
+    if not isinstance(job, PythonJobSettings):
+        return _failed(
+            f"The 'job' field is not a job description (got {type(job).__name__})"
+        )
+    for name, kind in _field_kinds():
+        value = getattr(job, name)
+        if value is not None and not _is_of_kind(value, kind):
+            return _failed(
+                f"The 'job.{name}' field must be {_KIND_WORDS[kind]} "
+                f"(got {type(value).__name__})"
+            )
+    for map_name in ("environmentVariables", "userVariables"):
+        value = getattr(request, map_name)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            return _failed(
+                f"The '{map_name}' field must be a map of strings to strings "
+                f"(got {type(value).__name__})"
+            )
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+            return _failed(
+                f"The '{map_name}' field must be a map of strings to strings"
+            )
+    return None
