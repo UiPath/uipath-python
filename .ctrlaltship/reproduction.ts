@@ -1,11 +1,11 @@
 export const UIPATH_ENVIRONMENT = "uipath";
 
-export const LLM_CLIENT_FIX = "uipath-llm-client @ git+https://github.com/UiPath/uipath-llm-client-python@5bf6228243b1cd8428ec75eb67162310ef6d3a1d";
+export const LLM_CLIENT_FIX = "uipath-llm-client==1.24.1";
 
 export const UIPATH_REPRODUCTION_INSTRUCTIONS = [
   "The UiPath CLI is signed in to an alpha test account for reproductions: .env and .uipath/ in your working copy's root hold the login. uipath reads them from the folder it runs in, so copy both to that folder first.",
   `A real UiPath agent run is allowed when the finding needs one: run the example closest to the change, for example uv run --directory examples/calculator --with "${LLM_CLIENT_FIX}" uipath run agent.json '{"a":5,"b":3,"operator":"+"}'.`,
-  "Temporary: the --with override makes the model client honour the sandbox proxy. Without it a model call fails with a name-resolution Connection error. Drop it once uipath-llm-client releases that fix.",
+  "Temporary: the --with override makes the model client honour the sandbox proxy. Without it a model call fails with a name-resolution Connection error. Drop it once uipath-agents-python locks uipath-llm-client 1.24.1 or later.",
   "Keep real runs few: one on the head, and one with the finding's fix if the run's output must differ.",
 ].join(" ");
 
