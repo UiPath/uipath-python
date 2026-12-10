@@ -8,6 +8,7 @@ const PROBE = [
   "set +e",
   "export NODE_USE_ENV_PROXY=1 CI=1",
   "mkdir -p /tmp/bin && corepack enable --install-directory /tmp/bin && export PATH=/tmp/bin:$PATH",
+  "pnpm config set --location=user '//npm.pkg.github.com/:_authToken' \"$GH_NPM_REGISTRY_TOKEN\" && pnpm config set --location=user '@uipath:registry' https://npm.pkg.github.com/",
   "t() { s=$(date +%s); \"$@\"; echo \"exit=$? seconds=$(( $(date +%s) - s ))\"; }",
   "echo '--- pnpm install'; cd frontend-sw; t pnpm install --frozen-lockfile --reporter=append-only 2>&1 | tail -15",
   "echo '--- build packages'; t env -u CI pnpm run build:packages 2>&1 | tail -15",
