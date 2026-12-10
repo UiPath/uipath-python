@@ -12,7 +12,7 @@ const PROBE = [
   "echo '--- build packages'; t corepack pnpm run build:packages 2>&1 | tail -15",
   "echo '--- dev server'; (corepack pnpm run dev > /tmp/dev.log 2>&1 &)",
   "s=$(date +%s); for i in $(seq 1 120); do c=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5101/remoteEntry.js); [ \"$c\" = 200 ] && break; sleep 5; done; echo \"remoteEntry http=$c seconds=$(( $(date +%s) - s ))\"",
-  "tail -5 /tmp/dev.log",
+  "tail -12 /tmp/dev.log",
 ].join("\n");
 
 export const agentsFrontendSpike = defineWorkflow({
