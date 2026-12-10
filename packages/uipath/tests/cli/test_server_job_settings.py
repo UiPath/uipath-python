@@ -119,10 +119,7 @@ def test_empty_values_set_nothing() -> None:
         jobKey=KEY, job=PythonJobSettings(tenantName="", folderKey=None)
     )
 
-    assert job_environment(request) == {
-        "UIPATH_JOB_KEY": KEY,
-        "UIPATH_IS_DEBUG": "False",
-    }
+    assert job_environment(request) == {"UIPATH_JOB_KEY": KEY}
 
 
 def test_an_empty_job_key_sets_nothing() -> None:
@@ -346,3 +343,25 @@ def test_a_description_with_well_typed_fields_is_not_reported() -> None:
     )
 
     assert malformed_job(request) is None
+
+
+def test_a_description_without_is_debug_leaves_the_variable_alone() -> None:
+    kept = job_environment(
+        PythonServerRunRequest(
+            environmentVariables={"UIPATH_IS_DEBUG": "True"}, job=PythonJobSettings()
+        )
+    )
+    absent = job_environment(
+        PythonServerRunRequest(environmentVariables={}, job=PythonJobSettings())
+    )
+
+    assert kept["UIPATH_IS_DEBUG"] == "True"
+    assert "UIPATH_IS_DEBUG" not in absent
+
+
+def test_is_debug_is_written_as_true_or_false() -> None:
+    on = job_environment(PythonServerRunRequest(job=PythonJobSettings(isDebug=True)))
+    off = job_environment(PythonServerRunRequest(job=PythonJobSettings(isDebug=False)))
+
+    assert on["UIPATH_IS_DEBUG"] == "True"
+    assert off["UIPATH_IS_DEBUG"] == "False"
