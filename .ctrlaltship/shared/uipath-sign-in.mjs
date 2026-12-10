@@ -88,7 +88,7 @@ async function open(url) {
   const proxy = proxySettings();
   const browser = await chromium.launch({ headless: true, executablePath: chromiumPath(), args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(proxy ? { proxy } : {}) });
   try {
-    const page = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+    const page = await (await browser.newContext()).newPage();
     const reached = new Promise((done) => {
       page.on("response", (response) => {
         const address = new URL(response.url());

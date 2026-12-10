@@ -72,7 +72,6 @@ async function main() {
   const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), "studio-web-profile-")), {
     headless: true,
     executablePath: chromiumPath(),
-    ignoreHTTPSErrors: true,
     args: ["--no-sandbox", "--disable-dev-shm-usage", `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"],
     ...(proxy ? { proxy } : {}),
   });
