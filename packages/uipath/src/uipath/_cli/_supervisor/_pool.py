@@ -412,11 +412,11 @@ class WorkerPool:
     def _creation_failed(self, error: Exception) -> None:
         unavailable = WorkerUnavailable(f"could not create a worker: {error}")
         unavailable.__cause__ = error
-        while self._waiters:
-            waiter = self._waiters.popleft()
-            if not waiter.done():
-                waiter.set_exception(unavailable)
-                return
+        waiting = [waiter for waiter in self._waiters if not waiter.done()]
+        if len(self._creating) < len(waiting):
+            self._waiters.remove(waiting[0])
+            waiting[0].set_exception(unavailable)
+            return
         logger.warning("Could not create a spare worker: %s", error)
         if self._starting is not None and not self._starting.done():
             self._starting.set_exception(unavailable)
