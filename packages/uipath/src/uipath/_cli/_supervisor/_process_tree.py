@@ -358,7 +358,8 @@ else:
 
         def kill(self) -> None:
             # The group id is the leader's pid, which may be reused once the leader
-            # has been reaped, so the group is never signalled after its exit.
+            # has been reaped. The group is signalled while the leader runs and once
+            # more as its exit is seen (_on_exit), never later.
             if self.alive():
                 self._signal_group()
 
