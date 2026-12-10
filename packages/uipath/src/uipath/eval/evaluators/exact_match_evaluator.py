@@ -2,6 +2,7 @@
 
 from pydantic import Field, model_validator
 
+from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -138,8 +139,8 @@ class ExactMatchEvaluator(
 
         validated_justification = self.validate_justification(
             {
-                "expected": str(expected_output),
-                "actual": str(actual_output),
+                "expected": to_json_value(expected_output),
+                "actual": to_json_value(actual_output),
             }
         )
         return NumericEvaluationResult(

@@ -2734,7 +2734,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.15.21"
+version = "2.16.2"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },
@@ -2821,7 +2821,7 @@ requires-dist = [
     { name = "uipath-ipc", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-ipc", marker = "extra == 'ipc'", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-platform", editable = "../uipath-platform" },
-    { name = "uipath-runtime", specifier = ">=0.13.7,<0.14.0" },
+    { name = "uipath-runtime", specifier = ">=0.13.10,<0.14.0" },
 ]
 provides-extras = ["ipc"]
 
@@ -2899,7 +2899,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.28"
+version = "0.3.31"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },
@@ -2943,16 +2943,16 @@ dev = [
 
 [[package]]
 name = "uipath-runtime"
-version = "0.13.9"
+version = "0.13.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "chardet" },
     { name = "uipath-core" },
     { name = "vadersentiment" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/29/f1/e6d58ef49971dfe818869838b666da32c61b89142df64b56e7f96cdc826a/uipath_runtime-0.13.9.tar.gz", hash = "sha256:ea73c5bb89b1df3d8196a072e5db71a3842ac9b449ef01aac1090a4c924eee8c", size = 259624, upload-time = "2026-12-07T16:16:20.046Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bf/e2/3fe36ff1484f5caa6828e8835858d4d58a196bdcbac1e4f5d590bab66c89/uipath_runtime-0.13.10.tar.gz", hash = "sha256:70c7d29799075627380067eff4d33e2f3be0a84e30895c36c4abb42fa8fd4c53", size = 261991, upload-time = "2026-12-09T15:02:37.621Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/80/a2/8992bff202fe266af442d18471f8eb59b97b84fb48d4712e7a988091236e/uipath_runtime-0.13.9-py3-none-any.whl", hash = "sha256:53ee25592d44af2bafc47ca39e42a566f9f8d635e91ad3b58c829cdadd978659", size = 102239, upload-time = "2026-12-07T16:16:17.991Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/e5/ce625f50af3198bada22f32eaa59afcb1b634b6eb164aceaeab6499c4ce6/uipath_runtime-0.13.10-py3-none-any.whl", hash = "sha256:7dc904371152746280fb417bbf6f6aed7a2944b335d81e76fdcca1cd9a3b0138", size = 103152, upload-time = "2026-12-09T15:02:36.188Z" },
 ]
 
 [[package]]
