@@ -12,6 +12,7 @@ from uipath.agent.models.agent import (
     AgentBooleanOperator,
     AgentBooleanRule,
     AgentBuiltInValidatorGuardrail,
+    AgentBusinessRuleToolResourceConfig,
     AgentClientSideToolResourceConfig,
     AgentContextResourceConfig,
     AgentContextRetrievalMode,
@@ -5480,3 +5481,171 @@ class TestAdvancedSubagents:
             AdvancedSubagent.model_validate(
                 {"id": "s1", "name": "x", "description": "y", "mode": "handoff"}
             )
+
+
+_BUSINESS_RULE_TOOL: dict[str, Any] = {
+    "$resourceType": "tool",
+    "id": "br-0001-0000-0000-000000000001",
+    "name": "LoanPricing",
+    "description": "Prices a loan from the applicant's credit profile",
+    "type": "businessRule",
+    "location": "solution",
+    "referenceKey": "ref-br-1",
+    "isEnabled": True,
+    "inputSchema": {
+        "type": "object",
+        "properties": {"creditScore": {"type": "number"}},
+        "required": ["creditScore"],
+    },
+    "outputSchema": {
+        "type": "object",
+        "properties": {
+            "Loan Decision": {
+                "type": "object",
+                "properties": {"decision": {"type": "string"}},
+            }
+        },
+    },
+    "settings": {"timeout": 30},
+    "properties": {
+        "businessRuleName": "Loan Pricing",
+        "folderPath": "Finance",
+        "entryPointPath": "/Rule.dmn#decision_1",
+        "decisionNames": ["Loan Decision"],
+        "version": "1.2.0",
+    },
+    "argumentProperties": {},
+}
+
+
+def _business_rule_json(resource: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "version": "1.0.0",
+        "id": "aaaaaaaa-0000-0000-0000-00000000001b",
+        "name": "Agent with Business Rule Tool",
+        "metadata": {"isConversational": False, "storageVersion": "50.0.0"},
+        "messages": [{"role": "System", "content": "You are an agentic assistant."}],
+        "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {"type": "object", "properties": {}},
+        "settings": {
+            "model": "gpt-4o-2024-11-20",
+            "maxTokens": 16384,
+            "temperature": 0,
+            "engine": "basic-v2",
+        },
+        "resources": [resource],
+        "features": [],
+    }
+
+
+class TestBusinessRuleTool:
+    def test_parses_into_the_typed_config(self):
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(_BUSINESS_RULE_TOOL)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.resource_type == AgentResourceType.TOOL
+        assert resource.type == AgentToolType.BUSINESS_RULE
+        assert resource.name == "LoanPricing"
+        assert resource.is_enabled is True
+
+    def test_maps_every_property_alias(self):
+        """extra='allow' means a misspelled alias defaults silently, so assert each one."""
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(_BUSINESS_RULE_TOOL)
+        ).resources
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+
+        assert resource.properties.business_rule_name == "Loan Pricing"
+        assert resource.properties.folder_path == "Finance"
+        assert resource.properties.entry_point_path == "/Rule.dmn#decision_1"
+        assert resource.properties.decision_names == ["Loan Decision"]
+        assert resource.properties.version == "1.2.0"
+        assert resource.input_schema["required"] == ["creditScore"]
+        assert "Loan Decision" in resource.output_schema["properties"]
+        assert resource.settings.timeout == 30
+
+    def test_lowercase_type_normalises_rather_than_falling_back_to_unknown(self):
+        """A TOOL_MAP miss does not raise; it rewrites to 'Unknown' and the tool is dropped."""
+        for written in ("businessRule", "BusinessRule", "BUSINESSRULE"):
+            record = {**_BUSINESS_RULE_TOOL, "type": written}
+            (resource,) = AgentDefinition.model_validate(
+                _business_rule_json(record)
+            ).resources
+
+            assert isinstance(resource, AgentBusinessRuleToolResourceConfig), written
+            assert resource.type == AgentToolType.BUSINESS_RULE
+
+    def test_unknown_tool_type_still_falls_back(self):
+        record = {**_BUSINESS_RULE_TOOL, "type": "somethingElse"}
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentUnknownToolResourceConfig)
+        assert resource.type == AgentToolType.UNKNOWN
+
+    def test_optional_properties_may_be_absent(self):
+        record = {
+            **_BUSINESS_RULE_TOOL,
+            "properties": {"businessRuleName": "Loan Pricing"},
+            "settings": {},
+        }
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.properties.business_rule_name == "Loan Pricing"
+        assert resource.properties.folder_path is None
+        assert resource.properties.entry_point_path is None
+        assert resource.properties.decision_names is None
+        assert resource.properties.version is None
+
+    def test_settings_expose_a_timeout_only(self):
+        """The storage schema drops job-retry settings; the typed model must not offer them."""
+        record = {
+            **_BUSINESS_RULE_TOOL,
+            "settings": {"timeout": 60, "maxAttempts": 3, "retryDelay": 5},
+        }
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert set(type(resource.settings).model_fields) == {"timeout"}
+        assert resource.settings.timeout == 60
+
+    @pytest.mark.parametrize("timeout", [1, 0.5, 30, 2.75])
+    def test_settings_accept_a_fractional_timeout(self, timeout):
+        """Storage declares the timeout as a number, so an int here would reject 0.5 and fail
+        validation for the whole agent."""
+        record = {**_BUSINESS_RULE_TOOL, "settings": {"timeout": timeout}}
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.settings.timeout == timeout
+
+    def test_round_trip_by_alias(self):
+        config = AgentDefinition.model_validate(
+            _business_rule_json(_BUSINESS_RULE_TOOL)
+        )
+
+        dumped = config.model_dump(by_alias=True, mode="json")
+        (resource,) = dumped["resources"]
+        assert resource["type"] == "BusinessRule"
+        assert resource["properties"]["businessRuleName"] == "Loan Pricing"
+        assert resource["properties"]["decisionNames"] == ["Loan Decision"]
+        assert resource["properties"]["entryPointPath"] == "/Rule.dmn#decision_1"
+        assert resource["properties"]["version"] == "1.2.0"
+
+        (reparsed,) = AgentDefinition.model_validate(dumped).resources
+        assert isinstance(reparsed, AgentBusinessRuleToolResourceConfig)
+        assert reparsed.properties.decision_names == ["Loan Decision"]

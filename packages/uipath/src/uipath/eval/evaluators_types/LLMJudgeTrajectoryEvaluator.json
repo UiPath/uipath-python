@@ -87,6 +87,28 @@
     "type": "object"
   },
   "justificationSchema": {
-    "type": "string"
+    "$defs": {
+      "JsonValue": {}
+    },
+    "description": "Justification for LLM judge evaluators.",
+    "properties": {
+      "expected": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "actual": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "justification": {
+        "title": "Justification",
+        "type": "string"
+      }
+    },
+    "required": [
+      "expected",
+      "actual",
+      "justification"
+    ],
+    "title": "LLMJudgeJustification",
+    "type": "object"
   }
 }
