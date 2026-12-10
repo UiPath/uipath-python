@@ -131,3 +131,16 @@ def test_history_grows_linearly_without_system_prompts() -> None:
     assert len(long) <= MAX_RUN_HISTORY_CHARS + 100
     assert "## Role" not in long
     assert len(short) < len(long)
+
+
+def test_limit_counts_the_newlines_between_steps() -> None:
+    entry_overhead = len("Function: step\nInput: {}\nOutput: \n")
+    output = "z" * (10_000 - entry_overhead)
+    spans = [_tool("step", "{}", output) for _ in range(10)]
+
+    history = LLMMocker.spans_to_llm_context(spans)
+
+    notice, _, body = history.partition("\n\n")
+    assert notice == "(1 earlier steps omitted to fit the size limit)"
+    assert len(body) <= MAX_RUN_HISTORY_CHARS
+    assert body.count("Function: step\n") == 9
