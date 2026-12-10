@@ -134,7 +134,6 @@ class OutputHub:
     async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
-        continued = False
         while True:
             try:
                 data = await output.read(_READ_BYTES)
@@ -147,15 +146,10 @@ class OutputHub:
                 lines = pending.split("\n")
                 pending = lines.pop()
                 for line in lines:
-                    if continued and not line:
-                        continued = False
-                        continue
-                    continued = False
                     self._line(worker, line.removesuffix("\r"))
                 while len(pending) > _MAX_LINE_CHARS:
                     self._line(worker, pending[:_MAX_LINE_CHARS])
                     pending = pending[_MAX_LINE_CHARS:]
-                    continued = True
             if not data:
                 break
         if pending:
