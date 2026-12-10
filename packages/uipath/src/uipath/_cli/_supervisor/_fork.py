@@ -290,11 +290,7 @@ class ForkFactory:
         if self._closed:
             raise TemplateGone("the fork factory is closed")
         if self._control is None or self._control.gone:
-            control = await self._launch()
-            if self._closed:  # NOSONAR: aclose() can run while _launch() is awaited
-                await control.shutdown(0)
-                raise TemplateGone("the fork factory was closed while it started")
-            self._control = control
+            self._control = await self._launch_unless_closed("started")
 
     async def create(self) -> Worker:
         """Fork a worker and wait until it serves.
@@ -365,13 +361,18 @@ class ForkFactory:
         if old is not None:
             await old.shutdown(0)
         try:
-            control = await self._launch()
+            control = await self._launch_unless_closed("restarted")
         except TemplateNotForkSafe as error:
             raise TemplateGone(str(error)) from error
+        self._control = control
+        return control
+
+    async def _launch_unless_closed(self, doing: str) -> _Control:
+        control = await self._launch()
+        # aclose() can run while the launch is awaited.
         if self._closed:
             await control.shutdown(0)
-            raise TemplateGone("the fork factory was closed while it restarted")
-        self._control = control
+            raise TemplateGone(f"the fork factory was closed while it {doing}")
         return control
 
     async def _launch(self) -> _Control:
