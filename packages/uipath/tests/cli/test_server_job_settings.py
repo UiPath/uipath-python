@@ -365,3 +365,32 @@ def test_is_debug_is_written_as_true_or_false() -> None:
 
     assert on["UIPATH_IS_DEBUG"] == "True"
     assert off["UIPATH_IS_DEBUG"] == "False"
+
+
+def test_a_user_variable_never_sets_a_governance_setting() -> None:
+    request = PythonServerRunRequest(
+        environmentVariables={"UIPATH_GOVERNANCE_ENABLED": "true"},
+        job=PythonJobSettings(tenantId="t"),
+        userVariables={
+            "UIPATH_GOVERNANCE_ENABLED": "false",
+            "uipath_governance_dir": "/x",
+            "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces": "false",
+            "OTHER": "1",
+        },
+    )
+
+    env = job_environment(request)
+
+    assert env["UIPATH_GOVERNANCE_ENABLED"] == "true"
+    assert env["OTHER"] == "1"
+    assert "uipath_governance_dir" not in env
+    assert "UIPATH_GOVERNANCE_DIR" not in env
+    assert "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces" not in env
+
+
+def test_a_user_variable_still_sets_the_project_id_the_description_leaves_out() -> None:
+    request = PythonServerRunRequest(
+        job=PythonJobSettings(), userVariables={"UIPATH_PROJECT_ID": "p"}
+    )
+
+    assert job_environment(request)["UIPATH_PROJECT_ID"] == "p"
