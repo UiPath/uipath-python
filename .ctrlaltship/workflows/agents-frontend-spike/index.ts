@@ -7,10 +7,11 @@ const AGENTS_REPOSITORY = "UiPath/Agents";
 const PROBE = [
   "set +e",
   "export NODE_USE_ENV_PROXY=1 CI=1",
+  "mkdir -p /tmp/bin && corepack enable --install-directory /tmp/bin && export PATH=/tmp/bin:$PATH",
   "t() { s=$(date +%s); \"$@\"; echo \"exit=$? seconds=$(( $(date +%s) - s ))\"; }",
-  "echo '--- pnpm install'; cd frontend-sw; t corepack pnpm install --frozen-lockfile --reporter=append-only 2>&1 | tail -15",
-  "echo '--- build packages'; t corepack pnpm run build:packages 2>&1 | tail -15",
-  "echo '--- dev server'; (corepack pnpm run dev > /tmp/dev.log 2>&1 &)",
+  "echo '--- pnpm install'; cd frontend-sw; t pnpm install --frozen-lockfile --reporter=append-only 2>&1 | tail -15",
+  "echo '--- build packages'; t env -u CI pnpm run build:packages 2>&1 | tail -15",
+  "echo '--- dev server'; (pnpm run dev > /tmp/dev.log 2>&1 &)",
   "s=$(date +%s); for i in $(seq 1 120); do c=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5101/remoteEntry.js); [ \"$c\" = 200 ] && break; sleep 5; done; echo \"remoteEntry http=$c seconds=$(( $(date +%s) - s ))\"",
   "tail -12 /tmp/dev.log",
 ].join("\n");
