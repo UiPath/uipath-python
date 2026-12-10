@@ -90,7 +90,8 @@ def pydantic_to_dict_safe(obj: Any) -> Any:
     return obj  # Return other types as is
 
 
-# Bounds for the run history in a simulator prompt (~25K tokens in all).
+# Bounds for the run history in a simulator prompt, in characters before the
+# prompt is JSON-encoded (roughly 25K tokens of typical JSON tool output).
 MAX_RUN_HISTORY_CHARS = 100_000
 MAX_RUN_HISTORY_VALUE_CHARS = 10_000
 
@@ -118,6 +119,10 @@ def _is_conversation_span(name: str, attributes: dict[str, Any]) -> bool:
         or attributes.get("span_type") in _CONVERSATION_SPAN_TYPES
         or (attributes.get("run_type") == "uipath" and name in _SDK_LLM_SPAN_NAMES)
     )
+
+
+def _omitted_notice(omitted: int) -> str:
+    return f"({omitted} earlier steps omitted to fit the size limit)\n"
 
 
 def _truncate(value: str) -> str:
@@ -300,18 +305,19 @@ class LLMMocker(Mocker):
         if not entries:
             return "(empty)"
 
+        history = "\n".join(entries)
+        if len(history) <= MAX_RUN_HISTORY_CHARS:
+            return history
+
+        # Room for the notice (and the newline after it) when every step but one is dropped.
+        budget = MAX_RUN_HISTORY_CHARS - len(_omitted_notice(len(entries))) - 1
         kept: list[str] = []
-        size = 0
+        size = -1  # n entries are joined by n - 1 newlines.
         for entry in reversed(entries):
-            # +1 for the newline that joins entries.
-            if size + len(entry) + 1 > MAX_RUN_HISTORY_CHARS:
+            if size + len(entry) + 1 > budget:
                 break
             kept.append(entry)
             size += len(entry) + 1
         kept.reverse()
 
-        omitted = len(entries) - len(kept)
-        if omitted:
-            kept.insert(0, f"({omitted} earlier steps omitted to fit the size limit)\n")
-
-        return "\n".join(kept)
+        return "\n".join([_omitted_notice(len(entries) - len(kept)), *kept])

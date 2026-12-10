@@ -115,25 +115,26 @@ def test_history_keeps_the_newest_steps_within_the_limit() -> None:
     history = LLMMocker.spans_to_llm_context(spans)
 
     notice, _, body = history.partition("\n\n")
-    assert len(body) <= MAX_RUN_HISTORY_CHARS
+    assert len(history) <= MAX_RUN_HISTORY_CHARS
     assert notice.startswith("(") and "earlier steps omitted" in notice
     omitted = int(notice[1:].split()[0])
     assert f"Function: step_{omitted}\n" in body
     assert f"Function: step_{omitted - 1}\n" not in body
     assert body.rstrip().endswith(output)
     assert "Function: step_29\n" in body
+    assert body.index("Function: step_28\n") < body.index("Function: step_29\n")
 
 
 def test_history_grows_linearly_without_system_prompts() -> None:
     short = LLMMocker.spans_to_llm_context(_agent_run(5))
     long = LLMMocker.spans_to_llm_context(_agent_run(60))
 
-    assert len(long) <= MAX_RUN_HISTORY_CHARS + 100
+    assert len(long) <= MAX_RUN_HISTORY_CHARS
     assert "## Role" not in long
     assert len(short) < len(long)
 
 
-def test_limit_counts_the_newlines_between_steps() -> None:
+def test_limit_counts_the_notice_and_the_newlines_between_steps() -> None:
     entry_overhead = len("Function: step\nInput: {}\nOutput: \n")
     output = "z" * (10_000 - entry_overhead)
     spans = [_tool("step", "{}", output) for _ in range(10)]
@@ -142,5 +143,31 @@ def test_limit_counts_the_newlines_between_steps() -> None:
 
     notice, _, body = history.partition("\n\n")
     assert notice == "(1 earlier steps omitted to fit the size limit)"
-    assert len(body) <= MAX_RUN_HISTORY_CHARS
+    assert len(history) <= MAX_RUN_HISTORY_CHARS
     assert body.count("Function: step\n") == 9
+
+
+def test_history_that_fits_is_returned_whole() -> None:
+    spans = [_tool(f"step_{i}", "{}", "w" * 9_000) for i in range(11)]
+
+    history = LLMMocker.spans_to_llm_context(spans)
+
+    assert len(history) <= MAX_RUN_HISTORY_CHARS
+    assert "omitted" not in history
+    assert history.count("Function: step_") == 11
+
+
+def _sized(size: int) -> ReadableSpan:
+    overhead = len("Function: step\nInput: {}\nOutput: \n")
+    return _tool("step", "{}", "q" * (size - overhead))
+
+
+def test_notice_fits_inside_the_limit() -> None:
+    # The newest ten steps fill 99,990 characters, which fit on their own but
+    # not together with the notice that the older step's removal adds.
+    spans = [_sized(100), _sized(9_981), *[_sized(10_000) for _ in range(9)]]
+
+    history = LLMMocker.spans_to_llm_context(spans)
+
+    assert len(history) <= MAX_RUN_HISTORY_CHARS
+    assert history.startswith("(2 earlier steps omitted to fit the size limit)\n")
