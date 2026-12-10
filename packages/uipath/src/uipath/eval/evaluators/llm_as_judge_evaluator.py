@@ -13,6 +13,7 @@ from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
+from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
     LLMResponse,
@@ -164,8 +165,10 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         llm_response = await self._get_llm_response(evaluation_prompt)
         validated_justification = self.validate_justification(
             {
-                "expected": str(self._get_expected_output(evaluation_criteria)),
-                "actual": str(self._get_actual_output(workload_execution)),
+                "expected": to_json_value(
+                    self._get_expected_output(evaluation_criteria)
+                ),
+                "actual": to_json_value(self._get_actual_output(workload_execution)),
                 "justification": llm_response.justification,
             }
         )

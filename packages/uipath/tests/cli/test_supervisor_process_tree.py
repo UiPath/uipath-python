@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from uipath_ipc import NamedPipeClientTransport, NamedPipeServerTransport
 
 from tests.cli.utils import supervisor as helpers
 from tests.cli.utils.supervisor import (  # noqa: F401
@@ -13,11 +14,13 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     no_default_event_loop,
     pid_alive,
     read_pid,
+    unique_pipe,
     wait_without_yielding,
 )
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     normalize_exit_code,
+    remove_stale_pipe,
     server_command,
     spawn_tree,
 )
@@ -276,3 +279,26 @@ async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as
     finally:
         process.kill()
         process.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="named pipes are sockets only here")
+def test_a_stale_pipe_is_removed_where_the_ipc_library_binds_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    name = unique_pipe("uipath-stale-pipe")
+    stale = Path(NamedPipeServerTransport(name)._posix_address)
+    stale.touch()
+
+    remove_stale_pipe(name)
+
+    assert not stale.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="named pipes are sockets only here")
+def test_the_ipc_library_still_names_the_path_of_a_pipe() -> None:
+    client = NamedPipeClientTransport("x")._posix_address
+    server = NamedPipeServerTransport("x")._posix_address
+
+    assert client == server
+    assert client.endswith("CoreFxPipe_x")

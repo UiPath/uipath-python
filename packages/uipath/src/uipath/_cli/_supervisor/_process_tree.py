@@ -45,8 +45,11 @@ def remove_stale_pipe(pipe_name: str) -> None:
     """
     if sys.platform == "win32":  # pragma: no cover
         return
-    directory = os.environ.get("TMPDIR") or "/tmp"  # NOSONAR: IPC library binds here
-    path = os.path.join(directory, f"CoreFxPipe_{pipe_name}")
+    from uipath_ipc import NamedPipeClientTransport
+
+    path = getattr(NamedPipeClientTransport(pipe_name), "_posix_address", None)
+    if path is None:
+        return
     with contextlib.suppress(OSError):
         os.unlink(path)
 
@@ -364,7 +367,8 @@ else:
 
         def kill(self) -> None:
             # The group id is the leader's pid, which may be reused once the leader
-            # has been reaped, so the group is never signalled after its exit.
+            # has been reaped. The group is signalled while the leader runs and once
+            # more as its exit is seen (_on_exit), never later.
             if self.alive():
                 self._signal_group()
 

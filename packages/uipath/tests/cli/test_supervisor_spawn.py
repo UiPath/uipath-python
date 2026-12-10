@@ -123,6 +123,20 @@ async def test_the_hub_survives_a_line_longer_than_the_readers_limit(
     assert emitted[-1] == "[w] after"
 
 
+async def test_a_line_longer_than_the_limit_is_cut_and_its_rest_ends_at_the_next_line_end(
+    monkeypatch: pytest.MonkeyPatch, hub: OutputHub, emitted: list[str]
+) -> None:
+    monkeypatch.setattr(_output, "_MAX_LINE_CHARS", 10)
+    reader = watched(hub, make_worker("w"))
+    reader.feed_data(b"a" * 25)
+    await settle()
+    reader.feed_data(b"bc\nnext\n")
+    reader.feed_eof()
+    await settle()
+    await hub.aclose()
+    assert emitted == ["[w] " + "a" * 10, "[w] " + "a" * 10, "[w] aaaaabc", "[w] next"]
+
+
 async def test_the_hub_emits_a_last_line_without_a_newline(
     hub: OutputHub, emitted: list[str]
 ) -> None:
