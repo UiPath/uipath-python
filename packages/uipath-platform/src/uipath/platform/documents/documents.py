@@ -313,7 +313,30 @@ class StartExtractionResponse(StartOperationResponse):
     """A model representing the response from starting an extraction operation."""
 
 
-class StartModelExtractionResponse(_StartOperationBase):
+class ModelDocumentResponse(BaseModel):
+    """The base of the responses about a document processed with a model deployed to a folder.
+
+    Each one identifies the document, the model and the folder, which is all
+    `DocumentsServiceV2.retrieve_model_digitization_result` needs.
+
+    Attributes:
+        document_id (str): The ID of the digitized document.
+        model_name (str): The name of the model deployed to the folder.
+        folder_key (str): The key of the folder the model is deployed to.
+    """
+
+    model_config = ConfigDict(
+        serialize_by_alias=True,
+        validate_by_alias=True,
+        validate_by_name=True,
+    )
+
+    document_id: str = Field(alias="documentId")
+    model_name: str = Field(alias="modelName")
+    folder_key: str = Field(alias="folderKey")
+
+
+class StartModelExtractionResponse(_StartOperationBase, ModelDocumentResponse):
     """A model representing the response from starting an extraction with a model deployed to a folder.
 
     Pass it to `DocumentsServiceV2.retrieve_model_extraction_result` to read the result.
@@ -326,11 +349,8 @@ class StartModelExtractionResponse(_StartOperationBase):
         folder_key (str): The key of the folder the model is deployed to.
     """
 
-    model_name: str = Field(alias="modelName")
-    folder_key: str = Field(alias="folderKey")
 
-
-class ModelExtractionResponse(BaseModel):
+class ModelExtractionResponse(ModelDocumentResponse):
     """A model representing the result of an extraction with a model deployed to a folder.
 
     Unlike project extraction results, it has no data projection: DU Framework
@@ -343,19 +363,10 @@ class ModelExtractionResponse(BaseModel):
         folder_key (str): The key of the folder the model is deployed to.
     """
 
-    model_config = ConfigDict(
-        serialize_by_alias=True,
-        validate_by_alias=True,
-        validate_by_name=True,
-    )
-
     extraction_result: ExtractionResult = Field(alias="extractionResult")
-    document_id: str = Field(alias="documentId")
-    model_name: str = Field(alias="modelName")
-    folder_key: str = Field(alias="folderKey")
 
 
-class ModelDigitizationResponse(BaseModel):
+class ModelDigitizationResponse(ModelDocumentResponse):
     """A model representing the text DU read from a document digitized for a model deployed to a folder.
 
     It doesn't include the document object model (the pages, words and their positions).
@@ -368,17 +379,8 @@ class ModelDigitizationResponse(BaseModel):
         folder_key (str): The key of the folder the model is deployed to.
     """
 
-    model_config = ConfigDict(
-        serialize_by_alias=True,
-        validate_by_alias=True,
-        validate_by_name=True,
-    )
-
     document_text: str = Field(alias="documentText")
     document_markdown: Optional[str] = Field(default=None, alias="documentMarkdown")
-    document_id: str = Field(alias="documentId")
-    model_name: str = Field(alias="modelName")
-    folder_key: str = Field(alias="folderKey")
 
 
 class StartExtractionValidationResponse(StartOperationResponse):

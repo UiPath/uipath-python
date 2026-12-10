@@ -1,9 +1,15 @@
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from uuid import UUID, uuid4
 
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
@@ -628,6 +634,69 @@ class TestDocumentsServiceV2FolderModels:
                 "retrieve_model_digitization_result",
                 response=start_response,
             )
+
+    @pytest.fixture
+    def recorded_spans(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[InMemorySpanExporter]:
+        """Record the spans @traced opens, in memory."""
+        provider = TracerProvider()
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+        yield exporter
+        provider.shutdown()
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_retrieve_model_digitization_result_traces_no_text(
+        self,
+        httpx_mock: HTTPXMock,
+        make_service: Callable[..., DocumentsServiceV2],
+        models_url: str,
+        mode: str,
+        recorded_spans: InMemorySpanExporter,
+    ):
+        # ARRANGE
+        service = make_service()
+        start_response = StartModelExtractionResponse(
+            operation_id="op", document_id="doc", model_name="m", folder_key=FOLDER_KEY
+        )
+        httpx_mock.add_response(
+            url=f"{models_url}/m/digitization/result/doc?api-version=2.0",
+            json={
+                "status": "Succeeded",
+                "result": {
+                    "documentText": "SSN 123-45-6789",
+                    "documentMarkdown": "# SSN 123-45-6789",
+                },
+            },
+        )
+
+        # ACT
+        digitization = await call(
+            mode,
+            service,
+            "retrieve_model_digitization_result",
+            response=start_response,
+        )
+
+        # ASSERT
+        assert digitization.document_text == "SSN 123-45-6789"
+        [span] = [
+            span
+            for span in recorded_spans.get_finished_spans()
+            if span.name.startswith("documents_retrieve_model_digitization_result")
+        ]
+        attributes = span.attributes or {}
+        assert "123-45-6789" not in json.dumps(dict(attributes))
+        assert json.loads(str(attributes["output.value"])) == {
+            "documentId": "doc",
+            "modelName": "m",
+            "folderKey": FOLDER_KEY,
+            "documentTextLength": 15,
+            "documentMarkdownLength": 17,
+        }
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
     @pytest.mark.asyncio

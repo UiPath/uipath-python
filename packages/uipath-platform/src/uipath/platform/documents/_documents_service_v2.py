@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple
 from uuid import UUID
 
 from uipath.core.tracing import traced
@@ -22,6 +22,7 @@ from ._documents_service import (  # type: ignore[attr-defined]
 from .documents import (
     FileContent,
     ModelDigitizationResponse,
+    ModelDocumentResponse,
     ModelExtractionResponse,
     StartModelExtractionResponse,
 )
@@ -43,6 +44,22 @@ def _parse_folder_key(folder_key: Optional[str]) -> str:
         return str(UUID(folder_key))
     except ValueError:
         raise ValueError(f"`folder_key` must be a GUID: {folder_key!r}") from None
+
+
+def _digitization_trace_output(response: ModelDigitizationResponse) -> Dict[str, Any]:
+    """Records a digitization in its trace span by its IDs and the size of its text.
+
+    The text is the whole document: recording it would copy every page into the traces.
+    """
+    return {
+        **response.model_dump(exclude={"document_text", "document_markdown"}),
+        "documentTextLength": len(response.document_text),
+        "documentMarkdownLength": (
+            None
+            if response.document_markdown is None
+            else len(response.document_markdown)
+        ),
+    }
 
 
 class DocumentsServiceV2(_DocumentsServiceBase):
@@ -430,7 +447,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         )
 
     def _model_digitization_result_url(
-        self, response: Union[StartModelExtractionResponse, ModelExtractionResponse]
+        self, response: ModelDocumentResponse
     ) -> Endpoint:
         return _models_url(
             response.model_name, "digitization", "result", response.document_id
@@ -439,7 +456,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
     def _model_digitization_response(
         self,
         body: Dict[str, Any],
-        response: Union[StartModelExtractionResponse, ModelExtractionResponse],
+        response: ModelDocumentResponse,
     ) -> ModelDigitizationResponse:
         result = _operation_result(body, response.document_id, "Model digitization")
         return ModelDigitizationResponse.model_validate(
@@ -452,7 +469,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         )
 
     def _retrieve_model_digitization_result(
-        self, response: Union[StartModelExtractionResponse, ModelExtractionResponse]
+        self, response: ModelDocumentResponse
     ) -> ModelDigitizationResponse:
         body = self._request_json(
             "GET",
@@ -463,7 +480,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         return self._model_digitization_response(body, response)
 
     async def _retrieve_model_digitization_result_async(
-        self, response: Union[StartModelExtractionResponse, ModelExtractionResponse]
+        self, response: ModelDocumentResponse
     ) -> ModelDigitizationResponse:
         body = await self._request_json_async(
             "GET",
@@ -473,9 +490,13 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         )
         return self._model_digitization_response(body, response)
 
-    @traced(name="documents_retrieve_model_digitization_result", run_type="uipath")
+    @traced(
+        name="documents_retrieve_model_digitization_result",
+        run_type="uipath",
+        output_processor=_digitization_trace_output,
+    )
     def retrieve_model_digitization_result(
-        self, response: Union[StartModelExtractionResponse, ModelExtractionResponse]
+        self, response: ModelDocumentResponse
     ) -> ModelDigitizationResponse:
         """Retrieve the text DU read from the document of an extraction with a model deployed to a folder (single-shot, non-blocking).
 
@@ -484,10 +505,11 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         `retrieve_model_extraction_result` returned the result, the text is ready.
 
         Args:
-            response (StartModelExtractionResponse | ModelExtractionResponse): The response returned by `start_model_extraction`, `retrieve_model_extraction_result` or `extract_with_model`.
+            response (ModelDocumentResponse): The response returned by `start_model_extraction`, `retrieve_model_extraction_result` or `extract_with_model`.
 
         Returns:
             ModelDigitizationResponse: The text of the document, and its Markdown if the document was digitized with a layout engine.
+            Its trace span records only the IDs and the length of the text, not the text.
 
         Raises:
             OperationNotCompleteException: If the digitization is not yet complete.
@@ -507,10 +529,12 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         return self._retrieve_model_digitization_result(response)
 
     @traced(
-        name="documents_retrieve_model_digitization_result_async", run_type="uipath"
+        name="documents_retrieve_model_digitization_result_async",
+        run_type="uipath",
+        output_processor=_digitization_trace_output,
     )
     async def retrieve_model_digitization_result_async(
-        self, response: Union[StartModelExtractionResponse, ModelExtractionResponse]
+        self, response: ModelDocumentResponse
     ) -> ModelDigitizationResponse:
         """Asynchronous version of the [`retrieve_model_digitization_result`][uipath.platform.documents._documents_service_v2.DocumentsServiceV2.retrieve_model_digitization_result] method."""
         return await self._retrieve_model_digitization_result_async(response)
