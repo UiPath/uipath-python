@@ -24,8 +24,6 @@ if sys.flags.ignore_environment:
 """
 _KILLED_EXIT_CODE = 137
 _SCAN_MAX_AGE_SECONDS = 0.25
-_ENDED_STATES = "ZX"
-_START_TICKS_INDEX = 19
 
 
 def interpreter_options() -> list[str]:
@@ -145,16 +143,6 @@ _scan_lock = threading.Lock()
 _scan: tuple[float, dict[int, list[int]]] | None = None
 
 
-def _read_state_and_start(pid: int) -> tuple[str, int] | None:
-    try:
-        with open(f"/proc/{pid}/stat") as stat:
-            content = stat.read()
-        fields = content[content.rindex(")") + 2 :].split()
-        return fields[0], int(fields[_START_TICKS_INDEX])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def _scan_process_groups() -> dict[int, list[int]]:
     groups: dict[int, list[int]] = {}
     for name in os.listdir("/proc"):
@@ -163,8 +151,8 @@ def _scan_process_groups() -> dict[int, list[int]]:
         try:
             with open(f"/proc/{name}/stat") as stat:
                 content = stat.read()
-            state, _parent, group = content[content.rindex(")") + 2 :].split()[:3]
-            if state in _ENDED_STATES:
+            state, _parent, group = stat_fields(content)[:3]
+            if state in ENDED_STATES:
                 continue
             groups.setdefault(int(group), []).append(int(name))
         except (OSError, ValueError):
@@ -545,7 +533,7 @@ else:
             self, transport: asyncio.SubprocessTransport, protocol: _Protocol
         ) -> None:
             super().__init__(transport, protocol)
-            seen = _read_state_and_start(self.pid)
+            seen = read_state_and_start(self.pid)
             self._start_ticks = seen[1] if seen else None
 
         def alive(self) -> bool:
@@ -553,11 +541,11 @@ else:
                 return False
             if self._start_ticks is None:
                 return True
-            seen = _read_state_and_start(self.pid)
+            seen = read_state_and_start(self.pid)
             return (
                 seen is not None
                 and seen[1] == self._start_ticks
-                and seen[0] not in _ENDED_STATES
+                and seen[0] not in ENDED_STATES
             )
 
         def _signal_group(self) -> None:
