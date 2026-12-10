@@ -248,7 +248,6 @@ class OutputHub:
     ) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
-        continued = False
         while True:
             if head:
                 data, head = head, b""
@@ -264,15 +263,10 @@ class OutputHub:
                 lines = pending.split("\n")
                 pending = lines.pop()
                 for line in lines:
-                    if continued and not line:
-                        continued = False
-                        continue
-                    continued = False
                     self._line(label, line.removesuffix("\r"))
                 while len(pending) > _MAX_LINE_CHARS:
                     self._line(label, pending[:_MAX_LINE_CHARS])
                     pending = pending[_MAX_LINE_CHARS:]
-                    continued = True
             if not data:
                 break
         if pending:

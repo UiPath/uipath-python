@@ -9,11 +9,11 @@ import threading
 import time
 from typing import Any, Protocol, cast
 
+from ._linux_proc import ENDED_STATES, read_state_and_start, stat_fields
+
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
 _KILLED_EXIT_CODE = 137
 _SCAN_MAX_AGE_SECONDS = 0.25
-_ENDED_STATES = "ZX"
-_START_TICKS_INDEX = 19
 
 
 def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]:
@@ -49,8 +49,11 @@ def remove_stale_pipe(pipe_name: str) -> None:
     """
     if sys.platform == "win32":  # pragma: no cover
         return
-    directory = os.environ.get("TMPDIR") or "/tmp"  # NOSONAR: IPC library binds here
-    path = os.path.join(directory, f"CoreFxPipe_{pipe_name}")
+    from uipath_ipc import NamedPipeClientTransport
+
+    path = getattr(NamedPipeClientTransport(pipe_name), "_posix_address", None)
+    if path is None:
+        return
     with contextlib.suppress(OSError):
         os.unlink(path)
 
@@ -76,16 +79,6 @@ _scan_lock = threading.Lock()
 _scan: tuple[float, dict[int, list[int]]] | None = None
 
 
-def _read_state_and_start(pid: int) -> tuple[str, int] | None:
-    try:
-        with open(f"/proc/{pid}/stat") as stat:
-            content = stat.read()
-        fields = content[content.rindex(")") + 2 :].split()
-        return fields[0], int(fields[_START_TICKS_INDEX])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def _scan_process_groups() -> dict[int, list[int]]:
     groups: dict[int, list[int]] = {}
     for name in os.listdir("/proc"):
@@ -94,8 +87,8 @@ def _scan_process_groups() -> dict[int, list[int]]:
         try:
             with open(f"/proc/{name}/stat") as stat:
                 content = stat.read()
-            state, _parent, group = content[content.rindex(")") + 2 :].split()[:3]
-            if state in _ENDED_STATES:
+            state, _parent, group = stat_fields(content)[:3]
+            if state in ENDED_STATES:
                 continue
             groups.setdefault(int(group), []).append(int(name))
         except (OSError, ValueError):
@@ -477,7 +470,7 @@ else:
             self, transport: asyncio.SubprocessTransport, protocol: _Protocol
         ) -> None:
             super().__init__(transport, protocol)
-            seen = _read_state_and_start(self.pid)
+            seen = read_state_and_start(self.pid)
             self._start_ticks = seen[1] if seen else None
 
         def alive(self) -> bool:
@@ -485,11 +478,11 @@ else:
                 return False
             if self._start_ticks is None:
                 return True
-            seen = _read_state_and_start(self.pid)
+            seen = read_state_and_start(self.pid)
             return (
                 seen is not None
                 and seen[1] == self._start_ticks
-                and seen[0] not in _ENDED_STATES
+                and seen[0] not in ENDED_STATES
             )
 
         def _signal_group(self) -> None:
@@ -506,7 +499,8 @@ else:
 
         def kill(self) -> None:
             # The group id is the leader's pid, which may be reused once the leader
-            # has been reaped, so the group is never signalled after its exit.
+            # has been reaped. The group is signalled while the leader runs and once
+            # more as its exit is seen (_on_exit), never later.
             if self.alive():
                 self._signal_group()
 

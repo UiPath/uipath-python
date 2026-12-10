@@ -850,6 +850,22 @@ class TestMulticlassClassificationReduceScores:
         ]
         assert evaluator.reduce_scores(results) == pytest.approx(1.0)
 
+    def test_multiclass_skips_non_string_labels(self) -> None:
+        """A justification whose labels are JSON non-strings is skipped."""
+        from uipath.eval.evaluators.base_evaluator import BaseEvaluatorJustification
+
+        classes = ["cat", "dog"]
+        evaluator = self._make_multiclass_evaluator(classes, "precision", "macro")
+        non_string = EvaluationResultDto(
+            score=0.0,
+            details=BaseEvaluatorJustification(expected=True, actual=1.0).model_dump(),
+        )
+        results = [self._dp("cat", "cat"), self._dp("dog", "dog"), non_string]
+
+        assert evaluator.reduce_scores(results) == pytest.approx(
+            evaluator.reduce_scores(results[:2])
+        )
+
     def test_multiclass_macro_precision_known_confusion(self) -> None:
         """Known confusion matrix → verify macro precision.
 

@@ -8,6 +8,8 @@ from uipath._cli._debug._bridge import ConsoleDebugBridge
 from uipath._cli._utils._common import read_resource_overwrites_from_file
 from uipath._cli._utils._debug import setup_debugging
 from uipath._cli._utils._tracing import create_trace_manager
+from uipath._utils._dispose import dispose_all
+from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
 from uipath.eval.mocks._simulation_model import get_agent_max_tokens
 from uipath.platform.common import (
@@ -238,12 +240,14 @@ def run(  # NOSONAR: one parameter per click option
                     ),
                 ):
                     with ExecutionSourceContext(ctx.execution_source), ctx:
+                        factory_runtime: UiPathRuntimeProtocol | None = None
                         base_runtime: UiPathRuntimeProtocol | None = None
                         runtime: UiPathRuntimeProtocol | None = None
                         chat_runtime: UiPathRuntimeProtocol | None = None
                         factory: UiPathRuntimeFactoryProtocol | None = None
                         governance_bootstrap: GovernanceBootstrap | None = None
                         run_telemetry: RunTelemetry | None = None
+                        failure: BaseException | None = None
                         try:
                             factory = UiPathRuntimeFactoryRegistry.get(context=ctx)
 
@@ -294,11 +298,12 @@ def run(  # NOSONAR: one parameter per click option
                                     governance_bootstrap.evaluator
                                 )
 
-                            base_runtime = await factory.new_runtime(
+                            factory_runtime = await factory.new_runtime(
                                 resolved_entrypoint,
                                 governance_runtime_id,
                                 **new_runtime_kwargs,
                             )
+                            base_runtime = factory_runtime
 
                             if governance_bootstrap is not None:
                                 base_runtime = governance_bootstrap.wrap_runtime(
@@ -306,6 +311,15 @@ def run(  # NOSONAR: one parameter per click option
                                     agent_name=resolved_entrypoint,
                                     runtime_id=governance_runtime_id,
                                 )
+
+                            base_runtime = await wrap_with_managed_workspace(
+                                base_runtime,
+                                factory=factory,
+                                settings=factory_settings,
+                                runtime_id=governance_runtime_id,
+                                job_id=ctx.job_id,
+                                conversation_id=ctx.conversation_id,
+                            )
 
                             runtime = base_runtime
 
@@ -353,22 +367,30 @@ def run(  # NOSONAR: one parameter per click option
                             if run_telemetry is not None:
                                 run_telemetry.finished(ctx.result)
                         except Exception as e:
+                            failure = e
                             if run_telemetry is not None:
                                 run_telemetry.failed(e)
                             raise
+                        except BaseException as e:
+                            failure = e
+                            raise
                         finally:
                             try:
-                                if chat_runtime:
-                                    await chat_runtime.dispose()
-                                if runtime is not None and runtime is not base_runtime:
-                                    await runtime.dispose()
-                                if base_runtime is not None:
-                                    await base_runtime.dispose()
+                                await dispose_all(
+                                    chat_runtime,
+                                    runtime if runtime is not base_runtime else None,
+                                    base_runtime,
+                                    factory_runtime
+                                    if governance_bootstrap is not None
+                                    and base_runtime is not factory_runtime
+                                    else None,
+                                    factory,
+                                    error=failure,
+                                    result=ctx.result,
+                                )
+                            finally:
                                 if governance_bootstrap is not None:
                                     governance_bootstrap.dispose()
-                                if factory:
-                                    await factory.dispose()
-                            finally:
                                 trace_manager.shutdown()
 
             run_execution_loop(execute())

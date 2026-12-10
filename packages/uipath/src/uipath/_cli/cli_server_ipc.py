@@ -148,6 +148,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 on_run_start = _install
                 on_run_end = _uninstall
 
+        self._admission.admit(request)
         result = await _run_command_isolated(
             cmd,
             args,
