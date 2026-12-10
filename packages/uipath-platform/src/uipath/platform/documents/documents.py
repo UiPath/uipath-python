@@ -338,6 +338,7 @@ class ModelExtractionResponse(BaseModel):
 
     Attributes:
         extraction_result (ExtractionResult): The result of the extraction process.
+        document_id (str): The ID of the digitized document.
         model_name (str): The name of the model deployed to the folder.
         folder_key (str): The key of the folder the model is deployed to.
     """
@@ -349,6 +350,33 @@ class ModelExtractionResponse(BaseModel):
     )
 
     extraction_result: ExtractionResult = Field(alias="extractionResult")
+    document_id: str = Field(alias="documentId")
+    model_name: str = Field(alias="modelName")
+    folder_key: str = Field(alias="folderKey")
+
+
+class ModelDigitizationResponse(BaseModel):
+    """A model representing the text DU read from a document digitized for a model deployed to a folder.
+
+    It doesn't include the document object model (the pages, words and their positions).
+
+    Attributes:
+        document_text (str): The text of the document, in reading order.
+        document_markdown (str, optional): The document rendered as Markdown. Only present when the document was digitized with a layout engine.
+        document_id (str): The ID of the digitized document.
+        model_name (str): The name of the model deployed to the folder.
+        folder_key (str): The key of the folder the model is deployed to.
+    """
+
+    model_config = ConfigDict(
+        serialize_by_alias=True,
+        validate_by_alias=True,
+        validate_by_name=True,
+    )
+
+    document_text: str = Field(alias="documentText")
+    document_markdown: Optional[str] = Field(default=None, alias="documentMarkdown")
+    document_id: str = Field(alias="documentId")
     model_name: str = Field(alias="modelName")
     folder_key: str = Field(alias="folderKey")
 

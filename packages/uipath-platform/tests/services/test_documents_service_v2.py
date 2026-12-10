@@ -10,6 +10,7 @@ from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.documents import (
     DocumentsServiceV2,
     FieldType,
+    ModelDigitizationResponse,
     ModelExtractionResponse,
     ProjectType,
     StartModelExtractionResponse,
@@ -392,6 +393,7 @@ class TestDocumentsServiceV2FolderModels:
 
         # ASSERT
         assert isinstance(response, ModelExtractionResponse)
+        assert response.document_id == document_id
         assert response.model_name == "my model"
         assert response.folder_key == FOLDER_KEY
         assert (
@@ -476,6 +478,7 @@ class TestDocumentsServiceV2FolderModels:
             response = await service.retrieve_model_extraction_result_async(restored)
         else:
             response = service.retrieve_model_extraction_result(restored)
+        assert response.document_id == document_id
         assert (
             response.extraction_result.document_id
             == (model_extraction_result["extractionResult"]["DocumentId"])
@@ -507,6 +510,123 @@ class TestDocumentsServiceV2FolderModels:
                 service,
                 "retrieve_model_extraction_result",
                 start_response=start_response,
+            )
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    @pytest.mark.parametrize("from_extraction", [False, True])
+    @pytest.mark.parametrize("pascal_case", [False, True])
+    @pytest.mark.parametrize("markdown", [None, "# Invoice\n\nDate: 03/04/2026"])
+    @pytest.mark.asyncio
+    async def test_retrieve_model_digitization_result(
+        self,
+        httpx_mock: HTTPXMock,
+        make_service: Callable[..., DocumentsServiceV2],
+        models_url: str,
+        mode: str,
+        from_extraction: bool,
+        pascal_case: bool,
+        markdown: str | None,
+        model_extraction_result: dict,  # type: ignore
+    ):
+        # ARRANGE
+        service = make_service()
+        document_id = str(uuid4())
+        start_response = StartModelExtractionResponse(
+            operation_id=str(uuid4()),
+            document_id=document_id,
+            model_name="my model",
+            folder_key=FOLDER_KEY,
+        )
+        response = (
+            ModelExtractionResponse(
+                **model_extraction_result,
+                document_id=document_id,
+                model_name="my model",
+                folder_key=FOLDER_KEY,
+            )
+            if from_extraction
+            else start_response
+        )
+        result = {
+            "documentObjectModel": {"Pages": [{"Words": [{"Text": "Invoice"}]}]},
+            "documentText": "Invoice\nDate: 03/04/2026",
+        }
+        if markdown is not None:
+            # DU omits it unless a layout engine digitized the document.
+            result["documentMarkdown"] = markdown
+        body = {
+            "status": "Succeeded",
+            "result": result,
+            "createdAt": "2026-12-10T10:00:00Z",
+            "lastUpdatedAt": "2026-12-10T10:00:05Z",
+        }
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{models_url}/my%20model/digitization/result/{document_id}?api-version=2.0",
+            match_headers={"x-uipath-folderkey": FOLDER_KEY},
+            json=to_pascal_case(body) if pascal_case else body,
+        )
+
+        # ACT
+        digitization = await call(
+            mode, service, "retrieve_model_digitization_result", response=response
+        )
+
+        # ASSERT
+        assert digitization == ModelDigitizationResponse(
+            document_text="Invoice\nDate: 03/04/2026",
+            document_markdown=markdown,
+            document_id=document_id,
+            model_name="my model",
+            folder_key=FOLDER_KEY,
+        )
+        # The document object model isn't exposed.
+        assert "documentObjectModel" not in digitization.model_dump()
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_retrieve_model_digitization_result_not_complete_or_failed(
+        self,
+        httpx_mock: HTTPXMock,
+        make_service: Callable[..., DocumentsServiceV2],
+        models_url: str,
+        mode: str,
+    ):
+        # ARRANGE
+        service = make_service()
+        # Resume triggers keep the start response as a dict and rebuild it.
+        start_response = StartModelExtractionResponse.model_validate(
+            {
+                "operationId": "op",
+                "documentId": "doc",
+                "modelName": "m",
+                "folderKey": FOLDER_KEY,
+            }
+        )
+        result_url = f"{models_url}/m/digitization/result/doc?api-version=2.0"
+        httpx_mock.add_response(url=result_url, json={"status": "Running"})
+        httpx_mock.add_response(
+            url=result_url,
+            json={"status": "Failed", "error": {"code": "[PasswordProtected]"}},
+        )
+
+        # ACT & ASSERT
+        with pytest.raises(OperationNotCompleteException):
+            await call(
+                mode,
+                service,
+                "retrieve_model_digitization_result",
+                response=start_response,
+            )
+        with pytest.raises(
+            OperationFailedException,
+            match="Model digitization 'doc' failed.*PasswordProtected",
+        ):
+            await call(
+                mode,
+                service,
+                "retrieve_model_digitization_result",
+                response=start_response,
             )
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -703,3 +823,4 @@ def test_only_documents_v2_extracts_with_folder_models(
     assert isinstance(sdk.documents_v2._folders(), FolderService)
     assert not hasattr(sdk.documents, "extract_with_model")
     assert not hasattr(sdk.documents, "start_model_extraction")
+    assert not hasattr(sdk.documents, "retrieve_model_digitization_result")
