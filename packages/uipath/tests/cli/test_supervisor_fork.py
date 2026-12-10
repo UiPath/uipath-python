@@ -39,8 +39,8 @@ from uipath._cli._supervisor._fork import (
     ForkFactory,
     TemplateGone,
     TemplateNotForkSafe,
-    parse_start_ticks,
 )
+from uipath._cli._supervisor._linux_proc import parse_start_ticks, read_state_and_start
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, WorkerUnavailable, detach
 from uipath._cli._supervisor._process_tree import (
@@ -892,7 +892,7 @@ async def test_kill_ends_the_group_of_a_worker_that_is_a_zombie() -> None:
     try:
 
         def is_zombie() -> bool:
-            stat = _fork._read_stat(leader.pid)
+            stat = read_state_and_start(leader.pid)
             return stat is not None and stat[0] == "Z"
 
         await until(is_zombie)

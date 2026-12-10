@@ -57,8 +57,10 @@ class FakeWorkerProxy:
         self.error_after_cancel: BaseException | None = None
         self.cancelled = False
 
-    def finish(self, exit_code: int = 0, error: str | None = None) -> None:
-        self.run_result = PythonServerRunJobResult(exit_code, error)
+    def finish(
+        self, exit_code: int = 0, error: str | None = None, reason: str | None = None
+    ) -> None:
+        self.run_result = PythonServerRunJobResult(exit_code, error, reason)
         self.run_gate.set()
 
     async def RunJob(self, request: PythonServerRunRequest) -> PythonServerRunJobResult:
@@ -183,6 +185,20 @@ async def test_a_workers_exit_code_decides_the_reason_and_its_error_is_kept(
         "from the worker",
     )
     assert await running_jobs(service) == 0
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "reason"),
+    [(78, "runtime_mismatch"), (75, "busy"), (137, "memory_limit")],
+)
+async def test_a_workers_own_reason_is_passed_on(
+    service: SupervisorService, source: FakeSource, exit_code: int, reason: str
+) -> None:
+    run, worker = await start_job(service, source)
+    worker.proxy.finish(exit_code, "from the worker", reason)
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (exit_code, reason)
+    assert source.released == [(worker, False)]
 
 
 @pytest.mark.parametrize(("exit_code", "clean"), [(0, True), (1, True), (143, False)])

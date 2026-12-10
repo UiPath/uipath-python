@@ -298,7 +298,7 @@ class SupervisorService(IPythonRuntimeServer):
         )
         if error is None:
             reported = call.result()
-            reason = reason_for_exit_code(reported.exitCode)
+            reason = reported.reason or reason_for_exit_code(reported.exitCode)
             result = PythonServerRunJobResult(reported.exitCode, reported.error, reason)
             return result, reason in (JobEndReason.COMPLETED, JobEndReason.FAILED)
         if job.killed:

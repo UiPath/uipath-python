@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from uuid import UUID
 
 from uipath.core.tracing import traced
@@ -28,14 +28,6 @@ from .documents import (
 
 def _models_url(*segments: Any) -> Endpoint:
     return Endpoint(f"/du_/api/framework/models/{_url_path(segments)}")
-
-
-class _ModelDigitization(NamedTuple):
-    """A digitization started on a model's route: everything checking it needs."""
-
-    model_name: str
-    folder_key: str
-    document_id: str
 
 
 def _parse_folder_key(folder_key: Optional[str]) -> str:
@@ -148,16 +140,15 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         folder_key: str,
         file: Optional[FileContent],
         file_path: Optional[str],
-    ) -> _ModelDigitization:
+    ) -> str:
         with open(Path(file_path), "rb") if file_path else nullcontext(file) as handle:
-            document_id = self._request_json(
+            return self._request_json(
                 "POST",
                 url=_models_url(model_name, "digitization", "start"),
                 params={"api-version": self._api_version},
                 headers=self._model_headers(folder_key),
                 files={"File": handle},
             )["documentId"]
-        return _ModelDigitization(model_name, folder_key, document_id)
 
     async def _start_model_digitization_async(
         self,
@@ -165,7 +156,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         folder_key: str,
         file: Optional[FileContent],
         file_path: Optional[str],
-    ) -> _ModelDigitization:
+    ) -> str:
         # Read in a worker thread so the event loop isn't blocked. Keeping the
         # file name keeps the upload's content type, which DU checks.
         upload = (
@@ -173,7 +164,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
             if file_path
             else file
         )
-        document_id = (
+        return (
             await self._request_json_async(
                 "POST",
                 url=_models_url(model_name, "digitization", "start"),
@@ -182,43 +173,6 @@ class DocumentsServiceV2(_DocumentsServiceBase):
                 files={"File": upload},
             )
         )["documentId"]
-        return _ModelDigitization(model_name, folder_key, document_id)
-
-    def _model_digitization_result_url(
-        self, digitization: _ModelDigitization
-    ) -> Endpoint:
-        return _models_url(
-            digitization.model_name,
-            "digitization",
-            "result",
-            digitization.document_id,
-        )
-
-    def _digitized_document_id(
-        self, response: Dict[str, Any], digitization: _ModelDigitization
-    ) -> str:
-        _operation_result(response, digitization.document_id, "Digitization")
-        return digitization.document_id
-
-    def _retrieve_model_digitization(self, digitization: _ModelDigitization) -> str:
-        response = self._request_json(
-            "GET",
-            url=self._model_digitization_result_url(digitization),
-            params={"api-version": self._api_version},
-            headers=self._model_headers(digitization.folder_key),
-        )
-        return self._digitized_document_id(response, digitization)
-
-    async def _retrieve_model_digitization_async(
-        self, digitization: _ModelDigitization
-    ) -> str:
-        response = await self._request_json_async(
-            "GET",
-            url=self._model_digitization_result_url(digitization),
-            params={"api-version": self._api_version},
-            headers=self._model_headers(digitization.folder_key),
-        )
-        return self._digitized_document_id(response, digitization)
 
     @traced(name="documents_start_model_extraction", run_type="uipath")
     def start_model_extraction(
@@ -231,7 +185,10 @@ class DocumentsServiceV2(_DocumentsServiceBase):
     ) -> StartModelExtractionResponse:
         """Start an extraction with an IXP model deployed to a folder, without waiting for the result (non-blocking).
 
-        It digitizes the document, waiting for the digitization to finish, then starts the extraction.
+        It uploads the document for digitization and starts the extraction right away:
+        DU finishes digitizing the document before it extracts from it. A digitization
+        failure, e.g. for a corrupt or password-protected document, is reported by
+        `retrieve_model_extraction_result`.
 
         Args:
             model_name (str): Name of the model deployed to the folder, e.g. `invoices-ixp`. This is the model's URL name, not its display name.
@@ -246,10 +203,6 @@ class DocumentsServiceV2(_DocumentsServiceBase):
 
         Returns:
             StartModelExtractionResponse: Contains the operation_id, document_id, model_name, and folder_key.
-
-        Raises:
-            OperationFailedException: If the digitization failed, e.g. for a corrupt or password-protected document.
-            TimeoutError: If the digitization didn't finish within the polling timeout.
 
         Examples:
             ```python
@@ -266,14 +219,10 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         _url_path((model_name,))
         folder_key = self._model_folder_key(folder_key, folder_path)
 
-        # Extraction starts only on a successfully digitized document.
-        document_id = self._start_and_wait(
-            lambda: self._start_model_digitization(
-                model_name, folder_key, file, file_path
-            ),
-            self._retrieve_model_digitization,
+        # No wait for the digitization: DU's extraction waits for it.
+        document_id = self._start_model_digitization(
+            model_name, folder_key, file, file_path
         )
-
         operation_id = self._request_json(
             "POST",
             url=_models_url(model_name, "extraction", "start"),
@@ -303,14 +252,10 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         _url_path((model_name,))
         folder_key = await self._model_folder_key_async(folder_key, folder_path)
 
-        # Extraction starts only on a successfully digitized document.
-        document_id = await self._start_and_wait_async(
-            lambda: self._start_model_digitization_async(
-                model_name, folder_key, file, file_path
-            ),
-            self._retrieve_model_digitization_async,
+        # No wait for the digitization: DU's extraction waits for it.
+        document_id = await self._start_model_digitization_async(
+            model_name, folder_key, file, file_path
         )
-
         operation_id = (
             await self._request_json_async(
                 "POST",
@@ -389,8 +334,8 @@ class DocumentsServiceV2(_DocumentsServiceBase):
             ModelExtractionResponse: The extraction response containing the extracted data.
 
         Raises:
-            OperationNotCompleteException: If the extraction is not yet complete.
-            OperationFailedException: If the extraction operation failed.
+            OperationNotCompleteException: If the extraction is not yet complete. It includes the digitization.
+            OperationFailedException: If the digitization or the extraction failed, e.g. for a corrupt or password-protected document.
 
         Examples:
             ```python
@@ -434,8 +379,8 @@ class DocumentsServiceV2(_DocumentsServiceBase):
             ModelExtractionResponse: The extraction response containing the extracted data.
 
         Raises:
-            OperationFailedException: If the digitization or the extraction failed.
-            TimeoutError: If the digitization or the extraction didn't finish within the polling timeout.
+            OperationFailedException: If the digitization or the extraction failed, e.g. for a corrupt or password-protected document.
+            TimeoutError: If the extraction, digitization included, didn't finish within the polling timeout.
 
         Examples:
             ```python

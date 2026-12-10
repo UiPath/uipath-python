@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from typing import AsyncIterator
 from urllib.parse import urlparse
 
@@ -49,15 +50,20 @@ def get_org_scoped_url(base_url: str) -> str:
     return org_scoped_url
 
 
-async def create_resources(studio_client: StudioClient) -> None:
+def _read_bindings(root: str) -> Bindings:
+    with open(Path(root) / UiPathConfig.bindings_file_path, "r") as f:
+        return Bindings.model_validate_json(f.read())
+
+
+async def create_resources(studio_client: StudioClient, root: str = ".") -> None:
+    """Imports the resources ``root``'s ``bindings.json`` names into the Studio Web project's solution."""
     console.info("\nImporting referenced resources to Studio Web project...")
 
     from uipath.platform import UiPath
 
     uipath = UiPath()
 
-    with open(UiPathConfig.bindings_file_path, "r") as f:
-        bindings = Bindings.model_validate_json(f.read())
+    bindings = await asyncio.to_thread(_read_bindings, root)
 
     supported_virtual_kinds = await fetch_supported_virtual_kinds(studio_client)
 
@@ -235,6 +241,11 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
     ensure_config_file(root)
     config = get_project_config(root)
     validate_config(config)
+
+    # The bindings pushed (and the resources imported) are derived from uipath_resources.py.
+    from .cli_resources import regenerate_bindings
+
+    regenerate_bindings(root)
     validate_project_files(root)
 
     project_id = UiPathConfig.project_id
@@ -267,7 +278,7 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
                     console.info(update.message)
 
         if not ignore_resources:
-            await create_resources(studio_client)
+            await create_resources(studio_client, root)
 
     console.log("Pushing UiPath project to Studio Web...")
     try:
