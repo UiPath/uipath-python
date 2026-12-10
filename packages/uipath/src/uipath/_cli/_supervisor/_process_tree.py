@@ -12,6 +12,25 @@ _KILLED_EXIT_CODE = 137
 _START_TICKS_INDEX = 19
 
 
+def interpreter_options() -> list[str]:
+    """Command-line options that start an interpreter configured like this one.
+
+    Returns:
+        The options that reproduce `sys.flags`, `sys.warnoptions` and every `-X`
+        option of the running interpreter.
+    """
+    options: list[str] = subprocess._args_from_interpreter_flags()  # type: ignore[attr-defined]
+    carried = {
+        value.partition("=")[0]
+        for flag, value in zip(options, options[1:], strict=False)
+        if flag == "-X"
+    }
+    for key, value in sys._xoptions.items():
+        if key not in carried:
+            options += ["-X", key if value is True else f"{key}={value}"]
+    return options
+
+
 def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]:
     """Command and environment (None: inherit) that run `uipath server <args>`.
 
@@ -34,7 +53,14 @@ def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]
         executable = base
         env = dict(os.environ)
         env["__PYVENV_LAUNCHER__"] = sys.executable
-    return [executable, "-c", _CLI_ENTRY, "server", *server_args], env
+    return [
+        executable,
+        *interpreter_options(),
+        "-c",
+        _CLI_ENTRY,
+        "server",
+        *server_args,
+    ], env
 
 
 def remove_stale_pipe(pipe_name: str) -> None:

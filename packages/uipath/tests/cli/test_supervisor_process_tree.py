@@ -1,3 +1,5 @@
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,10 +18,26 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 )
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
+    interpreter_options,
     normalize_exit_code,
     remove_stale_pipe,
     server_command,
     spawn_tree,
+)
+
+_CHILD_OPTIONS = [
+    "-B",
+    "-X",
+    "utf8",
+    "-X",
+    "int_max_str_digits=5000",
+    "-W",
+    "error::ResourceWarning",
+]
+
+_REPORT = (
+    "[sys.warnoptions, sorted(str(item) for item in sys._xoptions.items()), "
+    "sys.flags.dont_write_bytecode]"
 )
 
 SCRIPT = """
@@ -130,6 +148,91 @@ def test_server_command_runs_the_cli() -> None:
         command, env=env, capture_output=True, text=True, check=True
     )
     assert "--ipc-pipe" in result.stdout
+
+
+@pytest.mark.timeout(120)
+def test_server_command_carries_the_interpreter_options() -> None:
+    script = (
+        "import json\n"
+        "from uipath._cli._supervisor._process_tree import server_command\n"
+        'print(json.dumps(server_command("--worker")[0]))\n'
+    )
+    result = subprocess.run(
+        [sys.executable, *_CHILD_OPTIONS, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    command = json.loads(result.stdout)
+    assert command[-4] == "-c"
+    assert command[-2:] == ["server", "--worker"]
+    carried = command[1:-4]
+    assert "-B" in carried
+    assert "-Werror::ResourceWarning" in carried
+    pairs = list(zip(carried, carried[1:], strict=False))
+    assert ("-X", "utf8") in pairs
+    assert ("-X", "int_max_str_digits=5000") in pairs
+    x_values = [value for flag, value in pairs if flag == "-X"]
+    assert len(x_values) == len(set(x_values))
+
+
+@pytest.mark.timeout(120)
+def test_a_process_started_with_the_carried_options_is_configured_like_its_parent() -> (
+    None
+):
+    child_script = (
+        "import json, os, sys\n"
+        "from uipath._cli._supervisor._process_tree import server_command\n"
+        'command, env = server_command("--worker")\n'
+        f"print(json.dumps({{'report': {_REPORT}, 'command': command, "
+        "'launcher': None if env is None else env.get('__PYVENV_LAUNCHER__')}))\n"
+    )
+    first = subprocess.run(
+        [sys.executable, *_CHILD_OPTIONS, "-c", child_script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    reported = json.loads(first.stdout)
+    command = reported["command"]
+    head = command[: command.index("-c")]
+    env = dict(os.environ)
+    if reported["launcher"] is not None:
+        env["__PYVENV_LAUNCHER__"] = reported["launcher"]
+    second = subprocess.run(
+        [*head, "-c", f"import json, sys\nprint(json.dumps({_REPORT}))"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(second.stdout) == reported["report"]
+    assert reported["report"][2] == 1
+    assert reported["report"][0] == ["error::ResourceWarning"]
+
+
+def test_interpreter_options_adds_only_what_the_helper_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "_xoptions",
+        {"utf8": True, "int_max_str_digits": "5000", "frozen_modules": "off"},
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "_args_from_interpreter_flags",
+        lambda: ["-B", "-X", "utf8", "-X", "frozen_modules=off"],
+    )
+    assert interpreter_options() == [
+        "-B",
+        "-X",
+        "utf8",
+        "-X",
+        "frozen_modules=off",
+        "-X",
+        "int_max_str_digits=5000",
+    ]
 
 
 @pytest.mark.timeout(120)
