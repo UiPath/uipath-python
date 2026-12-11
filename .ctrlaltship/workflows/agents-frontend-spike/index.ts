@@ -94,7 +94,7 @@ async function checkoutPath(ctx: WorkflowContext, id: string, repositoryName: st
 }
 
 async function settled(ctx: WorkflowContext, id: string, workspace: Workspace, args: string[]) {
-  const run = await ctx.settle(id, commands.run({ workspace, argv: ["node", "{definition}/.ctrlaltship/workflows/agents-frontend-spike/orchestrator.mjs", ...args], environment: UIPATH_ENVIRONMENT, timeoutSeconds: 600 }), {
+  const run = await ctx.settle(id, commands.run({ workspace, argv: ["node", "{definition}/.ctrlaltship/workflows/agents-frontend-spike/orchestrator.mjs", ...args], environment: UIPATH_ENVIRONMENT, env: { NODE_USE_ENV_PROXY: "1" }, timeoutSeconds: 600 }), {
     display: { title: id === "jobs" ? "Check the Orchestrator jobs" : "Clean up the debug deployment" },
   });
   return summary(run);
