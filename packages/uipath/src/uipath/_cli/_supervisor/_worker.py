@@ -14,6 +14,9 @@ from uipath._cli._server_contract import EXIT_CODE_STOPPED, STOP_GRACE_SECONDS
 
 from ._process_tree import pipe_socket_path
 
+if TYPE_CHECKING:
+    from uipath_ipc.transport.base import ServerTransport
+
 ATTACH_TIMEOUT_SECONDS = 300.0
 _POLL_SECONDS = 0.1
 _PARENT_POLL_SECONDS = 0.5
@@ -123,6 +126,8 @@ async def serve_worker(
             process and its group after the exit hooks have run, so the worker does
             not end the group itself at detach; and it can confine that job's file
             access.
+        supervisor_pid: The only process allowed to connect, on Linux; None allows
+            every process of the user. A peer whose pid cannot be read is refused.
     """
     parent = os.getppid() if parent_pid is None else parent_pid
 
@@ -151,7 +156,7 @@ async def serve_worker(
             "only the supervisor may use a worker's pipe",
         )
     server = IpcServer(
-        transport=NamedPipeServerTransport(pipe_name),
+        transport=transport,
         services={
             IPythonRuntimeServer: PythonRuntimeService(
                 report_start_failure=True,
@@ -210,6 +215,8 @@ def run_worker(
         pipe_name: The pipe to serve on.
         parent_pid: The supervisor's pid; None means the current parent.
         single_use: Whether the worker runs one job only, as a forked worker does.
+        supervisor_pid: The only process allowed to connect, on Linux; None allows
+            every process of the user.
     """
     coro = serve_worker(
         pipe_name,

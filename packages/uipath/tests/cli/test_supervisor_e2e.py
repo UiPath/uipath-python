@@ -1718,6 +1718,141 @@ async def test_a_confined_job_is_stopped_by_force_and_the_server_goes_on(
     assert next_result.reason == "completed"
 
 
+on_linux_only = pytest.mark.skipif(not on_linux, reason="peers are told apart on Linux")
+REFUSED = "Refused a connection from process"
+INSIDE = "it runs inside this server"
+CLOSED_BY_THE_SERVER = ("ConnectionError", "ConnectionResetError")
+
+
+def refusals(supervisor: SupervisorProcess, reason: str = "") -> int:
+    return sum(
+        1
+        for line in supervisor.output().splitlines()
+        if REFUSED in line and line.endswith(reason)
+    )
+
+
+@on_linux_only
+@pytest.mark.timeout(120)
+async def test_a_job_cannot_use_the_supervisors_pipe(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    result, outputs = await run_in(
+        client,
+        folder("own"),
+        801,
+        "ipc",
+        None,
+        name=supervisor.pipe_name,
+        method="GetServerInfo",
+    )
+
+    assert result.reason == "completed"
+    assert outputs["reachable"] == "connected"
+    assert outputs["outcome"] in CLOSED_BY_THE_SERVER
+    await until(
+        lambda: (
+            f"{REFUSED} {outputs['pid']}: it runs inside this server"
+            in supervisor.output()
+        ),
+        15,
+        "the supervisor did not log the refusal",
+    )
+    after, _ = await run_in(client, folder("own"), 802, "sleep", None, seconds=0.1)
+    assert after.reason == "completed"
+
+
+@on_linux_only
+@pytest.mark.timeout(120)
+async def test_a_process_a_job_detached_cannot_use_the_supervisors_pipe_and_leaves_no_zombie(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    before = refusals(supervisor, INSIDE)
+
+    result, outputs = await run_in(
+        client,
+        folder("detached"),
+        803,
+        "ipc_detached",
+        None,
+        name=supervisor.pipe_name,
+        method="GetServerInfo",
+    )
+
+    assert result.reason == "completed"
+    assert outputs["outcome"] != "answered"
+    await until(
+        lambda: refusals(supervisor, INSIDE) > before,
+        15,
+        "the supervisor did not log the refusal of the detached process",
+    )
+    await until(
+        lambda: not zombie_children_of(supervisor.process.pid),
+        15,
+        "the supervisor kept a zombie child",
+    )
+    after, _ = await run_in(client, folder("detached"), 804, "sleep", None, seconds=0.1)
+    assert after.reason == "completed"
+
+
+@on_linux_only
+@pytest.mark.timeout(120)
+async def test_a_socket_kept_by_a_child_of_an_ended_process_is_not_served(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    socket_path = Path(os.environ.get("TMPDIR") or "/tmp") / (
+        f"CoreFxPipe_{supervisor.pipe_name}"
+    )
+
+    result, outputs = await run_in(
+        client, folder("kept"), 808, "ipc_kept", None, path=str(socket_path)
+    )
+
+    assert result.reason == "completed"
+    assert outputs["outcome"] == "closed"
+    after, _ = await run_in(client, folder("kept"), 809, "sleep", None, seconds=0.1)
+    assert after.reason == "completed"
+
+
+@on_linux_only
+@pytest.mark.timeout(180)
+async def test_a_job_cannot_use_the_pipe_of_another_workers_job(
+    folder: Folders,
+) -> None:
+    first, second, third = job_key(805), job_key(806), job_key(807)
+    with running_supervisor(
+        max_jobs=2, spares=2, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as connected:
+            holder = asyncio.ensure_future(
+                connected.proxy.RunJob(run_request(folder(first), first, "own_pipe"))
+            )
+            pipe_file = folder(first) / f"pipe-{first}.txt"
+            await until(pipe_file.exists, 60, "the first job never named its pipe")
+            worker_pipe = pipe_file.read_text()
+
+            result, outputs = await run_in(
+                connected,
+                folder(second),
+                806,
+                "ipc",
+                None,
+                name=worker_pipe,
+                method="Register",
+            )
+            assert result.reason == "completed"
+            assert outputs["reachable"] == "connected"
+            assert outputs["outcome"] in CLOSED_BY_THE_SERVER
+
+            release_job(folder(first), first)
+            # The holder's result travels over the pipe the other job was refused on.
+            assert (await holder).reason == "completed"
+            after = await connected.proxy.RunJob(
+                run_request(folder(third), third, "sleep", seconds=0.1)
+            )
+            assert after.reason == "completed"
+
+
 def worker_exit_codes(output: str) -> list[str]:
     return re.findall(r"Worker \S+ \(pid \d+\) exited with code (\d+)", output)
 
