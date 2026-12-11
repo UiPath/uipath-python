@@ -470,8 +470,11 @@ class ForkFactory:
         control.pending[worker_id] = _Pending(tree, answer)
         self._output.expect(worker)
         try:
-            await control.send({"op": "fork", "workerId": worker_id, "pipe": pipe_name})
-            await self._answered(answer, control)
+            await self._ask(
+                {"op": "fork", "workerId": worker_id, "pipe": pipe_name},
+                answer,
+                control,
+            )
             await attach(worker)
         except BaseException:
             answer.cancel()
@@ -482,12 +485,17 @@ class ForkFactory:
             raise
         return worker
 
-    async def _answered(
-        self, answer: "asyncio.Future[dict[str, Any] | None]", control: _Control
+    async def _ask(
+        self,
+        request: dict[str, Any],
+        answer: "asyncio.Future[dict[str, Any] | None]",
+        control: _Control,
     ) -> None:
         try:
-            event = await asyncio.wait_for(answer, FORK_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
+                await control.send(request)
+                event = await answer
+        except TimeoutError:
             control.terminate()
             raise WorkerUnavailable(
                 f"the fork template did not answer within {FORK_TIMEOUT_SECONDS:g}s"

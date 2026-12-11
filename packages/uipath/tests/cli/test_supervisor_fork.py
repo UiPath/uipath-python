@@ -651,6 +651,39 @@ async def test_a_fork_the_template_never_answers_is_unavailable_not_gone(
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_a_fork_request_that_cannot_be_sent_is_unavailable_within_the_deadline(
+    factory: ForkFactory,
+    hub: RecordingHub,
+    spawns: Spawns,
+    short_close_grace: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_command(*args: str) -> tuple[list[str], None]:
+        fd = args[args.index("--control-fd") + 1]
+        return [sys.executable, "-c", READY_TEMPLATE, fd, "[]"], None
+
+    async def never_sent(self: Any, request: dict[str, Any]) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(_fork, "server_command", fake_command)
+    monkeypatch.setattr(_fork, "FORK_TIMEOUT_SECONDS", 0.5)
+    await factory.start()
+    control = factory._control
+    assert control is not None
+    monkeypatch.setattr(_fork._Control, "send", never_sent)
+
+    with pytest.raises(WorkerUnavailable, match="did not answer"):
+        await asyncio.wait_for(factory.create(), 10)
+
+    assert control.pending == {}
+    assert control.gone is True
+    assert len(hub.forgotten) == 1
+    assert hub.expected_ids == []
+    assert await gone(spawns.trees[0].pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_a_template_that_does_not_answer_a_fork_is_ended_and_replaced_by_the_next_create(
     factory: ForkFactory,
     spawns: Spawns,
