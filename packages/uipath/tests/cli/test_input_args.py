@@ -112,3 +112,19 @@ class TestInputArgs:
         """Test handling of Optional types."""
         response = get_type_schema(str | None)
         assert response == {"type": "string"}  # Should unwrap Optional
+
+    def test_optional_field_keeps_description_and_bounds(self):
+        """Optional fields keep description and bounds, without a null default."""
+
+        class BoundedModel(BaseModel):
+            score: Optional[float] = Field(None, ge=0, le=1, description="d")
+
+        schema = get_type_schema(BoundedModel)
+
+        assert schema["properties"]["score"] == {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "d",
+            "title": "Score",
+        }
