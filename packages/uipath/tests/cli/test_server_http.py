@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -36,8 +37,15 @@ def click_context() -> Iterator[None]:
 
 
 @pytest.fixture
-def socket_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tmp_path_factory.mktemp("s")
+def socket_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    if sys.platform == "win32":
+        yield tmp_path_factory.mktemp("s")
+        return
+    directory = Path(tempfile.mkdtemp(prefix="s", dir="/tmp"))
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def short_socket(socket_dir: Path, name: str) -> str:
