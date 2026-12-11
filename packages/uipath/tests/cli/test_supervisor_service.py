@@ -377,6 +377,52 @@ async def test_a_force_stop_kills_the_worker_and_reports_killed(
     assert await running_jobs(service) == 0
 
 
+GUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+GUID_IN_BRACES = "{3F2504E0-4F89-11D3-9A0C-0305E82C3301}"
+
+
+async def test_a_stop_finds_a_job_under_another_spelling_of_its_key(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source, GUID)
+
+    assert await service.StopJob(stop(GUID_IN_BRACES, force=True)) is True
+
+    result = await outcome(run)
+    assert (result.exitCode, result.reason) == (143, "killed")
+    assert cast(FakeTree, worker.tree).killed is True
+    assert source.released == [(worker, False)]
+    assert await running_jobs(service) == 0
+
+
+async def test_a_second_run_under_another_spelling_is_a_duplicate(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    first, worker = await start_job(service, source, GUID)
+
+    duplicate = await service.RunJob(request(GUID.upper()))
+
+    assert (duplicate.exitCode, duplicate.reason) == (1, "failed")
+    assert duplicate.error is not None and "already running" in duplicate.error
+    assert source.acquire_count == 1
+    worker.proxy.finish()
+    await outcome(first)
+
+
+async def test_a_key_that_is_not_a_guid_is_compared_as_text(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    upper, upper_worker = await start_job(service, source, "Job-A")
+    lower, lower_worker = await start_job(service, source, "job-a")
+
+    assert await running_jobs(service) == 2
+    assert source.acquire_count == 2
+    upper_worker.proxy.finish()
+    lower_worker.proxy.finish()
+    await outcome(upper)
+    await outcome(lower)
+
+
 async def test_a_graceful_stop_the_worker_honours_returns_the_workers_own_result(
     service: SupervisorService, source: FakeSource
 ) -> None:

@@ -62,6 +62,15 @@ class WorkerSource(Protocol):
         ...
 
 
+def _table_key(request: PythonServerRunRequest | PythonServerStopJobRequest) -> _JobKey:
+    text = request.jobKey
+    try:
+        text = str(uuid.UUID(text))
+    except ValueError:
+        pass
+    return (text, request.resumeVersion)
+
+
 @dataclass
 class _Job:
     request: PythonServerRunRequest
@@ -155,7 +164,7 @@ class SupervisorService(IPythonRuntimeServer):
         """Run a job on a worker and report how it ended."""
         if self._closing:
             return _failed("The server is shutting down")
-        key = (request.jobKey, request.resumeVersion)
+        key = _table_key(request)
         name = run_id(request.jobKey, request.resumeVersion)
         if request.jobKey and self._take_early_stop(key):
             return _stopped()
@@ -188,7 +197,7 @@ class SupervisorService(IPythonRuntimeServer):
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
         """Stop a job; True once it has ended or is known to be stopping."""
-        key = (request.jobKey, request.resumeVersion)
+        key = _table_key(request)
         logger.debug(
             "StopJob for %s (force=%s)",
             run_id(request.jobKey, request.resumeVersion),
