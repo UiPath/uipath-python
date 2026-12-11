@@ -23,11 +23,13 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     RecordingClient,
     TemplateProcess,
     connect,
+    end_group,
     end_process,
     fake_distribution,
     gone,
     group_of,
     job_key,
+    kill_process,
     make_project,
     names_returning,
     no_default_event_loop,
@@ -455,23 +457,37 @@ async def test_a_worker_that_outlives_its_template_takes_its_group_with_it(
 
     client = RecordingClient(pipe)
     await client.__aenter__()
-    running = asyncio.ensure_future(
-        client.proxy.RunJob(run_request(project, key, "block", seconds=4, stream=False))
-    )
-    pids = await read_pids(project, key)
-    assert pids["worker"] == forked["pid"]
+    pids: dict[str, int] = {}
+    try:
+        running = asyncio.ensure_future(
+            client.proxy.RunJob(
+                run_request(project, key, "block", seconds=8, stream=False)
+            )
+        )
+        pids = await read_pids(project, key)
+        assert pids["worker"] == forked["pid"]
 
-    await client.aclose()
-    running.cancel()
-    await asyncio.gather(running, return_exceptions=True)
-    await asyncio.sleep(1.5)
-    assert pid_alive(pids["worker"])
+        await client.aclose()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await asyncio.sleep(1.5)
+        assert pid_alive(pids["worker"])
 
-    template.process.kill()
-    await asyncio.to_thread(template.process.wait, 30)
+        template.process.kill()
+        await asyncio.to_thread(template.process.wait, 30)
+        assert pid_alive(pids["child"])
 
-    assert await gone(pids["worker"], 30)
-    assert await gone(pids["child"], 20)
+        assert await gone(pids["worker"], 30)
+        assert await gone(pids["child"], 20)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.aclose()
+        if pids:
+            for pid in (pids["child"], pids["worker"]):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    end_group(pid)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    kill_process(pid)
 
 
 HELPER_MODULE = """
