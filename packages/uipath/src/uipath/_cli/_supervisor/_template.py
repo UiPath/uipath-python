@@ -110,7 +110,7 @@ def _reap(control: socket.socket, children: set[int]) -> None:
         )
 
 
-def _exit_worker(code: int) -> None:
+def _exit_worker(code: int, template_pid: int) -> None:
     # os._exit keeps the worker from unwinding into the template's loop; the exit
     # hooks are run by hand so telemetry and log handlers still flush.
     try:
@@ -122,6 +122,10 @@ def _exit_worker(code: int) -> None:
             stream.flush()
         except Exception:
             pass
+    # With the template gone nothing else ends what a job left in this group.
+    if sys.platform == "linux" and os.getppid() != template_pid:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(os.getpid(), signal.SIGKILL)
     os._exit(code)
 
 
@@ -164,7 +168,7 @@ def _fork_worker(
         except BaseException:
             traceback.print_exc()
         finally:
-            _exit_worker(code)
+            _exit_worker(code, template_pid)
     children.add(pid)
     _send(
         control,

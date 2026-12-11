@@ -445,6 +445,35 @@ async def test_a_child_left_behind_by_a_forked_worker_ends_with_it(
     assert await gone(pids["child"], 10)
 
 
+@pytest.mark.timeout(120)
+async def test_a_worker_that_outlives_its_template_takes_its_group_with_it(
+    template: TemplateProcess, pipe: str, tmp_path: Path
+) -> None:
+    project = make_project(tmp_path / "project")
+    key = job_key(2)
+    forked = template.fork("w1", pipe)
+
+    client = RecordingClient(pipe)
+    await client.__aenter__()
+    running = asyncio.ensure_future(
+        client.proxy.RunJob(run_request(project, key, "block", seconds=4, stream=False))
+    )
+    pids = await read_pids(project, key)
+    assert pids["worker"] == forked["pid"]
+
+    await client.aclose()
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
+    await asyncio.sleep(1.5)
+    assert pid_alive(pids["worker"])
+
+    template.process.kill()
+    await asyncio.to_thread(template.process.wait, 30)
+
+    assert await gone(pids["worker"], 30)
+    assert await gone(pids["child"], 20)
+
+
 HELPER_MODULE = """
 import os
 import subprocess

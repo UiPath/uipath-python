@@ -945,3 +945,26 @@ async def test_a_job_whose_supervisor_is_killed_takes_its_processes_with_it(
     finally:
         if pids and pid_alive(pids["child"]):
             kill_process(pids["child"])
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_forked_job_whose_supervisor_is_killed_takes_its_processes_with_it(
+    project: Path,
+) -> None:
+    key = job_key(163)
+    pids: dict[str, int] = {}
+    try:
+        with running_supervisor(max_jobs=1, spares=1, env=FORK_ENV) as own:
+            async with RecordingClient(own.pipe_name) as client:
+                running = asyncio.ensure_future(
+                    client.proxy.RunJob(run_request(project, key, "block", seconds=3))
+                )
+                pids = await read_pids(project, key)
+                own.process.kill()
+                await asyncio.gather(running, return_exceptions=True)
+        assert await gone(pids["child"], 20)
+        assert await gone(pids["worker"], 20)
+    finally:
+        if pids and pid_alive(pids["child"]):
+            kill_process(pids["child"])
