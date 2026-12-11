@@ -724,6 +724,25 @@ async def test_a_cancelled_acquire_that_was_already_given_a_worker_gives_it_back
     assert pool.ready_count == 0
 
 
+async def test_a_worker_given_back_by_a_cancelled_acquire_is_trimmed(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=0, idle_seconds=0.1)
+    first = await pool.acquire()
+    factory.delay = 30.0
+    task = asyncio.ensure_future(pool.acquire())
+    await settle()
+    pool.release(first, clean=True)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert pool.ready_count == 1
+
+    await until(lambda: pool.ready_count == 0)
+    await until(lambda: fake(first).closed)
+
+
 async def test_a_cancelled_acquire_after_aclose_retires_its_worker(
     make_pool: Callable[..., WorkerPool],
 ) -> None:

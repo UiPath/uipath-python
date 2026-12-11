@@ -353,6 +353,7 @@ class WorkerPool:
             self._retire(worker)
         else:
             self._offer(worker)
+            self._schedule_trim()
 
     def _offer(self, worker: Worker) -> None:
         while self._waiters:
