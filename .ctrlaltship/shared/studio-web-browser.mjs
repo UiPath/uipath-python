@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Usage: node studio-web-browser.mjs [--account <file>] [--port <port>] [--mfe-override <json>]. With --mfe-override, Studio Web loads the named remotes from the given addresses and the browser may reach loopback. Signs in to Studio Web and keeps the browser open until killed.
+// Usage: node studio-web-browser.mjs [--account <file>] [--port <port>] [--mfe-override <json>] [--network-log <file>]. With --mfe-override, Studio Web loads the named remotes from the given addresses and the browser may reach loopback; on SIGTERM the script removes the override from localStorage. --network-log records the requests to those addresses and the console lines about overrides. Signs in to Studio Web and keeps the browser open until killed.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,6 +9,8 @@ import { pathToFileURL } from "node:url";
 
 const PLAYWRIGHT_CORE = "playwright-core@1.64.1";
 const TIMEOUT_MS = 150_000;
+const OVERRIDES_KEY = "SW_MFE_OVERRIDES";
+const STUDIO_ORIGIN = "https://alpha.uipath.com";
 
 export function parseAccountEnv(text) {
   const values = {};
@@ -70,7 +72,10 @@ async function main() {
   const { chromium } = createRequire(`${playwright}/`)("playwright-core");
   const proxy = proxySettings();
   const mfeOverride = option("--mfe-override");
-  if (mfeOverride) JSON.parse(mfeOverride);
+  const overrideOrigins = mfeOverride ? Object.values(JSON.parse(mfeOverride)).map((remote) => new URL(remote.remoteEntry).origin) : [];
+  const networkLog = option("--network-log");
+  const record = (line) => networkLog && appendFileSync(networkLog, `${new Date().toISOString()} ${line}\n`);
+  const overridden = (url) => overrideOrigins.some((origin) => url.startsWith(`${origin}/`));
   const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), "studio-web-profile-")), {
     headless: true,
     executablePath: chromiumPath(),
@@ -79,11 +84,16 @@ async function main() {
   });
   if (mfeOverride)
     await context.addInitScript(
-      ({ value }) => {
-        if (location.origin === "https://alpha.uipath.com") localStorage.setItem("SW_MFE_OVERRIDES", value);
+      ({ key, origin, value }) => {
+        if (location.origin === origin) localStorage.setItem(key, value);
       },
-      { value: mfeOverride },
+      { key: OVERRIDES_KEY, origin: STUDIO_ORIGIN, value: mfeOverride },
     );
+  if (networkLog) {
+    context.on("response", (response) => overridden(response.url()) && record(`response ${response.status()} ${response.request().method()} ${response.url()}`));
+    context.on("requestfailed", (request) => overridden(request.url()) && record(`failed ${request.method()} ${request.url()} ${request.failure()?.errorText ?? ""}`));
+    context.on("console", (message) => /MFE override/i.test(message.text()) && record(`console ${message.type()} ${message.text().slice(0, 300)}`));
+  }
   const timer = setTimeout(() => fail("timed out before the projects page"), TIMEOUT_MS);
   try {
     const page = context.pages()[0] ?? (await context.newPage());
@@ -110,6 +120,15 @@ async function main() {
   clearTimeout(timer);
   console.log(`studio-web-browser: ready cdp=http://127.0.0.1:${port} playwright=${playwright}`);
   context.on("close", () => process.exit(1));
+  if (mfeOverride)
+    process.once("SIGTERM", async () => {
+      for (const page of context.pages().filter((each) => each.url().startsWith(`${STUDIO_ORIGIN}/`))) {
+        const left = await page.evaluate((key) => (localStorage.removeItem(key), localStorage.getItem(key)), OVERRIDES_KEY).catch((error) => `error ${String(error?.message ?? error).split("\n")[0]}`);
+        record(`override removed from ${new URL(page.url()).pathname}: ${OVERRIDES_KEY}=${left}`);
+        console.log(`studio-web-browser: ${OVERRIDES_KEY} after removal: ${left}`);
+      }
+      process.exit(0);
+    });
   setInterval(() => {}, 1 << 30);
 }
 

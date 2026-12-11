@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: sh stack.sh start --work <Agents checkout> [--runtime <dir>] [--agents <dir>] | sh stack.sh evidence
+# Usage: sh stack.sh start --work <Agents checkout> [--robot] [--runtime <dir>] [--agents <dir>] | sh stack.sh evidence
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROBOT=$HERE/robot
 strip() { sed 's/\x1b\[[0-9;]*m//g'; }
@@ -7,10 +7,10 @@ log() { echo "stack: $*"; }
 mode=${1:-}
 shift
 if [ "$mode" = evidence ]; then
-  echo "== robot log"
-  strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Job |Downloading|Overridden|Environment ready|Starting process|exit code|completed|Unauthorized|failed|Failed" | tail -40
-  echo "== dev server requests from Studio Web"
-  grep -c "remoteEntry" "$HERE/dev.log"
+  if [ -f "$HERE/robot.log" ]; then
+    echo "== robot log"
+    strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Job |Downloading|Overridden|Environment ready|Starting process|exit code|completed|Unauthorized|failed|Failed" | tail -40
+  fi
   echo "== job environments"
   for cfg in $(find "$ROBOT/.uipath" -maxdepth 5 -name pyvenv.cfg 2>/dev/null); do
     d=$(dirname "$cfg")
@@ -21,26 +21,36 @@ if [ "$mode" = evidence ]; then
     cat "$d"/lib/python*/site-packages/uipath_agents-*.dist-info/direct_url.json 2>/dev/null
     echo
   done
+  echo "== stack"
+  grep "^stack: " "$HERE/stack.log" | grep -v "robot toml"
+  echo "== dev server"
+  strip < "$HERE/dev.log" | grep -iE "ready|built in|error" | head -5
+  NET=$HERE/browser-network.log
+  echo "== browser: requests to the dev server $(grep -c " http://127.0.0.1:5101/" "$NET"), failed $(grep -c "Z failed " "$NET")"
+  grep "Z response .* http://127.0.0.1:5101/" "$NET" | grep -v "/remoteEntry.js" | head -8
+  grep "Z failed " "$NET" | head -5
+  grep "Z response .* http://127.0.0.1:5101/remoteEntry.js" "$NET" | head -3
+  grep -E "Z console .*MFE overrides" "$NET" | head -3
+  grep "Z override " "$NET"
   exit 0
 fi
 [ "$mode" = start ] || { echo "stack: unknown mode"; exit 2; }
-WORK=; RUNTIME=; AGENTS=
+WORK=; RUNTIME=; AGENTS=; ROBOT_ON=
 while [ $# -gt 0 ]; do
   case $1 in
-    --work) WORK=$2 ;;
-    --runtime) RUNTIME=$2 ;;
-    --agents) AGENTS=$2 ;;
+    --work) WORK=$2; shift ;;
+    --runtime) RUNTIME=$2; shift ;;
+    --agents) AGENTS=$2; shift ;;
+    --robot) ROBOT_ON=1 ;;
   esac
-  shift 2
+  shift
 done
-EXCLUDE=$(cd "$WORK" && git rev-parse --path-format=absolute --git-path info/exclude)
-mkdir -p "$(dirname "$EXCLUDE")"
-printf '%s\n' '/.pnpm-store/' '/.uipath/' >> "$EXCLUDE"
 export NODE_USE_ENV_PROXY=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 if [ -f "$HERE/npm-token" ]; then
   GH_NPM_REGISTRY_TOKEN=$(cat "$HERE/npm-token")
   export GH_NPM_REGISTRY_TOKEN
 fi
+start_robot() {
 for name in UIPATH_URL UIPATH_ACCESS_TOKEN UIPATH_TENANT_ID UIPATH_ORGANIZATION_ID; do
   grep -q "^$name=" "$ROBOT/.env" || log "WARNING: $name is not in the robot .env"
 done
@@ -64,6 +74,8 @@ mkdir -p "$DEPS"
 log "robot toml: $(tr '\n' ' ' < "$ROBOT/uipath.robot.toml")"
 (cd "$ROBOT" && nohup uvx --from uipath-robot==0.0.20 uipath-robot --verbose > "$HERE/robot.log" 2>&1 &)
 log "robot started"
+}
+[ -n "$ROBOT_ON" ] && start_robot
 npm install --prefix /tmp/pnpm-bin pnpm@10.34.1 --silent > "$HERE/pnpm-install.log" 2>&1
 export PATH=/tmp/pnpm-bin/node_modules/.bin:$PATH
 printf '%s\n' '//npm.pkg.github.com/:_authToken=${GH_NPM_REGISTRY_TOKEN}' > "$HOME/.npmrc"
@@ -79,7 +91,9 @@ pnpm run build:packages > "$HERE/build-packages.log" 2>&1
 code=$?
 log "build-packages exit=$code seconds=$(( $(date +%s) - s ))"
 [ "$code" = 0 ] || exit 1
-(nohup pnpm run dev > "$HERE/dev.log" 2>&1 &)
+sed 's/pluginTypeCheck({/pluginTypeCheck({ enable: false,/' rsbuild.config.ts > rsbuild.spike.config.ts
+log "type check off: $(grep -c 'enable: false' rsbuild.spike.config.ts)"
+(nohup pnpm exec rsbuild dev --config rsbuild.spike.config.ts > "$HERE/dev.log" 2>&1 &)
 s=$(date +%s)
 for i in $(seq 1 120); do
   c=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5101/remoteEntry.js)
@@ -87,7 +101,7 @@ for i in $(seq 1 120); do
   sleep 5
 done
 log "remoteEntry http=$c seconds=$(( $(date +%s) - s ))"
-strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Unauthorized|Initialization failed|Missing" | tail -8 | sed 's/^/stack: robot: /'
+[ -n "$ROBOT_ON" ] && strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Unauthorized|Initialization failed|Missing" | tail -8 | sed 's/^/stack: robot: /'
 rm -f "$HERE/npm-token"
 (cd "$WORK" && git status --porcelain | head -5 | sed "s/^/stack: untracked: /"; du -sk .pnpm-store 2>/dev/null | sed "s/^/stack: store kb: /")
 log ready
