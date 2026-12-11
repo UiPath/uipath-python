@@ -32,6 +32,10 @@ if [ "$mode" = evidence ]; then
   grep "Z response .* http://127.0.0.1:5101/remoteEntry.js" "$NET" | head -3
   grep -E "Z console .*MFE overrides" "$NET" | head -3
   grep "Z override " "$NET"
+  echo "== memory"
+  echo "max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null) cpus=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)"
+  grep -E "^oom" /sys/fs/cgroup/memory.events 2>/dev/null
+  grep -ciE "crash|out of memory" "$HERE/browser.log" 2>/dev/null | sed "s/^/browser log crash lines: /"
   exit 0
 fi
 [ "$mode" = start ] || { echo "stack: unknown mode"; exit 2; }
