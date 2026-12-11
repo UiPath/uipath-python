@@ -386,6 +386,20 @@ def test_a_killed_workers_exit_code_is_normalized(
 
 
 @pytest.mark.timeout(120)
+def test_the_helper_forgets_a_worker_whose_exit_it_has_read(
+    template: TemplateProcess, pipe: str
+) -> None:
+    first = template.fork("w1", unique_pipe("uipath-template-test"))
+    second = template.fork("w2", pipe)
+    assert template.pids == [first["pid"], second["pid"]]
+
+    end_process(first["pid"])
+    template.next_event("exit")
+
+    assert template.pids == [second["pid"]]
+
+
+@pytest.mark.timeout(120)
 async def test_a_forked_worker_leads_its_own_process_group(
     template: TemplateProcess, pipe: str
 ) -> None:

@@ -241,6 +241,8 @@ class TemplateProcess:
             self._buffer += chunk
         line, self._buffer = self._buffer.split(b"\n", 1)
         event: dict[str, Any] = json.loads(line)
+        if event["event"] == "exit" and event["pid"] in self.pids:
+            self.pids.remove(event["pid"])
         return event
 
     def next_event(self, *names: str, timeout: float = 60.0) -> dict[str, Any]:
