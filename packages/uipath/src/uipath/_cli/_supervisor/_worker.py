@@ -91,7 +91,7 @@ async def _wait_for_attach(
 
 
 def _only_the_supervisor(supervisor_pid: int) -> Callable[[int | None], bool]:
-    return lambda pid: pid == supervisor_pid
+    return lambda pid: pid is not None and pid > 0 and pid == supervisor_pid
 
 
 async def serve_worker(

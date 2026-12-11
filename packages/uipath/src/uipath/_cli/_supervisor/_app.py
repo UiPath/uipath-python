@@ -43,6 +43,7 @@ _LOGGER_NAME = "uipath._cli._supervisor"
 _REAP_INTERVAL_SECONDS = 5.0
 _INSIDE = "it runs inside this server"
 _UNTRACED = "its process could not be traced"
+_UNIDENTIFIED = "its process could not be identified"
 
 
 class PipeUnavailable(RuntimeError):
@@ -140,7 +141,14 @@ class _SupervisorPipeRule:
         me = os.getpid()
         if pid == me:
             return True
-        verdict = "unknown" if pid is None else trace_ancestry(pid, me)
+        # The kernel reports pid 0 for a peer in a pid namespace this process cannot see.
+        if pid is None or pid <= 0:
+            self._refusal = _UNIDENTIFIED
+            return False
+        # pid 1 roots the process tree, so it is inside the server only as the server itself.
+        if pid == 1:
+            return True
+        verdict = trace_ancestry(pid, me)
         if verdict == "outside":
             return True
         self._refusal = _INSIDE if verdict == "inside" else _UNTRACED
@@ -177,7 +185,10 @@ def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
 async def _reap_orphans() -> None:
     while True:
         await asyncio.sleep(_REAP_INTERVAL_SECONDS)
-        reap_adopted(is_own_process)
+        try:
+            reap_adopted(is_own_process)
+        except Exception:
+            logger.warning("Reaping adopted processes failed", exc_info=True)
 
 
 async def _close_all(*steps: Any) -> None:

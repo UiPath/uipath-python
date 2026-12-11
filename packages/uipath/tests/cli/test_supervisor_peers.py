@@ -11,7 +11,7 @@ import pytest
 from uipath_ipc import NamedPipeServerTransport
 
 from tests.cli.utils.supervisor import connect, serve_unix, until
-from uipath._cli._supervisor import _app, _peers, _process_tree
+from uipath._cli._supervisor import _app, _peers, _process_tree, _worker
 from uipath._cli._supervisor._linux_proc import read_state_and_start
 from uipath._cli._supervisor._peers import PeerCheckedTransport, peer_pid
 
@@ -409,10 +409,77 @@ def test_the_supervisors_pipe_refuses_a_peer_that_cannot_be_traced(
     ended.wait(30)
     rule = _app._SupervisorPipeRule()
 
-    assert rule(None) is False
-    assert rule.describe(None) == "its process could not be traced"
     assert rule(ended.pid) is False
     assert rule.describe(ended.pid) == "its process could not be traced"
+
+
+def _recording_trace(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    traced: list[int] = []
+
+    def trace(pid: int, server: int) -> str:
+        traced.append(pid)
+        return "outside"
+
+    monkeypatch.setattr(_app, "trace_ancestry", trace)
+    return traced
+
+
+@pytest.mark.parametrize("pid", [None, 0, -1])
+def test_the_supervisors_pipe_refuses_a_peer_the_kernel_cannot_name(
+    monkeypatch: pytest.MonkeyPatch, pid: int | None
+) -> None:
+    traced = _recording_trace(monkeypatch)
+    rule = _app._SupervisorPipeRule()
+
+    assert rule(pid) is False
+    assert rule.describe(pid) == "its process could not be identified"
+    assert traced == []
+
+
+def test_the_supervisors_pipe_serves_pid_one_without_reading_a_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traced = _recording_trace(monkeypatch)
+
+    assert _app._SupervisorPipeRule()(1) is True
+    assert traced == []
+
+
+@pytest.mark.parametrize("supervisor_pid", [0, -1])
+def test_a_worker_without_a_usable_supervisor_pid_serves_no_peer(
+    supervisor_pid: int,
+) -> None:
+    allowed = _worker._only_the_supervisor(supervisor_pid)
+
+    assert allowed(0) is False
+    assert allowed(supervisor_pid) is False
+    assert allowed(None) is False
+
+
+async def test_a_pass_of_the_reaper_that_fails_is_logged_and_the_next_one_runs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(_app, "_REAP_INTERVAL_SECONDS", 0.01)
+
+    def reap(own: Any) -> int:
+        calls.append(len(calls))
+        if len(calls) == 1:
+            raise OSError("no /proc")
+        return 0
+
+    monkeypatch.setattr(_app, "reap_adopted", reap)
+
+    with caplog.at_level(logging.WARNING, logger=_app.__name__):
+        task = asyncio.ensure_future(_app._reap_orphans())
+        await until(lambda: len(calls) >= 2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert [record.getMessage() for record in caplog.records] == [
+        "Reaping adopted processes failed"
+    ]
 
 
 async def test_orphans_are_reaped_every_interval_but_never_the_supervisors_own_processes(
