@@ -85,7 +85,7 @@ class SupervisorConfig:
     worker_model: str = "auto"
     reuse_limit: int = DEFAULT_WORKER_REUSE_LIMIT
     stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS
-    worker_environment: Mapping[str, str] = field(default_factory=dict)
+    worker_environment: Mapping[str, str] = field(default_factory=dict, hash=False)
 
     @classmethod
     def resolve(

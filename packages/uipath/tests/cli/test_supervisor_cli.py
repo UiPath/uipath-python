@@ -178,6 +178,13 @@ def test_take_worker_environment_removes_and_returns_the_settings() -> None:
     assert environ == {"OTHER": "1"}
 
 
+def test_a_config_with_worker_settings_can_be_hashed() -> None:
+    config = SupervisorConfig("p", worker_environment={"PYTHONPATH": "/x"})
+
+    assert isinstance(hash(config), int)
+    assert config in {config}
+
+
 class _Calls:
     def __init__(self) -> None:
         self.supervisor: list[SupervisorConfig] = []
