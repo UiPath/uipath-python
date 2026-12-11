@@ -693,20 +693,22 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @pytest.mark.timeout(120)
-async def test_a_process_left_by_a_finished_job_ends_with_the_supervisor(
+async def test_a_job_whose_supervisor_is_killed_takes_its_processes_with_it(
     project: Path,
 ) -> None:
     key = job_key(162)
-    child = 0
+    pids: dict[str, int] = {}
     try:
         with running_supervisor(max_jobs=1, spares=1) as own:
             async with RecordingClient(own.pipe_name) as client:
-                result = await client.proxy.RunJob(run_request(project, key, "leave"))
-                assert result.reason == "completed"
-                child = (await read_pids(project, key))["child"]
-                assert pid_alive(child)
+                running = asyncio.ensure_future(
+                    client.proxy.RunJob(run_request(project, key, "block", seconds=3))
+                )
+                pids = await read_pids(project, key)
                 own.process.kill()
-        assert await gone(child, 20)
+                await asyncio.gather(running, return_exceptions=True)
+        assert await gone(pids["child"], 20)
+        assert await gone(pids["worker"], 20)
     finally:
-        if child and pid_alive(child):
-            kill_process(child)
+        if pids and pid_alive(pids["child"]):
+            kill_process(pids["child"])
