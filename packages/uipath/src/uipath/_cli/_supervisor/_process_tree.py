@@ -149,10 +149,11 @@ def _scan_process_groups() -> dict[int, list[int]]:
         if not name.isdigit():
             continue
         try:
-            with open(f"/proc/{name}/stat") as stat:
+            with open(f"/proc/{name}/stat", "rb") as stat:
                 content = stat.read()
-            state, _parent, group = stat_fields(content)[:3]
-            if state in ENDED_STATES:
+            # The command name can hold any bytes, so read bytes and skip past it.
+            state, _parent, group = content[content.rindex(b")") + 2 :].split()[:3]
+            if state.decode("ascii") in ENDED_STATES:
                 continue
             groups.setdefault(int(group), []).append(int(name))
         except (OSError, ValueError):

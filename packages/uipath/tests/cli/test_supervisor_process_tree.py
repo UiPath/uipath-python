@@ -12,6 +12,7 @@ from uipath_ipc import NamedPipeClientTransport, NamedPipeServerTransport
 
 from tests.cli.utils import supervisor as helpers
 from tests.cli.utils.supervisor import (  # noqa: F401
+    end_group,
     gone,
     no_default_event_loop,
     pid_alive,
@@ -24,6 +25,7 @@ from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     interpreter_options,
     normalize_exit_code,
+    process_group_members,
     remove_stale_pipe,
     server_command,
     spawn_tree,
