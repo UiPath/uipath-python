@@ -310,6 +310,57 @@ time and plain `environmentVariables` for legacy operation. Distinguish an unsup
 from a lost connection. A server without `typed-job` can ignore `job` and `userVariables`
 silently. If a caller requires a capability, use a server that advertises it.
 
+### File confinement
+
+Workers run as one Unix user, so without confinement the code of a job can read and write the files
+of every other job in the container. A job that sets `job.confineFileAccess` runs with its file
+access restricted by Landlock (Linux 5.13 and later), which a process applies to itself and which
+cannot be undone. A client sends `confineFileAccess` with a `workingDirectory`, optionally with
+`readablePaths` and `writablePaths` (absolute paths), and only to a server that lists
+`file-confinement`. The capability means that a job with `confineFileAccess` runs confined or is
+refused; it never runs unconfined. The request must carry a `workingDirectory` and absolute path
+lists, or it is answered `failed` like any other malformed job.
+
+A confined job, and every thread and process it starts, can write only the request's
+`workingDirectory`, `job.jobWorkingDirectory`, the entries of `writablePaths` and `/dev/null`. It
+can read, and run programs from, the system directories (`/usr`, `/lib`, `/bin`, `/etc` and
+similar), the interpreter's directories and `sys.path`, the certificate store, `job.packageDirectory`,
+`job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`, an absolute `job.configPath`, the
+entries of `readablePaths`, and everything it may write. Paths that do not exist are left out.
+Nothing is taken from environment variables, neither the server's nor the job's: a job's own
+variables are merged into its environment, so a path read from there would let a job widen its own
+access.
+
+A job that does not set `TMPDIR` gets `<workingDirectory>/__uipath/tmp`, which the server creates,
+so that its temporary files fall inside the directory it may write.
+
+A confined job has no access to `/proc`, its own entries included, and neither have the processes
+it starts. Listing `/proc` itself in `readablePaths` gives it back: the job then sees the command
+line, `status`, `stat` and the number of open descriptors of other processes in the container. It
+still cannot read their environment, memory, maps, working directory or descriptor targets, which
+the kernel guards. Only `/proc` itself can be listed: an entry below it is answered `failed`.
+
+Only a forked worker confines a job. A thread that exists when the restriction is made is not
+restricted, so the worker must have exactly one thread; the restriction stays in force for the life
+of the process, so the worker must run one job. A forked worker is both; a spawned worker
+is neither, so a server on spawned workers (the model chosen with `UIPATH_SERVER_WORKER_MODEL`, or
+the fallback of section 7) does not list `file-confinement`. A worker that has confined a job is
+never reused.
+
+Where the kernel offers Landlock version 6 or later, the confinement also stops the job from
+sending signals to processes outside its own rule set and from connecting to abstract unix sockets
+outside it. A job that has no such protection from the kernel is confined for files only.
+
+Confinement does not cover the network, connections to unix sockets that have a path in the file
+system (at current kernels), and any platform other than Linux: on Windows and macOS the capability
+is never listed.
+
+A client that asks a server without `file-confinement` gets exit code 78, reason
+`confinement_unavailable` and an `error` text, and the job does not run. The supervisor answers
+this before it takes a worker and without using capacity; a worker that cannot confine (a classic
+inline server, a worker that confined a job already, or a kernel without Landlock) answers it
+itself.
+
 ## 5. A job from start to end in the supervised server
 
 ### Admission and dispatch
