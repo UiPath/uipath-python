@@ -382,6 +382,32 @@ async def test_virtual_enriched_exception_caught_and_logged_as_warning(
     assert studio_client.create_virtual_resource.await_count == 2
 
 
+async def test_lock_conflict_stops_the_import_loop(
+    bindings_file, mock_uipath, studio_client
+):
+    """Unlike a plain resource failure, a lost lock must end the import, not skip to the next binding."""
+    from uipath._cli._utils._studio_lock import ProjectLockUnavailableError
+
+    bindings_file(
+        _make_bindings(
+            [
+                _asset_binding(name="first"),
+                _asset_binding(name="second"),
+            ]
+        )
+    )
+    mock_uipath.resource_catalog.list_by_type_async.return_value = _AsyncIterator([])
+    studio_client.create_virtual_resource.side_effect = [
+        ProjectLockUnavailableError("locked"),
+        VirtualResourceResult(status=Status.ADDED),
+    ]
+
+    with pytest.raises(ProjectLockUnavailableError):
+        await _run_create_resources(studio_client)
+
+    assert studio_client.create_virtual_resource.await_count == 1
+
+
 async def test_connection_branch_unchanged_no_virtual_fallback(
     bindings_file, mock_uipath, studio_client
 ):

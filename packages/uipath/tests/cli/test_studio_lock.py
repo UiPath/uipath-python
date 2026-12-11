@@ -301,6 +301,31 @@ class TestServerDrivenLocking:
         async with StudioClient(PROJECT_ID).lock_session() as lock_info:
             assert lock_info.project_lock_key == "srv-project-key"
 
+    async def test_project_details_without_solution_id_lock_the_project_alone(
+        self, httpx_mock: HTTPXMock
+    ):
+        """A standalone project's details may omit solutionId entirely; that is not a failed lookup."""
+        httpx_mock.add_response(url=CONFIGURATION_URL, json=SERVER_DRIVEN_CONFIGURATION)
+        httpx_mock.add_response(
+            url=PROJECT_URL, json={"id": PROJECT_ID, "projectType": "Function"}
+        )
+        httpx_mock.add_response(
+            method="GET", url=f"{LOCKS_URL}?pId={PROJECT_ID}", status_code=204
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{LOCKS_URL}/[0-9a-f-]{{36}}\?pId={PROJECT_ID}$"),
+            json=[ACQUIRED_LOCKS[0]],
+        )
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{LOCKS_URL}/srv-project-key?pId={PROJECT_ID}&sharedOnly=true",
+            status_code=204,
+        )
+
+        async with StudioClient(PROJECT_ID).lock_session() as lock_info:
+            assert lock_info.project_lock_key == "srv-project-key"
+
     async def test_unauthorized_existing_lock_lookup_propagates(
         self, httpx_mock: HTTPXMock
     ):
@@ -401,6 +426,45 @@ class TestClientDrivenLocking:
         (release,) = requests_to(httpx_mock, "DELETE", LEGACY_LOCK_URL)
         assert release.url.path.endswith("/legacy-key")
 
+    async def test_legacy_acquire_without_a_project_key_read_back_fails(
+        self, httpx_mock: HTTPXMock
+    ):
+        """A read-back carrying only a solution key must not open a session for file writes."""
+        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": None, "solutionLockKey": None},
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
+            status_code=200,
+        )
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": None, "solutionLockKey": "held-sol"},
+        )
+
+        with pytest.raises(ProjectLockUnavailableError, match="project lock key"):
+            async with StudioClient(PROJECT_ID).lock_session():
+                raise AssertionError("the body must not run without a project key")
+
+    async def test_legacy_lock_url_keeps_the_project_id_in_one_segment(
+        self, httpx_mock: HTTPXMock
+    ):
+        """UIPATH_PROJECT_ID comes from the environment: delimiters in it must not re-route the request."""
+        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{BASE_URL}/studio_/backend/api/Project/a%2F..%2Fb/Lock",
+            json={"projectLockKey": "held-key", "solutionLockKey": None},
+        )
+
+        async with StudioClient("a/../b").lock_session() as lock_info:
+            assert lock_info.project_lock_key == "held-key"
+
     async def test_legacy_conflict_raises_lock_unavailable(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
         httpx_mock.add_response(
@@ -450,6 +514,21 @@ class TestWritesOutsideASession:
         mock_locked_write(httpx_mock, "reported-key")
 
         await StudioClient(PROJECT_ID).delete_item_async("item-1")
+
+    async def test_write_does_not_forward_a_solution_key_alone(
+        self, httpx_mock: HTTPXMock
+    ):
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": None, "solutionLockKey": "held-sol"},
+        )
+        httpx_mock.add_response(method="DELETE", url=DELETE_ITEM_URL, status_code=204)
+
+        await StudioClient(PROJECT_ID).delete_item_async("item-1")
+
+        (write,) = requests_to(httpx_mock, "DELETE", DELETE_ITEM_URL)
+        assert HEADER_SW_LOCK_KEY not in write.headers
 
     async def test_write_without_any_lock_sends_no_header(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(

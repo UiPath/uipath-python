@@ -279,6 +279,9 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
 
         asyncio.run(push_with_updates())
 
+    except (click.exceptions.Exit, click.Abort):
+        # A failed project check or a cancelled prompt already reported itself.
+        raise
     except ProjectLockUnavailableError as e:
         console.error(str(e))
     except Exception as e:

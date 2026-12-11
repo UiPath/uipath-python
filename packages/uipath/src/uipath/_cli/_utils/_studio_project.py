@@ -491,8 +491,9 @@ def with_lock_retry(func: Callable[..., Any]) -> Callable[..., Any]:
     """Send the project lock key with a Studio Web write.
 
     Inside ``StudioClient.lock_session()`` the key held for the whole push is
-    used. Outside one, the legacy per-call lookup forwards whatever lock the
-    project already reports, as before.
+    used. Outside one, the legacy per-call lookup forwards the project key the
+    project already reports, as before; a solution key alone does not cover a
+    file write.
     """
 
     @wraps(func)
@@ -501,7 +502,7 @@ def with_lock_retry(func: Callable[..., Any]) -> Callable[..., Any]:
             lock_key = self._session_lock_key()
             if lock_key is None:
                 lock_info: LockInfo = await self._retrieve_lock()
-                lock_key = lock_info.header_key
+                lock_key = lock_info.project_lock_key
             if lock_key is not None:
                 headers = kwargs.get("headers", {}) or {}
                 headers[HEADER_SW_LOCK_KEY] = lock_key
@@ -650,12 +651,13 @@ class StudioClient:
             self._project_details_cache = response.json()
         return self._project_details_cache
 
-    async def _get_solution_id(self) -> str:
+    async def _get_solution_id(self) -> Optional[str]:
         # implement property cache logic as coroutines are not supported
         if (solution_id := UiPathConfig.studio_solution_id) is not None:
             return solution_id
         details = await self._get_project_details()
-        UiPathConfig.studio_solution_id = details["solutionId"]
+        # A standalone project's details may carry no solutionId at all.
+        UiPathConfig.studio_solution_id = details.get("solutionId")
         return UiPathConfig.studio_solution_id
 
     async def get_project_type_async(self) -> Optional[str]:
