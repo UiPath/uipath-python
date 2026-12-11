@@ -58,7 +58,16 @@ BLOCK_FORK_MODULE = """
 import os
 import time
 
-os.fork = lambda: time.sleep(3600)
+_entered = os.environ.get("FORK_ENTERED_MARKER")
+
+
+def _fork():
+    if _entered:
+        open(_entered, "w").close()
+    time.sleep(3600)
+
+
+os.fork = _fork
 """
 
 BLOCK_FIRST_FORK_MODULE = """
@@ -66,9 +75,17 @@ import os
 import time
 
 _marker = os.environ["FORK_BLOCK_MARKER"]
+_entered = os.environ["FORK_ENTERED_MARKER"]
+
+
+def _fork():
+    open(_entered, "w").close()
+    time.sleep(3600)
+
+
 if not os.path.exists(_marker):
     open(_marker, "w").close()
-    os.fork = lambda: time.sleep(3600)
+    os.fork = _fork
 """
 
 DELAY_FORK_MODULE = """
@@ -827,19 +844,21 @@ async def until_spawned(spawns: Spawns, count: int) -> None:
 @pytest.mark.timeout(120)
 async def test_a_create_waiting_for_its_fork_when_the_factory_closes_ends_with_template_gone(
     factory: ForkFactory,
-    hub: RecordingHub,
     spawns: Spawns,
     preload_in_template: Any,
     short_close_grace: None,
     logs: LogCapture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    entered = tmp_path / "fork-entered"
+    monkeypatch.setenv("FORK_ENTERED_MARKER", str(entered))
     preload_in_template("fork_block", BLOCK_FORK_MODULE)
     with logs.at_level(logging.INFO, logger=_fork.__name__):
         await factory.start()
         pid = factory.template_pid
         creating = asyncio.ensure_future(factory.create())
-        await until(lambda: bool(hub.expected_ids))
-        await settle()
+        await until(entered.exists, 30, "the template never entered the fork")
 
         await factory.aclose()
         with pytest.raises(TemplateGone):
@@ -932,20 +951,20 @@ async def test_a_start_that_finishes_after_close_leaves_no_template(
 @pytest.mark.timeout(120)
 async def test_a_template_that_dies_while_a_create_waits_is_restarted_for_it(
     factory: ForkFactory,
-    hub: RecordingHub,
     workers: list[Worker],
     spawns: Spawns,
     preload_in_template: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    entered = tmp_path / "fork-entered"
     monkeypatch.setenv("FORK_BLOCK_MARKER", str(tmp_path / "blocked-once"))
+    monkeypatch.setenv("FORK_ENTERED_MARKER", str(entered))
     preload_in_template("fork_block_first", BLOCK_FIRST_FORK_MODULE)
     await factory.start()
     first_template = factory.template_pid
     creating = asyncio.ensure_future(factory.create())
-    await until(lambda: bool(hub.expected_ids))
-    await settle()
+    await until(entered.exists, 30, "the template never entered the fork")
     assert creating.done() is False
 
     end_process(first_template)
