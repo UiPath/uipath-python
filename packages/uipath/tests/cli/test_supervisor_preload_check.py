@@ -21,11 +21,16 @@ from uipath._cli._supervisor._preload_check import (
     ModuleFinding,
     PreloadCheckError,
     PreloadReport,
+    _problems,
     check_preload,
     format_report,
 )
 from uipath._cli._supervisor._process_tree import server_command
-from uipath._cli._supervisor._template import NOT_FORK_SAFE_ENV
+from uipath._cli._supervisor._template import (
+    NOT_FORK_SAFE_ENV,
+    fork_blockers,
+    template_environment,
+)
 
 linux_only = pytest.mark.skipif(
     sys.platform != "linux", reason="workers are forked on Linux only"
@@ -139,7 +144,7 @@ def test_a_preload_module_that_starts_a_thread_fails_the_check_and_is_named(
     assert report["threads"] == 2
     assert found["threads_added"] == 1
     assert any("pc_thread_module.py" in source for source in found["sources"])
-    assert all("_thread.start_new_thread" in source for source in found["sources"])
+    assert all(source.endswith(" (thread)") for source in found["sources"])
     assert any("pc_thread_module" in problem for problem in report["problems"])
 
 
@@ -157,7 +162,10 @@ def test_a_preload_module_that_opens_a_socket_fails_the_check_and_is_named(
     assert code == 1
     assert report["sockets"] == 1
     assert found["sockets_added"] == 1
-    assert any("pc_socket_module.py" in source for source in found["sources"])
+    assert any(
+        "pc_socket_module.py" in source and source.endswith(" (socket)")
+        for source in found["sources"]
+    )
     assert any("pc_socket_module" in problem for problem in report["problems"])
 
 
@@ -234,7 +242,11 @@ def test_a_preload_module_that_raises_ends_the_check_without_a_report(
 
     assert done.returncode == 2
     assert done.stdout == ""
-    assert "the preload check process exited" in done.stderr
+    message = next(
+        line for line in done.stderr.splitlines() if line.startswith("Error:")
+    )
+    assert "pc_raising_module" in message
+    assert "RuntimeError" in message
 
 
 @linux_only
@@ -385,3 +397,63 @@ def test_the_report_shows_no_additions_for_a_clean_module() -> None:
     assert lines[0] == "httpx  0.25s"
     assert "Fork safe: yes" in lines
     assert lines[-1] == "Fork safe: yes"
+
+
+def test_a_count_that_went_down_is_not_shown_as_an_addition() -> None:
+    report = clean_report()
+    report.modules = [
+        finding(
+            "pc_shrinking_module",
+            threads_added=-1,
+            sockets_added=-2,
+            children_added=-1,
+            megabytes_added=-0.5,
+        )
+    ]
+
+    lines = format_report(report).splitlines()
+
+    assert lines[0] == "pc_shrinking_module  0.25s"
+
+
+def test_only_modules_whose_counts_went_up_are_named_in_the_problems() -> None:
+    findings = [
+        finding("pc_grew", threads_added=1, sockets_added=1),
+        finding("pc_shrank", threads_added=-1, sockets_added=-1),
+    ]
+    blockers = fork_blockers(2, 1, [])
+
+    problems = _problems(blockers, findings, True)
+
+    assert len(problems) == 1
+    assert "threads added by pc_grew" in problems[0]
+    assert "sockets added by pc_grew" in problems[0]
+    assert "pc_shrank" not in problems[0]
+
+
+def test_the_fork_rule_names_the_failed_condition_with_its_values() -> None:
+    assert fork_blockers(1, 0, []) == []
+
+    counts, excluded = fork_blockers(2, 1, ["pc_a", "pc_b"])
+
+    assert (counts.kind, counts.threads, counts.sockets) == (
+        "threads_and_sockets",
+        2,
+        1,
+    )
+    assert (
+        counts.message
+        == "the fork template holds 2 threads and 1 open sockets after the preload"
+    )
+    assert (excluded.kind, excluded.modules) == ("excluded_modules", ["pc_a", "pc_b"])
+    assert (
+        excluded.message
+        == "the fork template loaded modules marked not fork safe: pc_a, pc_b"
+    )
+
+
+def test_the_template_environment_limits_openblas_threads_unless_set() -> None:
+    assert template_environment({"A": "1"}) == {"A": "1", "OPENBLAS_NUM_THREADS": "1"}
+    assert template_environment({"OPENBLAS_NUM_THREADS": "4"}) == {
+        "OPENBLAS_NUM_THREADS": "4"
+    }

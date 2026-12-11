@@ -665,17 +665,17 @@ template would fork, and names the module that is responsible when it would not.
 `_supervisor/_preload_check.py` in a child interpreter that has the environment the template gets,
 the worker-only settings included, so what the calling process has imported does not count. The
 child does what the template does, in the same order: it initializes the runtime factories, imports
-each name of `preload_module_names(not_fork_safe_modules())` in turn, then `WORKER_MODULES`, reported
-as the entry `(worker modules)`. A name that is not installed is reported as not imported, and so is
-one that raises `ImportError`; neither fails the check. Any other exception ends the child and the
-command.
+each name of `preload_module_names(not_fork_safe_modules())` in turn, then `WORKER_MODULES`,
+reported as the entry `(worker modules)`. A name that is not installed is reported as not imported,
+and so is one that raises `ImportError`; neither fails the check. Any other exception ends the
+child; the command then names the module and the exception and exits with 2.
 
 Per module the report gives the seconds the import took and what it added: native threads, open
-sockets, child processes and resident memory. While a module is imported an audit hook records the
-innermost frame outside the standard library that started a thread, opened a socket or started a
-process, as `path:line (event)`. A native thread started by compiled code raises no event; it shows
-in the count only. The counts of threads and sockets come from the functions the template uses for
-its `ready` report.
+sockets, child processes and resident memory, shown only when they grew. While a module is imported
+an audit hook records the innermost frame outside the standard library that started a thread, opened
+a socket or started a process, as `path:line (thread)`, `(socket)` or `(process)`. A native thread
+started by compiled code raises no event; it shows in the count only. The counts of threads and
+sockets come from the functions the template uses for its `ready` report.
 
 The verdict is the template's own rule, `fork_blockers` in `_supervisor/_template.py`, which the
 supervisor applies to the `ready` report as well: exactly 1 thread, 0 open sockets and none of the

@@ -17,7 +17,9 @@ import socket
 import sys
 import time
 import traceback
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from ._linux_proc import parse_start_ticks, read_stat
 from ._process_tree import normalize_exit_code
@@ -58,9 +60,38 @@ def not_fork_safe_modules() -> frozenset[str]:
     return frozenset(names)
 
 
+@dataclass(frozen=True)
+class ForkBlocker:
+    """One condition that stops the template from forking.
+
+    Attributes:
+        kind: "threads_and_sockets" or "excluded_modules".
+        threads: The native threads the template holds.
+        sockets: The open sockets, not counting the control socket.
+        modules: The loaded modules marked not fork safe.
+    """
+
+    kind: Literal["threads_and_sockets", "excluded_modules"]
+    threads: object = None
+    sockets: object = None
+    modules: list[str] = field(default_factory=list)
+
+    @property
+    def message(self) -> str:
+        """The sentence that says what failed."""
+        if self.kind == "threads_and_sockets":
+            return (
+                f"the fork template holds {self.threads} threads and "
+                f"{self.sockets} open sockets after the preload"
+            )
+        return "the fork template loaded modules marked not fork safe: " + ", ".join(
+            self.modules
+        )
+
+
 def fork_blockers(
     threads: object, sockets: object, excluded_loaded: list[str]
-) -> list[str]:
+) -> list[ForkBlocker]:
     """What stops the template from forking, from what it reports after the preload.
 
     Args:
@@ -69,20 +100,21 @@ def fork_blockers(
         excluded_loaded: The modules marked not fork safe that are loaded.
 
     Returns:
-        One sentence per failed condition; empty when the template may fork.
+        One blocker per failed condition; empty when the template may fork.
     """
-    reasons: list[str] = []
+    blockers: list[ForkBlocker] = []
     if threads != 1 or sockets != 0:
-        reasons.append(
-            f"the fork template holds {threads} threads and "
-            f"{sockets} open sockets after the preload"
-        )
+        blockers.append(ForkBlocker("threads_and_sockets", threads, sockets))
     if excluded_loaded:
-        reasons.append(
-            "the fork template loaded modules marked not fork safe: "
-            + ", ".join(excluded_loaded)
-        )
-    return reasons
+        blockers.append(ForkBlocker("excluded_modules", modules=list(excluded_loaded)))
+    return blockers
+
+
+def template_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """The environment the template runs with: `environ` plus its own defaults."""
+    env = dict(environ)
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    return env
 
 
 def loaded_excluded(excluded: frozenset[str]) -> list[str]:

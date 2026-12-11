@@ -17,33 +17,39 @@ import sysconfig
 import tempfile
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from pathlib import Path
+from types import FrameType
 from typing import Any, Callable
 
 from ._config import take_worker_environment
 from ._linux_proc import read_stat, stat_fields
+from ._template import ForkBlocker, template_environment
 
 FORK_WAIT_SECONDS = 30.0
 WORKER_MODULES_ENTRY = "(worker modules)"
 
-_AUDIT_EVENTS = frozenset(
-    {
-        "_thread.start_new_thread",
-        "_thread.start_joinable_thread",
-        "socket.__new__",
-        "subprocess.Popen",
-        "os.fork",
-        "os.posix_spawn",
-    }
-)
+_EVENT_LABELS = {
+    "_thread.start_new_thread": "thread",
+    "_thread.start_joinable_thread": "thread",
+    "socket.__new__": "socket",
+    "subprocess.Popen": "process",
+    "os.fork": "process",
+    "os.posix_spawn": "process",
+}
 _POLL_SECONDS = 0.05
 _SITE_DIRECTORIES = ("site-packages", "dist-packages")
 
 
 class PreloadCheckError(RuntimeError):
     """The check could not produce a report."""
+
+
+class _ModuleRaised(Exception):
+    def __init__(self, module: str, error: Exception) -> None:
+        super().__init__(f"{module} raised {type(error).__name__}: {error}")
 
 
 @dataclass
@@ -59,7 +65,7 @@ class ModuleFinding:
         sockets_added: Open sockets that exist after the import and not before.
         children_added: Child processes of the interpreter added by the import.
         megabytes_added: Growth of the resident memory.
-        sources: `path:line (event)` of the code that started a thread, opened a
+        sources: `path:line (thread|socket|process)` of the code that started a thread, opened a
             socket or started a process during the import.
     """
 
@@ -134,9 +140,9 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
             modules=[],
             problems=[],
         )
-    env = dict(os.environ)
-    env.update(take_worker_environment(env))
-    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    environ = dict(os.environ)
+    environ.update(take_worker_environment(environ))
+    env = template_environment(environ)
     with tempfile.TemporaryDirectory(prefix="uipath-preload-check-") as directory:
         report_path = Path(directory) / "report.json"
         try:
@@ -154,7 +160,8 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
             ) from None
         if finished.returncode != 0:
             raise PreloadCheckError(
-                f"the preload check process exited with code {finished.returncode}"
+                _failure_in(report_path)
+                or f"the preload check process exited with code {finished.returncode}"
             )
         try:
             return _report_from_json(json.loads(report_path.read_text()))
@@ -162,6 +169,14 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
             raise PreloadCheckError(
                 f"the preload check left no readable report: {error}"
             ) from None
+
+
+def _failure_in(report_path: Path) -> str | None:
+    try:
+        failure = json.loads(report_path.read_text()).get("failure")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return f"the preload check failed: {failure}" if failure else None
 
 
 def _report_from_json(data: dict[str, Any]) -> PreloadReport:
@@ -186,13 +201,13 @@ def format_report(report: PreloadReport) -> str:
     lines: list[str] = []
     for finding in report.modules:
         parts = [f"{finding.module}  {finding.seconds:.2f}s"]
-        if finding.threads_added:
+        if finding.threads_added > 0:
             parts.append(f"+{finding.threads_added} threads")
-        if finding.sockets_added:
+        if finding.sockets_added > 0:
             parts.append(f"+{finding.sockets_added} sockets")
-        if finding.children_added:
+        if finding.children_added > 0:
             parts.append(f"+{finding.children_added} child processes")
-        if finding.megabytes_added:
+        if finding.megabytes_added > 0:
             parts.append(f"+{finding.megabytes_added:.1f} MB")
         if not finding.imported:
             parts.append(f"not imported: {finding.error}")
@@ -221,20 +236,20 @@ class _Recorder:
         self._stdlib = tuple(os.path.normcase(path) for path in stdlib if path)
 
     def __call__(self, event: str, args: tuple[Any, ...]) -> None:
-        if self.current is None or event not in _AUDIT_EVENTS:
+        if self.current is None or event not in _EVENT_LABELS:
             return
-        entry = f"{self._innermost_source()} ({event})"
+        entry = f"{self._innermost_source()} ({_EVENT_LABELS[event]})"
         known = self.sources.setdefault(self.current, [])
         if entry not in known:
             known.append(entry)
 
     def _innermost_source(self) -> str:
-        frame = sys._getframe(1)
+        frame: FrameType | None = sys._getframe(1)
         while frame is not None:
             filename = frame.f_code.co_filename
             if filename != __file__ and not self._in_stdlib(filename):
                 return f"{filename}:{frame.f_lineno}"
-            frame = frame.f_back  # type: ignore[assignment]
+            frame = frame.f_back
         return "<unknown>"
 
     def _in_stdlib(self, filename: str) -> bool:
@@ -301,6 +316,8 @@ def _import(name: str, recorder: _Recorder, load: Any) -> ModuleFinding:
         load()
     except ImportError as import_error:
         imported, error = False, str(import_error)
+    except Exception as raised:
+        raise _ModuleRaised(name, raised) from raised
     finally:
         seconds = time.perf_counter() - started
         recorder.current = None
@@ -358,10 +375,10 @@ def _fork_works() -> bool:
 
 
 def _problems(
-    blockers: list[str], findings: list[ModuleFinding], fork_ok: bool
+    blockers: list[ForkBlocker], findings: list[ModuleFinding], fork_ok: bool
 ) -> list[str]:
-    added_threads = ", ".join(f.module for f in findings if f.threads_added)
-    added_sockets = ", ".join(f.module for f in findings if f.sockets_added)
+    added_threads = ", ".join(f.module for f in findings if f.threads_added > 0)
+    added_sockets = ", ".join(f.module for f in findings if f.sockets_added > 0)
     problems = []
     for blocker in blockers:
         culprits = [
@@ -369,8 +386,10 @@ def _problems(
             f"sockets added by {added_sockets}" if added_sockets else "",
         ]
         named = "; ".join(part for part in culprits if part)
-        is_count = "threads and" in blocker
-        problems.append(f"{blocker} ({named})" if is_count and named else blocker)
+        if blocker.kind == "threads_and_sockets" and named:
+            problems.append(f"{blocker.message} ({named})")
+        else:
+            problems.append(blocker.message)
     if not fork_ok:
         problems.append(
             "a process forked after the preload did not exit cleanly, so a worker "
@@ -429,7 +448,12 @@ def main(report_path: str) -> None:
     Args:
         report_path: Where to write the report.
     """
-    report = _measure()
+    try:
+        report = _measure()
+    except _ModuleRaised as raised:
+        Path(report_path).write_text(json.dumps({"failure": str(raised)}))
+        traceback.print_exception(raised)
+        sys.exit(1)
     Path(report_path).write_text(json.dumps(dataclasses.asdict(report)))
 
 

@@ -22,7 +22,7 @@ from ._process_tree import (
     server_command,
     spawn_tree,
 )
-from ._template import fork_blockers
+from ._template import fork_blockers, template_environment
 
 logger = logging.getLogger(__name__)
 
@@ -461,8 +461,7 @@ class ForkFactory:
                 output_path,
                 extra_environment=self._worker_environment,
             )
-            env = dict(os.environ if base_env is None else base_env)
-            env.setdefault("OPENBLAS_NUM_THREADS", "1")
+            env = template_environment(os.environ if base_env is None else base_env)
             process = await spawn_tree(command, env, pass_fds=(theirs.fileno(),))
             theirs.close()
             self._output.watch(
@@ -486,7 +485,7 @@ class ForkFactory:
                 threads, sockets, ready.get("excludedLoaded") or []
             )
             if blockers:
-                raise TemplateNotForkSafe(blockers[0])
+                raise TemplateNotForkSafe(blockers[0].message)
         except BaseException as error:
             if control is not None:
                 control.terminate()
