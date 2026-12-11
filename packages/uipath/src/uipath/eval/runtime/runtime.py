@@ -1122,24 +1122,24 @@ class UiPathEvalRuntime:
             if result is None:
                 raise ValueError("Execution result cannot be None for eval runs")
 
-            # Persist spans across the suspend/resume process boundary.
-            # On resume: load spans saved during the initial (pre-suspend) run
-            # and prepend them so evaluators see the full execution trace.
-            if self.context.resume and self._storage is not None:
-                saved_spans = await load_execution_spans(
-                    self._storage, self.execution_id, eval_item.id
-                )
-                if saved_spans:
-                    spans = saved_spans + spans
-
-            # On suspend: save current spans so they're available after resume.
-            if (
-                result.status == UiPathRuntimeStatus.SUSPENDED
-                and self._storage is not None
-            ):
-                await save_execution_spans(
-                    self._storage, self.execution_id, eval_item.id, spans
-                )
+            # Spans cross the suspend/resume boundary in storage, one part per
+            # suspended run. A run that suspends stores only its own spans; the
+            # run that finishes loads every stored part for the evaluators.
+            if self._storage is not None:
+                if result.status == UiPathRuntimeStatus.SUSPENDED:
+                    await save_execution_spans(
+                        self._storage,
+                        self.execution_id,
+                        eval_item.id,
+                        spans,
+                        append=self.context.resume,
+                    )
+                elif self.context.resume:
+                    saved_spans = await load_execution_spans(
+                        self._storage, self.execution_id, eval_item.id
+                    )
+                    if saved_spans:
+                        spans = saved_spans + spans
 
             return UiPathEvalRunExecutionOutput(
                 execution_time=end_time - start_time,
