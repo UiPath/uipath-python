@@ -37,7 +37,6 @@ export NODE_USE_ENV_PROXY=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,loca
 if [ -f "$HERE/npm-token" ]; then
   GH_NPM_REGISTRY_TOKEN=$(cat "$HERE/npm-token")
   export GH_NPM_REGISTRY_TOKEN
-  rm -f "$HERE/npm-token"
 fi
 for name in UIPATH_URL UIPATH_ACCESS_TOKEN UIPATH_TENANT_ID UIPATH_ORGANIZATION_ID; do
   grep -q "^$name=" "$ROBOT/.env" || log "WARNING: $name is not in the robot .env"
@@ -69,10 +68,14 @@ export CI=1
 cd "$WORK/frontend-sw" || exit 1
 s=$(date +%s)
 pnpm install --frozen-lockfile --reporter=append-only > "$HERE/install.log" 2>&1
-log "install exit=$? seconds=$(( $(date +%s) - s ))"
+code=$?
+log "install exit=$code seconds=$(( $(date +%s) - s ))"
+[ "$code" = 0 ] || exit 1
 s=$(date +%s)
 pnpm run build:packages > "$HERE/build-packages.log" 2>&1
-log "build-packages exit=$? seconds=$(( $(date +%s) - s ))"
+code=$?
+log "build-packages exit=$code seconds=$(( $(date +%s) - s ))"
+[ "$code" = 0 ] || exit 1
 (nohup pnpm run dev > "$HERE/dev.log" 2>&1 &)
 s=$(date +%s)
 for i in $(seq 1 120); do
@@ -82,5 +85,6 @@ for i in $(seq 1 120); do
 done
 log "remoteEntry http=$c seconds=$(( $(date +%s) - s ))"
 strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Unauthorized|Initialization failed|Missing" | tail -8 | sed 's/^/stack: robot: /'
+rm -f "$HERE/npm-token"
 log ready
 sleep 2147483647
