@@ -62,7 +62,9 @@ async def with_proxy(
         client = IpcClient(transport=NamedPipeClientTransport(pipe_name))
         try:
             proxy: Any = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
-            await proxy.Register()
+            await asyncio.wait_for(
+                proxy.Register(), max(deadline - time.monotonic(), 0.1)
+            )
         except Exception:
             await client.aclose()
             if time.monotonic() >= deadline:
@@ -514,7 +516,9 @@ class RecordingClient:
             )
             try:
                 proxy: Any = client.get_proxy(self._contract)
-                await proxy.Register()
+                await asyncio.wait_for(
+                    proxy.Register(), max(deadline - time.monotonic(), 0.1)
+                )
             except Exception:
                 await client.aclose()
                 if time.monotonic() >= deadline:
