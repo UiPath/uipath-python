@@ -91,6 +91,35 @@ DEFAULT_PRELOAD_MODULES = [
 ]
 
 
+def preload_module_names(skip: frozenset[str] = frozenset()) -> list[str]:
+    """The modules the server preloads, sorted, without the skipped ones.
+
+    Args:
+        skip: Names of modules to leave out, and of the packages whose submodules
+            are left out.
+
+    Returns:
+        `DEFAULT_PRELOAD_MODULES` plus the modules returned by every
+        `uipath.preload` entry point, sorted.
+    """
+    modules_to_load: set[str] = set(DEFAULT_PRELOAD_MODULES)
+
+    for ep in entry_points(group="uipath.preload"):
+        try:
+            get_modules = ep.load()
+            modules_to_load.update(get_modules())
+        except Exception as e:
+            console.warning(f"Failed to load entry point {ep.name}: {e}")
+
+    return sorted(
+        module_name
+        for module_name in modules_to_load
+        if not any(
+            module_name == name or module_name.startswith(f"{name}.") for name in skip
+        )
+    )
+
+
 def preload_modules(skip: frozenset[str] = frozenset()) -> None:
     """Pre-load modules registered by all uipath packages.
 
@@ -101,20 +130,7 @@ def preload_modules(skip: frozenset[str] = frozenset()) -> None:
     console.info("Pre-loading modules...")
     start = time.perf_counter()
 
-    modules_to_load: set[str] = set(DEFAULT_PRELOAD_MODULES)
-
-    for ep in entry_points(group="uipath.preload"):
-        try:
-            get_modules = ep.load()
-            modules_to_load.update(get_modules())
-        except Exception as e:
-            console.warning(f"Failed to load entry point {ep.name}: {e}")
-
-    for module_name in modules_to_load:
-        if any(
-            module_name == name or module_name.startswith(f"{name}.") for name in skip
-        ):
-            continue
+    for module_name in preload_module_names(skip):
         if module_name in sys.modules:
             continue
         try:
