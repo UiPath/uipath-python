@@ -32,6 +32,7 @@ from ._utils._studio_lock import ProjectLockUnavailableError
 from ._utils._studio_project import (
     Status,
     StudioClient,
+    StudioSolutionMissingError,
     VirtualResourceRequest,
 )
 from ._utils._uv_helpers import handle_uv_operations
@@ -287,6 +288,8 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
         raise
     except ProjectLockUnavailableError as e:
         console.error(str(e))
+    except StudioSolutionMissingError as e:
+        console.error(f"{e} Push with --ignore-resources to skip the resource import.")
     except Exception as e:
         console.error(
             f"Failed to push UiPath project: {e}",
