@@ -487,6 +487,21 @@ def test_proc_itself_in_the_writable_list_is_reported(entry: str) -> None:
     assert entry in refusal.error
 
 
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+@pytest.mark.parametrize("entry", ["/data/a\x00b", "/proc/self\x00", "rel\x00ative"])
+def test_a_path_entry_with_a_nul_character_is_reported(field: str, entry: str) -> None:
+    job = PythonJobSettings(**{field: ["/abs", entry]})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert f"job.{field}" in refusal.error
+    assert "\x00" not in refusal.error
+    assert "NUL character" in refusal.error
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
 @pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
 def test_a_link_into_proc_is_reported(field: str, tmp_path: Path) -> None:

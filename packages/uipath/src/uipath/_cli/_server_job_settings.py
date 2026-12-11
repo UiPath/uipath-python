@@ -225,6 +225,9 @@ def _confinement_problem(
         )
     for name in ("readablePaths", "writablePaths"):
         paths = getattr(job, name) or []
+        for path in paths:
+            if "\x00" in path:
+                return f"The entry {path!r} of 'job.{name}' contains a NUL character"
         if not all(_is_absolute(path) for path in paths):
             return f"Every entry of 'job.{name}' must be an absolute path"
         for path in paths:
@@ -245,11 +248,13 @@ def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult |
     is not of its declared type, or when ``environmentVariables`` or ``userVariables``
     is not a map of strings to strings. It is also unusable when ``confineFileAccess`` is
     set without a ``workingDirectory`` on the request, or when an entry of
-    ``readablePaths`` or ``writablePaths`` is not an absolute path or lies below
-    ``/proc`` (only ``/proc`` itself can be listed, and only in ``readablePaths``), by
-    its own spelling or once symbolic links are resolved. Nothing is checked when ``job`` is
-    absent. The text names fields and type names only, never a value; the one exception
-    is the answer for a path below ``/proc``, which names that path.
+    ``readablePaths`` or ``writablePaths`` contains a NUL character, is not an absolute
+    path or lies below ``/proc`` (only ``/proc`` itself can be listed, and only in
+    ``readablePaths``), by its own spelling or once symbolic links are resolved. Nothing
+    is checked when ``job`` is absent. The text names fields and type names only, never a
+    value; the exceptions are the answers for a path below ``/proc``, for ``/proc`` in
+    ``writablePaths`` and for a path with a NUL character, which name that path in a form
+    that is safe to print.
 
     Args:
         request: The request to check.
