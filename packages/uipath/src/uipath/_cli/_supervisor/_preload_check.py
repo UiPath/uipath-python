@@ -40,6 +40,7 @@ _EVENT_LABELS = {
     "os.posix_spawn": "process",
 }
 _POLL_SECONDS = 0.05
+_COPY_BYTES = 65536
 _SITE_DIRECTORIES = ("site-packages", "dist-packages")
 
 
@@ -117,9 +118,13 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     """Run the preload in a child interpreter and report whether the template may fork.
 
     The child gets the environment the fork template gets, worker-only settings
-    included, and pipes for its standard streams as the template has; what it prints is
-    forwarded to this process's standard error. Whatever this process's own standard
-    streams are does not change the result.
+    included. Its standard input is the null device and its standard output and error
+    are one regular file in the directory of the report; none is a pipe, a socket or a
+    descriptor of the caller, so the open sockets it counts do not depend on what the
+    caller's streams are. After the child has ended, or has been killed for running
+    past `timeout`, what it wrote is copied to this process's standard error. The check
+    waits for the child itself: a process a preload module leaves behind is counted in
+    the report and neither delays it nor is ended by the check.
 
     Args:
         timeout: Seconds the child may take.
@@ -148,21 +153,23 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     env = template_environment(environ)
     with tempfile.TemporaryDirectory(prefix="uipath-preload-check-") as directory:
         report_path = Path(directory) / "report.json"
+        output_path = Path(directory) / "output.txt"
         try:
-            finished = subprocess.run(
-                [sys.executable, "-m", __name__, str(report_path)],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as expired:
-            _forward(expired.stdout)
+            with open(output_path, "wb") as output:
+                finished = subprocess.run(
+                    [sys.executable, "-m", __name__, str(report_path)],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=output,
+                    timeout=timeout,
+                )
+        except subprocess.TimeoutExpired:
+            _forward(output_path)
             raise PreloadCheckError(
                 f"the preload check did not finish within {timeout:g} seconds"
             ) from None
-        _forward(finished.stdout)
+        _forward(output_path)
         if finished.returncode != 0:
             raise PreloadCheckError(
                 _failure_in(report_path)
@@ -176,10 +183,14 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
             ) from None
 
 
-def _forward(output: bytes | None) -> None:
-    if output:
-        sys.stderr.write(output.decode(errors="replace"))
-        sys.stderr.flush()
+def _forward(output_path: Path) -> None:
+    try:
+        with open(output_path, "rb") as output:
+            while chunk := output.read(_COPY_BYTES):
+                sys.stderr.write(chunk.decode(errors="replace"))
+    except OSError:
+        return
+    sys.stderr.flush()
 
 
 def _failure_in(report_path: Path) -> str | None:

@@ -1,8 +1,11 @@
+import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -315,6 +318,59 @@ def test_what_the_child_prints_reaches_the_callers_stderr(tmp_path: Path) -> Non
 
     assert "Traceback" in done.stderr
     assert "RuntimeError: x" in done.stderr
+
+
+LEFTOVER_LIFE_SECONDS = 200
+LEFTOVER_BOUND_SECONDS = 100
+
+
+@linux_only
+@pytest.mark.timeout(400)
+def test_a_process_a_preload_module_leaves_behind_does_not_delay_the_report(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "leftover.pid"
+    source = (
+        "import subprocess\n"
+        f"_left = subprocess.Popen(['sleep', '{LEFTOVER_LIFE_SECONDS}'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(_left.pid))\n"
+    )
+    directory = module_directory(tmp_path, pc_leftover_module=source)
+    preload(directory, "pc_leftover_module")
+
+    started = time.monotonic()
+    try:
+        code, report, _ = run_json(
+            tmp_path, {"PYTHONPATH": python_path_with(directory)}
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        if pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    assert report["children"] >= 1
+    assert finding_of(report, "pc_leftover_module")["children_added"] >= 1
+    assert code == 0
+    assert elapsed < LEFTOVER_BOUND_SECONDS
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_what_the_child_printed_is_forwarded_when_the_check_times_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = "import sys, time\nsys.stderr.write('printed-before-the-hang\\n')\nsys.stderr.flush()\ntime.sleep(60)\n"
+    directory = module_directory(tmp_path, pc_hanging_module=source)
+    preload(directory, "pc_hanging_module")
+    monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
+
+    with pytest.raises(PreloadCheckError):
+        check_preload(timeout=20)
+
+    assert "printed-before-the-hang" in capsys.readouterr().err
 
 
 @linux_only

@@ -664,14 +664,18 @@ Loss of the template alone does not stop jobs already running.
 template would fork, and names the module that is responsible when it would not. It runs
 `_supervisor/_preload_check.py` in a child interpreter that has the environment the template gets,
 the worker-only settings included, so what the calling process has imported does not count. The
-child's standard streams are pipes, as the template's are, and what it prints is forwarded to the
-caller's standard error, so the open sockets it counts do not depend on what the caller's
-descriptors are. The
-child does what the template does, in the same order: it initializes the runtime factories, imports
-each name of `preload_module_names(not_fork_safe_modules())` in turn, then `WORKER_MODULES`,
-reported as the entry `(worker modules)`. A name that is not installed is reported as not imported,
-and so is one that raises `ImportError`; neither fails the check. Any other exception ends the
-child; the command then names the module and the exception and exits with 2.
+child's standard input is the null device and its standard output and error are one regular file in
+the temporary directory that holds the report, so none of them is a pipe, a socket or a descriptor
+of the caller: the open sockets it counts do not depend on what the caller's streams are. After the
+child has ended, or has been killed for running past the time limit, what it wrote is copied to the
+caller's standard error. The check waits for the child itself, so a process a preload module leaves
+behind is counted in the report as a child process and does not delay it; the check neither waits
+for it nor ends it. The child does what the template does, in the same order: it initializes the
+runtime factories, imports each name of `preload_module_names(not_fork_safe_modules())` in turn,
+then `WORKER_MODULES`, reported as the entry `(worker modules)`. A name that is not installed is
+reported as not imported, and so is one that raises `ImportError`; neither fails the check. Any
+other exception ends the child; the command then names the module and the exception and exits with
+2.
 
 Per module the report gives the seconds the import took and what it added: native threads, open
 sockets, child processes and resident memory, shown only when they grew. While a module is imported
