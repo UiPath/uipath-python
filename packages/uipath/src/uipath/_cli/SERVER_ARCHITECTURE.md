@@ -318,18 +318,21 @@ access restricted by Landlock (Linux 5.13 and later), which a process applies to
 cannot be undone. A client sends `confineFileAccess` with a `workingDirectory`, optionally with
 `readablePaths` and `writablePaths` (absolute paths), and only to a server that lists
 `file-confinement`. The capability means that a job with `confineFileAccess` runs confined or is
-refused; it never runs unconfined. The request must carry a `workingDirectory` and absolute path
-lists, or it is answered `failed` like any other malformed job.
+refused; it never runs unconfined. The request must carry a `workingDirectory` that is an absolute
+path, and the path lists must hold absolute paths, or it is answered `failed` like any other
+malformed job. The server does not create a missing working directory: a confined job whose working
+directory does not exist fails as an unconfined one does.
 
 A confined job, and every thread and process it starts, can write only the request's
 `workingDirectory`, `job.jobWorkingDirectory`, the entries of `writablePaths` and `/dev/null`. It
 can read, and run programs from, the system directories (`/usr`, `/lib`, `/bin`, `/etc` and
 similar), the interpreter's directories and `sys.path`, the certificate store, `job.packageDirectory`,
 `job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`, an absolute `job.configPath`, the
-entries of `readablePaths`, and everything it may write. Paths that do not exist are left out.
-Nothing is taken from environment variables, neither the server's nor the job's: a job's own
-variables are merged into its environment, so a path read from there would let a job widen its own
-access.
+entries of `readablePaths`, and everything it may write. Paths that do not exist are left out, and
+so is any value that is not an absolute path.
+Nothing is taken from the job's variables: a job's own variables are merged into its environment,
+so a path read from there would let a job widen its own access. The interpreter's search path and
+the certificate locations are those of the server process.
 
 A job that does not set `TMPDIR` gets `<workingDirectory>/__uipath/tmp`, which the server creates,
 so that its temporary files fall inside the directory it may write.
