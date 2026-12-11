@@ -1277,7 +1277,7 @@ def test_the_help_lists_the_runtime_version_option() -> None:
     assert "--runtime-version" in result.output
 
 
-def test_the_runtime_version_is_put_back_after_the_server_command(
+def test_the_guard_of_this_module_puts_the_runtime_version_back(
     calls: _Calls,
 ) -> None:
     name = "UIPATH_SERVER_RUNTIME_VERSION"
