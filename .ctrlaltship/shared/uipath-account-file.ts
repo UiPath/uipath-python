@@ -8,11 +8,11 @@ export const UIPATH_ACCOUNT_FILE = ".uipath/account.env";
 export type UipathAccountFile = { readonly written: true; readonly org: string } | { readonly written: false; readonly reason: string };
 
 /** Writes the reproduction account to `UIPATH_ACCOUNT_FILE` in the workspace, so instructions name the file and not the values. */
-export async function writeUipathAccountFile(ctx: WorkflowContext, workspace: Workspace): Promise<UipathAccountFile> {
-  const account = await ctx.settle("uipath-account", readUipathAccount({ connection: UIPATH_ACCOUNT_CONNECTION }), { hidden: true });
+export async function writeUipathAccountFile(ctx: WorkflowContext, workspace: Workspace, stepPrefix = ""): Promise<UipathAccountFile> {
+  const account = await ctx.settle(`${stepPrefix}uipath-account`, readUipathAccount({ connection: UIPATH_ACCOUNT_CONNECTION }), { hidden: true });
   if (account.status === "failed") return { written: false, reason: account.message };
   const run = await ctx.settle(
-    "uipath-account-file",
+    `${stepPrefix}uipath-account-file`,
     commands.run({
       workspace,
       argv: ["node", "{definition}/.ctrlaltship/shared/uipath-account-file.mjs"],

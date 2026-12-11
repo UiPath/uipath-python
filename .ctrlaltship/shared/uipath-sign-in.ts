@@ -5,11 +5,11 @@ import { readUipathAccount, UIPATH_ACCOUNT_CONNECTION, type UipathAccount } from
 export type UipathSignIn = { readonly signedIn: true; readonly account: UipathAccount } | { readonly signedIn: false; readonly reason: string };
 
 /** Signs the UiPath CLI in with the reproduction account: `.env` and `.uipath/` in `directory` of the workspace. */
-export async function uipathSignIn(ctx: WorkflowContext, workspace: Workspace, directory = "."): Promise<UipathSignIn> {
-  const account = await ctx.settle("uipath-account", readUipathAccount({ connection: UIPATH_ACCOUNT_CONNECTION }), { hidden: true });
+export async function uipathSignIn(ctx: WorkflowContext, workspace: Workspace, directory = ".", stepPrefix = ""): Promise<UipathSignIn> {
+  const account = await ctx.settle(`${stepPrefix}uipath-account`, readUipathAccount({ connection: UIPATH_ACCOUNT_CONNECTION }), { hidden: true });
   if (account.status === "failed") return { signedIn: false, reason: account.message };
   const run = await ctx.settle(
-    "uipath-sign-in",
+    `${stepPrefix}uipath-sign-in`,
     commands.run({
       workspace,
       argv: ["node", "{definition}/.ctrlaltship/shared/uipath-sign-in.mjs", "--directory", directory],

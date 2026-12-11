@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Usage: node studio-web-browser.mjs [--account <file>] [--port <port>]. Signs in to Studio Web and keeps the browser open until killed.
+// Usage: node studio-web-browser.mjs [--account <file>] [--port <port>] [--mfe-override <json>]. With --mfe-override, Studio Web loads the named remotes from the given addresses and the browser may reach loopback. Signs in to Studio Web and keeps the browser open until killed.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -69,12 +69,21 @@ async function main() {
   const playwright = installPlaywright();
   const { chromium } = createRequire(`${playwright}/`)("playwright-core");
   const proxy = proxySettings();
+  const mfeOverride = option("--mfe-override");
+  if (mfeOverride) JSON.parse(mfeOverride);
   const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), "studio-web-profile-")), {
     headless: true,
     executablePath: chromiumPath(),
-    args: ["--no-sandbox", "--disable-dev-shm-usage", `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"],
+    args: ["--no-sandbox", "--disable-dev-shm-usage", `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", ...(mfeOverride ? ["--disable-features=LocalNetworkAccessChecks"] : [])],
     ...(proxy ? { proxy } : {}),
   });
+  if (mfeOverride)
+    await context.addInitScript(
+      ({ value }) => {
+        if (location.origin === "https://alpha.uipath.com") localStorage.setItem("SW_MFE_OVERRIDES", value);
+      },
+      { value: mfeOverride },
+    );
   const timer = setTimeout(() => fail("timed out before the projects page"), TIMEOUT_MS);
   try {
     const page = context.pages()[0] ?? (await context.newPage());
