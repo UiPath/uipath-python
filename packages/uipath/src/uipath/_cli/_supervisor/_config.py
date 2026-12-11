@@ -2,8 +2,8 @@
 
 import math
 import os
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, MutableMapping
+from dataclasses import dataclass, field
 
 from uipath._cli._server_contract import STOP_ESCALATION_SECONDS, STOP_GRACE_SECONDS
 
@@ -16,6 +16,7 @@ SPARES_ENV = "UIPATH_SERVER_SPARES"
 WORKER_MODEL_ENV = "UIPATH_SERVER_WORKER_MODEL"
 WORKER_REUSE_LIMIT_ENV = "UIPATH_SERVER_WORKER_REUSE_LIMIT"
 STOP_TIMEOUT_ENV = "UIPATH_SERVER_STOP_TIMEOUT_SECONDS"
+WORKER_ENV_PREFIX = "UIPATH_SERVER_WORKER_ENV_"
 
 DEFAULT_MAX_JOBS = 8
 DEFAULT_SPARES = 1
@@ -39,6 +40,31 @@ def _number(
         raise ValueError(f"{name} must be a number, got {raw!r}") from None
 
 
+def take_worker_environment(
+    environ: MutableMapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Remove the worker-only settings from an environment and return them.
+
+    A variable named ``UIPATH_SERVER_WORKER_ENV_<NAME>`` is a setting for the
+    processes that run jobs; it must not act on the process that reads it.
+
+    Args:
+        environ: The environment to take from; defaults to the process environment.
+
+    Returns:
+        The settings by ``<NAME>``. A variable that is exactly the prefix is
+        removed and not returned.
+    """
+    env = os.environ if environ is None else environ
+    taken: dict[str, str] = {}
+    for key in [key for key in env if key.startswith(WORKER_ENV_PREFIX)]:
+        value = env.pop(key)
+        name = key[len(WORKER_ENV_PREFIX) :]
+        if name:
+            taken[name] = value
+    return taken
+
+
 @dataclass(frozen=True)
 class SupervisorConfig:
     """Everything the supervisor process needs to know to start.
@@ -50,6 +76,7 @@ class SupervisorConfig:
         worker_model: "auto", "fork" or "spawn".
         reuse_limit: Jobs after which a reusable worker is retired.
         stop_timeout: Seconds a graceful stop may take before the worker is ended.
+        worker_environment: Environment variables set in every worker process.
     """
 
     pipe_name: str
@@ -58,6 +85,7 @@ class SupervisorConfig:
     worker_model: str = "auto"
     reuse_limit: int = DEFAULT_WORKER_REUSE_LIMIT
     stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS
+    worker_environment: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def resolve(

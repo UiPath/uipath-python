@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import importlib
 import os
 import sys
@@ -23,6 +24,7 @@ from ._supervisor._config import (
     SPARES_ENV,
     SUPERVISOR_ENV,
     SupervisorConfig,
+    take_worker_environment,
 )
 from ._utils._console import ConsoleLogger
 
@@ -302,6 +304,9 @@ def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> 
         config = SupervisorConfig.resolve(ipc_pipe, max_jobs, spares)
     except ValueError as error:
         raise click.UsageError(str(error)) from None
+    worker_environment = take_worker_environment()
+    if worker_environment:
+        config = dataclasses.replace(config, worker_environment=worker_environment)
     try:
         run_supervisor(config)
     except (WorkerUnavailable, PipeUnavailable) as error:

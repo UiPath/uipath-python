@@ -1,6 +1,7 @@
 """Start spare workers as separate processes."""
 
 import os
+from collections.abc import Mapping
 
 from ._output import OutputHub
 from ._pool import Worker, attach, new_worker_identity, read_output_to_end
@@ -18,13 +19,17 @@ class SpawnFactory:
     model = "spawn"
     reusable = True
 
-    def __init__(self, output: OutputHub) -> None:
+    def __init__(
+        self, output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> None:
         """Create a factory.
 
         Args:
             output: Where the workers' output goes. The caller closes it.
+            worker_environment: Variables set in every worker process.
         """
         self._output = output
+        self._worker_environment = worker_environment
 
     async def start(self) -> None:
         """Prepare to create workers; spawned workers need no preparation."""
@@ -41,7 +46,16 @@ class SpawnFactory:
         """
         worker_id, pipe_name = new_worker_identity()
         command, env = server_command(
-            "--ipc-pipe", pipe_name, "--worker", "--parent-pid", str(os.getpid())
+            "--ipc-pipe",
+            pipe_name,
+            "--worker",
+            "--parent-pid",
+            str(os.getpid()),
+            **(
+                {"extra_environment": self._worker_environment}
+                if self._worker_environment
+                else {}
+            ),
         )
         tree = await spawn_tree(command, env)
         try:

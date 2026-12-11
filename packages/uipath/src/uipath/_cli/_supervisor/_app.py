@@ -37,7 +37,11 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
     Returns:
         A pool of spawned workers, not yet started.
     """
-    return WorkerPool(SpawnFactory(output), config.spares, config.reuse_limit)
+    return WorkerPool(
+        SpawnFactory(output, config.worker_environment),
+        config.spares,
+        config.reuse_limit,
+    )
 
 
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
@@ -125,6 +129,10 @@ async def start_supervisor(config: SupervisorConfig) -> None:
 
 
 async def _serve(config: SupervisorConfig) -> None:
+    if config.worker_environment:
+        logging.getLogger(_LOGGER_NAME).info(
+            "Worker-only settings: %s", ", ".join(sorted(config.worker_environment))
+        )
     hub = OutputHub()
     pool: WorkerPool | None = None
     service: SupervisorService | None = None

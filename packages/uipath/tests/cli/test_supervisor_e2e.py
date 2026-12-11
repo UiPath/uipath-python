@@ -440,6 +440,30 @@ async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
 
 
 @pytest.mark.timeout(120)
+async def test_a_worker_only_setting_reaches_the_job_and_not_under_its_prefixed_name(
+    project: Path,
+) -> None:
+    first_key, second_key = job_key(93), job_key(94)
+    prefixed = "UIPATH_SERVER_WORKER_ENV_PROBE_WORKER_ONLY"
+    with running_supervisor(
+        max_jobs=1,
+        spares=1,
+        env={"UIPATH_SERVER_WORKER_MODEL": "spawn", prefixed: "yes"},
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            await client.proxy.RunJob(
+                run_request(project, first_key, "env", name="PROBE_WORKER_ONLY")
+            )
+            await client.proxy.RunJob(
+                run_request(project, second_key, "env", name=prefixed)
+            )
+            plain = client.results[first_key].outputArguments
+            under_prefix = client.results[second_key].outputArguments
+    assert plain["variable"] == "yes"
+    assert under_prefix["variable"] is None
+
+
+@pytest.mark.timeout(120)
 async def test_a_large_result_passes_through_the_supervisor(
     supervisor: SupervisorProcess, client: RecordingClient, project: Path
 ) -> None:

@@ -336,3 +336,16 @@ def test_the_ipc_library_still_names_the_path_of_a_pipe() -> None:
 
     assert client == server
     assert client.endswith("CoreFxPipe_x")
+
+
+def test_server_command_puts_the_extra_environment_over_the_inherited_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PROBE_INHERITED", "a")
+    monkeypatch.setenv("PROBE_REPLACED", "old")
+
+    _, env = server_command("--worker", extra_environment={"PROBE_REPLACED": "new"})
+
+    assert env is not None
+    assert env["PROBE_INHERITED"] == "a"
+    assert env["PROBE_REPLACED"] == "new"

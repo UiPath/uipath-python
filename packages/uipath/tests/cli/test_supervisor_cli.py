@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import queue
 import signal
 import subprocess
@@ -23,6 +24,7 @@ from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     SUPERVISOR_ENV,
     SupervisorConfig,
+    take_worker_environment,
 )
 from uipath._cli._supervisor._pool import WorkerUnavailable
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
@@ -163,6 +165,19 @@ def test_resolve_rejects_a_stop_timeout_that_is_not_finite(value: str) -> None:
         )
 
 
+def test_take_worker_environment_removes_and_returns_the_settings() -> None:
+    environ = {
+        "UIPATH_SERVER_WORKER_ENV_PYTHONPATH": "/x",
+        "UIPATH_SERVER_WORKER_ENV_": "y",
+        "OTHER": "1",
+    }
+
+    taken = take_worker_environment(environ)
+
+    assert taken == {"PYTHONPATH": "/x"}
+    assert environ == {"OTHER": "1"}
+
+
 class _Calls:
     def __init__(self) -> None:
         self.supervisor: list[SupervisorConfig] = []
@@ -258,6 +273,28 @@ def test_the_environment_switch_starts_the_supervisor_with_a_pipe(
     assert result.exit_code == 0, result.output
     assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
     assert calls.classic == []
+
+
+def test_the_supervisor_command_takes_the_worker_environment(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    present_at_start: list[bool] = []
+
+    def run(config: SupervisorConfig) -> None:
+        present_at_start.append("UIPATH_SERVER_WORKER_ENV_PROBE" in os.environ)
+        calls.supervisor.append(config)
+
+    monkeypatch.setattr(_app, "run_supervisor", run)
+
+    result = invoke(
+        ["--supervisor", "--ipc-pipe", "p"], env={"UIPATH_SERVER_WORKER_ENV_PROBE": "1"}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [config.worker_environment for config in calls.supervisor] == [
+        {"PROBE": "1"}
+    ]
+    assert present_at_start == [False]
 
 
 def test_the_supervisor_mode_does_not_preload(calls: _Calls) -> None:

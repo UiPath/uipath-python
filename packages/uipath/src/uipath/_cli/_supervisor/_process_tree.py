@@ -5,6 +5,7 @@ import contextlib
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from typing import Protocol, cast
 
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
@@ -31,11 +32,14 @@ def interpreter_options() -> list[str]:
     return options
 
 
-def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]:
+def server_command(
+    *server_args: str, extra_environment: Mapping[str, str] | None = None
+) -> tuple[list[str], dict[str, str] | None]:
     """Command and environment (None: inherit) that run `uipath server <args>`.
 
     Args:
         *server_args: Arguments passed to `uipath server`.
+        extra_environment: Variables set over the inherited environment.
 
     Returns:
         The command line and the environment to start it with, or None to inherit.
@@ -53,6 +57,8 @@ def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]
         executable = base
         env = dict(os.environ)
         env["__PYVENV_LAUNCHER__"] = sys.executable
+    if extra_environment:
+        env = {**(os.environ if env is None else env), **extra_environment}
     return [
         executable,
         *interpreter_options(),
