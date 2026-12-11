@@ -244,6 +244,23 @@ class TestIpcServer:
 
         assert (result.exitCode, result.reason) == (143, "stopped")
 
+    def test_a_job_that_exits_with_the_stop_code_by_itself_has_failed(self, pipe):
+        @click.command()
+        def exits_143() -> None:
+            raise SystemExit(143)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["exits_143"] = exits_143
+        try:
+            result = asyncio.run(
+                _with_proxy(pipe, lambda p: p.RunJob({"command": "exits_143"}))
+            )
+        finally:
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert (result.exitCode, result.reason) == (143, "failed")
+
     def test_get_server_info_counts_a_running_job_without_a_key(self, pipe):
         entered = threading.Event()
         release = threading.Event()

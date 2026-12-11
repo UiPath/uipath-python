@@ -4,12 +4,12 @@ from typing import Any
 from ._server_contract import (
     Capability,
     IPythonRuntimeServer,
+    JobEndReason,
     Message,
     PythonServerInfo,
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
-    reason_for_exit_code,
     run_id,
     runtime_version,
 )
@@ -37,10 +37,16 @@ __all__ = [
 ]
 
 
-def _job_result(exit_code: int, error: str | None) -> PythonServerRunJobResult:
-    return PythonServerRunJobResult(
-        exitCode=exit_code, error=error, reason=reason_for_exit_code(exit_code)
-    )
+def _job_result(
+    exit_code: int, error: str | None, *, stopped: bool = False
+) -> PythonServerRunJobResult:
+    if stopped:
+        reason = JobEndReason.STOPPED
+    elif exit_code == 0:
+        reason = JobEndReason.COMPLETED
+    else:
+        reason = JobEndReason.FAILED
+    return PythonServerRunJobResult(exitCode=exit_code, error=error, reason=reason)
 
 
 class PythonRuntimeService(IPythonRuntimeServer):
@@ -143,7 +149,9 @@ class PythonRuntimeService(IPythonRuntimeServer):
             if handler is not None:
                 await handler.aflush_pending()
 
-        return _job_result(result["ExitCode"], result["Error"])
+        return _job_result(
+            result["ExitCode"], result["Error"], stopped=bool(result.get("Stopped"))
+        )
 
     async def GetServerInfo(self) -> PythonServerInfo:
         running = int(_state.lock is not None and _state.lock.locked())
