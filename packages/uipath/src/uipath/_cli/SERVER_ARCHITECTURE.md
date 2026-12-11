@@ -335,20 +335,27 @@ so a path read from there would let a job widen its own access. The interpreter'
 the certificate locations are those of the server process.
 
 A job that does not set `TMPDIR` gets `<workingDirectory>/__uipath/tmp`, which the server creates,
-so that its temporary files fall inside the directory it may write.
+so that its temporary files fall inside the directory it may write. `uipath_ipc` builds the socket
+path of a named pipe from `TMPDIR` when it connects, so a process the job starts that connects to a
+named pipe by name looks for it under the job's temporary directory.
 
 A confined job has no access to `/proc`, its own entries included, and neither have the processes
 it starts. Listing `/proc` itself in `readablePaths` gives it back: the job then sees the command
 line, `status`, `stat` and the number of open descriptors of other processes in the container. It
 still cannot read their environment, memory, maps, working directory or descriptor targets, which
-the kernel guards. Only `/proc` itself can be listed: an entry below it is answered `failed`.
+the kernel guards. Only `/proc` itself can be listed, and only in `readablePaths`: an entry below
+it, by its own spelling or once symbolic links are resolved, and `/proc` in `writablePaths` are
+answered `failed`.
 
 Only a forked worker confines a job. A thread that exists when the restriction is made is not
 restricted, so the worker must have exactly one thread; the restriction stays in force for the life
 of the process, so the worker must run one job. A forked worker is both; a spawned worker
 is neither, so a server on spawned workers (the model chosen with `UIPATH_SERVER_WORKER_MODEL`, or
 the fallback of section 7) does not list `file-confinement`. A worker that has confined a job is
-never reused.
+never reused. A confined worker removes its own pipe's socket file just before it applies the rule
+set, because closing the listener unlinks that file and the rule set grants no removal there. The
+supervisor's open connection keeps working, and nothing connects to the pipe of a worker after it
+is attached, so the worker shuts down without an error and exits with code 0.
 
 Where the kernel offers Landlock version 6 or later, the confinement also stops the job from
 sending signals to processes outside its own rule set and from connecting to abstract unix sockets
@@ -792,6 +799,7 @@ python -m pytest -o addopts= --no-cov -q -W error --tb=short @tests
 | Files | Layer |
 |-------|-------|
 | `test_server_contract.py`, `test_server_admission.py`, `test_server_job_settings.py` | Contract, admission, job settings. |
+| `test_server_confinement.py` | File confinement with Landlock. |
 | `test_server_job_core.py`, `test_server_cancellation.py` | The job core and stopping. |
 | `test_server.py`, `test_server_http.py`, `test_server_ipc.py`, `test_server_transport.py` | HTTP, IPC, composition of channels. |
 | `test_server_startup_weight.py` | Loading the command imports nothing heavy. |
