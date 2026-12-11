@@ -129,7 +129,7 @@ async function main() {
         console.log(`studio-web-browser: ${OVERRIDES_KEY} after removal: ${left}`);
       }
       context.removeAllListeners("close");
-      await context.close().catch(() => {});
+      await Promise.race([context.close().catch(() => {}), new Promise((done) => setTimeout(done, 5000))]);
       process.exit(0);
     });
   setInterval(() => {}, 1 << 30);
