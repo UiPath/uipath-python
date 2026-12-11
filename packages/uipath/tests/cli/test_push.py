@@ -16,7 +16,6 @@ from uipath._cli import cli
 from uipath._cli._utils._common import may_override_files
 from uipath._cli._utils._studio_project import StudioProjectMetadata
 from uipath.platform.common import UiPathConfig
-from uipath.platform.errors import EnrichedException
 
 
 def create_uipath_json(
@@ -648,6 +647,7 @@ class TestPush:
         """Test push when API request fails."""
         base_url = "https://cloud.uipath.com/organization"
         project_id = "test-project-id"
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         httpx_mock.add_response(
             url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/Structure",
@@ -669,9 +669,10 @@ class TestPush:
 
             result = runner.invoke(cli, ["push", "./", "--ignore-resources"])
             assert result.exit_code == 1
-
-            assert isinstance(result.exception, EnrichedException)
-            assert result.exception.status_code == 401
+            # The remote tree is read under the push lock, so its error is
+            # reported by the push itself rather than escaping the command.
+            assert "Failed to push UiPath project" in result.output
+            assert "Status Code: 401" in result.output
 
     def test_push_non_coded_agent_project(
         self,
@@ -684,6 +685,7 @@ class TestPush:
         """Test push when the project is not a coded agent project (missing pyproject.toml)."""
         base_url = "https://cloud.uipath.com/organization"
         project_id = "test-project-id"
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         mock_structure = {
             "id": "root",
@@ -759,6 +761,7 @@ class TestPush:
         base_url = "https://cloud.uipath.com/organization"
         project_id = "test-project-id"
         structure_url = f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/Structure"
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         httpx_mock.add_response(
             url=structure_url,
@@ -784,9 +787,8 @@ class TestPush:
 
             result = runner.invoke(cli, ["push", "./", "--ignore-resources"])
             assert result.exit_code == 1
-            assert isinstance(result.exception, EnrichedException)
-            assert result.exception.status_code == 404
-            assert result.exception.url == structure_url
+            assert "Status Code: 404" in result.output
+            assert f"Request URL: {structure_url}" in result.output
             assert "Uploading" not in result.output
 
     def test_push_to_scaffolded_function_project(
@@ -879,6 +881,7 @@ class TestPush:
         """Test push to a Function project that already holds a package.json."""
         base_url = "https://cloud.uipath.com/organization"
         project_id = "test-project-id"
+        mock_legacy_lock(httpx_mock, base_url, project_id)
 
         mock_structure = {
             "id": "root",
@@ -1126,16 +1129,7 @@ class TestPush:
     ) -> None:
         base_url = "https://cloud.uipath.com/organization"
         project_id = "test-project-id"
-        httpx_mock.add_response(
-            url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/Structure",
-            json={
-                "id": "root",
-                "name": "root",
-                "folders": [],
-                "files": [],
-                "folderType": "0",
-            },
-        )
+        # The remote tree is only read under the lock, so nothing mocks it here.
         self._mock_server_driven_lock_acquire(httpx_mock, base_url, project_id)
         httpx_mock.add_response(
             method="PUT",
@@ -2290,10 +2284,12 @@ class TestResourceCreation:
             json={"solutionId": solution_id},
         )
 
-        # Mock creating referenced resource (status: ADDED)
+        # Mock creating referenced resource (status: ADDED). The resource import
+        # runs inside the push's lock session, so the write carries its key.
         httpx_mock.add_response(
             method="POST",
             url=f"{base_url}/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/reference",
+            match_headers={"x-uipath-sw-lockkey": "test-lock-key"},
             json={
                 "status": "Added",
                 "resource": {
@@ -2598,6 +2594,7 @@ class TestResourceCreation:
         httpx_mock.add_response(
             method="POST",
             url=f"{base_url}/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/virtual",
+            match_headers={"x-uipath-sw-lockkey": "test-lock-key"},
             json={"key": "virtual-resource-key-123"},
         )
 

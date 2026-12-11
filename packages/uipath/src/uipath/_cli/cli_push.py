@@ -243,17 +243,19 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
 
     studio_client = StudioClient(project_id=project_id)
 
-    asyncio.run(ensure_coded_project(studio_client))
-
-    if not overwrite:
-        may_override = asyncio.run(may_override_files(studio_client, "remote"))
-        if not may_override:
-            console.info("Operation aborted.")
-            return
-
     async def push_with_updates():
-        """Hold the project lock across the file push and the resource import."""
+        """Hold the project lock from the remote checks through the resource import.
+
+        The project type and the overwrite decision are read from the remote
+        tree under the lock, so no other push can change that tree between the
+        check and the migration built from it.
+        """
         async with studio_client.lock_session():
+            await ensure_coded_project(studio_client)
+            if not overwrite and not await may_override_files(studio_client, "remote"):
+                console.info("Operation aborted.")
+                return
+
             async for update in upload_source_files_to_project(
                 project_id,
                 config.get("packOptions", {}),
@@ -277,10 +279,8 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
 
         asyncio.run(push_with_updates())
 
-    except ProjectLockUnavailableError:
-        console.error(
-            "The project is locked by another user or session (for example an open Studio Web tab of another user). Wait for that session to finish, then try again."
-        )
+    except ProjectLockUnavailableError as e:
+        console.error(str(e))
     except Exception as e:
         console.error(
             f"Failed to push UiPath project: {e}",

@@ -41,8 +41,9 @@ EMPTY_GUID = "00000000-0000-0000-0000-000000000000"
 LOCK_CONFLICT_STATUS_CODES = (409, 423)
 
 LOCK_UNAVAILABLE_MESSAGE = (
-    "Project is locked by another user or session. "
-    "Try again once the existing session completes."
+    "The project is locked by another user or session (for example an open "
+    "Studio Web tab of another user). Wait for that session to finish, then "
+    "try again."
 )
 
 
@@ -254,9 +255,13 @@ class ClientDrivenLockProvider:
         return LockInfo.model_validate(response.json())
 
     async def acquire(self) -> LockInfo:
-        """Reuse the lock reported by the server, otherwise create one and read its key back."""
+        """Reuse the project lock reported by the server, otherwise create one and read its key back.
+
+        Only the project key counts: the legacy endpoint guards the project with
+        its own key, so a solution key alone does not cover file writes.
+        """
         lock_info = await self._get()
-        if lock_info.header_key:
+        if lock_info.project_lock_key:
             self._borrowed = True
             return lock_info
         self._borrowed = False
@@ -273,10 +278,10 @@ class ClientDrivenLockProvider:
         return await self._get()
 
     async def release(self, lock_info: LockInfo) -> None:
-        """Delete the key acquired; skipped for a borrowed lock."""
+        """Delete the project key acquired; skipped for a borrowed lock."""
         if self._borrowed:
             return
-        key = lock_info.header_key
+        key = lock_info.project_lock_key
         if not key:
             return
         await self._uipath.api_client.request_async(
@@ -297,11 +302,8 @@ async def create_lock_provider(
     if not configuration.server_drives_locking_strategies:
         return ClientDrivenLockProvider(uipath, project_id)
 
-    solution_id: Optional[str]
-    try:
-        solution_id = await get_solution_id()
-    except Exception as e:
-        # A standalone project has no solution; a flaky lookup must not abort the push.
-        logger.debug("Solution id lookup failed, locking the project alone: %s", e)
-        solution_id = None
+    # A solution-linked project locked without its solution id is rejected by
+    # the server, so a failed lookup is raised as is rather than retried as a
+    # standalone project with a misleading lock error.
+    solution_id: Optional[str] = await get_solution_id()
     return ServerDrivenLockProvider(uipath, project_id, solution_id or None)
