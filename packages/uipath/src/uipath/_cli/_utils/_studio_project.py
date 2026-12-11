@@ -577,6 +577,12 @@ class StudioProjectMetadata(BaseModel):
 PROJECT_ID_FORBIDDEN_CHARACTERS = frozenset("/\\?#")
 
 
+class StudioSolutionMissingError(RuntimeError):
+    """Raised when a solution-scoped request is made for a project that has no solution."""
+
+    pass
+
+
 def validate_project_id(project_id: str) -> str:
     """Reject a project id that would not stay a single path segment.
 
@@ -694,9 +700,10 @@ class StudioClient:
         """
         solution_id = await self._get_solution_id()
         if not solution_id or solution_id == EMPTY_GUID:
-            raise RuntimeError(
+            # Shared by push, debug and eval: the caller adds any command-specific advice.
+            raise StudioSolutionMissingError(
                 f"Studio Web project {self._project_id} is not part of a solution, "
-                "so its resources cannot be imported. Push with --ignore-resources."
+                "so its solution-scoped resources are unavailable."
             )
         return solution_id
 

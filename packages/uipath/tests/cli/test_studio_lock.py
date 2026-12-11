@@ -12,7 +12,10 @@ from uipath._cli._utils._studio_lock import (
     LOCK_UNAVAILABLE_MESSAGE,
     ProjectLockUnavailableError,
 )
-from uipath._cli._utils._studio_project import StudioClient
+from uipath._cli._utils._studio_project import (
+    StudioClient,
+    StudioSolutionMissingError,
+)
 from uipath.platform.common import UiPathConfig
 from uipath.platform.constants import HEADER_SW_LOCK_KEY
 from uipath.platform.errors import EnrichedException
@@ -617,11 +620,16 @@ async def test_resource_write_without_a_solution_is_refused_before_the_request(
     httpx_mock.add_response(url=PROJECT_URL, json=details)
 
     client = StudioClient(PROJECT_ID)
-    with pytest.raises(RuntimeError, match="not part of a solution"):
+    with pytest.raises(
+        StudioSolutionMissingError, match="not part of a solution"
+    ) as exc:
         async with client.lock_session():
             await client.create_virtual_resource(
                 VirtualResourceRequest(name="n", kind="asset")
             )
+
+    # The guard is shared with debug and eval; push-only advice is added by push.
+    assert "--ignore-resources" not in str(exc.value)
 
     assert (
         requests_to(
