@@ -671,6 +671,19 @@ async def test_a_clean_release_feeds_a_waiting_caller(
     assert factory.workers[1] is not first
 
 
+async def test_the_ready_count_leaves_out_a_spare_that_exited(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=1)
+    await pool.start()
+    assert pool.ready_count == 1
+
+    fake(factory.workers[0]).exit(1)
+
+    assert pool.ready_count == 0
+
+
 async def test_a_cancelled_acquire_leaves_no_waiter_behind(
     make_pool: Callable[..., WorkerPool],
 ) -> None:

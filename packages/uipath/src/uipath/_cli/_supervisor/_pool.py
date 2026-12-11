@@ -238,8 +238,8 @@ class WorkerPool:
 
     @property
     def ready_count(self) -> int:
-        """The number of idle, ready workers."""
-        return len(self._ready)
+        """The number of idle, ready workers whose process is alive."""
+        return sum(1 for worker in self._ready if worker.tree.alive())
 
     @property
     def worker_capabilities(self) -> frozenset[str]:
