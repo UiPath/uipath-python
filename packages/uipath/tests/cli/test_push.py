@@ -1036,6 +1036,11 @@ class TestPush:
             url=f"{base_url}/studio_/backend/api/Locks?pId={project_id}&sId=sol-1",
             status_code=204,
         )
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{base_url}/studio_/backend/api/Locks?sId=sol-1",
+            status_code=204,
+        )
 
     def test_push_on_server_driven_tenant_locks_the_whole_push(
         self,
@@ -1087,12 +1092,17 @@ class TestPush:
             match_headers={"x-uipath-sw-lockkey": "srv-project-key"},
             json={"success": True},
         )
-        for key in ("srv-project-key", "srv-solution-key"):
-            httpx_mock.add_response(
-                method="DELETE",
-                url=f"{base_url}/studio_/backend/api/Locks/{key}?pId={project_id}&sId=sol-1&sharedOnly=true",
-                status_code=204,
-            )
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{base_url}/studio_/backend/api/Locks/srv-project-key?pId={project_id}&sId=sol-1&sharedOnly=true",
+            status_code=204,
+        )
+        # The solution key goes back at solution scope.
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{base_url}/studio_/backend/api/Locks/srv-solution-key?sId=sol-1&sharedOnly=true",
+            status_code=204,
+        )
 
         with runner.isolated_filesystem(temp_dir=temp_dir):
             self._create_required_files()
@@ -2413,6 +2423,114 @@ class TestResourceCreation:
             assert "Created reference for resource: test.asset" in result.output
             assert "Resource import summary:" in result.output
             assert "1 created" in result.output
+
+    def test_push_standalone_project_with_resources_reports_the_ignore_resources_hint(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+        mock_env_vars: dict[str, str],
+        httpx_mock: HTTPXMock,
+    ) -> None:
+        """A project without a solution cannot import resources: the push says so, with the flag to skip them, and no traceback."""
+        base_url = "https://cloud.uipath.com/organization"
+        project_id = "test-project-id"
+
+        mock_structure = {
+            "id": "root",
+            "name": "root",
+            "folders": [],
+            "files": [
+                {
+                    "id": "123",
+                    "name": "pyproject.toml",
+                    "isMain": False,
+                    "fileType": "1",
+                    "isEntryPoint": False,
+                    "ignoredFromPublish": False,
+                },
+            ],
+            "folderType": "0",
+        }
+        httpx_mock.add_response(
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/Structure",
+            json=mock_structure,
+            is_reusable=True,
+        )
+        self._mock_file_download(httpx_mock, "123")
+        mock_legacy_lock(httpx_mock, base_url, project_id)
+        httpx_mock.add_response(
+            method="POST",
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}/FileOperations/StructuralMigration",
+            json={"success": True},
+        )
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{base_url}/studio_/backend/api/resourcebuilder/metadata",
+            json=[{"kind": "asset", "versions": [{"supportsInLineCreation": True}]}],
+        )
+        # The project's details carry no solution.
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{base_url}/studio_/backend/api/Project/{project_id}",
+            json={"id": project_id, "projectType": "Agent"},
+        )
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("uipath.json", "w") as f:
+                json.dump(create_uipath_json(), f)
+            with open("bindings.json", "w") as f:
+                json.dump(
+                    {
+                        "version": "2.0",
+                        "resources": [
+                            {
+                                "resource": "asset",
+                                "key": "asset_name.folder_key",
+                                "value": {
+                                    "name": {
+                                        "defaultValue": "test.asset",
+                                        "isExpression": False,
+                                        "displayName": "Name",
+                                    },
+                                    "folderPath": {
+                                        "defaultValue": "Default",
+                                        "isExpression": False,
+                                        "displayName": "Folder Path",
+                                    },
+                                },
+                                "metadata": {"BindingsVersion": "2.2"},
+                            }
+                        ],
+                    },
+                    f,
+                )
+            with open("entry-points.json", "w") as f:
+                f.write("{}")
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            with open("main.py", "w") as f:
+                f.write("print('Hello World')")
+            configure_env_vars(mock_env_vars)
+            os.environ["UIPATH_PROJECT_ID"] = project_id
+
+            async def no_catalog_hit(*args, **kwargs):
+                return
+                yield
+
+            with patch("uipath.platform.UiPath") as MockUiPath:
+                mock_uipath_instance = MockUiPath.return_value
+                mock_resource_catalog = AsyncMock()
+                mock_resource_catalog.list_by_type_async = no_catalog_hit
+                mock_uipath_instance.resource_catalog = mock_resource_catalog
+                mock_uipath_instance.connections = AsyncMock()
+
+                result = runner.invoke(cli, ["push", "./", "--nolock"])
+
+            assert result.exit_code == 1, result.output
+            assert "not part of a solution" in result.output
+            assert "--ignore-resources" in result.output
+            assert "Traceback" not in result.output
 
     def test_push_with_ignore_resources_flag_skips_resource_import(
         self,
