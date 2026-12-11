@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 __all__ = [
     "server",
     "IPythonRuntimeServer",
+    "PythonRuntimeService",  # noqa: F822  (resolved lazily by __getattr__)
     "PythonServerRunJobResult",
     "PythonServerRunRequest",
     "PythonServerStopJobRequest",

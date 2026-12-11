@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -49,3 +50,13 @@ def test_names_other_modules_import_from_cli_server_still_resolve() -> None:
     assert callable(start_ipc_server)
     assert callable(start_tcp_server)
     assert create_app().router is not None
+
+
+def test_a_star_import_of_cli_server_binds_the_runtime_service() -> None:
+    from uipath._cli import cli_server, cli_server_ipc
+
+    namespace: dict[str, Any] = {}
+    exec("from uipath._cli.cli_server import *", namespace)
+
+    assert namespace["PythonRuntimeService"] is cli_server_ipc.PythonRuntimeService
+    assert all(name in namespace for name in cli_server.__all__)
