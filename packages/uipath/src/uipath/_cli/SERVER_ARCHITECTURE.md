@@ -664,6 +664,9 @@ Loss of the template alone does not stop jobs already running.
 template would fork, and names the module that is responsible when it would not. It runs
 `_supervisor/_preload_check.py` in a child interpreter that has the environment the template gets,
 the worker-only settings included, so what the calling process has imported does not count. The
+child's standard streams are pipes, as the template's are, and what it prints is forwarded to the
+caller's standard error, so the open sockets it counts do not depend on what the caller's
+descriptors are. The
 child does what the template does, in the same order: it initializes the runtime factories, imports
 each name of `preload_module_names(not_fork_safe_modules())` in turn, then `WORKER_MODULES`,
 reported as the entry `(worker modules)`. A name that is not installed is reported as not imported,
@@ -682,7 +685,9 @@ supervisor applies to the `ready` report as well: exactly 1 thread, 0 open socke
 not fork safe modules loaded. The check then forks once; the forked process collects garbage, logs a
 line, starts and joins a thread and exits, and it must exit with 0 within 30 s. Fork safe means the
 rule holds and that fork worked. Child processes are reported and not judged. Each failed condition
-is a sentence in `problems` that names the modules whose import added the thread or the socket.
+is a sentence in `problems` that names the modules whose import added the thread or the socket. On a
+platform where workers are never forked nothing is checked: the report holds `supported: false` and
+`fork_safe: null`, and the exit code is 0.
 
 The exit code is 0 when the preload is fork safe or when the platform is not Linux, where workers
 are never forked and nothing is checked; 1 when it is not fork safe; 2 when no report could be
