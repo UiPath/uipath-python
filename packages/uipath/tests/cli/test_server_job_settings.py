@@ -3,6 +3,7 @@ import dataclasses
 import pytest
 from uipath_ipc.wire.serialization import from_wire
 
+from uipath._cli import _server_job_settings as job_settings
 from uipath._cli._server_contract import PythonJobSettings, PythonServerRunRequest
 from uipath._cli._server_job_settings import job_environment, malformed_job
 
@@ -407,3 +408,53 @@ def test_a_user_variable_cannot_set_the_governance_checker_flag() -> None:
 
     assert env["UIPATH_FEATURE_EnablePythonGovernanceChecker"] == "true"
     assert "uipath_feature_enablepythongovernancechecker" not in env
+
+
+def test_on_windows_a_typed_project_id_wins_over_a_user_variable_in_another_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_settings, "_NAMES_IGNORE_CASE", True)
+    request = PythonServerRunRequest(
+        environmentVariables={"UIPATH_PROJECT_ID": "base"},
+        job=PythonJobSettings(projectId="typed"),
+        userVariables={"uipath_project_id": "user"},
+    )
+
+    env = job_environment(request)
+
+    matching = [name for name in env if name.casefold() == "uipath_project_id"]
+    assert matching == ["UIPATH_PROJECT_ID"]
+    assert env["UIPATH_PROJECT_ID"] == "typed"
+
+
+def test_on_windows_a_user_variable_replaces_a_host_variable_in_another_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_settings, "_NAMES_IGNORE_CASE", True)
+    request = PythonServerRunRequest(
+        environmentVariables={"My_Setting": "host"},
+        job=PythonJobSettings(),
+        userVariables={"MY_SETTING": "user"},
+    )
+
+    env = job_environment(request)
+
+    matching = [name for name in env if name.casefold() == "my_setting"]
+    assert matching == ["MY_SETTING"]
+    assert env["MY_SETTING"] == "user"
+
+
+def test_elsewhere_names_that_differ_in_case_stay_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_settings, "_NAMES_IGNORE_CASE", False)
+    request = PythonServerRunRequest(
+        environmentVariables={"My_Setting": "host"},
+        job=PythonJobSettings(),
+        userVariables={"MY_SETTING": "user"},
+    )
+
+    env = job_environment(request)
+
+    assert env["My_Setting"] == "host"
+    assert env["MY_SETTING"] == "user"

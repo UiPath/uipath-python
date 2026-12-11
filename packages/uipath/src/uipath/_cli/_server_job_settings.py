@@ -1,5 +1,6 @@
 """Turns a typed job description into the environment a job runs with."""
 
+import sys
 from dataclasses import fields
 from typing import get_args, get_type_hints
 
@@ -11,6 +12,8 @@ from ._server_contract import (
 )
 
 __all__ = ["job_environment", "malformed_job"]
+
+_NAMES_IGNORE_CASE = sys.platform == "win32"
 
 _EARLY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("organizationId", ("UIPATH_ORGANIZATION_ID",)),
@@ -115,6 +118,19 @@ def _is_of_kind(value: object, kind: type) -> bool:
     return isinstance(value, kind)
 
 
+def _merged(*layers: dict[str, str]) -> dict[str, str]:
+    if not _NAMES_IGNORE_CASE:
+        return {name: value for layer in layers for name, value in layer.items()}
+    merged: dict[str, str] = {}
+    for layer in layers:
+        for name, value in layer.items():
+            folded = name.casefold()
+            for existing in [key for key in merged if key.casefold() == folded]:
+                del merged[existing]
+            merged[name] = value
+    return merged
+
+
 def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     """Environment a job runs with.
 
@@ -124,17 +140,19 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     named like a governance setting (``UIPATH_GOVERNANCE_ENABLED``,
     ``UIPATH_GOVERNANCE_DIR``, ``UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces``
     or ``UIPATH_FEATURE_EnablePythonGovernanceChecker``, compared without regard to
-    case) is never applied, so a job's own variable cannot decide governance. A map that arrives as null counts as empty.
+    case) is never applied, so a job's own variable cannot decide governance. On
+    Windows, where names ignore case, a later layer's entry replaces an earlier entry
+    whose name differs only in case. A map that arrives as null counts as empty.
     """
     job = request.job
     if job is None:
         return request.environmentVariables
-    return {
-        **(request.environmentVariables or {}),
-        **_early(request, job),
-        **_user_variables(request),
-        **_late(job),
-    }
+    return _merged(
+        request.environmentVariables or {},
+        _early(request, job),
+        _user_variables(request),
+        _late(job),
+    )
 
 
 def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult | None:
