@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Usage: node orchestrator.mjs jobs|cleanup [--directory <login folder>] [--since-file <file> | --since <ISO time>]. Reads UIPATH_URL and UIPATH_ACCESS_TOKEN from <folder>/.env. jobs waits until the jobs end; cleanup uninstalls and deletes the deployments made since then.
+// Usage: node orchestrator.mjs jobs|cleanup [--directory <login folder>] [--since-file <file> | --since <ISO time>]. Reads UIPATH_URL and UIPATH_ACCESS_TOKEN from <folder>/.env. jobs waits until the jobs end; cleanup uninstalls and deletes the deployments made since then, and lists the debug folders that Studio Web keeps.
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -65,11 +65,19 @@ async function jobs() {
     found = await findJobs(true);
   }
   console.log(`jobs found: ${found.length}`);
-  for (const job of found)
+  const lines = [];
+  for (const job of found) {
     console.log(
-      JSON.stringify({ key: job.Key, folder: job.folderId, state: job.State, runtimeType: job.RuntimeType, source: job.Source, release: job.ReleaseName, created: job.CreationTime, started: job.StartTime, ended: job.EndTime, input: job.InputArguments, output: job.OutputArguments, info: String(job.Info ?? "").slice(0, 300) }),
+      JSON.stringify({ key: job.Key, query: job.folderId, organizationUnitId: job.OrganizationUnitId, folder: job.OrganizationUnitFullyQualifiedName, state: job.State, runtimeType: job.RuntimeType, source: job.Source, release: job.ReleaseName, created: job.CreationTime, ended: job.EndTime, info: String(job.Info ?? "").slice(0, 300) }),
     );
-  for (const job of found) console.log(`job ${job.Key} state=${job.State} input=${job.InputArguments} output=${job.OutputArguments}`);
+    const headers = job.OrganizationUnitId ? { "X-UIPATH-OrganizationUnitId": String(job.OrganizationUnitId) } : {};
+    const folder = await call("GET", `${base}/orchestrator_/odata/Folders(${job.OrganizationUnitId})`, { headers });
+    console.log(`job folder: http ${folder.status} ${JSON.stringify({ name: folder.json?.DisplayName, path: folder.json?.FullyQualifiedName, type: folder.json?.FolderType, parentId: folder.json?.ParentId })}`);
+    const single = await call("GET", `${base}/orchestrator_/odata/Jobs(${job.Id})`, { headers });
+    const detail = single.json ?? job;
+    lines.push(`job ${job.Key} state=${detail.State} odata=http ${single.status} input=${detail.InputArguments} output=${detail.OutputArguments}`);
+  }
+  for (const line of lines) console.log(line);
 }
 
 async function deploymentsSince(api) {
@@ -102,6 +110,15 @@ async function cleanup() {
   }
   const left = await deploymentsSince(api);
   console.log(`deployments left since ${since.toISOString()}: ${left.length} ${left.map((item) => item.key).join(" ")}`);
+  const user = await call("GET", `${base}/orchestrator_/odata/Users/UiPath.Server.Configuration.OData.GetCurrentUserExtended?$expand=PersonalWorkspace`);
+  const workspace = user.json?.PersonalWorkspace ?? user.json?.Result?.PersonalWorkspace;
+  console.log(`personal workspace: http ${user.status}, id ${workspace?.Id}`);
+  if (workspace?.Id) {
+    const children = await call("GET", `${base}/orchestrator_/api/FoldersNavigation/GetFoldersPageForCurrentUser?includePersonalWorkspace=true&skip=0&take=100&expandedParentIds=${workspace.Id}`, { headers: { "X-UIPATH-OrganizationUnitId": String(workspace.Id) } });
+    console.log(`personal workspace folders: http ${children.status}, ${children.json?.PageItems?.length ?? 0}`);
+    for (const folder of (children.json?.PageItems ?? []).filter((item) => /^Debug_/.test(item.DisplayName ?? "")))
+      console.log(`debug folder kept: ${JSON.stringify({ id: folder.Id, key: folder.Key, name: folder.DisplayName, type: folder.FolderType, parentId: folder.ParentId })}`);
+  }
 }
 
 const command = process.argv[2];

@@ -81,6 +81,7 @@ async function main() {
     executablePath: chromiumPath(),
     args: ["--no-sandbox", "--disable-dev-shm-usage", `--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", ...(mfeOverride ? ["--disable-features=LocalNetworkAccessChecks"] : [])],
     ...(proxy ? { proxy } : {}),
+    handleSIGTERM: !mfeOverride,
   });
   if (mfeOverride)
     await context.addInitScript(
@@ -127,6 +128,8 @@ async function main() {
         record(`override removed from ${new URL(page.url()).pathname}: ${OVERRIDES_KEY}=${left}`);
         console.log(`studio-web-browser: ${OVERRIDES_KEY} after removal: ${left}`);
       }
+      context.removeAllListeners("close");
+      await context.close().catch(() => {});
       process.exit(0);
     });
   setInterval(() => {}, 1 << 30);
