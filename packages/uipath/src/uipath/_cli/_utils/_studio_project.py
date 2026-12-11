@@ -1,7 +1,8 @@
+import asyncio
 import json
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from enum import Enum
 from functools import wraps
 from pathlib import PurePath
@@ -32,6 +33,7 @@ from ._studio_lock import (
     ProjectLockUnavailableError,
     create_lock_provider,
     raise_if_lock_conflict,
+    renew_lock_until_cancelled,
 )
 
 logger = logging.getLogger(__name__)
@@ -504,6 +506,8 @@ def with_lock_retry(func: Callable[..., Any]) -> Callable[..., Any]:
             if lock_key is None:
                 lock_info: LockInfo = await self._retrieve_lock()
                 lock_key = lock_info.project_lock_key
+            else:
+                self._ensure_session_lock_held()
             if lock_key is not None:
                 headers = kwargs.get("headers", {}) or {}
                 headers[HEADER_SW_LOCK_KEY] = lock_key
@@ -619,9 +623,25 @@ class StudioClient:
         self._project_structure_cache: Optional[ProjectStructure] = None
         self._project_details_cache: Optional[dict[str, Any]] = None
         self._session_lock: Optional[LockInfo] = None
+        self._session_lock_renewal: Optional[asyncio.Task[None]] = None
 
     def _session_lock_key(self) -> Optional[str]:
         return self._session_lock.header_key if self._session_lock else None
+
+    def _ensure_session_lock_held(self) -> None:
+        """Refuse a write once the session's lease renewal has ended with an error."""
+        renewal = self._session_lock_renewal
+        if renewal is None or not renewal.done() or renewal.cancelled():
+            return
+        error = renewal.exception()
+        if error is None:
+            return
+        if isinstance(error, ProjectLockUnavailableError):
+            raise error
+        raise ProjectLockUnavailableError(
+            "The Studio Web project lock could not be renewed; the push stops "
+            "rather than write without it."
+        ) from error
 
     def _lock_headers(self) -> dict[str, str]:
         lock_key = self._session_lock_key()
@@ -629,6 +649,7 @@ class StudioClient:
 
     async def _request_resource_write(self, method: str, **kwargs: Any) -> Any:
         """A resource-builder write; a lock conflict aborts the push instead of counting as a failed resource."""
+        self._ensure_session_lock_held()
         try:
             return await self.uipath.api_client.request_async(
                 method, scoped="org", **kwargs
@@ -642,9 +663,10 @@ class StudioClient:
         """Hold the project lock for every write made inside the block.
 
         Picks server-driven or client-driven locking from the tenant's
-        configuration, acquires once, and releases in ``finally`` unless the
-        lock was borrowed from another session of the same user. A release
-        failure is logged, never raised: the push itself already succeeded.
+        configuration, acquires once, renews the lease in the background for
+        as long as the block runs, and releases in ``finally`` unless the lock
+        was borrowed from another session of the same user. A release failure
+        is logged, never raised: the push itself already succeeded.
 
         Raises:
             ProjectLockUnavailableError: another user or session holds the lock.
@@ -658,10 +680,18 @@ class StudioClient:
                 "Studio Web did not return a lock key for the project."
             )
         self._session_lock = lock_info
+        self._session_lock_renewal = asyncio.create_task(
+            renew_lock_until_cancelled(provider, lock_info)
+        )
         try:
             yield lock_info
         finally:
             self._session_lock = None
+            renewal, self._session_lock_renewal = self._session_lock_renewal, None
+            if renewal is not None:
+                renewal.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await renewal
             try:
                 await provider.release(lock_info)
             except Exception as e:

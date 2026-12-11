@@ -1,5 +1,6 @@
 """Studio Web project locking: server-driven and client-driven providers behind StudioClient.lock_session()."""
 
+import asyncio
 import re
 from unittest.mock import patch
 
@@ -7,7 +8,7 @@ import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from uipath._cli._utils import _studio_project
+from uipath._cli._utils import _studio_lock, _studio_project
 from uipath._cli._utils._studio_lock import (
     LOCK_UNAVAILABLE_MESSAGE,
     ProjectLockUnavailableError,
@@ -342,6 +343,151 @@ class TestServerDrivenLocking:
                 pass
         assert exc_info.value.status_code == 401
         assert requests_to(httpx_mock, "PUT", LOCKS_URL) == []
+
+
+class TestLeaseRenewal:
+    """Studio Web locks live 60 s; the session must keep renewing for as long as the push runs."""
+
+    @pytest.fixture(autouse=True)
+    def _fast_renewal(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(_studio_lock, "LOCK_RENEW_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(_studio_lock, "LOCK_RENEW_RETRY_SECONDS", 0.01)
+
+    async def test_server_driven_lease_is_renewed_with_the_acquisition_key(
+        self, httpx_mock: HTTPXMock
+    ):
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{LOCKS_URL}/[0-9a-f-]{{36}}\?.*"),
+            match_json={"sharedOnly": True},
+            json=ACQUIRED_LOCKS,
+            is_reusable=True,
+        )
+        for key in ("srv-project-key", "srv-solution-key"):
+            httpx_mock.add_response(
+                method="DELETE",
+                url=re.compile(rf"{LOCKS_URL}/{key}\?.*"),
+                status_code=204,
+            )
+
+        async with StudioClient(PROJECT_ID).lock_session():
+            await asyncio.sleep(0.05)
+
+        puts = requests_to(httpx_mock, "PUT", LOCKS_URL)
+        assert len(puts) >= 2, "no renewal happened while the session was open"
+        # Every renewal repeats the acquisition PUT with the same key.
+        assert len({str(p.url) for p in puts}) == 1
+        # Renewal stops with the session: the releases are the last lock requests.
+        assert all(
+            r.method == "DELETE" for r in requests_to(httpx_mock, "DELETE", LOCKS_URL)
+        )
+
+    async def test_lost_lease_stops_further_writes(self, httpx_mock: HTTPXMock):
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+        )
+        httpx_mock.add_response(
+            method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
+        )
+        # The renewal is rejected: another session took the lock.
+        httpx_mock.add_response(
+            method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), status_code=409
+        )
+        for key in ("srv-project-key", "srv-solution-key"):
+            httpx_mock.add_response(
+                method="DELETE",
+                url=re.compile(rf"{LOCKS_URL}/{key}\?.*"),
+                status_code=204,
+            )
+
+        client = StudioClient(PROJECT_ID)
+        with pytest.raises(ProjectLockUnavailableError):
+            async with client.lock_session():
+                await asyncio.sleep(0.05)
+                # No response is registered for this write: it must not be sent.
+                await client.delete_item_async("item-1")
+
+        assert requests_to(httpx_mock, "DELETE", DELETE_ITEM_URL) == []
+
+    async def test_renewal_failure_is_retried_once_before_giving_up(
+        self, httpx_mock: HTTPXMock
+    ):
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+        )
+        httpx_mock.add_response(
+            method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
+        )
+        httpx_mock.add_response(
+            method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), status_code=500
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{LOCKS_URL}/.*"),
+            json=ACQUIRED_LOCKS,
+            is_reusable=True,
+        )
+        mock_locked_write(httpx_mock, "srv-project-key")
+        for key in ("srv-project-key", "srv-solution-key"):
+            httpx_mock.add_response(
+                method="DELETE",
+                url=re.compile(rf"{LOCKS_URL}/{key}\?.*"),
+                status_code=204,
+            )
+
+        client = StudioClient(PROJECT_ID)
+        async with client.lock_session():
+            await asyncio.sleep(0.05)
+            await client.delete_item_async("item-1")
+
+        assert len(requests_to(httpx_mock, "PUT", LOCKS_URL)) >= 3
+
+    async def test_legacy_lease_is_renewed_with_the_project_key(
+        self, httpx_mock: HTTPXMock
+    ):
+        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": None, "solutionLockKey": None},
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
+            status_code=200,
+        )
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": "legacy-key", "solutionLockKey": None},
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            status_code=200,
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            status_code=200,
+        )
+
+        async with StudioClient(PROJECT_ID).lock_session():
+            await asyncio.sleep(0.05)
+
+        renewals = [
+            r
+            for r in requests_to(httpx_mock, "PUT", LEGACY_LOCK_URL)
+            if r.url.path.endswith("/legacy-key")
+        ]
+        assert renewals, "no legacy renewal happened while the session was open"
 
 
 class TestClientDrivenLocking:
