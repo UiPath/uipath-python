@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from uipath_ipc import NamedPipeServerTransport
 
 from tests.cli.utils.supervisor import connect, serve_unix, until
-from uipath._cli._supervisor import _peers
+from uipath._cli._supervisor import _app, _peers, _process_tree
 from uipath._cli._supervisor._linux_proc import read_state_and_start
 from uipath._cli._supervisor._peers import PeerCheckedTransport, peer_pid
 
@@ -245,3 +246,93 @@ def test_a_process_can_become_a_subreaper() -> None:
 def test_a_process_outside_linux_cannot_become_a_subreaper() -> None:
     assert _peers.become_subreaper() is False
     assert _peers.reap_adopted(lambda pid: False) == 0
+
+
+_SERVICE: Any = object()
+
+
+class _RecordingIpcServer:
+    created: list[dict[str, Any]] = []
+
+    def __init__(self, **options: Any) -> None:
+        self.created.append(options)
+
+
+@pytest.fixture
+def ipc_servers(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    created: list[dict[str, Any]] = []
+    monkeypatch.setattr(_RecordingIpcServer, "created", created)
+    monkeypatch.setattr("uipath_ipc.IpcServer", _RecordingIpcServer)
+    return created
+
+
+def test_the_supervisors_pipe_is_not_wrapped_outside_linux(
+    monkeypatch: pytest.MonkeyPatch, ipc_servers: list[dict[str, Any]]
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    _app._new_pipe_server("pipe-name", _SERVICE)
+
+    assert type(ipc_servers[0]["transport"]) is NamedPipeServerTransport
+
+
+@linux_only
+def test_the_supervisors_pipe_is_wrapped_once_the_supervisor_adopts_orphans(
+    monkeypatch: pytest.MonkeyPatch, ipc_servers: list[dict[str, Any]]
+) -> None:
+    monkeypatch.setattr(_app, "become_subreaper", lambda: True)
+
+    _app._new_pipe_server("pipe-name", _SERVICE)
+
+    assert type(ipc_servers[0]["transport"]) is PeerCheckedTransport
+
+
+@linux_only
+def test_the_supervisors_pipe_stays_open_with_a_warning_when_orphans_are_not_adopted(
+    monkeypatch: pytest.MonkeyPatch,
+    ipc_servers: list[dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(_app, "become_subreaper", lambda: False)
+
+    with caplog.at_level(logging.WARNING, logger=_app.__name__):
+        _app._new_pipe_server("pipe-name", _SERVICE)
+
+    assert type(ipc_servers[0]["transport"]) is NamedPipeServerTransport
+    assert [record.getMessage() for record in caplog.records] == [
+        "The server cannot adopt orphaned processes, so jobs can reach its pipe"
+    ]
+
+
+@linux_only
+def test_the_supervisors_pipe_serves_its_own_process_and_processes_outside_the_server(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    child = _start(children, "import sys; sys.stdin.read()")
+
+    assert _app._may_use_supervisors_pipe(os.getpid()) is True
+    assert _app._may_use_supervisors_pipe(os.getppid()) is True
+    assert _app._may_use_supervisors_pipe(1) is True
+    assert _app._may_use_supervisors_pipe(child.pid) is False
+    assert _app._may_use_supervisors_pipe(None) is False
+
+
+async def test_orphans_are_reaped_every_interval_but_never_the_supervisors_own_processes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(_app, "_REAP_INTERVAL_SECONDS", 0.01)
+
+    def reap(own: Any) -> int:
+        calls.append(own)
+        return 0
+
+    monkeypatch.setattr(_app, "reap_adopted", reap)
+
+    task = asyncio.ensure_future(_app._reap_orphans())
+    await until(lambda: len(calls) >= 2)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert calls[0] is _process_tree.is_own_process
+    assert task.cancelled()

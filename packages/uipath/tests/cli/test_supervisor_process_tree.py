@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import socket
@@ -25,6 +26,7 @@ from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     forget_process_scan,
     interpreter_options,
+    is_own_process,
     normalize_exit_code,
     process_group_members,
     remove_stale_pipe,
@@ -574,3 +576,32 @@ def test_server_command_puts_the_extra_environment_over_the_inherited_one(
     assert env is not None
     assert env["PROBE_INHERITED"] == "a"
     assert env["PROBE_REPLACED"] == "new"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="orphans are adopted on Linux")
+@pytest.mark.timeout(120)
+async def test_a_started_process_is_own_until_its_exit_is_seen(tmp_path: Path) -> None:
+    tree = await _start(tmp_path / "child.pid", "3")
+    try:
+        assert is_own_process(tree.pid) is True
+        assert await tree.wait(10) == 3
+        assert is_own_process(tree.pid) is False
+    finally:
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="orphans are adopted on Linux")
+@pytest.mark.timeout(120)
+async def test_every_pid_is_own_while_a_process_is_being_started(
+    tmp_path: Path,
+) -> None:
+    unrelated = 2**22 + 1
+    starting = asyncio.ensure_future(_start(tmp_path / "child.pid", "stay"))
+    await asyncio.sleep(0)
+    during = is_own_process(unrelated)
+    tree = await starting
+    try:
+        assert during is True
+        assert is_own_process(unrelated) is False
+    finally:
+        await _end(tree)

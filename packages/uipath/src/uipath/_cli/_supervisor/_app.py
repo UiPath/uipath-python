@@ -2,11 +2,15 @@
 
 import asyncio
 import contextlib
+import functools
 import logging
+import os
 import signal
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
+
+from uipath_ipc.transport.base import ServerTransport
 
 from uipath._cli._job_api import _MAX_MESSAGE_BYTES
 from uipath._cli._server_admission import Admission
@@ -20,7 +24,14 @@ from uipath._cli._utils._console import ConsoleLogger
 from ._config import SupervisorConfig
 from ._fork import ForkFactory, TemplateGone, TemplateNotForkSafe
 from ._output import OutputHub
+from ._peers import (
+    PeerCheckedTransport,
+    become_subreaper,
+    is_descendant,
+    reap_adopted,
+)
 from ._pool import Worker, WorkerFactory, WorkerPool
+from ._process_tree import is_own_process
 from ._resources import memory_supported, private_bytes
 from ._service import SupervisorService
 from ._spawn import SpawnFactory
@@ -29,6 +40,7 @@ console = ConsoleLogger()
 logger = logging.getLogger(__name__)
 
 _LOGGER_NAME = "uipath._cli._supervisor"
+_REAP_INTERVAL_SECONDS = 5.0
 
 
 class PipeUnavailable(RuntimeError):
@@ -116,15 +128,40 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
     return WorkerPool(factory, config.spares, config.reuse_limit)
 
 
+def _may_use_supervisors_pipe(pid: int | None) -> bool:
+    me = os.getpid()
+    return pid is not None and (pid == me or not is_descendant(pid, me))
+
+
+def _guard_pipe(transport: ServerTransport) -> ServerTransport:
+    if not become_subreaper():
+        logger.warning(
+            "The server cannot adopt orphaned processes, so jobs can reach its pipe"
+        )
+        return transport
+    return PeerCheckedTransport(
+        transport, _may_use_supervisors_pipe, "it runs inside this server"
+    )
+
+
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
     from uipath_ipc import IpcServer, NamedPipeServerTransport
 
+    transport: ServerTransport = NamedPipeServerTransport(pipe_name)
+    if sys.platform == "linux":
+        transport = _guard_pipe(transport)
     return IpcServer(
-        transport=NamedPipeServerTransport(pipe_name),
+        transport=transport,
         services={IPythonRuntimeServer: service},
         request_timeout=None,
         max_message_size=_MAX_MESSAGE_BYTES,
     )
+
+
+async def _reap_orphans() -> None:
+    while True:
+        await asyncio.sleep(_REAP_INTERVAL_SECONDS)
+        reap_adopted(is_own_process)
 
 
 async def _close_all(*steps: Any) -> None:
@@ -216,7 +253,10 @@ async def _serve(config: SupervisorConfig) -> None:
     pool: WorkerPool | None = None
     service: SupervisorService | None = None
     server: Any = None
+    reaper: asyncio.Task[None] | None = None
     try:
+        if sys.platform == "linux" and become_subreaper():
+            reaper = asyncio.create_task(_reap_orphans())
         pool = await create_source(config, hub)
         await pool.start()
         service = SupervisorService(
@@ -245,7 +285,13 @@ async def _serve(config: SupervisorConfig) -> None:
             service and service.aclose,
             pool and pool.aclose,
             hub.aclose,
+            reaper and functools.partial(_stop, reaper),
         )
+
+
+async def _stop(task: "asyncio.Task[None]") -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 def _show_supervisor_logs() -> None:
