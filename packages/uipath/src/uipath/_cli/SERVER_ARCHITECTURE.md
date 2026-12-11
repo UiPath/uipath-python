@@ -415,8 +415,9 @@ is lost is the guarantee that a detached process stays a descendant: one whose p
 server have ended is adopted elsewhere and looks like a process outside it, so it is served.
 
 A refusal is logged at most once a second per reason, and the next line logged for that reason says
-how many refusals were left out since the last one; a job that connects in a loop cannot flood the
-log. The same holds for a worker's pipe.
+how many refusals were left out since the last one; the count is written with the next refusal of
+that reason, so a burst that nothing follows shows as one line and its count is not written. A job
+that connects in a loop cannot flood the log. The same holds for a worker's pipe.
 
 A supervisor that is itself process 1 of its container is the ancestor of every process there, so
 it serves only itself and a process that entered the container from outside. The server is meant to
