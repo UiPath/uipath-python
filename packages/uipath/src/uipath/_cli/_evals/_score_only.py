@@ -1,0 +1,71 @@
+"""`uipath eval --score-request-*`: score given outputs without running the agent."""
+
+import json
+import tempfile
+import uuid
+from pathlib import Path
+
+from uipath.eval.constants import EVALS_FOLDER
+from uipath.eval.scoring import ScoringRequest, ScoringResponse, score_request
+from uipath.runtime import UiPathRuntimeContext, UiPathRuntimeResult
+from uipath.runtime.result import UiPathRuntimeStatus
+
+RESULTS_ATTACHMENT_KEY = "resultsAttachmentId"
+
+
+async def _read_request(
+    request_file: str | None, request_attachment: str | None
+) -> ScoringRequest:
+    if request_file:
+        return ScoringRequest.model_validate_json(Path(request_file).read_text())
+
+    from uipath.platform import UiPath
+
+    with tempfile.TemporaryDirectory() as tmp:
+        destination = Path(tmp) / "scoring-request.json"
+        await UiPath().attachments.download_async(
+            key=uuid.UUID(str(request_attachment)),
+            destination_path=str(destination),
+        )
+        return ScoringRequest.model_validate_json(destination.read_text())
+
+
+async def _write_results(
+    response: ScoringResponse,
+    output_file: str | None,
+    request_attachment: str | None,
+) -> dict[str, str]:
+    content = response.model_dump_json(by_alias=True)
+    if output_file:
+        Path(output_file).write_text(content)
+    if not request_attachment:
+        return {}
+
+    from uipath.platform import UiPath
+
+    attachment_id = await UiPath().attachments.upload_async(
+        name=f"eval-score-results-{request_attachment}.json", content=content
+    )
+    return {RESULTS_ATTACHMENT_KEY: str(attachment_id)}
+
+
+async def run_score_only(
+    request_file: str | None,
+    request_attachment: str | None,
+    output_file: str | None,
+) -> None:
+    """Score a request and publish the results.
+
+    With an attachment the results go to a new attachment whose id is the job output, so the caller never
+    passes the outputs through job arguments.
+    """
+    ctx = UiPathRuntimeContext.with_defaults(command="eval")
+    with ctx:
+        request = await _read_request(request_file, request_attachment)
+        evaluators_dir = Path.cwd() / EVALS_FOLDER / "evaluators"
+        response = await score_request(request, evaluators_dir)
+        output = await _write_results(response, output_file, request_attachment)
+        ctx.result = UiPathRuntimeResult(
+            output=output, status=UiPathRuntimeStatus.SUCCESSFUL
+        )
+    print(json.dumps({"scored": len(response.results), **output}))
