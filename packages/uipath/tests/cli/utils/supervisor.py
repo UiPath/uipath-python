@@ -46,6 +46,7 @@ T = TypeVar("T")
 
 HEAVY = (
     "aiohttp",
+    "uipath._cli._server_confinement",
     "uipath._cli._server_core",
     "uipath._cli.cli_server_ipc",
     "uipath._cli._telemetry",
