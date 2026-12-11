@@ -248,7 +248,7 @@ async def test_a_worker_reports_the_detach_of_its_supervisor(pipe: str) -> None:
 
 
 async def _detach_while_the_parent_is(
-    monkeypatch: pytest.MonkeyPatch, pipe: str, gone: bool, forked: bool
+    monkeypatch: pytest.MonkeyPatch, pipe: str, gone: bool, single_use: bool
 ) -> list[str]:
     parent = os.getppid()
     ended: list[str] = []
@@ -263,7 +263,7 @@ async def _detach_while_the_parent_is(
             parent_gone.set()
 
     thread = _serve_in_background(
-        pipe, on_detach=on_detach, parent_pid=parent, forked=forked
+        pipe, on_detach=on_detach, parent_pid=parent, single_use=single_use
     )
     await with_proxy(pipe, lambda proxy: proxy.Register())
     await asyncio.to_thread(thread.join, 10)
@@ -289,11 +289,11 @@ async def test_a_forked_worker_returns_at_detach_when_its_template_is_gone(
     assert ended == []
 
 
-@pytest.mark.parametrize("forked", [False, True])
+@pytest.mark.parametrize("single_use", [False, True])
 async def test_a_worker_returns_normally_at_detach_while_its_parent_exists(
-    monkeypatch: pytest.MonkeyPatch, pipe: str, forked: bool
+    monkeypatch: pytest.MonkeyPatch, pipe: str, single_use: bool
 ) -> None:
-    ended = await _detach_while_the_parent_is(monkeypatch, pipe, False, forked)
+    ended = await _detach_while_the_parent_is(monkeypatch, pipe, False, single_use)
 
     assert ended == []
 

@@ -158,7 +158,7 @@ def _fork_worker(
 
                 connect_output(output_socket, worker_id)
             reseed_after_fork()
-            run_worker(request["pipe"], parent_pid=template_pid, forked=True)
+            run_worker(request["pipe"], parent_pid=template_pid, single_use=True)
             code = 0
         except SystemExit as exit_request:
             if exit_request.code is None:
