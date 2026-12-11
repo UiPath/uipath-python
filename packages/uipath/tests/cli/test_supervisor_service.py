@@ -1107,6 +1107,22 @@ async def test_a_refused_job_takes_no_worker_and_no_slot(
     await outcome(pinned)
 
 
+async def test_a_service_created_without_an_admission_check_refuses_a_second_tenant(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
+    first = asyncio.ensure_future(service.RunJob(typed_request("a", "t1")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+
+    completed = await outcome(first)
+    refused = await asyncio.wait_for(service.RunJob(typed_request("b", "t2")), 1.0)
+
+    assert completed.exitCode == 0
+    assert (refused.exitCode, refused.reason) == (78, "tenant_mismatch")
+
+
 async def test_a_refused_job_leaves_the_early_stops_alone(
     source: FakeSource,
 ) -> None:
