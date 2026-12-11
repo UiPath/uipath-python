@@ -49,6 +49,7 @@ from uipath._cli._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from uipath._cli._supervisor._peers import _LOG_INTERVAL_SECONDS
 from uipath._cli._supervisor._resources import memory_supported
 
 on_linux = sys.platform == "linux"
@@ -1732,11 +1733,24 @@ def refusals(supervisor: SupervisorProcess, reason: str = "") -> int:
     )
 
 
+async def let_the_refusal_log_interval_pass() -> None:
+    await asyncio.sleep(_LOG_INTERVAL_SECONDS)
+
+
+def refused_process_line(pid: int, reason: str) -> "re.Pattern[str]":
+    return re.compile(
+        rf"{REFUSED} {pid}( \(\d+ refusals since the last line were not logged\))?: "
+        rf"{re.escape(reason)}$",
+        re.MULTILINE,
+    )
+
+
 @on_linux_only
 @pytest.mark.timeout(120)
 async def test_a_job_cannot_use_the_supervisors_pipe(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
+    await let_the_refusal_log_interval_pass()
     result, outputs = await run_in(
         client,
         folder("own"),
@@ -1751,9 +1765,8 @@ async def test_a_job_cannot_use_the_supervisors_pipe(
     assert outputs["reachable"] == "connected"
     assert outputs["outcome"] in CLOSED_BY_THE_SERVER
     await until(
-        lambda: (
-            f"{REFUSED} {outputs['pid']}: it runs inside this server"
-            in supervisor.output()
+        lambda: bool(
+            refused_process_line(outputs["pid"], INSIDE).search(supervisor.output())
         ),
         15,
         "the supervisor did not log the refusal",
@@ -1767,6 +1780,7 @@ async def test_a_job_cannot_use_the_supervisors_pipe(
 async def test_a_process_a_job_detached_cannot_use_the_supervisors_pipe_and_leaves_no_zombie(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
+    await let_the_refusal_log_interval_pass()
     before = refusals(supervisor, INSIDE)
 
     result, outputs = await run_in(
