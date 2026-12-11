@@ -191,22 +191,24 @@ def run_template(control_fd: int, output_socket: str | None) -> None:
         raise RuntimeError("The fork template runs on Linux only")
     control = socket.socket(fileno=control_fd)
     started = time.perf_counter()
-    _preload()
+    excluded_loaded = _preload()
     preload_seconds = round(time.perf_counter() - started, 2)
     try:
-        _serve(control, control_fd, output_socket, preload_seconds)
+        _serve(control, control_fd, output_socket, preload_seconds, excluded_loaded)
     except ConnectionError:
         return
 
 
-def _preload() -> None:
+def _preload() -> list[str]:
     from uipath._cli.cli_server import preload_modules
 
-    preload_modules(skip=not_fork_safe_modules())
+    excluded = not_fork_safe_modules()
+    preload_modules(skip=excluded)
     import_worker_modules()
     gc.collect()
     # Keeps the preloaded objects out of the collector, so workers do not copy their pages.
     gc.freeze()
+    return sorted(name for name in excluded if name in sys.modules)
 
 
 def _serve(
@@ -214,6 +216,7 @@ def _serve(
     control_fd: int,
     output_socket: str | None,
     preload_seconds: float,
+    excluded_loaded: list[str],
 ) -> None:
     _send(
         control,
@@ -223,6 +226,7 @@ def _serve(
             "threads": _native_thread_count(),
             "sockets": _open_sockets(control_fd),
             "preloadSeconds": preload_seconds,
+            "excludedLoaded": excluded_loaded,
             "workerModulesLoaded": all(name in sys.modules for name in WORKER_MODULES),
         },
     )

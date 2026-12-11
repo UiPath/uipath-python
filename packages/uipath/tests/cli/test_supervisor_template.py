@@ -43,6 +43,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     with_proxy,
     write_module,
 )
+from uipath._cli import cli_server
 from uipath._cli._supervisor import _output
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker
@@ -277,6 +278,68 @@ def test_a_module_named_in_the_environment_is_left_out(
     )
 
     assert started.ready["threads"] == 1
+
+
+def test_preload_skips_a_submodule_of_an_excluded_package(
+    monkeypatch: pytest.MonkeyPatch, extra_modules: Path
+) -> None:
+    package = extra_modules / "tpl_excluded_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "sub.py").write_text("")
+    monkeypatch.setattr(cli_server, "DEFAULT_PRELOAD_MODULES", ["tpl_excluded_pkg.sub"])
+
+    cli_server.preload_modules(skip=frozenset({"tpl_excluded_pkg"}))
+
+    assert "tpl_excluded_pkg" not in sys.modules
+    assert "tpl_excluded_pkg.sub" not in sys.modules
+
+
+def test_preload_keeps_a_module_whose_name_only_starts_like_an_excluded_one(
+    monkeypatch: pytest.MonkeyPatch, extra_modules: Path
+) -> None:
+    write_module(extra_modules, "tpl_excluded_pkg_other", "")
+    monkeypatch.setattr(
+        cli_server, "DEFAULT_PRELOAD_MODULES", ["tpl_excluded_pkg_other"]
+    )
+
+    cli_server.preload_modules(skip=frozenset({"tpl_excluded_pkg"}))
+
+    assert "tpl_excluded_pkg_other" in sys.modules
+
+
+@pytest.mark.timeout(120)
+def test_the_template_reports_an_excluded_module_that_another_import_loaded(
+    tmp_path: Path, start_template: StartTemplate
+) -> None:
+    directory = tmp_path / "mods"
+    directory.mkdir()
+    write_module(directory, "tpl_excluded_dep", "")
+    write_module(directory, "tpl_includes_excluded", "import tpl_excluded_dep\n")
+    fake_distribution(
+        directory,
+        "uipath.preload",
+        "tpl_includes_loader",
+        names_returning("tpl_includes_excluded"),
+    )
+
+    started = start_template(
+        {
+            "PYTHONPATH": python_path_with(directory),
+            NOT_FORK_SAFE_ENV: "tpl_excluded_dep,tpl_never_loaded",
+        }
+    )
+
+    assert started.ready["excludedLoaded"] == ["tpl_excluded_dep"]
+
+
+@pytest.mark.timeout(120)
+def test_the_template_reports_no_excluded_module_when_none_was_loaded(
+    start_template: StartTemplate,
+) -> None:
+    started = start_template({NOT_FORK_SAFE_ENV: "tpl_never_loaded"})
+
+    assert started.ready["excludedLoaded"] == []
 
 
 @pytest.mark.timeout(120)

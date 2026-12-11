@@ -28,7 +28,7 @@ _POLL_SECONDS = 0.05
 
 
 class TemplateNotForkSafe(RuntimeError):
-    """The fork template holds more than one thread, or an open socket."""
+    """The fork template holds more than one thread, an open socket or an excluded module."""
 
 
 class TemplateGone(RuntimeError):
@@ -291,7 +291,8 @@ class ForkFactory:
         """Start the template and wait until it has imported its preload.
 
         Raises:
-            TemplateNotForkSafe: When the template holds a thread or an open socket.
+            TemplateNotForkSafe: When the template holds a thread, an open socket or
+                a module marked not fork safe.
             TemplateGone: When the template cannot be brought up.
         """
         if self._closed:
@@ -420,6 +421,12 @@ class ForkFactory:
                 raise TemplateNotForkSafe(
                     f"the fork template holds {threads} threads and "
                     f"{sockets} open sockets after the preload"
+                )
+            excluded_loaded = ready.get("excludedLoaded") or []
+            if excluded_loaded:
+                raise TemplateNotForkSafe(
+                    "the fork template loaded modules marked not fork safe: "
+                    + ", ".join(excluded_loaded)
                 )
         except BaseException as error:
             if control is not None:

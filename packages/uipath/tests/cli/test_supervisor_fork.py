@@ -105,6 +105,21 @@ if sys.argv[2] != "quiet":
 time.sleep(3600)
 """
 
+READY_TEMPLATE = """
+import json
+import os
+import socket
+import sys
+import time
+
+control = socket.socket(fileno=int(sys.argv[1]))
+ready = {"event": "ready", "pid": os.getpid(), "threads": 1, "sockets": 0}
+if sys.argv[2] != "absent":
+    ready["excludedLoaded"] = json.loads(sys.argv[2])
+control.sendall(json.dumps(ready).encode() + b"\\n")
+time.sleep(3600)
+"""
+
 FORK_ENV = {"UIPATH_SERVER_WORKER_MODEL": "fork"}
 
 
@@ -391,6 +406,76 @@ async def test_an_unsafe_preload_is_refused(
     assert "0 open sockets" in str(refused.value)
     assert await spawns.trees[0].wait(30) is not None
     assert await gone(spawns.trees[0].pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_ready_template_that_loaded_an_excluded_module_is_refused(
+    factory: ForkFactory,
+    spawns: Spawns,
+    short_close_grace: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_command(*args: str) -> tuple[list[str], None]:
+        fd = args[args.index("--control-fd") + 1]
+        return [sys.executable, "-c", READY_TEMPLATE, fd, '["pkg_b", "pkg_a"]'], None
+
+    monkeypatch.setattr(_fork, "server_command", fake_command)
+
+    with pytest.raises(TemplateNotForkSafe, match="pkg_b, pkg_a"):
+        await factory.start()
+
+    assert await spawns.trees[0].wait(30) is not None
+    assert await gone(spawns.trees[0].pid, 30)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("excluded", ["[]", "absent"])
+async def test_a_ready_template_with_no_excluded_module_loaded_is_accepted(
+    excluded: str,
+    factory: ForkFactory,
+    spawns: Spawns,
+    short_close_grace: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_command(*args: str) -> tuple[list[str], None]:
+        fd = args[args.index("--control-fd") + 1]
+        return [sys.executable, "-c", READY_TEMPLATE, fd, excluded], None
+
+    monkeypatch.setattr(_fork, "server_command", fake_command)
+
+    await factory.start()
+
+    assert factory.template_pid == spawns.trees[0].pid
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_template_that_loaded_an_excluded_module_falls_back_to_spares(
+    hub: OutputHub,
+    spawns: Spawns,
+    tmp_path: Path,
+    preload_in_template: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    logs: LogCapture,
+) -> None:
+    preload_in_template("fork_includes_excluded", "import fork_excluded_dep\n")
+    write_module(tmp_path / "mods", "fork_excluded_dep", "")
+    monkeypatch.setenv("UIPATH_SERVER_NOT_FORK_SAFE_MODULES", "fork_excluded_dep")
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
+
+    with logs.at_level(logging.WARNING, logger=_app.__name__):
+        await pool.start()
+    try:
+        assert pool.model == "spawn"
+        assert await gone(spawns.trees[0].pid, 30)
+    finally:
+        await pool.aclose()
+
+    warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+    assert any("fork_excluded_dep" in message for message in warnings)
+    assert any("using spare workers" in message for message in warnings)
 
 
 @linux_only

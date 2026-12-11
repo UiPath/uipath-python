@@ -94,7 +94,8 @@ def preload_modules(skip: frozenset[str] = frozenset()) -> None:
     """Pre-load modules registered by all uipath packages.
 
     Args:
-        skip: Names of modules to leave out.
+        skip: Names of modules to leave out, and of the packages whose submodules
+            are left out.
     """
     console.info("Pre-loading modules...")
     start = time.perf_counter()
@@ -108,7 +109,11 @@ def preload_modules(skip: frozenset[str] = frozenset()) -> None:
         except Exception as e:
             console.warning(f"Failed to load entry point {ep.name}: {e}")
 
-    for module_name in modules_to_load - skip:
+    for module_name in modules_to_load:
+        if any(
+            module_name == name or module_name.startswith(f"{name}.") for name in skip
+        ):
+            continue
         if module_name in sys.modules:
             continue
         try:
