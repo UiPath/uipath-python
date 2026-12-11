@@ -86,15 +86,14 @@ def _send(control: socket.socket, event: dict[str, Any]) -> None:
 def _reap(control: socket.socket, children: set[int]) -> None:
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
-    while children:
+    for pid in sorted(children):
         try:
-            exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            children.clear()
-            return
+            children.discard(pid)
+            continue
         if exited is None:
-            return
-        pid = exited.si_pid
+            continue
         # Until it is reaped the worker's pid, and so its group id, cannot be reused:
         # this is the last moment the group can be ended safely.
         with contextlib.suppress(ProcessLookupError, PermissionError):

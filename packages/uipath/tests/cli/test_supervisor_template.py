@@ -33,6 +33,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     no_default_event_loop,
     pid_alive,
     python_path_with,
+    read_pid,
     read_pids,
     run_request,
     running_template,
@@ -428,6 +429,66 @@ async def test_a_child_left_behind_by_a_forked_worker_ends_with_it(
     exited = await asyncio.to_thread(template.next_event, "exit")
     assert exited["pid"] == forked["pid"]
     assert await gone(pids["child"], 10)
+
+
+HELPER_MODULE = """
+import os
+import subprocess
+import sys
+
+HELPER = (
+    "import os, subprocess, sys, time\\n"
+    "member = subprocess.Popen(['sleep', '600'])\\n"
+    "open(sys.argv[1] + '/member', 'w').write(str(member.pid))\\n"
+    "open(sys.argv[1] + '/helper', 'w').write(str(os.getpid()))\\n"
+    "while not os.path.exists(sys.argv[1] + '/go'):\\n"
+    "    time.sleep(0.01)\\n"
+)
+
+subprocess.Popen(
+    [sys.executable, "-c", HELPER, os.environ["HELPER_DIR"]], start_new_session=True
+)
+"""
+
+
+@pytest.mark.timeout(120)
+async def test_a_helper_started_by_the_preload_is_not_reaped_nor_its_group_ended(
+    tmp_path: Path, start_template: StartTemplate, pipe: str
+) -> None:
+    directory = tmp_path / "mods"
+    directory.mkdir()
+    shared = tmp_path / "helper"
+    shared.mkdir()
+    write_module(directory, "tpl_helper_module", HELPER_MODULE)
+    fake_distribution(
+        directory,
+        "uipath.preload",
+        "tpl_helper_loader",
+        names_returning("tpl_helper_module"),
+    )
+    started = start_template(
+        {"PYTHONPATH": python_path_with(directory), "HELPER_DIR": str(shared)}
+    )
+    first = started.fork("w1", pipe)
+    member = await read_pid(shared / "member")
+    helper = await read_pid(shared / "helper")
+    try:
+        (shared / "go").write_text("")
+        await gone(helper, 30)
+        assert pid_alive(helper) is False
+
+        started.fork("w2", unique_pipe("uipath-template-test"))
+        end_process(first["pid"])
+
+        assert started.next_event("exit") == {
+            "event": "exit",
+            "pid": first["pid"],
+            "exitCode": 137,
+        }
+        assert pid_alive(member) is True
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            end_process(member)
 
 
 @pytest.mark.timeout(120)
