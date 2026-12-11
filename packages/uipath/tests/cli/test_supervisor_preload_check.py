@@ -1,7 +1,6 @@
 import contextlib
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -320,6 +319,7 @@ def test_what_the_child_prints_reaches_the_callers_stderr(tmp_path: Path) -> Non
     assert "RuntimeError: x" in done.stderr
 
 
+SIGKILL = 9
 LEFTOVER_LIFE_SECONDS = 200
 LEFTOVER_BOUND_SECONDS = 100
 
@@ -347,7 +347,7 @@ def test_a_process_a_preload_module_leaves_behind_does_not_delay_the_report(
     finally:
         if pid_file.exists():
             with contextlib.suppress(ProcessLookupError):
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                os.kill(int(pid_file.read_text()), SIGKILL)
 
     assert report["children"] >= 1
     assert finding_of(report, "pc_leftover_module")["children_added"] >= 1
