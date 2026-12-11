@@ -6,6 +6,7 @@ import os
 import socket
 import struct
 import sys
+import time
 from collections.abc import Callable
 from typing import Literal
 
@@ -22,6 +23,7 @@ _PEER_CREDENTIALS_BYTES = 12
 _MAX_PARENT_STEPS = 64
 _MAX_WALKS = 3
 _PARENT_FIELD = 1
+_LOG_INTERVAL_SECONDS = 1.0
 
 
 def peer_pid(writer: asyncio.StreamWriter) -> int | None:
@@ -149,6 +151,7 @@ class PeerCheckedTransport(ServerTransport):
         inner: ServerTransport,
         allowed: Callable[[int | None], bool],
         describe: str | Callable[[int | None], str],
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Wrap a transport.
 
@@ -158,10 +161,31 @@ class PeerCheckedTransport(ServerTransport):
                 be read, may use the connection.
             describe: Why a connection is refused, for the log; a function receives
                 the peer's pid and is called right after `allowed` refused it.
+            clock: Seconds, for the limit on how often a refusal is logged. A refusal
+                is logged at most once a second per reason; the next line logged for
+                that reason says how many were left out.
         """
         self._inner = inner
         self._allowed = allowed
         self._describe = describe
+        self._clock = clock
+        self._logged_at: dict[str, float] = {}
+        self._left_out: dict[str, int] = {}
+
+    def _log_refusal(self, pid: int | None, reason: str) -> None:
+        now = self._clock()
+        last = self._logged_at.get(reason)
+        if last is not None and now - last < _LOG_INTERVAL_SECONDS:
+            self._left_out[reason] = self._left_out.get(reason, 0) + 1
+            return
+        self._logged_at[reason] = now
+        left_out = self._left_out.pop(reason, 0)
+        note = (
+            f" ({left_out} refusals since the last line were not logged)"
+            if left_out
+            else ""
+        )
+        logger.warning("Refused a connection from process %s%s: %s", pid, note, reason)
 
     async def serve(self, on_connection: ConnectionHandler) -> ServerHandle:
         """Begin accepting connections, handing the allowed ones to `on_connection`.
@@ -180,7 +204,7 @@ class PeerCheckedTransport(ServerTransport):
             if self._allowed(pid):
                 return on_connection(reader, writer)
             reason = self._describe(pid) if callable(self._describe) else self._describe
-            logger.warning("Refused a connection from process %s: %s", pid, reason)
+            self._log_refusal(pid, reason)
             writer.close()
             return None
 

@@ -257,6 +257,73 @@ async def test_a_refused_peer_is_closed_and_logged_once(
     ]
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _refusing_transport(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, describe: Any
+) -> Any:
+    monkeypatch.setattr(_peers, "peer_pid", lambda writer: 41)
+    inner = _FakeInner()
+    transport = PeerCheckedTransport(
+        inner,  # type: ignore[arg-type]
+        lambda peer: False,
+        describe,
+        clock=clock,
+    )
+    await transport.serve(lambda reader, writer: None)
+    return inner.handler
+
+
+async def test_refusals_are_logged_at_most_once_a_second_and_the_next_line_counts_the_rest(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = _Clock()
+    handler = await _refusing_transport(monkeypatch, clock, "it runs inside")
+    writers = [_FakeWriter() for _ in range(5)]
+
+    with caplog.at_level(logging.WARNING, logger=_peers.__name__):
+        handler("reader", writers[0])
+        clock.now += 0.3
+        handler("reader", writers[1])
+        clock.now += 0.3
+        handler("reader", writers[2])
+        clock.now += 0.3
+        handler("reader", writers[3])
+        clock.now += 0.2
+        handler("reader", writers[4])
+
+    assert all(writer.closed for writer in writers)
+    assert [record.getMessage() for record in caplog.records] == [
+        "Refused a connection from process 41: it runs inside",
+        "Refused a connection from process 41 (3 refusals since the last line were "
+        "not logged): it runs inside",
+    ]
+
+
+async def test_each_reason_has_its_own_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = _Clock()
+    reasons = iter(["first reason", "second reason", "first reason"])
+    handler = await _refusing_transport(monkeypatch, clock, lambda peer: next(reasons))
+
+    with caplog.at_level(logging.WARNING, logger=_peers.__name__):
+        handler("reader", _FakeWriter())
+        handler("reader", _FakeWriter())
+        handler("reader", _FakeWriter())
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Refused a connection from process 41: first reason",
+        "Refused a connection from process 41: second reason",
+    ]
+
+
 async def test_a_refusal_is_logged_with_the_reason_the_function_gives(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
