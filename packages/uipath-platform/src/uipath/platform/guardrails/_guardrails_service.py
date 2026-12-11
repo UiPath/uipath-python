@@ -385,10 +385,53 @@ class GuardrailsService(BaseService):
             model_data["errorType"] = error_type.value
         if span_id:
             model_data["spanId"] = span_id
-        flagged_attachment_ids = response_data.get("flaggedAttachmentIds")
-        if isinstance(flagged_attachment_ids, list):
-            model_data["flaggedAttachmentIds"] = [
-                str(attachment_id) for attachment_id in flagged_attachment_ids
-            ]
+        for key in ("flaggedAttachmentIds", "inspectedAttachmentIds"):
+            attachment_ids = self._parse_attachment_ids(
+                response_data.get(key), key, guardrail_name
+            )
+            if attachment_ids is not None:
+                model_data[key] = attachment_ids
+        not_evaluated_reason = self._parse_not_evaluated_reason(
+            response_data.get("notEvaluatedReason"), guardrail_name
+        )
+        if not_evaluated_reason is not None:
+            model_data["notEvaluatedReason"] = not_evaluated_reason
 
         return GuardrailValidationResult.model_validate(model_data)
+
+    @classmethod
+    def _parse_attachment_ids(
+        cls, value: Any, key: str, guardrail_name: str
+    ) -> Optional[list[str]]:
+        """Read a list of attachment ids from a validate response field.
+
+        Returns None when the field is absent, null or not a list.
+        """
+        if isinstance(value, list):
+            return [str(attachment_id) for attachment_id in value]
+        if value is not None:
+            cls._log_malformed_field(key, value, guardrail_name)
+        return None
+
+    @classmethod
+    def _parse_not_evaluated_reason(
+        cls, value: Any, guardrail_name: str
+    ) -> Optional[str]:
+        """Read why a check passed without inspecting any supplied file.
+
+        Returns None when the field is absent, null, empty or not a string.
+        """
+        if isinstance(value, str):
+            return value or None
+        if value is not None:
+            cls._log_malformed_field("notEvaluatedReason", value, guardrail_name)
+        return None
+
+    @staticmethod
+    def _log_malformed_field(key: str, value: Any, guardrail_name: str) -> None:
+        logger.warning(
+            "Guardrail '%s' returned a malformed '%s' (%s); ignoring it.",
+            guardrail_name,
+            key,
+            type(value).__name__,
+        )

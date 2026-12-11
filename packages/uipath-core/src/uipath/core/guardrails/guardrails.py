@@ -46,8 +46,14 @@ class GuardrailValidationResult(BaseModel):
             for trace correlation. None when the response omits the header.
         flagged_attachment_ids: Ids of the attachments the guardrail service
             flagged as causing the violation. None when the response omits them.
+        inspected_attachment_ids: Ids of the supplied attachments whose content
+            the guardrail service inspected. None when the response does not say
+            (no attachments, an error result or an older service); an empty list
+            when it inspected none of them.
         error_type: Why the guardrail service could not complete the validation.
             None for every other result, including an unrecognised one.
+        not_evaluated_reason: Why the check passed without inspecting any of the
+            supplied files, e.g. ``noReadableFileContent``. None otherwise.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -68,10 +74,20 @@ class GuardrailValidationResult(BaseModel):
         alias="flaggedAttachmentIds",
         description="Ids of the attachments flagged by the guardrail service.",
     )
+    inspected_attachment_ids: Optional[list[str]] = Field(
+        default=None,
+        alias="inspectedAttachmentIds",
+        description="Ids of the attachments inspected by the guardrail service.",
+    )
     error_type: Optional[GuardrailValidationErrorType] = Field(
         default=None,
         alias="errorType",
         description="Why the guardrail service could not complete the validation.",
+    )
+    not_evaluated_reason: Optional[str] = Field(
+        default=None,
+        alias="notEvaluatedReason",
+        description="Why the check passed without inspecting any supplied file.",
     )
 
 
