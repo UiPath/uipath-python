@@ -473,10 +473,19 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 
 logger = logging.getLogger("e2e-job")
+
+
+def outcome_of(action):
+    try:
+        action()
+    except OSError as error:
+        return type(error).__name__
+    return "ok"
 
 
 @dataclass
@@ -492,6 +501,8 @@ class Input:
     names: str = ""
     directory: str = ""
     count: int = 0
+    path: str = ""
+    pid: int = 0
 
 
 async def sleep(input: Input) -> dict:
@@ -580,6 +591,37 @@ def main(input: Input) -> dict:
         logger.info("%s start pid=%s", input.key, os.getpid())
         time.sleep(input.seconds or 600)
         return {"pid": os.getpid()}
+    if input.mode == "read":
+        return {"outcome": outcome_of(lambda: open(input.path).read())}
+    if input.mode == "write":
+        return {"outcome": outcome_of(lambda: open(input.path, "w").write("written"))}
+    if input.mode == "list":
+        return {"outcome": outcome_of(lambda: os.listdir(input.path))}
+    if input.mode == "tempfile":
+        with tempfile.NamedTemporaryFile(delete=False) as made:
+            made.write(b"temporary")
+        return {"path": made.name}
+    if input.mode == "announce":
+        path = "pids-" + input.key + ".json"
+        with open(path + ".tmp", "w") as f:
+            json.dump({"worker": os.getpid()}, f)
+        os.replace(path + ".tmp", path)
+        deadline = time.time() + (input.seconds or 120)
+        while not os.path.exists("release-" + input.key):
+            if time.time() > deadline:
+                raise RuntimeError("the job was never released")
+            time.sleep(0.02)
+        return {"pid": os.getpid()}
+    if input.mode == "proc":
+        pid = input.pid or os.getppid()
+        return {
+            "outcome": outcome_of(
+                lambda: open("/proc/%d/%s" % (pid, input.name), "rb").read(1)
+            ),
+            "parent": os.getppid(),
+        }
+    if input.mode == "signal":
+        return {"outcome": outcome_of(lambda: os.kill(input.pid, 0))}
     if input.mode == "exit":
         os._exit(7)
     if input.mode == "chatty":

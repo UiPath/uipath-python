@@ -41,6 +41,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     worker_pids_of,
     write_module,
 )
+from uipath._cli._server_confinement import landlock_abi
 from uipath._cli._server_contract import (
     PythonJobSettings,
     PythonServerRunRequest,
@@ -1418,3 +1419,186 @@ async def test_a_forked_job_whose_supervisor_is_killed_takes_its_processes_with_
     finally:
         if pids and pid_alive(pids["child"]):
             kill_process(pids["child"])
+
+
+needs_landlock = pytest.mark.skipif(
+    not on_linux or landlock_abi() < 1, reason="the kernel offers no Landlock"
+)
+CONFINED = PythonJobSettings(confineFileAccess=True)
+
+
+@pytest.fixture(scope="module")
+def confining_supervisor() -> Iterator[SupervisorProcess]:
+    with running_supervisor(max_jobs=6, spares=2, env=FORK_ENV) as own:
+        yield own
+
+
+@pytest.fixture
+async def confining(
+    confining_supervisor: SupervisorProcess,
+) -> AsyncIterator[RecordingClient]:
+    async with RecordingClient(confining_supervisor.pipe_name) as connected:
+        info = await connected.proxy.GetServerInfo()
+        if info.workerModel != "fork":
+            pytest.skip("the fork template is not safe to use here")
+        yield connected
+
+
+async def run_in(
+    client: RecordingClient,
+    directory: Path,
+    number: int,
+    mode: str,
+    job: PythonJobSettings | None = CONFINED,
+    **extra: Any,
+) -> tuple[Any, dict[str, Any]]:
+    key = job_key(number)
+    result = await client.proxy.RunJob(
+        run_request(directory, key, mode, job=job, **extra)
+    )
+    outputs = client.results[key].outputArguments if key in client.results else {}
+    return result, outputs
+
+
+@pytest.fixture
+def two_directories(folder: Folders) -> tuple[Path, Path]:
+    first, second = folder("first"), folder("second")
+    (second / "secret.txt").write_text("secret")
+    return first, second
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_works_in_its_own_directory_and_not_in_its_neighbours(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first, second = two_directories
+    secret = str(second / "secret.txt")
+    info = await confining.proxy.GetServerInfo()
+
+    attempts: dict[str, tuple[str, dict[str, Any]]] = {
+        "read_own": ("read", {"path": str(first / "main.py")}),
+        "write_own": ("write", {"path": str(first / "written.txt")}),
+        "read_other": ("read", {"path": secret}),
+        "write_other": ("write", {"path": str(second / "written.txt")}),
+        "list_other": ("list", {"path": str(second)}),
+        "list_parent": ("list", {"path": str(first.parent)}),
+    }
+    answers = {}
+    for number, (name, (mode, extra)) in enumerate(attempts.items(), start=300):
+        result, outputs = await run_in(confining, first, number, mode, **extra)
+        assert result.reason == "completed", (name, result)
+        answers[name] = outputs["outcome"]
+    temp_result, temp_outputs = await run_in(confining, first, 310, "tempfile")
+    unconfined, unconfined_outputs = await run_in(
+        confining, first, 311, "read", job=None, path=secret
+    )
+
+    assert "file-confinement" in info.capabilities
+    assert answers == {
+        "read_own": "ok",
+        "write_own": "ok",
+        "read_other": "PermissionError",
+        "write_other": "PermissionError",
+        "list_other": "PermissionError",
+        "list_parent": "PermissionError",
+    }
+    assert (first / "written.txt").read_text() == "written"
+    assert not (second / "written.txt").exists()
+    assert temp_result.reason == "completed"
+    assert Path(temp_outputs["path"]).parent == first / "__uipath" / "tmp"
+    assert (unconfined.reason, unconfined_outputs["outcome"]) == ("completed", "ok")
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_that_runs_for_seconds_completes(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    started_at = time.monotonic()
+
+    result, _ = await run_in(confining, two_directories[0], 320, "sleep", seconds=2.5)
+
+    assert result.reason == "completed"
+    assert time.monotonic() - started_at >= 2.5
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_cannot_inspect_or_signal_another_job(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first_dir, second_dir = two_directories
+    first_key = job_key(330)
+    first = asyncio.ensure_future(
+        run_in(confining, first_dir, 330, "announce", seconds=60)
+    )
+    first_pid = (await read_pids(first_dir, first_key))["worker"]
+    try:
+        _, environ = await run_in(
+            confining, second_dir, 331, "proc", name="environ", pid=first_pid
+        )
+        _, maps = await run_in(
+            confining, second_dir, 332, "proc", name="maps", pid=first_pid
+        )
+        _, parent = await run_in(confining, second_dir, 333, "proc", name="environ")
+        _, signalled = await run_in(confining, second_dir, 334, "signal", pid=first_pid)
+        _, control = await run_in(
+            confining, second_dir, 335, "proc", job=None, name="environ", pid=first_pid
+        )
+    finally:
+        release_job(first_dir, first_key)
+    first_result, _ = await first
+
+    assert environ["outcome"] == "PermissionError"
+    assert maps["outcome"] == "PermissionError"
+    assert parent["outcome"] == "PermissionError"
+    assert control["outcome"] == "ok"
+    if landlock_abi() >= 6:
+        assert signalled["outcome"] == "PermissionError"
+    assert first_result.reason == "completed"
+    if memory_supported():
+        assert first_result.usage is not None
+        assert first_result.usage.peakMemoryMb is not None
+        assert first_result.usage.peakMemoryMb > 0
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_reads_and_writes_the_paths_its_description_names(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first, second = two_directories
+    secret = str(second / "secret.txt")
+    readable = PythonJobSettings(confineFileAccess=True, readablePaths=[str(second)])
+    writable = PythonJobSettings(confineFileAccess=True, writablePaths=[str(second)])
+
+    _, read_it = await run_in(confining, first, 340, "read", readable, path=secret)
+    _, write_it = await run_in(
+        confining, first, 341, "write", readable, path=str(second / "new.txt")
+    )
+    _, write_there = await run_in(
+        confining, first, 342, "write", writable, path=str(second / "new.txt")
+    )
+
+    assert read_it["outcome"] == "ok"
+    assert write_it["outcome"] == "PermissionError"
+    assert write_there["outcome"] == "ok"
+    assert (second / "new.txt").read_text() == "written"
+
+
+@pytest.mark.timeout(120)
+async def test_a_server_on_spawned_workers_refuses_a_confined_job(
+    project: Path,
+) -> None:
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            result = await client.proxy.RunJob(
+                run_request(project, job_key(350), "sleep", job=CONFINED)
+            )
+
+    assert "file-confinement" not in info.capabilities
+    assert (result.exitCode, result.reason) == (78, "confinement_unavailable")
