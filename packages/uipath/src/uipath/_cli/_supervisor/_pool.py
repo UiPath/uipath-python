@@ -75,6 +75,7 @@ class Worker:
     jobs_run: int = 0
     label: str = ""
     ready_since: float = 0.0
+    capabilities: frozenset[str] = frozenset()
 
 
 class WorkerUnavailable(RuntimeError):
@@ -109,6 +110,12 @@ def new_worker_identity() -> tuple[str, str]:
     """Return a new worker id and the private pipe name for it."""
     worker_id = uuid.uuid4().hex[:12]
     return worker_id, f"uipath-worker-{os.getpid()}-{worker_id}"
+
+
+async def _register_and_describe(proxy: Any) -> frozenset[str]:
+    await proxy.Register()
+    info = await proxy.GetServerInfo()
+    return frozenset(info.capabilities or ())
 
 
 async def attach(worker: Worker, timeout: float = WORKER_START_TIMEOUT_SECONDS) -> None:
@@ -146,8 +153,9 @@ async def attach(worker: Worker, timeout: float = WORKER_START_TIMEOUT_SECONDS) 
                     f"{timeout:g}s"
                 ) from last_error
             try:
-                await asyncio.wait_for(
-                    proxy.Register(), min(_ATTEMPT_TIMEOUT_SECONDS, remaining)
+                capabilities = await asyncio.wait_for(
+                    _register_and_describe(proxy),
+                    min(_ATTEMPT_TIMEOUT_SECONDS, remaining),
                 )
                 break
             except Exception as e:
@@ -158,6 +166,7 @@ async def attach(worker: Worker, timeout: float = WORKER_START_TIMEOUT_SECONDS) 
             await client.aclose()
         raise
     worker.client, worker.proxy = client, proxy
+    worker.capabilities = capabilities
     worker.label = f"worker {worker.worker_id}"
 
 
@@ -220,6 +229,7 @@ class WorkerPool:
         self._retiring: set[asyncio.Task[None]] = set()
         self._starting: asyncio.Future[None] | None = None
         self._closed = False
+        self._worker_capabilities: frozenset[str] = frozenset()
 
     @property
     def model(self) -> str:
@@ -230,6 +240,11 @@ class WorkerPool:
     def ready_count(self) -> int:
         """The number of idle, ready workers."""
         return len(self._ready)
+
+    @property
+    def worker_capabilities(self) -> frozenset[str]:
+        """The capabilities of the worker created most recently."""
+        return self._worker_capabilities
 
     async def start(self) -> None:
         """Start the factory and wait until the spares are ready.
@@ -397,6 +412,7 @@ class WorkerPool:
             self._creation_failed(error)
             return
         self._creating.discard(task)  # type: ignore[arg-type]
+        self._worker_capabilities = worker.capabilities
         if self._closed:
             self._retire(worker)
             return

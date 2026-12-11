@@ -83,6 +83,7 @@ class FakeWorkerProxy:
 class FakeSource:
     model = "spawn"
     ready_count = 0
+    worker_capabilities: frozenset[str] = frozenset()
 
     def __init__(self, survives_kill: bool = False) -> None:
         self.survives_kill = survives_kill
@@ -709,6 +710,32 @@ async def test_server_info_describes_the_pool_and_the_table(
     assert (await service.GetServerInfo()).readyWorkers == 1
     worker.proxy.finish()
     await outcome(run)
+
+
+async def test_get_server_info_lists_job_scope_when_the_workers_report_it(
+    source: FakeSource,
+) -> None:
+    source.worker_capabilities = frozenset({"job-scope"})
+    service = SupervisorService(source, max_jobs=3)
+
+    info = await service.GetServerInfo()
+
+    assert info.capabilities == [
+        "completion-reason",
+        "concurrent-jobs",
+        "force-stop",
+        "job-scope",
+    ]
+
+
+async def test_get_server_info_omits_job_scope_when_the_workers_do_not_report_it(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=3)
+
+    info = await service.GetServerInfo()
+
+    assert "job-scope" not in info.capabilities
 
 
 async def test_a_request_with_an_empty_job_key_runs_counts_and_cannot_be_stopped(

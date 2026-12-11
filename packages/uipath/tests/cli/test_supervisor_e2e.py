@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -461,6 +462,66 @@ async def test_a_worker_only_setting_reaches_the_job_and_not_under_its_prefixed_
             under_prefix = client.results[second_key].outputArguments
     assert plain["variable"] == "yes"
     assert under_prefix["variable"] is None
+
+
+SCOPE_SITECUSTOMIZE = """
+import contextlib
+import os
+
+from uipath._cli import _server_core
+
+
+@contextlib.asynccontextmanager
+async def scope():
+    with open(os.environ["PROBE_SCOPE_FILE"], "a") as f:
+        f.write(str(os.getpid()) + "\\n")
+    yield
+
+
+_server_core.register_job_scope_provider(scope)
+"""
+
+
+@pytest.mark.timeout(120)
+async def test_the_supervisor_reports_no_job_scope_without_a_provider() -> None:
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+    assert "job-scope" not in info.capabilities
+
+
+@pytest.mark.timeout(120)
+async def test_a_scope_registered_at_worker_start_is_reported_and_entered(
+    project: Path, tmp_path: Path
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(SCOPE_SITECUSTOMIZE)
+    scope_file = tmp_path / "scope.txt"
+    inherited = os.environ.get("PYTHONPATH")
+    worker_path = str(hooks) if not inherited else str(hooks) + os.pathsep + inherited
+    with running_supervisor(
+        max_jobs=1,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+            "UIPATH_SERVER_WORKER_ENV_PYTHONPATH": worker_path,
+            "PROBE_SCOPE_FILE": str(scope_file),
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            result = await client.proxy.RunJob(
+                run_request(project, job_key(95), "env", name="PROBE_SCOPE_FILE")
+            )
+        supervisor_pid = own.process.pid
+    assert "job-scope" in info.capabilities
+    assert result.reason == "completed"
+    lines = scope_file.read_text().splitlines()
+    assert len(lines) == 1
+    assert lines[0] != str(supervisor_pid)
 
 
 @pytest.mark.timeout(120)

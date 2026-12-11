@@ -60,6 +60,7 @@ class FakeFactory:
         self.most_in_flight = 0
         self.started = False
         self.closed = False
+        self.capabilities: frozenset[str] = frozenset()
         self._failures: list[Exception] = []
 
     @property
@@ -94,6 +95,7 @@ class FakeFactory:
         worker.client = FakeClient(tree, self.exits_on_detach)
         worker.proxy = object()
         worker.label = f"worker {worker_id}"
+        worker.capabilities = self.capabilities
         if self.dead_on_arrival:
             tree.exit(1)
         self.workers.append(worker)
@@ -480,6 +482,19 @@ async def test_the_relay_forwards_to_its_target_only() -> None:
     assert recorder.logs == ["log"]
     assert await relay.SetResult("result") is True
     assert await relay.GetUserAccessToken("request") == "token"
+
+
+async def test_the_pool_reports_the_capabilities_of_its_newest_worker(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    factory.capabilities = frozenset({"job-scope"})
+    pool = make_pool(factory, spares=1)
+    assert pool.worker_capabilities == frozenset()
+
+    await pool.start()
+
+    assert pool.worker_capabilities == frozenset({"job-scope"})
 
 
 async def test_attach_gives_up_when_the_worker_process_dies(

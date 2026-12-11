@@ -48,6 +48,11 @@ class WorkerSource(Protocol):
         """The number of idle, ready workers."""
         ...
 
+    @property
+    def worker_capabilities(self) -> frozenset[str]:
+        """The capabilities of the workers the source creates."""
+        ...
+
     async def acquire(self) -> Worker:
         """Hand out a worker."""
         ...
@@ -127,6 +132,13 @@ class SupervisorService(IPythonRuntimeServer):
     async def GetServerInfo(self) -> PythonServerInfo:
         """Describe the server, its capacity and what it runs now."""
         running = len(self._jobs)
+        capabilities = [
+            Capability.COMPLETION_REASON,
+            Capability.CONCURRENT_JOBS,
+            Capability.FORCE_STOP,
+        ]
+        if Capability.JOB_SCOPE in self._source.worker_capabilities:
+            capabilities.append(Capability.JOB_SCOPE)
         return PythonServerInfo(
             protocolVersion=PROTOCOL_VERSION,
             runtimeVersion=runtime_version(),
@@ -134,11 +146,7 @@ class SupervisorService(IPythonRuntimeServer):
             maxConcurrentJobs=self._max_jobs,
             runningJobs=running,
             readyWorkers=min(self._source.ready_count, self._max_jobs - running),
-            capabilities=[
-                Capability.COMPLETION_REASON,
-                Capability.CONCURRENT_JOBS,
-                Capability.FORCE_STOP,
-            ],
+            capabilities=capabilities,
         )
 
     async def RunJob(
