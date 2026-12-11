@@ -386,6 +386,31 @@ and already open descriptors need separate controls. On ABI 5 and later the work
 the device-control right on all path grants. ABI 6 and later also restrict signals
 and abstract Unix socket connections outside the worker's Landlock domain.
 
+### Who may connect
+
+The supervisor's pipe and each worker's pipe are unix sockets of the one Unix user that also runs
+every job, and file confinement does not restrict connecting to them. The server therefore checks
+who is at the other end of each connection, on Linux, by the process id the kernel records for the
+peer of a unix socket.
+
+The supervisor's pipe serves any process of the user that does not run inside the server: the
+supervisor itself and every process that is not among its descendants. A process runs inside the
+server when the parent pids, read from `/proc`, lead from it to the supervisor. A process that a
+job detaches (a fork, `setsid`, another fork, the intermediate processes ending) is adopted by the
+supervisor, which makes itself a child subreaper at start, so it is still found. The supervisor
+reaps the ended processes it adopts every 5 seconds, and never one it started and waits for
+itself: the fork template and the spawned workers are kept in a registry until their exit has been
+seen. A connection from a process inside the server, or from one whose pid cannot be read, is
+closed and logged. A supervisor that cannot become a subreaper logs a warning and serves every
+process of the user, since it can no longer tell which ones run inside it.
+
+A worker's pipe serves its supervisor only: the worker compares the peer's pid with the
+supervisor's, which a spawned worker takes from `--parent-pid` and a forked worker from the
+template (the template's parent). It never reads `/proc`, which a confined worker cannot.
+
+Both checks are Linux only. On Windows and macOS every process of the user can connect to the
+supervisor's pipe and to a worker's pipe.
+
 ## 5. A job from start to end in the supervised server
 
 ### Admission and dispatch
@@ -841,6 +866,7 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_supervisor/_worker.py` | Worker IPC service, attachment and shutdown. | |
 | `_supervisor/_preload_check.py` | Fork check, per-module measurements and report. | Imported only by `--check-preload`. |
 | `_supervisor/_process_tree.py` | Starting a process and ending its tree (process group, job object). | |
+| `_supervisor/_peers.py` | The pid of a unix socket's peer, descent from a process, the subreaper and its reaper, `PeerCheckedTransport`. | Job-running code. |
 | `_supervisor/_linux_proc.py` | Reading a process's state and start time from `/proc` (Linux). | Anything from this package. |
 | `_supervisor/_resources.py` | Reading private memory. | |
 | `_supervisor/_peer_credentials.py` | Linux peer PID for the forked worker output socket. | |
