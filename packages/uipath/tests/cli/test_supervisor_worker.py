@@ -247,6 +247,57 @@ async def test_a_worker_reports_the_detach_of_its_supervisor(pipe: str) -> None:
     assert detached.is_set() is True
 
 
+async def _detach_while_the_parent_is(
+    monkeypatch: pytest.MonkeyPatch, pipe: str, gone: bool, forked: bool
+) -> list[str]:
+    parent = os.getppid()
+    ended: list[str] = []
+    parent_gone = threading.Event()
+    monkeypatch.setattr(_worker, "_end_own_tree", lambda: ended.append("ended"))
+    monkeypatch.setattr(
+        os, "getppid", lambda: parent + 1 if parent_gone.is_set() else parent
+    )
+
+    def on_detach() -> None:
+        if gone:
+            parent_gone.set()
+
+    thread = _serve_in_background(
+        pipe, on_detach=on_detach, parent_pid=parent, forked=forked
+    )
+    await with_proxy(pipe, lambda proxy: proxy.Register())
+    await asyncio.to_thread(thread.join, 10)
+    assert thread.is_alive() is False
+    return ended
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+async def test_a_spawned_worker_ends_its_tree_at_detach_when_its_supervisor_is_gone(
+    monkeypatch: pytest.MonkeyPatch, pipe: str
+) -> None:
+    ended = await _detach_while_the_parent_is(monkeypatch, pipe, True, False)
+
+    assert ended == ["ended"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+async def test_a_forked_worker_returns_at_detach_when_its_template_is_gone(
+    monkeypatch: pytest.MonkeyPatch, pipe: str
+) -> None:
+    ended = await _detach_while_the_parent_is(monkeypatch, pipe, True, True)
+
+    assert ended == []
+
+
+@pytest.mark.parametrize("forked", [False, True])
+async def test_a_worker_returns_normally_at_detach_while_its_parent_exists(
+    monkeypatch: pytest.MonkeyPatch, pipe: str, forked: bool
+) -> None:
+    ended = await _detach_while_the_parent_is(monkeypatch, pipe, False, forked)
+
+    assert ended == []
+
+
 async def test_run_worker_passes_the_parent_pid_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

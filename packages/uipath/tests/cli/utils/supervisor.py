@@ -504,6 +504,19 @@ def main(input: Input) -> dict:
                 raise RuntimeError("the job was never released")
             time.sleep(0.02)
         return {"pid": os.getpid()}
+    if input.mode == "hook":
+        import atexit
+
+        marker = os.path.join(input.directory, "hook-" + input.key)
+        atexit.register(lambda: open(marker, "w").write("ran"))
+        open(os.path.join(input.directory, "started-" + input.key), "w").close()
+        deadline = time.time() + (input.seconds or 120)
+        while not os.path.exists("release-" + input.key):
+            if time.time() > deadline:
+                raise RuntimeError("the job was never released")
+            time.sleep(0.02)
+        sys.stdout.write("last-" + input.key)
+        return {"pid": os.getpid()}
     if input.mode == "block":
         child = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(600)"]

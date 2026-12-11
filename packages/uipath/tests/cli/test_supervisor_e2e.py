@@ -869,6 +869,38 @@ async def test_jobs_keep_running_after_the_template_is_killed(
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_a_forked_worker_flushes_and_runs_its_exit_hooks_when_its_template_is_gone(
+    folder: Folders, tmp_path: Path
+) -> None:
+    key = job_key(255)
+    hook_marker = tmp_path / f"hook-{key}"
+    with running_supervisor(max_jobs=2, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            job = asyncio.ensure_future(
+                client.proxy.RunJob(
+                    run_request(
+                        folder(key),
+                        key,
+                        "hook",
+                        stream=False,
+                        directory=str(tmp_path),
+                    )
+                )
+            )
+            await until((tmp_path / f"started-{key}").exists, 30)
+            (template,) = template_pids(own)
+            end_process(template)
+            await until(lambda: not pid_alive(template), 30)
+            release_job(folder(key), key)
+            result = await job
+        await until(hook_marker.exists, 30, "the exit hook never ran")
+        await until(lambda: f"last-{key}" in own.output(), 30, "the last line was lost")
+    assert result.reason == "completed"
+    assert hook_marker.read_text() == "ran"
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_an_unsafe_preload_makes_the_server_use_spares(
     tmp_path: Path, project: Path
 ) -> None:
