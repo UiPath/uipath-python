@@ -144,8 +144,9 @@ are camelCase on the wire. `PROTOCOL_VERSION` is 2.
 | `job` | `PythonJobSettings`, the typed description of the job. |
 | `userVariables` | Variables from the user; they override those derived from `job`. |
 
-Text in `args` that cannot be split (an unmatched quote) is not answered as a bad request: the HTTP
-server answers 500 and the IPC call fails.
+Text in `args` that cannot be split (an unmatched quote) is not answered as a bad request. The HTTP
+server answers 500 and the inline server's IPC call fails; the supervised server answers `failed`
+with exit code 1 and ends the worker that tried to run it.
 
 The pair `jobKey` and `resumeVersion` identifies one attempt; the server names it `jobKey` or
 `jobKey-resumeVersion`. A stop for the first attempt never reaches a resumed attempt. The supervised
@@ -304,13 +305,14 @@ behavior it announces, and should ignore capability strings it does not know.
    prints them line by line, each prefixed `[job <name>]`, `[worker <id>]` or `[fork template]`
    (`OutputHub`). Printing is best effort: the hub queues at most 10,000 lines and 16 MiB of
    characters, drops what does not fit, and prints how many lines were dropped once there is room
-   again; at close it waits up to 5 s for the queue to drain. A line whose end has not arrived yet
-   is printed under the job it arrived under, even when the worker has since moved to another job.
-   The job's logs, its result and its access-token renewals travel over `IPythonJobApi`: while the
-   job runs, the worker's calls go to a relay in the supervisor (`JobApiRelay`) that forwards them
-   to the client's callback. While the worker has no job, or no client is attached, the relay drops
-   `SendLog`, answers False to `SetResult` and fails `GetUserAccessToken` with a `RuntimeError`. A
-   client that sets `streamOutputOverIpc` needs a GUID `jobKey`, or the job fails.
+   again; at close it waits up to 5 s for the outputs to end and up to 5 s more for the queue to
+   drain. A line whose end has not arrived yet is printed under the job it arrived under, even when
+   the worker has since moved to another job. The job's logs, its result and its access-token
+   renewals travel over `IPythonJobApi`: while the job runs, the worker's calls go to a relay in the
+   supervisor (`JobApiRelay`) that forwards them to the client's callback. While the worker has no
+   job, or no client is attached, the relay drops `SendLog`, answers False to `SetResult` and fails
+   `GetUserAccessToken` with a `RuntimeError`. A client that sets `streamOutputOverIpc` needs a GUID
+   `jobKey`, or the job fails.
 7. **Running and sampling.** The supervisor forwards `RunJob` to the worker. While it runs, a
    sampler reads the worker tree's memory (section 8).
 8. **Result.** The supervisor builds the result from the worker's exit code, error and reason,
@@ -387,14 +389,14 @@ only after its thread has exited.
 
 **What is ended.** A worker's tree is the worker and every process it started. On Linux it is the
 worker's process group: spare workers start with `start_new_session`, forked workers call
-`os.setsid()`. The supervisor lists the group's members from `/proc`, reading each process's name as
-bytes so that a process is listed whatever its name contains, and ends them with `SIGKILL` of the
-group; a process that leaves the group is not part of the tree. For a forked worker the template,
-which reaps only the workers it forked, ends the group at the moment it reaps the worker. On Windows
-the tree is a job object with kill-on-close: the process starts suspended, is assigned to the job
-and then resumed, so it cannot start a child outside the job. The job's members are listed through
-the job object, and a kill terminates the job with exit code 137. Closing the job's handle ends
-everything left in it.
+`os.setsid()`. The supervisor lists the group's members from `/proc`, reading each process's stat
+line as bytes so that a process is listed whatever its name contains, and ends them with `SIGKILL`
+of the group; a process that leaves the group is not part of the tree. For a forked worker the
+template, which reaps only the workers it forked, ends the group at the moment it reaps the worker.
+On Windows the tree is a job object with kill-on-close: the process starts suspended, is assigned to
+the job and then resumed, so it cannot start a child outside the job. The job's members are listed
+through the job object, and a kill terminates the job with exit code 137. Closing the job's handle
+ends everything left in it.
 
 **Client disconnect.** When the call of a `RunJob` is cancelled, the supervisor stops caring about
 its result: it detaches the relay, sends a graceful stop (up to `stop_timeout`), kills the tree,
@@ -409,7 +411,8 @@ drains. The process prints `Shutting down` and exits with code 0.
 **Supervisor killed.** On Windows every worker's tree is in a job object with kill-on-close, so all
 its processes end when the supervisor's handles close. A worker does not check its parent there; one
 whose connection closes exits with `os._exit(143)` at the latest `STOP_GRACE_SECONDS` later, even
-when a job is stuck. Elsewhere a worker watches its parent until its first call arrives and the
+when a job is stuck. A worker that no call has reached within `ATTACH_TIMEOUT_SECONDS` exits on
+every platform. Elsewhere a worker watches its parent until its first call arrives and the
 connection to the supervisor after that. Before the first call it checks every 0.5 s that its parent
 is still the process that started it, and it exits when that is not so or when
 `ATTACH_TIMEOUT_SECONDS` (300 s) have passed. After the first call the parent is not checked: when
@@ -418,7 +421,7 @@ ends its own process group with `SIGKILL` (or calls `os._exit(143)` if it is not
 Otherwise a job that keeps the shutdown from finishing is ended the same way after
 `STOP_GRACE_SECONDS`. A forked worker that ends while its parent is no longer the template ends its
 own process group in the same way as it exits. The template ends when its control socket closes. A
-process that a job moved out of the worker's process group is not ended.
+process that a job moved out of the worker's process group is not ended on Linux and macOS.
 
 ## 7. Preloading and fork safety
 
@@ -534,12 +537,12 @@ flags (`sys.flags`), its warning options (`sys.warnoptions`) and every `-X` opti
 
 A variable named `UIPATH_SERVER_WORKER_ENV_<NAME>`, with a `<NAME>` that is not empty, is a setting
 for the processes that run jobs. With `--supervisor` the supervisor removes it from its own
-environment when it starts, so it acts on no process that reads it, and sets `<NAME>` to its value
-over the inherited one in every process that runs jobs: each spare worker and the fork template,
-and so every forked worker. A job sees `<NAME>`, not the prefixed variable, and a prefixed variable
-in a job's own environment has no effect, because only the supervisor reads the prefix, once, at
-start. A variable that is exactly the prefix is removed and ignored. The supervisor logs the names
-of these settings at start, not their values.
+environment when it starts, so no process it starts inherits it, and sets `<NAME>` to its value over
+the inherited one in every process that runs jobs: each spare worker and the fork template, and so
+every forked worker. A job sees `<NAME>`, not the prefixed variable, and a prefixed variable in a
+job's own environment has no effect, because only the supervisor reads the prefix, once, at start. A
+variable that is exactly the prefix is removed and ignored. The supervisor logs the names of these
+settings at start, not their values.
 
 The supervisor serves the pipe only after its spare workers are ready. It then prints
 `Supervisor listening on pipe '<name>' (<model> workers, up to <n> jobs at once)`.
