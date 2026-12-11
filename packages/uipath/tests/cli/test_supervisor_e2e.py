@@ -29,6 +29,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     no_workers_of,
     output_path,
     pid_alive,
+    python_path_with,
     read_pids,
     release_job,
     run_request,
@@ -800,6 +801,41 @@ async def test_each_forked_job_runs_in_a_process_of_its_own(folder: Folders) -> 
     assert own.process.pid not in pids
     assert len(template_pids(own)) == 1
     assert not set(template_pids(own)) & set(pids)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_forked_worker_runs_the_job_inside_the_scope_from_a_worker_only_path(
+    project: Path, tmp_path: Path
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(SCOPE_SITECUSTOMIZE)
+    scope_file = tmp_path / "scope.txt"
+    prefixed = "UIPATH_SERVER_WORKER_ENV_PYTHONPATH"
+    key = job_key(96)
+    with running_supervisor(
+        max_jobs=1,
+        spares=1,
+        env={
+            **FORK_ENV,
+            prefixed: python_path_with(hooks),
+            "PROBE_SCOPE_FILE": str(scope_file),
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            result = await client.proxy.RunJob(
+                run_request(project, key, "env", name=prefixed)
+            )
+            outputs = client.results[key].outputArguments
+        supervisor_pid = own.process.pid
+    assert info.workerModel == "fork"
+    assert "job-scope" in info.capabilities
+    assert result.reason == "completed"
+    assert outputs["variable"] is None
+    assert outputs["pid"] != supervisor_pid
+    assert scope_file.read_text().splitlines() == [str(outputs["pid"])]
 
 
 @linux_only
