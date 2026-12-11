@@ -146,7 +146,8 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     """
     job = request.job
     if job is None:
-        return request.environmentVariables
+        environment = request.environmentVariables
+        return environment if isinstance(environment, dict) else {}
     return _merged(
         request.environmentVariables or {},
         _early(request, job),

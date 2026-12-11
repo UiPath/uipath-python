@@ -458,3 +458,10 @@ def test_elsewhere_names_that_differ_in_case_stay_separate(
 
     assert env["My_Setting"] == "host"
     assert env["MY_SETTING"] == "user"
+
+
+def test_an_untyped_request_with_a_null_variable_map_has_an_empty_environment() -> None:
+    request = PythonServerRunRequest(command="run")
+    request.environmentVariables = None  # type: ignore[assignment]
+
+    assert job_environment(request) == {}
