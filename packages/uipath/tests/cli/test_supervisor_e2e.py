@@ -1220,6 +1220,8 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
     assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
     start = baseline.usage.peakMemoryMb
     a_key, b_key = job_key(172), job_key(173)
+    b_task = start_gated(client, folder, b_key)
+    await until(started(client, b_key), 30)
     started_at = time.monotonic()
     a_task = asyncio.ensure_future(
         client.proxy.RunJob(
@@ -1233,7 +1235,6 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
             )
         )
     )
-    b_task = start_gated(client, folder, b_key)
     a = await a_task
     a_elapsed = time.monotonic() - started_at
     assert b_task.done() is False
