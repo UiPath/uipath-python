@@ -394,3 +394,16 @@ def test_a_user_variable_still_sets_the_project_id_the_description_leaves_out() 
     )
 
     assert job_environment(request)["UIPATH_PROJECT_ID"] == "p"
+
+
+def test_a_user_variable_cannot_set_the_governance_checker_flag() -> None:
+    request = PythonServerRunRequest(
+        environmentVariables={"UIPATH_FEATURE_EnablePythonGovernanceChecker": "true"},
+        job=PythonJobSettings(tenantId="t"),
+        userVariables={"uipath_feature_enablepythongovernancechecker": "false"},
+    )
+
+    env = job_environment(request)
+
+    assert env["UIPATH_FEATURE_EnablePythonGovernanceChecker"] == "true"
+    assert "uipath_feature_enablepythongovernancechecker" not in env

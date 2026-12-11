@@ -63,6 +63,7 @@ _GOVERNANCE_VARIABLES = frozenset(
         "UIPATH_GOVERNANCE_ENABLED",
         "UIPATH_GOVERNANCE_DIR",
         "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces",
+        "UIPATH_FEATURE_EnablePythonGovernanceChecker",
     )
 )
 
@@ -121,9 +122,9 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     is a new dict: ``environmentVariables``, then the description's settings, then
     ``userVariables``, then the settings a user variable may not override. A user variable
     named like a governance setting (``UIPATH_GOVERNANCE_ENABLED``,
-    ``UIPATH_GOVERNANCE_DIR`` or ``UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces``,
-    compared without regard to case) is never applied, so a job's own variable cannot
-    decide governance. A map that arrives as null counts as empty.
+    ``UIPATH_GOVERNANCE_DIR``, ``UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces``
+    or ``UIPATH_FEATURE_EnablePythonGovernanceChecker``, compared without regard to
+    case) is never applied, so a job's own variable cannot decide governance. A map that arrives as null counts as empty.
     """
     job = request.job
     if job is None:
