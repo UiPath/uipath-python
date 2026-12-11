@@ -14,8 +14,14 @@ In both models every write carries the project lock key in the
 ``x-uipath-sw-lockkey`` header. A lock the same user already holds (an open
 Studio Web tab, a previous CLI run) is renewed and reused, never released, so
 the other session keeps it once the push is done.
+
+A lock lives for ``LockExpirationTimeInSeconds`` (60 s by default) and is
+extended by repeating the acquisition request with the same key. The session
+renews on the designer's cadence; once a renewal fails, further writes refuse
+to go out rather than run without a lock.
 """
 
+import asyncio
 import logging
 import os
 import uuid
@@ -39,6 +45,11 @@ LEGACY_LOCK_API_VERSION = "2"
 LEGACY_LOCK_ACQUIRE_PATH = "dummy-uuid-Shared"
 EMPTY_GUID = "00000000-0000-0000-0000-000000000000"
 LOCK_CONFLICT_STATUS_CODES = (409, 423)
+# Studio Web's default ``LockExpirationTimeInSeconds``; the designer renews at
+# 0.8 of it and retries a failed renewal after half of what is left.
+LOCK_LEASE_SECONDS = 60.0
+LOCK_RENEW_INTERVAL_SECONDS = 0.8 * LOCK_LEASE_SECONDS
+LOCK_RENEW_RETRY_SECONDS = (LOCK_LEASE_SECONDS - LOCK_RENEW_INTERVAL_SECONDS) / 2
 
 LOCK_UNAVAILABLE_MESSAGE = (
     "The project is locked by another user or session (for example an open "
@@ -101,6 +112,10 @@ class LockProvider(Protocol):
         """Acquire (or renew) the project lock and return its keys."""
         ...
 
+    async def renew(self, lock_info: LockInfo) -> None:
+        """Extend the lease of the keys ``acquire`` returned."""
+        ...
+
     async def release(self, lock_info: LockInfo) -> None:
         """Release the keys ``acquire`` returned; a no-op for a borrowed lock."""
         ...
@@ -146,6 +161,8 @@ class ServerDrivenLockProvider:
         # belongs to another session of the same user, so release() leaves it.
         self._borrowed = False
         self._shared_only = True
+        # The key the acquisition PUT was made with; repeating it renews.
+        self._lock_key: Optional[str] = None
 
     def _query(self, **extra: str) -> dict[str, str]:
         # The server builds the solution identifier from `sId`; a solution-linked
@@ -192,7 +209,10 @@ class ServerDrivenLockProvider:
             self._borrowed = False
             self._shared_only = True
             lock_key = str(uuid.uuid4())
+        self._lock_key = lock_key
+        return await self._put(lock_key)
 
+    async def _put(self, lock_key: str) -> LockInfo:
         try:
             response = await self._uipath.api_client.request_async(
                 "PUT",
@@ -212,6 +232,12 @@ class ServerDrivenLockProvider:
             project_lock_key=keys_by_type.get("Project"),
             solution_lock_key=keys_by_type.get("Solution"),
         )
+
+    async def renew(self, lock_info: LockInfo) -> None:
+        """Repeat the acquisition PUT: the same key extends every lock it granted."""
+        if self._lock_key is None:
+            raise RuntimeError("renew() called before acquire()")
+        await self._put(self._lock_key)
 
     async def release(self, lock_info: LockInfo) -> None:
         """Delete every key acquired; skipped for a borrowed lock."""
@@ -285,6 +311,22 @@ class ClientDrivenLockProvider:
             )
         return lock_info
 
+    async def renew(self, lock_info: LockInfo) -> None:
+        """``PUT /Lock/{key}`` locks for a minute, or extends a lock held with that key."""
+        key = lock_info.project_lock_key
+        if not key:
+            raise RuntimeError("renew() called without a project lock key")
+        try:
+            await self._uipath.api_client.request_async(
+                "PUT",
+                url=f"{self._base_url}/{quote(key, safe='')}",
+                scoped="org",
+                params={"api-version": LEGACY_LOCK_API_VERSION},
+            )
+        except EnrichedException as e:
+            raise_if_lock_conflict(e)
+            raise
+
     async def release(self, lock_info: LockInfo) -> None:
         """Delete the project key acquired; skipped for a borrowed lock."""
         if self._borrowed:
@@ -298,6 +340,28 @@ class ClientDrivenLockProvider:
             scoped="org",
             params={"api-version": LEGACY_LOCK_API_VERSION},
         )
+
+
+async def renew_lock_until_cancelled(
+    provider: LockProvider, lock_info: LockInfo
+) -> None:
+    """Renew the lease on the designer's cadence until cancelled.
+
+    A conflict means another session took the lock, so renewal stops at once.
+    Any other failure is retried once within the remaining lease; a second
+    failure ends renewal with that error. The caller checks the task before
+    each write and refuses to write once renewal has ended.
+    """
+    while True:
+        await asyncio.sleep(LOCK_RENEW_INTERVAL_SECONDS)
+        try:
+            await provider.renew(lock_info)
+        except ProjectLockUnavailableError:
+            raise
+        except Exception as e:
+            logger.debug("Lock renewal failed (%s); retrying once.", type(e).__name__)
+            await asyncio.sleep(LOCK_RENEW_RETRY_SECONDS)
+            await provider.renew(lock_info)
 
 
 async def create_lock_provider(
