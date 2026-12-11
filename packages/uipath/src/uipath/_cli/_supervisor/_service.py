@@ -17,6 +17,7 @@ from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
     EXIT_CODE_MEMORY_LIMIT,
+    EXIT_CODE_REFUSED,
     EXIT_CODE_STOPPED,
     PROTOCOL_VERSION,
     SERVER_COMMANDS,
@@ -108,6 +109,10 @@ class _Job:
     over_limit: str | None = None
     ending: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _confines(request: PythonServerRunRequest) -> bool:
+    return request.job is not None and request.job.confineFileAccess is True
 
 
 def _read_outcome(call: "asyncio.Future[Any]") -> None:
@@ -203,6 +208,8 @@ class SupervisorService(IPythonRuntimeServer):
         ]
         if Capability.JOB_SCOPE in self._source.worker_capabilities:
             capabilities.append(Capability.JOB_SCOPE)
+        if Capability.FILE_CONFINEMENT in self._source.worker_capabilities:
+            capabilities.append(Capability.FILE_CONFINEMENT)
         return PythonServerInfo(
             protocolVersion=PROTOCOL_VERSION,
             runtimeVersion=self._admission.runtime_version,
