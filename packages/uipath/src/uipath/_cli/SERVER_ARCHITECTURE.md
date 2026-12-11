@@ -660,6 +660,41 @@ one restart attempt per creation. If startup fails, the template is unsafe or re
 `GetServerInfo.workerModel` then reports `spawn`. Existing forked workers remain single-use.
 Loss of the template alone does not stop jobs already running.
 
+**Checking the preload.** `uipath server --check-preload` answers before shipping whether the
+template would fork, and names the module that is responsible when it would not. It runs
+`_supervisor/_preload_check.py` in a child interpreter that has the environment the template gets,
+the worker-only settings included, so what the calling process has imported does not count. The
+child does what the template does, in the same order: it initializes the runtime factories, imports
+each name of `preload_module_names(not_fork_safe_modules())` in turn, then `WORKER_MODULES`, reported
+as the entry `(worker modules)`. A name that is not installed is reported as not imported, and so is
+one that raises `ImportError`; neither fails the check. Any other exception ends the child and the
+command.
+
+Per module the report gives the seconds the import took and what it added: native threads, open
+sockets, child processes and resident memory. While a module is imported an audit hook records the
+innermost frame outside the standard library that started a thread, opened a socket or started a
+process, as `path:line (event)`. A native thread started by compiled code raises no event; it shows
+in the count only. The counts of threads and sockets come from the functions the template uses for
+its `ready` report.
+
+The verdict is the template's own rule, `fork_blockers` in `_supervisor/_template.py`, which the
+supervisor applies to the `ready` report as well: exactly 1 thread, 0 open sockets and none of the
+not fork safe modules loaded. The check then forks once; the forked process collects garbage, logs a
+line, starts and joins a thread and exits, and it must exit with 0 within 30 s. Fork safe means the
+rule holds and that fork worked. Child processes are reported and not judged. Each failed condition
+is a sentence in `problems` that names the modules whose import added the thread or the socket.
+
+The exit code is 0 when the preload is fork safe or when the platform is not Linux, where workers
+are never forked and nothing is checked; 1 when it is not fork safe; 2 when no report could be
+produced, with the reason on stderr. `--json` prints the report as one JSON object and nothing else
+on stdout. The option cannot be combined with `--supervisor`, `--worker`, `--fork-template`,
+`--ipc-pipe` or an HTTP option.
+
+The check sees the entry points of whatever is installed in its environment, so a package that
+registers modules in `uipath.preload` runs it in its own CI on Linux. When it fails, remove the
+thread or the socket that the module's import creates, or register the module in
+`uipath.preload.not_fork_safe` so the template leaves it out.
+
 ## 8. Memory limit and usage
 
 A positive integer `job.memoryLimitMb` requests a **sampled limit on private memory**.
