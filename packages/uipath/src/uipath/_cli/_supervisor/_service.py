@@ -151,7 +151,12 @@ class SupervisorService(IPythonRuntimeServer):
                 and pausing admission. The job still holds its slot until exit.
             admission: The check applied to every request, by default an
                 ``Admission`` for this process's runtime version.
+            memory: Measures the private bytes of a set of processes; None means
+                memory is neither sampled nor limited.
+            memory_poll_seconds: Seconds between two samples of a running job.
         """
+        self._memory = memory
+        self._memory_poll_seconds = memory_poll_seconds
         self._admission = (
             admission if admission is not None else Admission(runtime_version())
         )
