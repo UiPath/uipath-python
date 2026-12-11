@@ -632,9 +632,12 @@ class StudioClient:
             try:
                 await provider.release(lock_info)
             except Exception as e:
+                # The exception text carries the DELETE URL and with it a lock
+                # key that stays valid until expiry: report only what failed.
+                status = getattr(e, "status_code", None)
                 logger.warning(
-                    "Could not release the Studio Web project lock; it expires on its own: %s",
-                    e,
+                    "Could not release the Studio Web project lock (%s); it expires on its own.",
+                    f"HTTP {status}" if status else type(e).__name__,
                 )
 
     async def _get_project_details(self) -> dict[str, Any]:

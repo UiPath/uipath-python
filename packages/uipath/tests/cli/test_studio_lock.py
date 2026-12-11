@@ -1,9 +1,9 @@
-# type: ignore
 """Studio Web project locking: server-driven and client-driven providers behind StudioClient.lock_session()."""
 
 import re
 from unittest.mock import patch
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -15,6 +15,7 @@ from uipath._cli._utils._studio_lock import (
 from uipath._cli._utils._studio_project import StudioClient
 from uipath.platform.common import UiPathConfig
 from uipath.platform.constants import HEADER_SW_LOCK_KEY
+from uipath.platform.errors import EnrichedException
 
 BASE_URL = "https://cloud.uipath.com/organization"
 PROJECT_ID = "proj-1"
@@ -52,14 +53,16 @@ def _studio_env(mock_env_vars):
     UiPathConfig.studio_solution_id = None
 
 
-def mock_server_driven_tenant(httpx_mock: HTTPXMock, solution_id: str = SOLUTION_ID):
+def mock_server_driven_tenant(
+    httpx_mock: HTTPXMock, solution_id: str | None = SOLUTION_ID
+) -> None:
     httpx_mock.add_response(url=CONFIGURATION_URL, json=SERVER_DRIVEN_CONFIGURATION)
     httpx_mock.add_response(
         url=PROJECT_URL, json={"solutionId": solution_id, "projectType": "Function"}
     )
 
 
-def mock_locked_write(httpx_mock: HTTPXMock, lock_key: str):
+def mock_locked_write(httpx_mock: HTTPXMock, lock_key: str) -> None:
     httpx_mock.add_response(
         method="DELETE",
         url=DELETE_ITEM_URL,
@@ -68,7 +71,9 @@ def mock_locked_write(httpx_mock: HTTPXMock, lock_key: str):
     )
 
 
-def requests_to(httpx_mock: HTTPXMock, method: str, path_prefix: str):
+def requests_to(
+    httpx_mock: HTTPXMock, method: str, path_prefix: str
+) -> list[httpx.Request]:
     return [
         r
         for r in httpx_mock.get_requests()
@@ -231,13 +236,14 @@ class TestServerDrivenLocking:
                 pass
 
         assert len(requests_to(httpx_mock, "DELETE", LOCKS_URL)) == 2
-        assert (
-            "Could not release the Studio Web project lock" in warning.call_args.args[0]
-        )
+        message = warning.call_args.args[0] % warning.call_args.args[1:]
+        assert "Could not release the Studio Web project lock (HTTP 500)" in message
+        # The key stays valid until it expires, so it must not reach the logs.
+        assert "srv-project-key" not in message
 
     @pytest.mark.parametrize("solution_id", ["", EMPTY_GUID, None])
     async def test_standalone_project_omits_sid(
-        self, httpx_mock: HTTPXMock, solution_id
+        self, httpx_mock: HTTPXMock, solution_id: str | None
     ):
         mock_server_driven_tenant(httpx_mock, solution_id=solution_id)
         httpx_mock.add_response(
@@ -257,27 +263,20 @@ class TestServerDrivenLocking:
         async with StudioClient(PROJECT_ID).lock_session() as lock_info:
             assert lock_info.solution_lock_key is None
 
-    async def test_solution_id_lookup_failure_locks_the_project_alone(
+    async def test_solution_id_lookup_failure_aborts_before_locking(
         self, httpx_mock: HTTPXMock
     ):
+        """A solution-linked project locked without sId is rejected anyway; the real error must surface."""
         httpx_mock.add_response(url=CONFIGURATION_URL, json=SERVER_DRIVEN_CONFIGURATION)
         httpx_mock.add_response(url=PROJECT_URL, status_code=500)
-        httpx_mock.add_response(
-            method="GET", url=f"{LOCKS_URL}?pId={PROJECT_ID}", status_code=204
-        )
-        httpx_mock.add_response(
-            method="PUT",
-            url=re.compile(rf"{LOCKS_URL}/[0-9a-f-]{{36}}\?pId={PROJECT_ID}$"),
-            json=[ACQUIRED_LOCKS[0]],
-        )
-        httpx_mock.add_response(
-            method="DELETE",
-            url=f"{LOCKS_URL}/srv-project-key?pId={PROJECT_ID}&sharedOnly=true",
-            status_code=204,
-        )
 
-        async with StudioClient(PROJECT_ID).lock_session():
-            pass
+        with pytest.raises(EnrichedException) as exc_info:
+            async with StudioClient(PROJECT_ID).lock_session():
+                pass
+
+        assert exc_info.value.status_code == 500
+        assert requests_to(httpx_mock, "GET", f"{LOCKS_URL}?") == []
+        assert requests_to(httpx_mock, "PUT", LOCKS_URL) == []
 
     async def test_failed_existing_lock_lookup_falls_back_to_a_fresh_acquire(
         self, httpx_mock: HTTPXMock
@@ -310,10 +309,10 @@ class TestServerDrivenLocking:
             method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=401
         )
 
-        with pytest.raises(Exception) as exc_info:
+        with pytest.raises(EnrichedException) as exc_info:
             async with StudioClient(PROJECT_ID).lock_session():
                 pass
-        assert not isinstance(exc_info.value, ProjectLockUnavailableError)
+        assert exc_info.value.status_code == 401
         assert requests_to(httpx_mock, "PUT", LOCKS_URL) == []
 
 
@@ -366,6 +365,41 @@ class TestClientDrivenLocking:
 
         assert requests_to(httpx_mock, "PUT", LEGACY_LOCK_URL) == []
         assert requests_to(httpx_mock, "DELETE", LEGACY_LOCK_URL) == []
+
+    async def test_legacy_solution_key_alone_does_not_cover_file_writes(
+        self, httpx_mock: HTTPXMock
+    ):
+        """The legacy endpoint guards the project with its own key: a held solution key is kept, a project key is acquired."""
+        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": None, "solutionLockKey": "held-sol"},
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
+            status_code=200,
+        )
+        httpx_mock.add_response(
+            method="GET",
+            url=LEGACY_LOCK_URL,
+            json={"projectLockKey": "legacy-key", "solutionLockKey": "held-sol"},
+        )
+        mock_locked_write(httpx_mock, "legacy-key")
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            status_code=200,
+        )
+
+        client = StudioClient(PROJECT_ID)
+        async with client.lock_session() as lock_info:
+            assert lock_info.project_lock_key == "legacy-key"
+            await client.delete_item_async("item-1")
+
+        (release,) = requests_to(httpx_mock, "DELETE", LEGACY_LOCK_URL)
+        assert release.url.path.endswith("/legacy-key")
 
     async def test_legacy_conflict_raises_lock_unavailable(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
