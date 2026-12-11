@@ -3,12 +3,12 @@ import contextlib
 import itertools
 import json
 import os
+import select
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import time
 import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -587,7 +587,8 @@ def test_the_template_exits_cleanly_when_the_supervisor_goes_with_unread_events(
 ) -> None:
     request = {"op": "fork", "workerId": "w1", "pipe": pipe}
     template.send(json.dumps(request).encode())
-    time.sleep(1)
+    readable, _, _ = select.select([template.control], [], [], 30)
+    assert readable == [template.control]
 
     template.control.close()
 
