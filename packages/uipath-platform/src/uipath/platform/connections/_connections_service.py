@@ -378,6 +378,7 @@ class ConnectionsService(ConnectionExecutionMixin, BaseService):
 
         return metadata
 
+    @resource_override("connection", resource_identifier="key")
     @traced(
         name="connections_retrieve_token",
         run_type="uipath",
@@ -404,6 +405,7 @@ class ConnectionsService(ConnectionExecutionMixin, BaseService):
         response = self.request(spec.method, url=spec.endpoint, params=spec.params)
         return ConnectionToken.model_validate(response.json())
 
+    @resource_override("connection", resource_identifier="key")
     @traced(
         name="connections_retrieve_token",
         run_type="uipath",
