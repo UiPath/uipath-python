@@ -451,20 +451,6 @@ class TestClientDrivenLocking:
             async with StudioClient(PROJECT_ID).lock_session():
                 raise AssertionError("the body must not run without a project key")
 
-    async def test_legacy_lock_url_keeps_the_project_id_in_one_segment(
-        self, httpx_mock: HTTPXMock
-    ):
-        """UIPATH_PROJECT_ID comes from the environment: delimiters in it must not re-route the request."""
-        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
-        httpx_mock.add_response(
-            method="GET",
-            url=f"{BASE_URL}/studio_/backend/api/Project/a%2F..%2Fb/Lock",
-            json={"projectLockKey": "held-key", "solutionLockKey": None},
-        )
-
-        async with StudioClient("a/../b").lock_session() as lock_info:
-            assert lock_info.project_lock_key == "held-key"
-
     async def test_legacy_conflict_raises_lock_unavailable(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
         httpx_mock.add_response(
@@ -500,6 +486,25 @@ class TestClientDrivenLocking:
             assert lock_info.project_lock_key == "held-key"
 
         assert requests_to(httpx_mock, "GET", f"{LOCKS_URL}?") == []
+
+
+class TestProjectIdValidation:
+    """UIPATH_PROJECT_ID comes from the environment and is interpolated into authenticated URLs."""
+
+    @pytest.mark.parametrize(
+        "project_id", ["..", ".", "a/../b", "a/b", "a?b", "a#b", "a\\b", "a b", ""]
+    )
+    def test_ids_that_would_leave_their_path_segment_are_rejected(
+        self, project_id: str
+    ):
+        with pytest.raises(ValueError, match="Invalid Studio Web project id"):
+            StudioClient(project_id)
+
+    @pytest.mark.parametrize(
+        "project_id", [PROJECT_ID, "9b1c0a4e-0f0d-4e51-9a7b-2c2a0f8e6d11", "my.project"]
+    )
+    def test_ordinary_ids_are_accepted(self, project_id: str):
+        assert StudioClient(project_id)._project_id == project_id
 
 
 class TestWritesOutsideASession:
@@ -591,6 +596,39 @@ async def test_resource_writes_carry_the_session_lock(httpx_mock: HTTPXMock):
     client = StudioClient(PROJECT_ID)
     async with client.lock_session():
         await client.create_referenced_resource(request)
+
+
+@pytest.mark.parametrize("solution_id", [None, "", EMPTY_GUID, "<missing>"])
+async def test_resource_write_without_a_solution_is_refused_before_the_request(
+    httpx_mock: HTTPXMock, solution_id: str | None
+):
+    """Locking tolerates a standalone project; a resource import must not reach /solutions/None."""
+    from uipath._cli._utils._studio_project import VirtualResourceRequest
+
+    httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+    httpx_mock.add_response(
+        method="GET",
+        url=LEGACY_LOCK_URL,
+        json={"projectLockKey": "held-key", "solutionLockKey": None},
+    )
+    details: dict[str, object] = {"id": PROJECT_ID, "projectType": "Agent"}
+    if solution_id != "<missing>":
+        details["solutionId"] = solution_id
+    httpx_mock.add_response(url=PROJECT_URL, json=details)
+
+    client = StudioClient(PROJECT_ID)
+    with pytest.raises(RuntimeError, match="not part of a solution"):
+        async with client.lock_session():
+            await client.create_virtual_resource(
+                VirtualResourceRequest(name="n", kind="asset")
+            )
+
+    assert (
+        requests_to(
+            httpx_mock, "GET", f"{BASE_URL}/studio_/backend/api/resourcebuilder"
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize("status_code", [409, 423])

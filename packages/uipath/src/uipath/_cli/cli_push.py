@@ -241,7 +241,10 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
     if not project_id:
         console.error("UIPATH_PROJECT_ID environment variable not found.")
 
-    studio_client = StudioClient(project_id=project_id)
+    try:
+        studio_client = StudioClient(project_id=project_id)
+    except ValueError as e:
+        console.error(str(e))
 
     async def push_with_updates():
         """Hold the project lock from the remote checks through the resource import.
