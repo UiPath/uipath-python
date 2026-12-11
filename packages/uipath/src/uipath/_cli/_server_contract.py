@@ -81,7 +81,8 @@ class Capability:
     TYPED_JOB = "typed-job"
     MEMORY_LIMIT = "memory-limit"
     USAGE = "usage"
-    # The processes that run jobs enter a registered per-job scope around every job.
+    # A scope provider is registered in the processes that run jobs. A provider that
+    # fails on entry is logged as a warning and that job runs without its scope.
     JOB_SCOPE = "job-scope"
 
 
