@@ -18,7 +18,7 @@ import time
 import traceback
 from typing import Any
 
-from ._linux_proc import parse_start_ticks
+from ._linux_proc import parse_start_ticks, read_stat
 from ._process_tree import normalize_exit_code
 from ._worker import WORKER_MODULES, import_worker_modules, run_worker
 
@@ -76,9 +76,7 @@ def _open_sockets(control_fd: int) -> int:
 
 
 def _start_ticks(pid: int) -> int:
-    with open(f"/proc/{pid}/stat") as stat:
-        content = stat.read()
-    return parse_start_ticks(content)
+    return parse_start_ticks(read_stat(pid))
 
 
 def _send(control: socket.socket, event: dict[str, Any]) -> None:

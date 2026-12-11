@@ -124,12 +124,19 @@ class ForkedTree:
 
     def _holds_pid(self) -> bool:
         # A zombie still holds its pid, so its group id cannot have been reused.
-        stat = read_state_and_start(self.pid) if self.pid > 0 else None
+        stat = self._read_stat()
         return stat is not None and stat[1] == self._start_ticks
 
     def _running(self) -> bool:
-        stat = read_state_and_start(self.pid)
-        return self._holds_pid() and stat is not None and stat[0] not in ENDED_STATES
+        stat = self._read_stat()
+        return (
+            stat is not None
+            and stat[1] == self._start_ticks
+            and stat[0] not in ENDED_STATES
+        )
+
+    def _read_stat(self) -> tuple[str, int] | None:
+        return read_state_and_start(self.pid) if self.pid > 0 else None
 
 
 @dataclass

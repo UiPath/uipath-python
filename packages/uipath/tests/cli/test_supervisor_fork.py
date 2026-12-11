@@ -1255,3 +1255,69 @@ async def test_a_worker_whose_pid_is_gone_is_not_alive_before_the_template_repor
     finally:
         process.kill()
         process.wait()
+
+
+RENAME_SCRIPT = """
+import ctypes
+import sys
+import time
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(15, ("ab" + "\\u20ac" * 5).encode(), 0, 0, 0)
+print("renamed", flush=True)
+time.sleep(600)
+"""
+
+
+@contextlib.contextmanager
+def renamed_process() -> Iterator["subprocess.Popen[bytes]"]:
+    process = subprocess.Popen(
+        [sys.executable, "-c", RENAME_SCRIPT],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == b"renamed"
+        yield process
+    finally:
+        process.kill()
+        process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def ticks_from_bytes(pid: int) -> int:
+    return parse_start_ticks(Path(f"/proc/{pid}/stat").read_bytes().decode("latin-1"))
+
+
+@linux_only
+@pytest.mark.timeout(120)
+def test_a_process_whose_name_is_cut_inside_a_character_is_read() -> None:
+    with renamed_process() as process:
+        name = Path(f"/proc/{process.pid}/comm").read_bytes().rstrip(b"\n")
+        with pytest.raises(UnicodeDecodeError):
+            name.decode()
+
+        stat = read_state_and_start(process.pid)
+
+        assert stat is not None
+        assert stat[0] in "SR"
+        assert stat[1] == ticks_from_bytes(process.pid)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_whose_name_is_cut_inside_a_character_is_alive_and_killed() -> (
+    None
+):
+    with renamed_process() as process:
+        control = types.SimpleNamespace(gone=False, closed=asyncio.Future())
+        tree = ForkedTree(control)  # type: ignore[arg-type]
+        tree.bind(process.pid, ticks_from_bytes(process.pid))
+
+        assert tree.alive() is True
+
+        tree.kill()
+
+        assert process.wait(10) == -9
