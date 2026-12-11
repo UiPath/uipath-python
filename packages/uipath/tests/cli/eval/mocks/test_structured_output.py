@@ -4,16 +4,22 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from uipath.eval.mocks._structured_output import (
+    CALL_RESPONSE_TOOL,
     RESPONSE_KEY,
     RESPONSE_TOOL_NAME,
     build_response_tool,
     coerce_to_schema,
     extract_response,
     generate_structured_output,
+    skips_forced_tool_choice,
 )
+from uipath.platform.chat._model_capabilities import _reset_cache
+from uipath.platform.chat.llm_gateway import AutoToolChoice, RequiredToolChoice
+from uipath.platform.errors import EnrichedException
 
 
 def _response(message: SimpleNamespace | None) -> SimpleNamespace:
@@ -544,3 +550,164 @@ async def test_generate_structured_output_unwraps_double_encoded_response_format
     )
     assert result == {"messages": []}
     assert len(llm.calls) == 1
+
+
+# --- Models that reject a forced tool_choice (Claude Opus/Sonnet 5.5) ---------
+
+SKIP_FORCED_MODEL = "claude-opus-5-5"
+
+
+def _tool_call_response(value: Any) -> SimpleNamespace:
+    return _response(
+        SimpleNamespace(
+            content=None,
+            tool_calls=[SimpleNamespace(arguments={RESPONSE_KEY: value})],
+        )
+    )
+
+
+def _text_response(content: str) -> SimpleNamespace:
+    return _response(SimpleNamespace(content=content, tool_calls=None))
+
+
+def _forced_tool_choice_rejected() -> EnrichedException:
+    request = httpx.Request(
+        "POST", "https://example.uipath.com/agenthub_/llm/api/chat/completions"
+    )
+    response = httpx.Response(
+        400,
+        request=request,
+        content=(
+            b'{"error":{"message":"tool_choice: type \\"tool\\" and \\"any\\" '
+            b'are not supported for this model.","type":"invalid_request_error"}}'
+        ),
+    )
+    return EnrichedException(
+        httpx.HTTPStatusError("400", request=request, response=response)
+    )
+
+
+class _MessageRecordingLLM(_FakeLLM):
+    """A fake LLM that also records the messages of each call."""
+
+    def __init__(self, responses: list[Any]):
+        super().__init__(responses)
+        self.messages: list[Any] = []
+
+    async def chat_completions(self, messages: Any, **kwargs: Any) -> Any:
+        self.messages.append(messages)
+        return await super().chat_completions(messages, **kwargs)
+
+
+class _DiscoveryLLM(_MessageRecordingLLM):
+    """A fake UiPathLlmChatService whose discovery lists SKIP_FORCED_MODEL."""
+
+    _agenthub_config = "agentsevals"
+
+    def __init__(self, responses: list[Any], model_details: dict[str, Any]):
+        super().__init__(responses)
+        self._config = SimpleNamespace(base_url="https://discovery.test")
+        self._model_details = model_details
+        self.discovery_calls = 0
+
+    async def request_async(self, method: str, endpoint: Any, **kwargs: Any) -> Any:
+        self.discovery_calls += 1
+        return SimpleNamespace(
+            json=lambda: [
+                {"modelName": SKIP_FORCED_MODEL, "modelDetails": self._model_details}
+            ]
+        )
+
+
+@pytest.fixture(autouse=True)
+def _clear_discovery_cache():
+    _reset_cache()
+    yield
+    _reset_cache()
+
+
+async def _generate_for(llm: Any, model: str = SKIP_FORCED_MODEL) -> Any:
+    return await generate_structured_output(
+        llm,
+        [{"role": "user", "content": "x"}],
+        schema={"type": "string"},
+        response_format_name="OutputSchema",
+        description="d",
+        completion_kwargs={"model": model},
+    )
+
+
+async def test_skip_forced_model_offers_the_tool_with_auto_tool_choice():
+    llm = _DiscoveryLLM(
+        [_tool_call_response("ok")], {"shouldSkipForcedToolChoice": True}
+    )
+
+    assert await _generate_for(llm) == "ok"
+
+    assert llm.discovery_calls == 1
+    assert len(llm.calls) == 1
+    assert isinstance(llm.calls[0]["tool_choice"], AutoToolChoice)
+    assert llm.calls[0]["tools"][0]["name"] == RESPONSE_TOOL_NAME
+
+
+async def test_other_models_still_force_the_tool_call():
+    llm = _DiscoveryLLM(
+        [_tool_call_response("ok")], {"shouldSkipForcedToolChoice": False}
+    )
+
+    assert await _generate_for(llm) == "ok"
+
+    assert isinstance(llm.calls[0]["tool_choice"], RequiredToolChoice)
+
+
+async def test_skip_forced_model_is_asked_again_when_it_answers_in_text():
+    llm = _DiscoveryLLM(
+        [_text_response("Here is the result: ok"), _tool_call_response("ok")],
+        {"shouldSkipForcedToolChoice": True},
+    )
+
+    assert await _generate_for(llm) == "ok"
+
+    assert len(llm.calls) == 2
+    assert all(isinstance(c["tool_choice"], AutoToolChoice) for c in llm.calls)
+    follow_up = llm.messages[1]
+    assert follow_up[0] == {"role": "user", "content": "x"}
+    assert follow_up[1] == {"role": "assistant", "content": "Here is the result: ok"}
+    assert follow_up[2] == {"role": "user", "content": CALL_RESPONSE_TOOL}
+
+
+async def test_skip_forced_model_fails_when_it_never_calls_the_tool():
+    llm = _DiscoveryLLM(
+        [_text_response("no"), _text_response("still no")],
+        {"shouldSkipForcedToolChoice": True},
+    )
+
+    with pytest.raises(ValueError, match="no tool calls"):
+        await _generate_for(llm)
+    assert len(llm.calls) == 2
+
+
+async def test_forced_tool_choice_rejection_retries_unforced():
+    # Discovery can't tell (unreachable, or a BYO alias): the gateway's 400 for
+    # a forced tool_choice triggers the unforced call instead of failing the run.
+    llm = _MessageRecordingLLM(
+        [_forced_tool_choice_rejected(), _tool_call_response("ok")]
+    )
+
+    assert await _generate_for(llm) == "ok"
+
+    assert isinstance(llm.calls[0]["tool_choice"], RequiredToolChoice)
+    assert isinstance(llm.calls[1]["tool_choice"], AutoToolChoice)
+
+
+async def test_other_errors_of_the_forced_call_are_not_retried():
+    llm = _MessageRecordingLLM([RuntimeError("boom"), _tool_call_response("ok")])
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await _generate_for(llm)
+    assert len(llm.calls) == 1
+
+
+async def test_skips_forced_tool_choice_is_false_without_discovery():
+    assert await skips_forced_tool_choice(_FakeLLM([]), SKIP_FORCED_MODEL) is False
+    assert await skips_forced_tool_choice(_FakeLLM([]), None) is False

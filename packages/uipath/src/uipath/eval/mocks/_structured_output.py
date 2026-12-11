@@ -13,16 +13,27 @@ gets a small strategy class: OpenAI prefers ``response_format`` (more reliable
 for it on some schemas) with a tool-call fallback; Claude and Gemini go
 straight to the forced tool call; unknown providers try ``response_format``
 first and fall back.
+
+Some models reject a forced tool call (Claude Opus/Sonnet 5.5 answer
+``tool_choice`` ``any``/``tool`` with HTTP 400). LLM Gateway discovery marks
+them ``shouldSkipForcedToolChoice``; for those the tool is offered with
+``tool_choice`` ``auto`` instead, and the model is asked once more if it
+answers in text.
 """
 
 import json
 import logging
 from typing import Any
 
-from uipath.platform.chat.llm_gateway import RequiredToolChoice
+from uipath.platform.chat._model_capabilities import _details_for
+from uipath.platform.chat.llm_gateway import AutoToolChoice, RequiredToolChoice
+from uipath.platform.errors import EnrichedException
 
 RESPONSE_TOOL_NAME = "submit_tool_response"
 RESPONSE_KEY = "response"
+CALL_RESPONSE_TOOL = (
+    f"Call the {RESPONSE_TOOL_NAME} tool with the response. Do not answer in text."
+)
 _DEFS_PREFIX = "#/$defs/"
 # Keys whose value maps names to schemas, and keys whose value is data.
 _SCHEMA_MAP_KEYS = frozenset(
@@ -213,8 +224,46 @@ def extract_response(response: Any) -> Any:
     return arguments[RESPONSE_KEY]
 
 
+async def skips_forced_tool_choice(llm: Any, model: str | None) -> bool:
+    """Whether LLM Gateway discovery says ``model`` rejects a forced tool call.
+
+    Reads ``shouldSkipForcedToolChoice`` from the model's discovery details, the
+    same flag the agent graph honours. The discovery response is cached and
+    shared with the temperature check ``chat_completions`` already makes, so
+    this adds no request. Returns False when discovery can't tell.
+    """
+    if not model:
+        return False
+    try:
+        details = await _details_for(llm, model, getattr(llm, "_agenthub_config", None))
+    except Exception as e:
+        logger.debug("Could not read tool_choice support for %s: %s", model, e)
+        return False
+    return bool(details.get("shouldSkipForcedToolChoice", False))
+
+
+def _rejects_forced_tool_choice(error: Exception) -> bool:
+    """Whether ``error`` is the gateway's 400 for an unsupported forced tool_choice."""
+    return (
+        isinstance(error, EnrichedException)
+        and error.status_code == 400
+        and "tool_choice" in str(error)
+    )
+
+
+def _has_tool_calls(response: Any) -> bool:
+    choices = getattr(response, "choices", None)
+    if not choices:
+        return False
+    return bool(getattr(choices[0].message, "tool_calls", None))
+
+
 class ToolCallStructuredOutput:
-    """Structured output via a forced tool call — works on every provider."""
+    """Structured output via a tool call — works on every provider.
+
+    The tool call is forced, except for models that reject a forced
+    ``tool_choice``: those get ``auto`` (see ``_generate_unforced``).
+    """
 
     async def generate(
         self,
@@ -226,12 +275,55 @@ class ToolCallStructuredOutput:
         description: str,
         completion_kwargs: dict[str, Any],
     ) -> Any:
-        """Force a tool call wrapping ``schema`` and unwrap its arguments."""
+        """Call a tool wrapping ``schema`` and unwrap its arguments."""
         tool = build_response_tool(schema, description)
+        if await skips_forced_tool_choice(llm, completion_kwargs.get("model")):
+            return await self._generate_unforced(llm, messages, tool, completion_kwargs)
+
+        try:
+            response = await llm.chat_completions(
+                messages,
+                tools=[tool],
+                tool_choice=RequiredToolChoice(),
+                **completion_kwargs,
+            )
+        except Exception as e:
+            # Discovery missed the model (unreachable, or a BYO alias), but the
+            # provider says it rejects a forced tool_choice: retry unforced.
+            if not _rejects_forced_tool_choice(e):
+                raise
+            logger.info("Forced tool_choice rejected, retrying with auto: %s", e)
+            return await self._generate_unforced(llm, messages, tool, completion_kwargs)
+        return extract_response(response)
+
+    async def _generate_unforced(
+        self,
+        llm: Any,
+        messages: list[dict[str, str]],
+        tool: dict[str, Any],
+        completion_kwargs: dict[str, Any],
+    ) -> Any:
+        """Offer the tool with ``tool_choice`` auto; ask again if the model answers in text."""
         response = await llm.chat_completions(
             messages,
             tools=[tool],
-            tool_choice=RequiredToolChoice(),
+            tool_choice=AutoToolChoice(),
+            **completion_kwargs,
+        )
+        if _has_tool_calls(response):
+            return extract_response(response)
+
+        choices = getattr(response, "choices", None)
+        content = choices[0].message.content if choices else None
+        logger.info("Model answered without calling %s, asking again", tool["name"])
+        follow_up = list(messages)
+        if content:
+            follow_up.append({"role": "assistant", "content": content})
+        follow_up.append({"role": "user", "content": CALL_RESPONSE_TOOL})
+        response = await llm.chat_completions(
+            follow_up,
+            tools=[tool],
+            tool_choice=AutoToolChoice(),
             **completion_kwargs,
         )
         return extract_response(response)
