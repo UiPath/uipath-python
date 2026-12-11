@@ -204,18 +204,22 @@ text, sets nothing. Booleans of the governance settings are written as `true` or
 | `typed-job` | The server understands `job` and `userVariables`. |
 | `memory-limit` | The server enforces `job.memoryLimitMb`. |
 | `usage` | Results carry `usage`. |
+| `job-scope` | The processes that run jobs enter a registered job scope around every job (section 2). |
 
-The inline server announces `completion-reason` and `typed-job`. The supervised server announces
-all of them; `memory-limit` only on a platform where memory is measured (section 8). A server
-without `typed-job` ignores `job` and `userVariables` without any error and runs the request with
-`environmentVariables` alone, so a client must check the capability before it sends them.
+The inline server announces `completion-reason` and `typed-job`, and `job-scope` when a job scope
+provider is registered in its process. The supervised server announces all of them but `job-scope`;
+`memory-limit` only on a platform where memory is measured (section 8); and `job-scope` when the
+worker the pool created last lists it, which the supervisor learns from that worker's own
+`GetServerInfo` when it attaches the worker. A server without `typed-job` ignores `job` and
+`userVariables` without any error and runs the request with `environmentVariables` alone, so a
+client must check the capability before it sends them.
 
 ### Reasons and exit codes
 
 | Reason | Exit code | Set by |
 |--------|-----------|--------|
 | `completed` | 0 | The job ended with code 0. |
-| `failed` | The job's own non-zero code other than 143; 1 for errors of the server | Job, or server for a malformed request, an unknown command or a failure on the server. |
+| `failed` | The job's own non-zero code; 1 for errors of the server | Job, or server for a malformed request, an unknown command or a failure on the server. |
 | `stopped` | 143 (`EXIT_CODE_STOPPED`) | The job ended after a stop request. |
 | `killed` | 143 | The supervisor ended the worker's tree on request (`forceStop`, or a graceful stop that did not work). |
 | `crashed` | The worker's exit code, or 1 | The supervisor, when the worker's process ended without a result. |
@@ -224,10 +228,13 @@ without `typed-job` ignores `job` and `userVariables` without any error and runs
 | `tenant_mismatch` | 78 | Admission. |
 | `memory_limit` | 137 (`EXIT_CODE_MEMORY_LIMIT`) | The supervisor, when a job passes its limit. |
 
-The reason of a job's own exit code comes from `reason_for_exit_code`: 0 is `completed`, 143 is
-`stopped`, anything else is `failed`. The supervisor passes on the reason a worker reports and
-applies that rule only when the worker reports none. The inline server uses only `completed`,
-`failed`, `stopped` and the two refusals.
+A result says `stopped` only when a stop was asked for that job. A job that ends with code 143 by
+itself, with no stop asked, keeps its own reason: `failed` with exit code 143. The inline server and
+the workers set `completed` for the code 0, `stopped` for a job that was stopped and `failed` for
+anything else. The supervisor passes on the reason a worker reports and applies
+`reason_for_exit_code` (0 is `completed`, 143 is `stopped`, anything else is `failed`) only when the
+worker reports none. The inline server uses only `completed`, `failed`, `stopped` and the two
+refusals.
 
 ### Compatibility rules
 
@@ -251,17 +258,19 @@ behavior it announces, and should ignore capability strings it does not know.
    present, an `environmentVariables` or `userVariables` that is not a map of strings to strings. A
    map that is null counts as empty. The `error` names the member and, when the member itself is of
    the wrong type, the type that arrived; it never carries a value.
-2. **Admission** (`Admission`, `_server_admission.py`). A request without `job` is never refused.
-   A resumed attempt whose `job.runtimeVersion` differs from the server's runtime version is
-   refused as `runtime_mismatch`. The server's runtime version is `--runtime-version`, else
-   `UIPATH_SERVER_RUNTIME_VERSION`, else the installed `uipath` version. A request with
+2. **Admission** (`Admission`, `_server_admission.py`). A request without `job` is never refused. A
+   resumed attempt whose `job.runtimeVersion` differs from the server's runtime version is refused
+   as `runtime_mismatch`. The server's runtime version is `--runtime-version`, else
+   `UIPATH_SERVER_RUNTIME_VERSION`, else the installed `uipath` version. The inline server reads it
+   once, when its service is created, and reports and admits by that value even when the variable
+   changes later; the supervised server creates its admission with the value read at start, and its
+   `GetServerInfo` reads the supervisor's own environment, which no job touches. A request with
    `job.tenantId` is refused as `tenant_mismatch` when the server is pinned to another tenant, or
    when the pin and the request both name an organization and the two differ (compared
-   case-insensitively). The first such request that passes step 3 pins the server, so a request
-   that is refused or answered `busy` pins nothing. A pin taken without an organization takes the
-   one a later job of the same tenant names. The rule reads `job.tenantId` and
-   `job.organizationId`, not the variables in the maps. A refusal has exit code 78 and an `error`
-   that names both sides.
+   case-insensitively). The first such request that passes step 3 pins the server, so a request that
+   is refused or answered `busy` pins nothing. A pin taken without an organization takes the one a
+   later job of the same tenant names. The rule reads `job.tenantId` and `job.organizationId`, not
+   the variables in the maps. A refusal has exit code 78 and an `error` that names both sides.
 3. **Shutdown, early stop, duplicates, capacity.** A server that is closing answers `failed`. A stop
    that arrived before the start (kept for `EARLY_STOP_TTL_SECONDS`, 60 s) ends the request as
    `stopped` without running it. An attempt that is already in the job table answers `failed`
@@ -269,34 +278,39 @@ behavior it announces, and should ignore capability strings it does not know.
    supervisor keeps no queue of jobs that wait for room. Staying within the limit is the client's
    part; `GetServerInfo` reports `maxConcurrentJobs` and `runningJobs`, and a job answered `busy`
    was not started.
-4. **Getting a worker.** A request that names a tenant now pins the server to it (step 2),
+4. **Getting a worker.** A request that names a tenant has pinned the server to it (step 2),
    whether or not a worker is then obtained. The job enters the job table and takes a worker from
    the `WorkerPool`: an idle one, or the next one that becomes ready. If no worker can be created
    the answer is `failed`: a creation that fails fails the job that has waited longest, unless as
    many creations are still under way as jobs are waiting. A stop that arrives during this wait
    cancels it and ends the job as `stopped`.
 5. **Environment.** The worker receives the request unchanged and builds the job's environment
-   (`job_environment`, `_server_job_settings.py`) on top of the environment the worker started
-   with. Later sources override earlier ones: `environmentVariables`; then the settings of `job`
-   (the table in section 4, except `projectId` and the governance settings); then `userVariables`;
-   then `projectId` and the governance settings, when they are set. A set `projectId` wins over a
-   user variable `UIPATH_PROJECT_ID`; when `projectId` is empty, that user variable reaches the job.
-   A user variable cannot override a governance setting: the three governance variables are never
-   taken from `userVariables`, also when `job` leaves them unset.
-   Every other user variable is applied: it overrides the settings of `job`, those that identify
-   the job's tenant and user included (`UIPATH_URL`, `UIPATH_ACCESS_TOKEN`, `UIPATH_TENANT_ID`).
-   Without `job`, only `environmentVariables` is applied. The worker then changes to
-   `workingDirectory` and, after the job, restores its environment and directory.
+   (`job_environment`, `_server_job_settings.py`) on top of the environment the worker started with.
+   Later sources override earlier ones: `environmentVariables`; then the settings of `job` (the
+   table in section 4, except `projectId` and the governance settings); then `userVariables`; then
+   `projectId` and the governance settings, when they are set. A set `projectId` wins over a user
+   variable `UIPATH_PROJECT_ID`; when `projectId` is empty, that user variable reaches the job. A
+   user variable cannot override a governance setting: `UIPATH_GOVERNANCE_ENABLED`,
+   `UIPATH_GOVERNANCE_DIR`, `UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces` and the feature
+   flag of the SDK's policy check, `UIPATH_FEATURE_EnablePythonGovernanceChecker`, are never taken
+   from `userVariables` (names compared without regard to case), also when `job` leaves them unset.
+   Every other user variable is applied: it overrides the settings of `job`, those that identify the
+   job's tenant and user included (`UIPATH_URL`, `UIPATH_ACCESS_TOKEN`, `UIPATH_TENANT_ID`). On
+   Windows variable names are merged without regard to case: a later source replaces an earlier
+   entry whose name differs only in case. Without `job`, only `environmentVariables` is applied. The
+   worker then changes to `workingDirectory` and, after the job, restores its environment and
+   directory.
 6. **Output.** The worker's standard output and error are not sent to the client: the supervisor
    prints them line by line, each prefixed `[job <name>]`, `[worker <id>]` or `[fork template]`
    (`OutputHub`). Printing is best effort: the hub queues at most 10,000 lines and 16 MiB of
    characters, drops what does not fit, and prints how many lines were dropped once there is room
-   again; at close it waits up to 5 s for the queue to drain. The job's logs, its result and its
-   access-token renewals travel over `IPythonJobApi`: while the job runs, the worker's calls go to a
-   relay in the supervisor (`JobApiRelay`) that forwards them to the client's callback. While the
-   worker has no job, or no client is attached, the relay drops `SendLog`, answers False to
-   `SetResult` and fails `GetUserAccessToken` with a `RuntimeError`. A client that sets
-   `streamOutputOverIpc` needs a GUID `jobKey`, or the job fails.
+   again; at close it waits up to 5 s for the queue to drain. A line whose end has not arrived yet
+   is printed under the job it arrived under, even when the worker has since moved to another job.
+   The job's logs, its result and its access-token renewals travel over `IPythonJobApi`: while the
+   job runs, the worker's calls go to a relay in the supervisor (`JobApiRelay`) that forwards them
+   to the client's callback. While the worker has no job, or no client is attached, the relay drops
+   `SendLog`, answers False to `SetResult` and fails `GetUserAccessToken` with a `RuntimeError`. A
+   client that sets `streamOutputOverIpc` needs a GUID `jobKey`, or the job fails.
 7. **Running and sampling.** The supervisor forwards `RunJob` to the worker. While it runs, a
    sampler reads the worker tree's memory (section 8).
 8. **Result.** The supervisor builds the result from the worker's exit code, error and reason,
@@ -359,6 +373,7 @@ only after its thread has exited.
 
 - Unknown attempt: the stop is kept for 60 s and the call answers True.
 - No worker yet: the wait for a worker is cancelled; the job ends as `stopped`.
+- A worker obtained, the job not yet started on it: the job ends as `stopped` without running.
 - Graceful (`forceStop` false): the supervisor sends `StopJob` to the worker and waits up to
   `stop_timeout` (`UIPATH_SERVER_STOP_TIMEOUT_SECONDS`, default `COOPERATIVE_STOP_TIMEOUT_SECONDS`:
   grace 30 s + escalation 10 s + 2 s = 42 s). The worker stops the job as the inline server does.
@@ -372,12 +387,14 @@ only after its thread has exited.
 
 **What is ended.** A worker's tree is the worker and every process it started. On Linux it is the
 worker's process group: spare workers start with `start_new_session`, forked workers call
-`os.setsid()`. The supervisor lists the group's members from `/proc` and ends them with `SIGKILL` of
-the group; a process that leaves the group is not part of the tree. For a forked worker the template
-ends the group at the moment it reaps the worker. On Windows the tree is a job object with
-kill-on-close: the process starts suspended, is assigned to the job and then resumed, so it cannot
-start a child outside the job. The job's members are listed through the job object, and a kill
-terminates the job with exit code 137. Closing the job's handle ends everything left in it.
+`os.setsid()`. The supervisor lists the group's members from `/proc`, reading each process's name as
+bytes so that a process is listed whatever its name contains, and ends them with `SIGKILL` of the
+group; a process that leaves the group is not part of the tree. For a forked worker the template,
+which reaps only the workers it forked, ends the group at the moment it reaps the worker. On Windows
+the tree is a job object with kill-on-close: the process starts suspended, is assigned to the job
+and then resumed, so it cannot start a child outside the job. The job's members are listed through
+the job object, and a kill terminates the job with exit code 137. Closing the job's handle ends
+everything left in it.
 
 **Client disconnect.** When the call of a `RunJob` is cancelled, the supervisor stops caring about
 its result: it detaches the relay, sends a graceful stop (up to `stop_timeout`), kills the tree,
@@ -389,16 +406,19 @@ pipe, then `SupervisorService.aclose` refuses new jobs and kills every job's tre
 period, then the pool retires its workers and the factory ends the template, then the output hub
 drains. The process prints `Shutting down` and exits with code 0.
 
-**Supervisor killed.** On Windows the job objects end with the supervisor's handles, and a worker
-does not check its parent. Elsewhere a worker watches its parent until its first call arrives and
-the connection to the supervisor after that. Before the first call it checks every 0.5 s that its
-parent is still the process that started it, and it exits when that is not so or when
+**Supervisor killed.** On Windows every worker's tree is in a job object with kill-on-close, so all
+its processes end when the supervisor's handles close. A worker does not check its parent there; one
+whose connection closes exits with `os._exit(143)` at the latest `STOP_GRACE_SECONDS` later, even
+when a job is stuck. Elsewhere a worker watches its parent until its first call arrives and the
+connection to the supervisor after that. Before the first call it checks every 0.5 s that its parent
+is still the process that started it, and it exits when that is not so or when
 `ATTACH_TIMEOUT_SECONDS` (300 s) have passed. After the first call the parent is not checked: when
-the connection closes, the worker shuts its server down, idle or not. If its parent is gone then,
-it ends its own process group with `SIGKILL` (or calls `os._exit(143)` if it is not a group
-leader). Otherwise a job that keeps the shutdown from finishing is ended the same way after
-`STOP_GRACE_SECONDS`. The template ends when its control socket closes. A process that a job moved
-out of the worker's process group is not ended.
+the connection closes, the worker shuts its server down, idle or not. If its parent is gone then, it
+ends its own process group with `SIGKILL` (or calls `os._exit(143)` if it is not a group leader).
+Otherwise a job that keeps the shutdown from finishing is ended the same way after
+`STOP_GRACE_SECONDS`. A forked worker that ends while its parent is no longer the template ends its
+own process group in the same way as it exits. The template ends when its control socket closes. A
+process that a job moved out of the worker's process group is not ended.
 
 ## 7. Preloading and fork safety
 
@@ -411,15 +431,16 @@ preloads: the inline server, a spare worker, or the template, after which the su
 workers. The inline server preloads once, before it serves. A spare worker preloads
 everything the same way, then serves.
 
-The **template** does this, in order: it initializes the runtime factories, preloads with
-`skip` set to the not-fork-safe modules, imports `WORKER_MODULES` (`_supervisor/_worker.py`: the
-IPC library, `_job_api`, `_server_core`, `cli_server_ipc` and `_supervisor/_output`, so a forked
-worker imports nothing before serving), runs `gc.collect()` and `gc.freeze()` so workers do not
-copy the preloaded objects' pages, and then reports `ready` on the control socket with its process
-id, its thread count and the number of open sockets other than the control socket. The supervisor
-accepts the template only if it holds exactly 1 thread and 0 open sockets; otherwise it raises
-`TemplateNotForkSafe`. The template itself must stay a process that only imports, because a thread
-or a connection held there is copied, broken, into every worker.
+The **template** does this, in order: it initializes the runtime factories, preloads with `skip` set
+to the not-fork-safe modules, imports `WORKER_MODULES` (`_supervisor/_worker.py`: the IPC library,
+`_job_api`, `_server_core`, `cli_server_ipc` and `_supervisor/_output`, so a forked worker imports
+nothing before serving), runs `gc.collect()` and `gc.freeze()` so workers do not copy the preloaded
+objects' pages, and then reports `ready` on the control socket with its process id, its thread
+count, the number of open sockets other than the control socket and the not fork safe modules it has
+loaded. The supervisor accepts the template only if it holds exactly 1 thread and 0 open sockets and
+has loaded none of those modules; otherwise it raises `TemplateNotForkSafe`. The template itself
+must stay a process that only imports, because a thread or a connection held there is copied,
+broken, into every worker.
 
 **Not fork safe modules.** A package declares modules the template must not import in the entry
 point group `uipath.preload.not_fork_safe` (a callable returning module names). The comma-separated
@@ -435,13 +456,13 @@ connects its standard output and error to the output socket under its worker id,
 random generator if numpy is loaded, and then serves its private pipe as `run_worker` does. When it
 ends it runs the exit hooks and flushes the streams before `os._exit`.
 
-**Fallback.** `_ForkOrSpawnFactory` (`_supervisor/_app.py`) uses forks and switches to spare
-workers for the rest of the supervisor's life when the template is not fork safe, cannot be
-started or is gone and cannot be restarted. A template that is gone is restarted once per attempt
-to create a worker. A fork request that the template does not answer within `FORK_TIMEOUT_SECONDS`
-(30 s) ends the template and fails that creation; the next creation starts a new template. After
-the switch `GetServerInfo` reports `workerModel` `spawn`. Workers that are already running keep
-running after the template is lost.
+**Fallback.** `_ForkOrSpawnFactory` (`_supervisor/_app.py`) uses forks and switches to spare workers
+for the rest of the supervisor's life when the template is not fork safe, cannot be started or is
+gone and cannot be restarted. A template that is gone is restarted once per attempt to create a
+worker. A fork request has one deadline, `FORK_TIMEOUT_SECONDS` (30 s), for sending it and for the
+answer; when it passes, the supervisor ends the template and fails that creation; the next creation
+starts a new template. After the switch `GetServerInfo` reports `workerModel` `spawn`. Workers that
+are already running keep running after the template is lost.
 
 ## 8. Memory limit and usage
 
@@ -498,6 +519,7 @@ Environment variables without an option:
 | `UIPATH_SERVER_WORKER_REUSE_LIMIT` | 50 | Jobs after which a reusable worker is retired; at least 1. |
 | `UIPATH_SERVER_STOP_TIMEOUT_SECONDS` | 42 | Seconds a worker may take to answer a graceful stop; finite and above 0. |
 | `UIPATH_SERVER_NOT_FORK_SAFE_MODULES` | none | Comma-separated modules the template does not import. |
+| `UIPATH_SERVER_WORKER_ENV_<NAME>` | none | Worker-only setting: processes that run jobs get `<NAME>` with this value. |
 
 An invalid value of a supervisor setting is a usage error. The template's environment gets
 `OPENBLAS_NUM_THREADS=1` unless it is already set. The option `--supervisor` given on the command
@@ -506,9 +528,18 @@ environment variable it prints a warning and the inline server runs. `--max-jobs
 without `--supervisor` are ignored with a warning. The hidden options `--worker`,
 `--fork-template`, `--control-fd`, `--output-socket` and `--parent-pid` are used by the supervisor
 to start its own processes and exclude `--supervisor` and the HTTP options. The supervisor starts
-the worker processes with the same interpreter and `from uipath._cli import cli; cli()`. They
-inherit its environment. Interpreter options the supervisor was started with (`-X`, `-W` and the
-like) are not passed on, so a setting the workers need has to be an environment variable.
+the worker processes and the template with the same interpreter and `from uipath._cli import cli;
+cli()`. They inherit its environment and get the options of its interpreter that reproduce its
+flags (`sys.flags`), its warning options (`sys.warnoptions`) and every `-X` option.
+
+A variable named `UIPATH_SERVER_WORKER_ENV_<NAME>`, with a `<NAME>` that is not empty, is a setting
+for the processes that run jobs. With `--supervisor` the supervisor removes it from its own
+environment when it starts, so it acts on no process that reads it, and sets `<NAME>` to its value
+over the inherited one in every process that runs jobs: each spare worker and the fork template,
+and so every forked worker. A job sees `<NAME>`, not the prefixed variable, and a prefixed variable
+in a job's own environment has no effect, because only the supervisor reads the prefix, once, at
+start. A variable that is exactly the prefix is removed and ignored. The supervisor logs the names
+of these settings at start, not their values.
 
 The supervisor serves the pipe only after its spare workers are ready. It then prints
 `Supervisor listening on pipe '<name>' (<model> workers, up to <n> jobs at once)`.
@@ -566,9 +597,9 @@ the right size.
 
 **Forking only on Linux, from a template that stays single-threaded and holds no connections.**
 Forking copies only the calling thread and the open descriptors, so a thread or a connection in the
-template would be broken in every worker. The supervisor checks the thread and socket counts and
-falls back to spare processes otherwise. Cost: a fallback path, and a list of modules that cannot
-be preloaded.
+template would be broken in every worker. The supervisor checks the thread and socket counts and the
+modules that must not be loaded, and falls back to spare processes otherwise. Cost: a fallback path,
+and a list of modules that cannot be preloaded.
 
 **One server serves one tenant; a resumed job must run on the runtime version it started on.** The
 server pins the first tenant it admits and refuses others, and refuses a resume whose runtime
