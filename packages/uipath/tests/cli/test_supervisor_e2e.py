@@ -425,7 +425,7 @@ async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
 ) -> None:
     first_key, second_key = job_key(91), job_key(92)
     with running_supervisor(
-        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+        max_jobs=1, spares=0, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             one = await client.proxy.RunJob(
