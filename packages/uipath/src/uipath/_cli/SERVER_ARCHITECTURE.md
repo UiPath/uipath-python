@@ -409,8 +409,18 @@ recorded when it connected: a connection whose connecting process has ended and 
 gone to a process outside the server is served as that process. The supervisor reaps the ended
 processes it adopts every 5 seconds, and never one it started and waits for itself: the fork
 template and the spawned workers are kept in a registry until their exit has been seen. A supervisor
-that cannot become a subreaper logs a warning and serves every process of the user, since it can no
-longer tell which ones run inside it.
+that cannot become a subreaper logs a warning and starts no reaper, and the pipe is still checked:
+the walk refuses every process that is a descendant of the server at the moment it connects. What
+is lost is the guarantee that a detached process stays a descendant: one whose parents inside the
+server have ended is adopted elsewhere and looks like a process outside it, so it is served.
+
+A refusal is logged at most once a second per reason, and the next line logged for that reason says
+how many refusals were left out since the last one; a job that connects in a loop cannot flood the
+log. The same holds for a worker's pipe.
+
+A supervisor that is itself process 1 of its container is the ancestor of every process there, so
+it serves only itself and a process that entered the container from outside. The server is meant to
+be started by the job executor as its child, not as the container's first process.
 
 A worker's pipe serves its supervisor only: the worker compares the peer's pid with the
 supervisor's, which a spawned worker takes from `--parent-pid` and a forked worker from the
@@ -418,6 +428,9 @@ template (the template's parent). It never reads `/proc`, which a confined worke
 
 Both checks are Linux only. On Windows and macOS every process of the user can connect to the
 supervisor's pipe and to a worker's pipe.
+
+The output channel of forked workers, the unix socket the output hub listens on, is not gated: a
+process of the same user that finds it can write lines under a worker's label.
 
 ## 5. A job from start to end in the supervised server
 

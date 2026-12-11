@@ -75,8 +75,10 @@ def trace_ancestry(
 ) -> Ancestry:
     """Follow the parent pids of a process (Linux `/proc`) and say where they lead.
 
-    A walk that fails to read a process is repeated, up to three walks in all, because
-    a parent that ends during a walk gives its children to another process.
+    A walk that fails to read a process is repeated, up to three walks in all. An
+    immediate repeat is enough: a parent that ends during a walk has already handed
+    its child to a new parent when the next read happens, so the repeated walk reads a
+    chain that holds together.
 
     Args:
         pid: The process to trace.
