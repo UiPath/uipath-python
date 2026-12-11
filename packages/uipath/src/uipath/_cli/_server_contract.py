@@ -137,7 +137,9 @@ class PythonServerRunRequest:
     ``job`` is understood only by a server whose ``GetServerInfo`` lists
     ``Capability.TYPED_JOB``. Send it only to such a server: one without that capability
     ignores ``job`` and ``userVariables`` and runs the request with
-    ``environmentVariables`` alone.
+    ``environmentVariables`` alone. ``job.memoryLimitMb`` is enforced only by a server
+    that also lists ``Capability.MEMORY_LIMIT``; a client that needs the limit enforced
+    checks for that capability before it sends the job.
     """
 
     jobKey: str = ""
