@@ -22,6 +22,7 @@ from ._process_tree import (
     server_command,
     spawn_tree,
 )
+from ._template import fork_blockers
 
 logger = logging.getLogger(__name__)
 
@@ -481,17 +482,11 @@ class ForkFactory:
             if ready.get("canReap") is False:
                 raise TemplateNotForkSafe("the preload changed the SIGCHLD handler")
             threads, sockets = ready.get("threads"), ready.get("sockets")
-            if threads != 1 or sockets != 0:
-                raise TemplateNotForkSafe(
-                    f"the fork template holds {threads} threads and "
-                    f"{sockets} open sockets after the preload"
-                )
-            excluded_loaded = ready.get("excludedLoaded") or []
-            if excluded_loaded:
-                raise TemplateNotForkSafe(
-                    "the fork template loaded modules marked not fork safe: "
-                    + ", ".join(excluded_loaded)
-                )
+            blockers = fork_blockers(
+                threads, sockets, ready.get("excludedLoaded") or []
+            )
+            if blockers:
+                raise TemplateNotForkSafe(blockers[0])
         except BaseException as error:
             if control is not None:
                 control.terminate()

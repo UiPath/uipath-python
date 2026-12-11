@@ -58,6 +58,38 @@ def not_fork_safe_modules() -> frozenset[str]:
     return frozenset(names)
 
 
+def fork_blockers(
+    threads: object, sockets: object, excluded_loaded: list[str]
+) -> list[str]:
+    """What stops the template from forking, from what it reports after the preload.
+
+    Args:
+        threads: The number of native threads the template holds.
+        sockets: The number of open sockets, not counting the control socket.
+        excluded_loaded: The modules marked not fork safe that are loaded.
+
+    Returns:
+        One sentence per failed condition; empty when the template may fork.
+    """
+    reasons: list[str] = []
+    if threads != 1 or sockets != 0:
+        reasons.append(
+            f"the fork template holds {threads} threads and "
+            f"{sockets} open sockets after the preload"
+        )
+    if excluded_loaded:
+        reasons.append(
+            "the fork template loaded modules marked not fork safe: "
+            + ", ".join(excluded_loaded)
+        )
+    return reasons
+
+
+def loaded_excluded(excluded: frozenset[str]) -> list[str]:
+    """The excluded modules that are loaded in this process, sorted."""
+    return sorted(name for name in excluded if name in sys.modules)
+
+
 def reseed_after_fork() -> None:
     """Give a forked worker its own numpy random stream, if numpy is loaded."""
     numpy = sys.modules.get("numpy")
@@ -236,7 +268,7 @@ def _preload() -> list[str]:
     gc.collect()
     # Keeps the preloaded objects out of the collector, so workers do not copy their pages.
     gc.freeze()
-    return sorted(name for name in excluded if name in sys.modules)
+    return loaded_excluded(excluded)
 
 
 def _serve(

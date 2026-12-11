@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import importlib
+import json
 import os
 import sys
 import time
@@ -248,6 +249,19 @@ async def start_ipc_server(pipe_name: str) -> None:
     help="The version this server reports, and the one a resumed job must have "
     f"started on (default: installed uipath version; ${RUNTIME_VERSION_ENV}).",
 )
+@click.option(
+    "--check-preload",
+    is_flag=True,
+    help="Check that the preloaded modules leave the fork template fork safe, name "
+    "the module that is responsible when they do not, and exit (0: fork safe or "
+    "not checked, 1: not fork safe, 2: no result). Linux only.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="With --check-preload: print the report as one JSON object.",
+)
 @click.option("--worker", is_flag=True, hidden=True)
 @click.option("--fork-template", is_flag=True, hidden=True)
 @click.option("--control-fd", type=int, default=None, hidden=True)
@@ -263,6 +277,8 @@ def server(
     max_jobs: int | None,
     spares: int | None,
     runtime_version: str | None,
+    check_preload: bool,
+    as_json: bool,
     worker: bool,
     fork_template: bool,
     control_fd: int | None,
@@ -290,6 +306,21 @@ def server(
         if given
     ]
     http_option_given = bool(http_options_given)
+    if as_json and not check_preload:
+        raise click.UsageError("--json needs --check-preload")
+    if check_preload:
+        conflicting = [
+            *(["--supervisor"] if switched_on_by_flag else []),
+            *(["--worker"] if worker else []),
+            *(["--fork-template"] if fork_template else []),
+            *(["--ipc-pipe"] if ipc_pipe is not None else []),
+            *http_options_given,
+        ]
+        if conflicting:
+            raise click.UsageError(
+                f"--check-preload cannot be combined with {conflicting[0]}"
+            )
+        click.get_current_context().exit(_run_preload_check(as_json))
     if fork_template:
         if control_fd is None:
             raise click.UsageError("--fork-template needs --control-fd")
@@ -358,6 +389,24 @@ def server(
     track_command("server")(_preload_and_run)(
         client_socket, server_socket, ipc_pipe, port, tcp
     )
+
+
+def _run_preload_check(as_json: bool) -> int:
+    from ._supervisor._preload_check import (
+        PreloadCheckError,
+        check_preload,
+        format_report,
+    )
+
+    try:
+        report = check_preload()
+    except PreloadCheckError as error:
+        click.echo(f"Error: {error}", err=True)
+        return 2
+    click.echo(
+        json.dumps(dataclasses.asdict(report)) if as_json else format_report(report)
+    )
+    return 0 if report.fork_safe or not report.supported else 1
 
 
 def _fork_template_supported() -> bool:

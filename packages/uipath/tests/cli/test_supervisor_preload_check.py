@@ -1,0 +1,387 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+
+from tests.cli.utils.supervisor import (
+    THREAD_MODULE,
+    fake_distribution,
+    names_returning,
+    python_path_with,
+    write_module,
+)
+from uipath._cli import cli_server
+from uipath._cli._supervisor import _preload_check
+from uipath._cli._supervisor._preload_check import (
+    ModuleFinding,
+    PreloadCheckError,
+    PreloadReport,
+    check_preload,
+    format_report,
+)
+from uipath._cli._supervisor._process_tree import server_command
+from uipath._cli._supervisor._template import NOT_FORK_SAFE_ENV
+
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="workers are forked on Linux only"
+)
+
+SOCKET_MODULE = """
+import socket
+
+_held = socket.socket()
+"""
+
+
+def run_check(
+    tmp_path: Path, env: dict[str, str] | None = None, *args: str
+) -> subprocess.CompletedProcess[str]:
+    command, tree_env = server_command("--check-preload", *args)
+    process_env = dict(tree_env if tree_env is not None else os.environ)
+    process_env.update(env or {})
+    return subprocess.run(
+        command,
+        env=process_env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def run_json(
+    tmp_path: Path, env: dict[str, str] | None = None
+) -> tuple[int, dict[str, Any], str]:
+    done = run_check(tmp_path, env, "--json")
+    return done.returncode, json.loads(done.stdout), done.stderr
+
+
+def module_directory(tmp_path: Path, **modules: str) -> Path:
+    directory = tmp_path / "mods"
+    directory.mkdir()
+    for name, source in modules.items():
+        write_module(directory, name, source)
+    return directory
+
+
+def preload(directory: Path, *names: str) -> None:
+    fake_distribution(directory, "uipath.preload", "pc_loader", names_returning(*names))
+
+
+def finding_of(report: dict[str, Any], module: str) -> dict[str, Any]:
+    return next(item for item in report["modules"] if item["module"] == module)
+
+
+def clean_report() -> PreloadReport:
+    return PreloadReport(
+        supported=True,
+        fork_safe=True,
+        threads=1,
+        sockets=0,
+        children=0,
+        excluded_loaded=[],
+        fork_ok=True,
+        modules=[],
+        problems=[],
+    )
+
+
+def finding(module: str, **fields: Any) -> ModuleFinding:
+    values: dict[str, Any] = {
+        "module": module,
+        "imported": True,
+        "error": None,
+        "seconds": 0.25,
+        "threads_added": 0,
+        "sockets_added": 0,
+        "children_added": 0,
+        "megabytes_added": 0.0,
+        "sources": [],
+    }
+    values.update(fields)
+    return ModuleFinding(**values)
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_the_default_preload_is_fork_safe(tmp_path: Path) -> None:
+    code, report, _ = run_json(tmp_path)
+
+    assert code == 0
+    assert report["supported"] is True
+    assert report["fork_safe"] is True
+    assert report["fork_ok"] is True
+    assert (report["threads"], report["sockets"]) == (1, 0)
+    assert report["problems"] == []
+    names = [item["module"] for item in report["modules"]]
+    assert names[-1] == "(worker modules)"
+    assert "httpx" in names
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_preload_module_that_starts_a_thread_fails_the_check_and_is_named(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(tmp_path, pc_thread_module=THREAD_MODULE)
+    preload(directory, "pc_thread_module")
+
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    found = finding_of(report, "pc_thread_module")
+    assert code == 1
+    assert report["fork_safe"] is False
+    assert report["threads"] == 2
+    assert found["threads_added"] == 1
+    assert any("pc_thread_module.py" in source for source in found["sources"])
+    assert all("_thread.start_new_thread" in source for source in found["sources"])
+    assert any("pc_thread_module" in problem for problem in report["problems"])
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_preload_module_that_opens_a_socket_fails_the_check_and_is_named(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(tmp_path, pc_socket_module=SOCKET_MODULE)
+    preload(directory, "pc_socket_module")
+
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    found = finding_of(report, "pc_socket_module")
+    assert code == 1
+    assert report["sockets"] == 1
+    assert found["sockets_added"] == 1
+    assert any("pc_socket_module.py" in source for source in found["sources"])
+    assert any("pc_socket_module" in problem for problem in report["problems"])
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_an_excluded_module_that_another_preload_module_imports_fails_the_check(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(
+        tmp_path, pc_excluded_dep="", pc_includes_excluded="import pc_excluded_dep\n"
+    )
+    preload(directory, "pc_includes_excluded")
+
+    code, report, _ = run_json(
+        tmp_path,
+        {
+            "PYTHONPATH": python_path_with(directory),
+            NOT_FORK_SAFE_ENV: "pc_excluded_dep,pc_never_loaded",
+        },
+    )
+
+    assert code == 1
+    assert report["excluded_loaded"] == ["pc_excluded_dep"]
+    assert any("pc_excluded_dep" in problem for problem in report["problems"])
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_module_that_cannot_be_imported_is_reported_and_does_not_fail_the_check(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(
+        tmp_path, pc_broken_module="raise ImportError('pc dependency is missing')"
+    )
+    preload(directory, "pc_broken_module", "pc_not_installed_module")
+
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    broken = finding_of(report, "pc_broken_module")
+    missing = finding_of(report, "pc_not_installed_module")
+    assert code == 0
+    assert report["fork_safe"] is True
+    assert broken["imported"] is False
+    assert "pc dependency is missing" in broken["error"]
+    assert missing["imported"] is False
+    assert missing["error"] == "not installed"
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_worker_only_variable_is_part_of_the_environment_that_is_checked(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(tmp_path, sitecustomize=THREAD_MODULE)
+
+    code, report, _ = run_json(
+        tmp_path, {"UIPATH_SERVER_WORKER_ENV_PYTHONPATH": str(directory)}
+    )
+
+    assert code == 1
+    assert report["fork_safe"] is False
+    assert report["threads"] == 2
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_preload_module_that_raises_ends_the_check_without_a_report(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(tmp_path, pc_raising_module="raise RuntimeError('x')")
+    preload(directory, "pc_raising_module")
+
+    done = run_check(tmp_path, {"PYTHONPATH": python_path_with(directory)}, "--json")
+
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert "the preload check process exited" in done.stderr
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_the_check_reports_a_timeout_as_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = module_directory(tmp_path, pc_slow_module="import time\ntime.sleep(60)")
+    preload(directory, "pc_slow_module")
+    monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
+
+    with pytest.raises(PreloadCheckError) as error:
+        check_preload(timeout=5)
+
+    assert "did not finish within 5 seconds" in str(error.value)
+
+
+def test_nothing_is_checked_and_no_process_is_started_where_workers_are_not_forked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def started(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(_preload_check, "_supported", lambda: False)
+    monkeypatch.setattr(subprocess, "run", started)
+
+    report = check_preload()
+
+    assert report.supported is False
+    assert report.modules == []
+    assert "only forked on Linux" in format_report(report)
+    assert "nothing was checked" in format_report(report)
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="checked on Linux elsewhere")
+def test_the_command_exits_0_and_says_nothing_was_checked_off_linux(
+    tmp_path: Path,
+) -> None:
+    text = run_check(tmp_path)
+    as_json = run_json(tmp_path)
+
+    assert text.returncode == 0
+    assert "nothing was checked" in text.stdout
+    assert as_json[0] == 0
+    assert as_json[1]["supported"] is False
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--supervisor"],
+        ["--worker"],
+        ["--fork-template"],
+        ["--ipc-pipe", "pc-pipe"],
+        ["--client-socket", "pc.sock"],
+        ["--server-socket", "pc.sock"],
+        ["--port", "1234"],
+        ["--tcp"],
+    ],
+)
+def test_the_check_cannot_be_combined_with_the_options_that_start_a_server(
+    arguments: list[str],
+) -> None:
+    result = CliRunner().invoke(cli_server.server, ["--check-preload", *arguments])
+
+    assert result.exit_code == 2
+    assert f"--check-preload cannot be combined with {arguments[0]}" in result.output
+
+
+def test_json_needs_the_check() -> None:
+    result = CliRunner().invoke(cli_server.server, ["--json"])
+
+    assert result.exit_code == 2
+    assert "--json needs --check-preload" in result.output
+
+
+def test_the_command_exits_with_1_when_the_preload_is_not_fork_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = clean_report()
+    report.fork_safe = False
+    report.problems = ["the fork template holds 2 threads"]
+    monkeypatch.setattr(_preload_check, "check_preload", lambda: report)
+
+    result = CliRunner().invoke(cli_server.server, ["--check-preload"])
+
+    assert result.exit_code == 1
+    assert "Fork safe: no" in result.output
+
+
+def test_the_command_exits_with_2_and_the_reason_when_there_is_no_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse() -> PreloadReport:
+        raise PreloadCheckError("the child failed")
+
+    monkeypatch.setattr(_preload_check, "check_preload", refuse)
+
+    result = CliRunner().invoke(cli_server.server, ["--check-preload", "--json"])
+
+    assert result.exit_code == 2
+    assert "the child failed" in result.output
+
+
+def test_json_prints_the_report_as_one_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = clean_report()
+    report.modules = [finding("httpx", threads_added=0)]
+    monkeypatch.setattr(_preload_check, "check_preload", lambda: report)
+
+    result = CliRunner().invoke(cli_server.server, ["--check-preload", "--json"])
+
+    assert result.exit_code == 0
+    parsed = json.loads(result.stdout)
+    assert parsed["fork_safe"] is True
+    assert parsed["modules"][0]["module"] == "httpx"
+
+
+def test_the_report_shows_a_module_that_added_a_thread_with_its_source() -> None:
+    report = clean_report()
+    report.fork_safe = False
+    report.threads = 2
+    report.modules = [
+        finding(
+            "pc_thread_module",
+            threads_added=1,
+            sources=["/mods/pc_thread_module.py:5 (_thread.start_new_thread)"],
+        ),
+    ]
+    report.problems = ["the fork template holds 2 threads and 0 open sockets"]
+
+    lines = format_report(report).splitlines()
+
+    assert lines[0].startswith("pc_thread_module")
+    assert "+1 threads" in lines[0]
+    assert lines[1] == "    /mods/pc_thread_module.py:5 (_thread.start_new_thread)"
+    assert "Fork safe: no" in lines
+    assert lines[-1] == "  the fork template holds 2 threads and 0 open sockets"
+
+
+def test_the_report_shows_no_additions_for_a_clean_module() -> None:
+    report = clean_report()
+    report.modules = [finding("httpx")]
+
+    lines = format_report(report).splitlines()
+
+    assert lines[0] == "httpx  0.25s"
+    assert "Fork safe: yes" in lines
+    assert lines[-1] == "Fork safe: yes"

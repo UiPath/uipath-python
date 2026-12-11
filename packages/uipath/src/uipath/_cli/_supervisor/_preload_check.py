@@ -1,0 +1,437 @@
+"""Tells whether the modules the server preloads leave the fork template fork safe.
+
+`check_preload` runs the template's preload in a child interpreter and reports what each
+module added. Only `uipath server --check-preload` imports this module.
+"""
+
+import dataclasses
+import gc
+import importlib
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from importlib.util import find_spec
+from pathlib import Path
+from typing import Any, Callable
+
+from ._config import take_worker_environment
+from ._linux_proc import read_stat, stat_fields
+
+FORK_WAIT_SECONDS = 30.0
+WORKER_MODULES_ENTRY = "(worker modules)"
+
+_AUDIT_EVENTS = frozenset(
+    {
+        "_thread.start_new_thread",
+        "_thread.start_joinable_thread",
+        "socket.__new__",
+        "subprocess.Popen",
+        "os.fork",
+        "os.posix_spawn",
+    }
+)
+_POLL_SECONDS = 0.05
+_SITE_DIRECTORIES = ("site-packages", "dist-packages")
+
+
+class PreloadCheckError(RuntimeError):
+    """The check could not produce a report."""
+
+
+@dataclass
+class ModuleFinding:
+    """What importing one preload module did to the process.
+
+    Attributes:
+        module: A preload module, or "(worker modules)".
+        imported: False when the module is not installed or its import failed.
+        error: Why it was not imported.
+        seconds: How long the import took.
+        threads_added: Native threads that exist after the import and not before.
+        sockets_added: Open sockets that exist after the import and not before.
+        children_added: Child processes of the interpreter added by the import.
+        megabytes_added: Growth of the resident memory.
+        sources: `path:line (event)` of the code that started a thread, opened a
+            socket or started a process during the import.
+    """
+
+    module: str
+    imported: bool
+    error: str | None
+    seconds: float
+    threads_added: int
+    sockets_added: int
+    children_added: int
+    megabytes_added: float
+    sources: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PreloadReport:
+    """The outcome of the check.
+
+    Attributes:
+        supported: False where workers are never forked, so nothing was checked.
+        fork_safe: Whether the template would fork and a fork worked.
+        threads: Native threads after the preload.
+        sockets: Open sockets after the preload.
+        children: Child processes of the interpreter after the preload.
+        excluded_loaded: Modules marked not fork safe that are loaded.
+        fork_ok: Whether a process forked after the preload exited cleanly; None when
+            no fork was tried.
+        modules: One finding per preload module, in import order.
+        problems: One sentence per reason the template would not fork.
+    """
+
+    supported: bool
+    fork_safe: bool
+    threads: int
+    sockets: int
+    children: int
+    excluded_loaded: list[str]
+    fork_ok: bool | None
+    modules: list[ModuleFinding]
+    problems: list[str]
+
+
+def _supported() -> bool:
+    return sys.platform == "linux"
+
+
+def check_preload(timeout: float = 300.0) -> PreloadReport:
+    """Run the preload in a child interpreter and report whether the template may fork.
+
+    The child gets the environment the fork template gets, worker-only settings
+    included.
+
+    Args:
+        timeout: Seconds the child may take.
+
+    Returns:
+        The report; `supported` is False, and no child is started, where workers are
+        never forked.
+
+    Raises:
+        PreloadCheckError: When the child failed, timed out or left no report.
+    """
+    if not _supported():
+        return PreloadReport(
+            supported=False,
+            fork_safe=False,
+            threads=0,
+            sockets=0,
+            children=0,
+            excluded_loaded=[],
+            fork_ok=None,
+            modules=[],
+            problems=[],
+        )
+    env = dict(os.environ)
+    env.update(take_worker_environment(env))
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    with tempfile.TemporaryDirectory(prefix="uipath-preload-check-") as directory:
+        report_path = Path(directory) / "report.json"
+        try:
+            finished = subprocess.run(
+                [sys.executable, "-m", __name__, str(report_path)],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=2,
+                stderr=2,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise PreloadCheckError(
+                f"the preload check did not finish within {timeout:g} seconds"
+            ) from None
+        if finished.returncode != 0:
+            raise PreloadCheckError(
+                f"the preload check process exited with code {finished.returncode}"
+            )
+        try:
+            return _report_from_json(json.loads(report_path.read_text()))
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise PreloadCheckError(
+                f"the preload check left no readable report: {error}"
+            ) from None
+
+
+def _report_from_json(data: dict[str, Any]) -> PreloadReport:
+    modules = [ModuleFinding(**module) for module in data.pop("modules")]
+    return PreloadReport(modules=modules, **data)
+
+
+def format_report(report: PreloadReport) -> str:
+    """Render a report as text.
+
+    Args:
+        report: The report to render.
+
+    Returns:
+        One line per module with its non-zero additions and each source on an
+        indented line, then the totals, then the verdict and the problems.
+    """
+    if not report.supported:
+        return (
+            "Workers are only forked on Linux, so nothing was checked on this platform."
+        )
+    lines: list[str] = []
+    for finding in report.modules:
+        parts = [f"{finding.module}  {finding.seconds:.2f}s"]
+        if finding.threads_added:
+            parts.append(f"+{finding.threads_added} threads")
+        if finding.sockets_added:
+            parts.append(f"+{finding.sockets_added} sockets")
+        if finding.children_added:
+            parts.append(f"+{finding.children_added} child processes")
+        if finding.megabytes_added:
+            parts.append(f"+{finding.megabytes_added:.1f} MB")
+        if not finding.imported:
+            parts.append(f"not imported: {finding.error}")
+        lines.append("  ".join(parts))
+        lines.extend(f"    {source}" for source in finding.sources)
+    lines.append(
+        f"Totals: {report.threads} threads, {report.sockets} sockets, "
+        f"{report.children} child processes"
+    )
+    lines.append(
+        "Excluded modules loaded: "
+        + (", ".join(report.excluded_loaded) if report.excluded_loaded else "none")
+    )
+    if report.fork_ok is not None:
+        lines.append(f"Fork after the preload: {'ok' if report.fork_ok else 'failed'}")
+    lines.append(f"Fork safe: {'yes' if report.fork_safe else 'no'}")
+    lines.extend(f"  {problem}" for problem in report.problems)
+    return "\n".join(lines)
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.current: str | None = None
+        self.sources: dict[str, list[str]] = {}
+        stdlib = {sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib")}
+        self._stdlib = tuple(os.path.normcase(path) for path in stdlib if path)
+
+    def __call__(self, event: str, args: tuple[Any, ...]) -> None:
+        if self.current is None or event not in _AUDIT_EVENTS:
+            return
+        entry = f"{self._innermost_source()} ({event})"
+        known = self.sources.setdefault(self.current, [])
+        if entry not in known:
+            known.append(entry)
+
+    def _innermost_source(self) -> str:
+        frame = sys._getframe(1)
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            if filename != __file__ and not self._in_stdlib(filename):
+                return f"{filename}:{frame.f_lineno}"
+            frame = frame.f_back  # type: ignore[assignment]
+        return "<unknown>"
+
+    def _in_stdlib(self, filename: str) -> bool:
+        if filename.startswith("<"):
+            return True
+        path = os.path.normcase(filename)
+        return path.startswith(self._stdlib) and not any(
+            directory in path for directory in _SITE_DIRECTORIES
+        )
+
+
+def _announce_thread_starts() -> None:
+    # Before Python 3.13 starting a thread raises no audit event.
+    if sys.version_info >= (3, 13):
+        return
+    import _thread
+
+    def announcing(start: Callable[..., Any]) -> Callable[..., Any]:
+        def start_new_thread(function: Any, args: Any, kwargs: Any = None) -> Any:
+            sys.audit("_thread.start_new_thread", function, args, kwargs)
+            if kwargs is None:
+                return start(function, args)
+            return start(function, args, kwargs)
+
+        return start_new_thread
+
+    _thread.start_new_thread = announcing(_thread.start_new_thread)
+    threading._start_new_thread = announcing(threading._start_new_thread)  # type: ignore[attr-defined]
+
+
+def _child_process_count() -> int:
+    if sys.platform != "linux":
+        raise RuntimeError("The preload check runs on Linux only")
+    own = os.getpid()
+    count = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            if int(stat_fields(read_stat(int(name)))[1]) == own:
+                count += 1
+        except (OSError, ValueError, IndexError):
+            continue
+    return count
+
+
+def _resident_megabytes() -> float:
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024
+    return 0.0
+
+
+def _import(name: str, recorder: _Recorder, load: Any) -> ModuleFinding:
+    from ._template import _native_thread_count, _open_sockets
+
+    threads, sockets = _native_thread_count(), _open_sockets(-1)
+    children, megabytes = _child_process_count(), _resident_megabytes()
+    imported, error = True, None
+    recorder.current = name
+    started = time.perf_counter()
+    try:
+        load()
+    except ImportError as import_error:
+        imported, error = False, str(import_error)
+    finally:
+        seconds = time.perf_counter() - started
+        recorder.current = None
+    return ModuleFinding(
+        module=name,
+        imported=imported,
+        error=error,
+        seconds=round(seconds, 3),
+        threads_added=_native_thread_count() - threads,
+        sockets_added=_open_sockets(-1) - sockets,
+        children_added=_child_process_count() - children,
+        megabytes_added=round(_resident_megabytes() - megabytes, 1),
+        sources=recorder.sources.get(name, []),
+    )
+
+
+def _load_preload_module(name: str) -> None:
+    if name in sys.modules:
+        return
+    if find_spec(name) is None:
+        raise ImportError("not installed")
+    importlib.import_module(name)
+
+
+def _fork_works() -> bool:
+    if sys.platform != "linux":
+        raise RuntimeError("The preload check runs on Linux only")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        pid = os.fork()
+    except OSError:
+        return False
+    if pid == 0:
+        code = 1
+        try:
+            gc.collect()
+            logging.getLogger(__name__).info("forked after the preload")
+            thread = threading.Thread(target=lambda: None)
+            thread.start()
+            thread.join()
+            code = 0
+        finally:
+            os._exit(code)
+    deadline = time.monotonic() + FORK_WAIT_SECONDS
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status) == 0
+        if time.monotonic() >= deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return False
+        time.sleep(_POLL_SECONDS)
+
+
+def _problems(
+    blockers: list[str], findings: list[ModuleFinding], fork_ok: bool
+) -> list[str]:
+    added_threads = ", ".join(f.module for f in findings if f.threads_added)
+    added_sockets = ", ".join(f.module for f in findings if f.sockets_added)
+    problems = []
+    for blocker in blockers:
+        culprits = [
+            f"threads added by {added_threads}" if added_threads else "",
+            f"sockets added by {added_sockets}" if added_sockets else "",
+        ]
+        named = "; ".join(part for part in culprits if part)
+        is_count = "threads and" in blocker
+        problems.append(f"{blocker} ({named})" if is_count and named else blocker)
+    if not fork_ok:
+        problems.append(
+            "a process forked after the preload did not exit cleanly, so a worker "
+            "forked from the template would not run"
+        )
+    return problems
+
+
+def _measure() -> PreloadReport:
+    from uipath._cli import _ensure_runtime_initialized
+    from uipath._cli.cli_server import preload_module_names
+
+    from ._template import (
+        _native_thread_count,
+        _open_sockets,
+        fork_blockers,
+        loaded_excluded,
+        not_fork_safe_modules,
+    )
+    from ._worker import import_worker_modules
+
+    if sys.platform != "linux":
+        raise RuntimeError("The preload check runs on Linux only")
+    _ensure_runtime_initialized()
+    excluded = not_fork_safe_modules()
+    names = preload_module_names(excluded)
+    recorder = _Recorder()
+    _announce_thread_starts()
+    sys.addaudithook(recorder)
+    findings = [
+        _import(name, recorder, lambda name=name: _load_preload_module(name))
+        for name in names
+    ]
+    findings.append(_import(WORKER_MODULES_ENTRY, recorder, import_worker_modules))
+    gc.collect()
+    threads, sockets = _native_thread_count(), _open_sockets(-1)
+    excluded_loaded = loaded_excluded(excluded)
+    blockers = fork_blockers(threads, sockets, excluded_loaded)
+    fork_ok = _fork_works()
+    return PreloadReport(
+        supported=True,
+        fork_safe=not blockers and fork_ok,
+        threads=threads,
+        sockets=sockets,
+        children=_child_process_count(),
+        excluded_loaded=excluded_loaded,
+        fork_ok=fork_ok,
+        modules=findings,
+        problems=_problems(blockers, findings, fork_ok),
+    )
+
+
+def main(report_path: str) -> None:
+    """Measure the preload in this process and write the report as JSON.
+
+    Args:
+        report_path: Where to write the report.
+    """
+    report = _measure()
+    Path(report_path).write_text(json.dumps(dataclasses.asdict(report)))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
