@@ -343,6 +343,35 @@ async def test_a_writer_that_blocks_does_not_stall_the_loop_and_overflow_is_coun
     assert threading.get_ident() not in blocked.threads
 
 
+async def test_lines_over_the_size_budget_are_dropped_and_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_output, "_MAX_QUEUED_CHARS", 1000)
+    blocked = BlockedEmit()
+    hub = OutputHub(blocked)
+    reader = watched(hub, make_worker("w"))
+    text = "x" * 100
+    reader.feed_data("".join(f"{text}\n" for _ in range(30)).encode())
+    try:
+        await asyncio.wait_for(asyncio.to_thread(blocked.entered.wait, WAIT), WAIT)
+        await settle()
+        blocked.release.set()
+        await wait_until(hub._queue.empty)
+        reader.feed_eof()
+        await hub.aclose()
+    finally:
+        blocked.release.set()
+
+    notices = [line for line in blocked.lines if line.startswith("[supervisor] ")]
+    normal = [line for line in blocked.lines if line.startswith("[w] ")]
+    assert len(normal) < 30
+    assert all(line == f"[w] {text}" for line in normal)
+    assert len(notices) == 1
+    assert (
+        notices[0] == f"[supervisor] dropped {30 - len(normal)} lines of worker output"
+    )
+
+
 async def test_the_lines_of_one_worker_keep_their_order(emitted: list[str]) -> None:
     hub = OutputHub(emitted.append)
     reader = watched(hub, make_worker("w"))

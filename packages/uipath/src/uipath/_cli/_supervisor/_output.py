@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 _CLOSE_WAIT_SECONDS = 5.0
 _MAX_QUEUED_LINES = 10_000
+_MAX_QUEUED_CHARS = 16 * 1024 * 1024
 _READ_BYTES = 65536
 _MAX_LINE_CHARS = 65536
 
@@ -26,8 +27,8 @@ class OutputHub:
     """Reads every worker's output to its end and emits it line by line.
 
     The event loop never writes: labelled lines go into a bounded queue that one daemon
-    thread empties by calling `emit`. A line that finds the queue full is dropped and
-    counted, and the next line that finds room is preceded by a line saying how many
+    thread empties by calling `emit`. A line that finds the queue full, or that would
+    take the queued characters over their budget, is dropped and counted, and the next line that finds room is preceded by a line saying how many
     were dropped.
     """
 
@@ -42,6 +43,8 @@ class OutputHub:
         self._queue: queue.Queue[str | None] = queue.Queue(_MAX_QUEUED_LINES)
         self._writer: threading.Thread | None = None
         self._dropped = 0
+        self._queued_chars = 0
+        self._chars_lock = threading.Lock()
         self._closed = False
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -93,18 +96,18 @@ class OutputHub:
             line = self._queue.get()
             if line is None:
                 return
+            with self._chars_lock:
+                self._queued_chars -= len(line)
             try:
                 self._emit(line)
             except Exception:
                 logger.debug("Could not emit a line of worker output", exc_info=True)
 
-    def _report_dropped(self) -> None:
+    def _report_dropped(self, reserve: int | None = None) -> None:
         if not self._dropped:
             return
         notice = f"[supervisor] dropped {self._dropped} lines of worker output"
-        try:
-            self._queue.put_nowait(notice)
-        except queue.Full:
+        if not self._enqueue(notice, reserve):
             return
         self._dropped = 0
         self._start_writer()
@@ -124,12 +127,25 @@ class OutputHub:
         except Exception:
             logger.debug("Could not label a line of worker output", exc_info=True)
             return
-        self._report_dropped()
+        self._report_dropped(len(labelled))
         self._start_writer()
-        try:
-            self._queue.put_nowait(labelled)
-        except queue.Full:
+        if not self._enqueue(labelled, 0):
             self._dropped += 1
+
+    def _enqueue(self, text: str, reserve: int | None) -> bool:
+        """Queue `text`; with a `reserve`, also require room for that many more characters."""
+        with self._chars_lock:
+            if (
+                reserve is not None
+                and self._queued_chars + len(text) + reserve > _MAX_QUEUED_CHARS
+            ):
+                return False
+            try:
+                self._queue.put_nowait(text)
+            except queue.Full:
+                return False
+            self._queued_chars += len(text)
+            return True
 
     async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
