@@ -223,7 +223,12 @@ class PythonRuntimeService(IPythonRuntimeServer):
         capabilities = [Capability.COMPLETION_REASON, Capability.TYPED_JOB]
         if _state.job_scope_provider is not None:
             capabilities.append(Capability.JOB_SCOPE)
-        if self._single_use and landlock_abi() >= 1 and thread_count() == 1:
+        if (
+            self._single_use
+            and not self._confined
+            and landlock_abi() >= 1
+            and thread_count() == 1
+        ):
             capabilities.append(Capability.FILE_CONFINEMENT)
         running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(

@@ -413,6 +413,31 @@ def test_a_relative_path_entry_is_reported(field: str) -> None:
     assert "relative/dir" not in refusal.error
 
 
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+@pytest.mark.parametrize(
+    "entry", ["/proc/meminfo", "/proc/self", "/proc/../proc/1", "//proc/self"]
+)
+def test_an_entry_below_proc_is_reported(field: str, entry: str) -> None:
+    job = PythonJobSettings(**{field: [entry]})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert f"job.{field}" in refusal.error
+    assert entry in refusal.error
+    assert "only /proc itself" in refusal.error
+
+
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+@pytest.mark.parametrize("entry", ["/proc", "/proc/", "/procedure", "/data/proc/x"])
+def test_proc_itself_and_look_alikes_are_accepted(field: str, entry: str) -> None:
+    job = PythonJobSettings(**{field: [entry]})  # type: ignore[arg-type]
+
+    assert malformed_job(PythonServerRunRequest(job=job)) is None
+
+
 def test_confinement_without_a_working_directory_is_reported() -> None:
     job = PythonJobSettings(confineFileAccess=True)
 

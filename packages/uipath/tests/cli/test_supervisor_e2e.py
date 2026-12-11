@@ -1483,6 +1483,8 @@ async def test_a_confined_job_works_in_its_own_directory_and_not_in_its_neighbou
         "write_other": ("write", {"path": str(second / "written.txt")}),
         "list_other": ("list", {"path": str(second)}),
         "list_parent": ("list", {"path": str(first.parent)}),
+        "list_proc": ("list", {"path": "/proc"}),
+        "read_own_status": ("read", {"path": "/proc/self/status"}),
     }
     answers = {}
     for number, (name, (mode, extra)) in enumerate(attempts.items(), start=300):
@@ -1502,6 +1504,8 @@ async def test_a_confined_job_works_in_its_own_directory_and_not_in_its_neighbou
         "write_other": "PermissionError",
         "list_other": "PermissionError",
         "list_parent": "PermissionError",
+        "list_proc": "PermissionError",
+        "read_own_status": "PermissionError",
     }
     assert (first / "written.txt").read_text() == "written"
     assert not (second / "written.txt").exists()
@@ -1542,6 +1546,9 @@ async def test_a_confined_job_cannot_inspect_or_signal_another_job(
             confining, second_dir, 332, "proc", name="maps", pid=first_pid
         )
         _, parent = await run_in(confining, second_dir, 333, "proc", name="environ")
+        _, command_line = await run_in(
+            confining, second_dir, 336, "proc", name="cmdline", pid=first_pid
+        )
         _, signalled = await run_in(confining, second_dir, 334, "signal", pid=first_pid)
         _, control = await run_in(
             confining, second_dir, 335, "proc", job=None, name="environ", pid=first_pid
@@ -1553,6 +1560,7 @@ async def test_a_confined_job_cannot_inspect_or_signal_another_job(
     assert environ["outcome"] == "PermissionError"
     assert maps["outcome"] == "PermissionError"
     assert parent["outcome"] == "PermissionError"
+    assert command_line["outcome"] == "PermissionError"
     assert control["outcome"] == "ok"
     if landlock_abi() >= 6:
         assert signalled["outcome"] == "PermissionError"
@@ -1602,3 +1610,24 @@ async def test_a_server_on_spawned_workers_refuses_a_confined_job(
 
     assert "file-confinement" not in info.capabilities
     assert (result.exitCode, result.reason) == (78, "confinement_unavailable")
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_that_lists_proc_reads_what_the_kernel_allows_there(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first = two_directories[0]
+    listed = PythonJobSettings(confineFileAccess=True, readablePaths=["/proc"])
+
+    _, status = await run_in(
+        confining, first, 360, "read", listed, path="/proc/self/status"
+    )
+    _, command_line = await run_in(
+        confining, first, 361, "proc", listed, name="cmdline"
+    )
+    _, environment = await run_in(confining, first, 362, "proc", listed, name="environ")
+
+    assert status["outcome"] == "ok"
+    assert command_line["outcome"] == "ok"
+    assert environment["outcome"] == "PermissionError"

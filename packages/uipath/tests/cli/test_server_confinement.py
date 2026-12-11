@@ -405,7 +405,7 @@ def test_the_system_paths_are_readable_and_dev_null_is_writable(
 ) -> None:
     readable, writable = confinement_paths(request_in(tmp_path))
 
-    assert {"/usr", "/etc", "/proc"} <= set(readable)
+    assert {"/usr", "/etc"} <= set(readable)
     assert "/dev/null" in writable
 
 
@@ -458,3 +458,21 @@ def test_a_variable_of_the_job_adds_no_path(
 
     assert str(elsewhere) not in readable
     assert str(elsewhere) not in writable
+
+
+def test_the_default_readable_paths_hold_no_proc_entry(tmp_path: Path) -> None:
+    readable, writable = confinement_paths(request_in(tmp_path))
+
+    assert not [
+        p for p in readable + writable if p == "/proc" or p.startswith("/proc/")
+    ]
+
+
+@pytest.mark.skipif(not on_linux, reason="/proc is a Linux path")
+def test_proc_is_readable_when_the_job_lists_it(tmp_path: Path) -> None:
+    readable, writable = confinement_paths(
+        request_in(tmp_path, readablePaths=["/proc"])
+    )
+
+    assert "/proc" in readable
+    assert "/proc" not in writable

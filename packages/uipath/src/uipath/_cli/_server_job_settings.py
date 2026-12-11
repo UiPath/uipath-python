@@ -195,6 +195,10 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     )
 
 
+def _below_proc(path: str) -> bool:
+    return ("/" + posixpath.normpath(path).lstrip("/")).startswith("/proc/")
+
+
 def _confinement_problem(
     request: PythonServerRunRequest, job: PythonJobSettings
 ) -> str | None:
@@ -204,6 +208,12 @@ def _confinement_problem(
         paths = getattr(job, name) or []
         if not all(os.path.isabs(path) or posixpath.isabs(path) for path in paths):
             return f"Every entry of 'job.{name}' must be an absolute path"
+        for path in paths:
+            if _below_proc(path):
+                return (
+                    f"The entry {path!r} of 'job.{name}' is below /proc; "
+                    "only /proc itself can be listed"
+                )
     return None
 
 
@@ -214,8 +224,10 @@ def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult |
     is not of its declared type, or when ``environmentVariables`` or ``userVariables``
     is not a map of strings to strings. It is also unusable when ``confineFileAccess`` is
     set without a ``workingDirectory`` on the request, or when an entry of
-    ``readablePaths`` or ``writablePaths`` is not an absolute path. Nothing is checked
-    when ``job`` is absent. The text names fields and type names only, never a value.
+    ``readablePaths`` or ``writablePaths`` is not an absolute path or lies below
+    ``/proc`` (only ``/proc`` itself can be listed). Nothing is checked when ``job`` is
+    absent. The text names fields and type names only, never a value; the one exception
+    is the answer for a path below ``/proc``, which names that path.
 
     Args:
         request: The request to check.

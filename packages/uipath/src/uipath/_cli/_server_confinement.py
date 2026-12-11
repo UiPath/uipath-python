@@ -39,6 +39,9 @@ _SCOPE_ABI = 6
 _SCOPE_ATTRIBUTE_BYTES = 24
 _FILE_SYSTEM_ATTRIBUTE_BYTES = 8
 
+# /proc is absent on purpose: readable, it shows the command line and status of every
+# other process, and a rule below /proc stops matching once the kernel drops its cached
+# entries, so a job cannot be given just its own entries. A client may list /proc itself.
 _SYSTEM_READABLE = (
     "/usr",
     "/lib",
@@ -47,7 +50,6 @@ _SYSTEM_READABLE = (
     "/bin",
     "/sbin",
     "/etc",
-    "/proc",
     "/sys/fs/cgroup",
     "/sys/devices/system/cpu",
     "/dev/urandom",

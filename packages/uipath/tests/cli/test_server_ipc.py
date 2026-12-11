@@ -1518,3 +1518,25 @@ async def test_a_request_without_confinement_runs_as_before_on_a_single_use_serv
     assert confined == []
     assert "TMPDIR" not in recorder.calls[0][2]
     assert not (tmp_path / "__uipath").exists()
+
+
+async def test_a_service_that_confined_a_job_no_longer_offers_confinement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+    service = PythonRuntimeService(single_use=True)
+    await service.RunJob(_confined_request(tmp_path))
+
+    def forbidden() -> int:
+        raise PermissionError("/proc is out of reach")
+
+    monkeypatch.setattr(cli_server_ipc, "thread_count", forbidden)
+    info = await service.GetServerInfo()
+
+    assert "file-confinement" not in info.capabilities
