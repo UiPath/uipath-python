@@ -374,9 +374,16 @@ class SupervisorService(IPythonRuntimeServer):
         self._finish(job, clean=clean and not job.killed)
         return result
 
-    async def _read_tree(self, worker: Worker, name: str) -> frozenset[int] | None:
+    async def _read_tree(
+        self, worker: Worker, name: str, fresh: bool = False
+    ) -> frozenset[int] | None:
+        def read() -> frozenset[int]:
+            if fresh:
+                forget_process_scan()
+            return frozenset(worker.tree.pids())
+
         try:
-            return frozenset(await asyncio.to_thread(worker.tree.pids))
+            return await asyncio.to_thread(read)
         except Exception:
             logger.warning(
                 "Reading the processes of the worker of job %s failed",
@@ -391,8 +398,7 @@ class SupervisorService(IPythonRuntimeServer):
         if before is None:
             return True
         # The memory samplers' kept scan can predate a process the job started last.
-        forget_process_scan()
-        after = await self._read_tree(worker, name)
+        after = await self._read_tree(worker, name, fresh=True)
         if after is None:
             return True
         left = after - before

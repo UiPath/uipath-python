@@ -2209,6 +2209,23 @@ async def test_a_graceful_stop_during_the_first_process_read_never_starts_the_jo
     assert await running_jobs(service) == 0
 
 
+async def test_the_after_job_read_forgets_the_scan_off_the_event_loop(
+    service: SupervisorService,
+    source: FakeSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    threads: list[int] = []
+    monkeypatch.setattr(
+        _service, "forget_process_scan", lambda: threads.append(threading.get_ident())
+    )
+    reading_source(source)
+
+    await run_and_leave(service, source, leave=[])
+
+    assert len(threads) >= 1
+    assert threading.get_ident() not in threads
+
+
 async def test_a_single_use_worker_does_not_have_its_tree_read(
     service: SupervisorService, source: FakeSource
 ) -> None:
