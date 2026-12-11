@@ -540,6 +540,71 @@ async def test_the_pool_reports_the_capabilities_of_its_newest_worker(
     assert pool.worker_capabilities == frozenset({"job-scope"})
 
 
+async def _pool_with_two_ready_workers(
+    make_pool: Callable[..., WorkerPool],
+    first: frozenset[str],
+    second: frozenset[str],
+) -> tuple[WorkerPool, FakeFactory, Worker]:
+    factory = FakeFactory()
+    factory.capabilities = first
+    pool = make_pool(factory, spares=1)
+    await pool.start()
+    factory.capabilities = second
+    older = await pool.acquire()
+    await until(lambda: pool.ready_count == 1)
+    pool.release(older, clean=True)
+    assert pool.ready_count == 2
+    return pool, factory, older
+
+
+async def test_ready_workers_with_different_capabilities_report_the_intersection(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool, _, _ = await _pool_with_two_ready_workers(
+        make_pool, frozenset({"job-scope", "other"}), frozenset({"other"})
+    )
+
+    assert pool.worker_capabilities == frozenset({"other"})
+
+
+async def test_a_capability_appears_when_the_worker_lacking_it_is_taken(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool, _, older = await _pool_with_two_ready_workers(
+        make_pool, frozenset(), frozenset({"job-scope"})
+    )
+    assert pool.worker_capabilities == frozenset()
+
+    taken = await pool.acquire()
+
+    assert taken is older
+    assert pool.worker_capabilities == frozenset({"job-scope"})
+
+
+async def test_a_capability_appears_when_the_worker_lacking_it_is_retired(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool, _, older = await _pool_with_two_ready_workers(
+        make_pool, frozenset(), frozenset({"job-scope"})
+    )
+    taken = await pool.acquire()
+    assert taken is older
+
+    pool.release(taken, clean=False)
+
+    assert pool.worker_capabilities == frozenset({"job-scope"})
+
+
+async def test_a_newest_worker_lacking_a_capability_removes_it(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool, _, _ = await _pool_with_two_ready_workers(
+        make_pool, frozenset({"job-scope"}), frozenset()
+    )
+
+    assert pool.worker_capabilities == frozenset()
+
+
 class _ScriptedClient:
     instances: list["_ScriptedClient"] = []
     info_answers = True

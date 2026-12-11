@@ -243,8 +243,16 @@ class WorkerPool:
 
     @property
     def worker_capabilities(self) -> frozenset[str]:
-        """The capabilities of the worker created most recently."""
-        return self._worker_capabilities
+        """The capabilities that the newest worker and every ready worker list.
+
+        A capability that only some of the workers able to take a job list is not
+        reported. With no worker created yet the set is empty.
+        """
+        capabilities = self._worker_capabilities
+        for worker in self._ready:
+            if worker.tree.alive():
+                capabilities = capabilities & worker.capabilities
+        return capabilities
 
     async def start(self) -> None:
         """Start the factory and wait until the spares are ready.
