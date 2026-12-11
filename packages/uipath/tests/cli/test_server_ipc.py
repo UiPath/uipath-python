@@ -1129,6 +1129,29 @@ async def test_todays_server_refuses_a_resume_from_another_runtime() -> None:
     assert result.error is not None and "1.0.0" in result.error
 
 
+async def test_the_inline_service_admits_by_the_version_it_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "9.9.9")
+    service = PythonRuntimeService()
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "1.0.0")
+    other = _server_core_request(
+        resumeVersion=1, job=PythonJobSettings(runtimeVersion="1.0.0")
+    )
+    same = _server_core_request(
+        resumeVersion=1, job=PythonJobSettings(runtimeVersion="9.9.9")
+    )
+
+    info = await service.GetServerInfo()
+    refused = await service.RunJob(other)
+
+    assert info.runtimeVersion == "9.9.9"
+    assert (refused.exitCode, refused.reason) == (78, "runtime_mismatch")
+    assert service._admission.refusal(same) is None
+
+
 async def test_todays_server_refuses_another_tenant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
