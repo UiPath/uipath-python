@@ -500,6 +500,33 @@ async def test_the_relay_forwards_to_its_target_only() -> None:
     assert await relay.GetUserAccessToken("request") == "token"
 
 
+async def test_start_without_spares_creates_one_worker_and_knows_its_capabilities(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    factory.capabilities = frozenset({"job-scope"})
+    pool = make_pool(factory, spares=0)
+
+    await pool.start()
+
+    assert pool.ready_count == 1
+    assert factory.created == 1
+    assert pool.worker_capabilities == frozenset({"job-scope"})
+
+
+async def test_the_worker_created_at_start_without_spares_is_retired_when_idle(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=0, idle_seconds=0.1)
+    await pool.start()
+
+    await until(lambda: pool.ready_count == 0)
+    await until(lambda: factory.workers[0].client is None)
+
+    assert factory.created == 1
+
+
 async def test_the_pool_reports_the_capabilities_of_its_newest_worker(
     make_pool: Callable[..., WorkerPool],
 ) -> None:

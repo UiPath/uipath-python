@@ -525,6 +525,30 @@ async def test_a_scope_registered_at_worker_start_is_reported_and_entered(
 
 
 @pytest.mark.timeout(120)
+async def test_a_supervisor_without_spares_lists_job_scope_before_any_job(
+    tmp_path: Path,
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(SCOPE_SITECUSTOMIZE)
+    inherited = os.environ.get("PYTHONPATH")
+    worker_path = str(hooks) if not inherited else str(hooks) + os.pathsep + inherited
+    with running_supervisor(
+        max_jobs=1,
+        spares=0,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+            "UIPATH_SERVER_WORKER_ENV_PYTHONPATH": worker_path,
+            "PROBE_SCOPE_FILE": str(tmp_path / "scope.txt"),
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+    assert info.runningJobs == 0
+    assert "job-scope" in info.capabilities
+
+
+@pytest.mark.timeout(120)
 async def test_a_large_result_passes_through_the_supervisor(
     supervisor: SupervisorProcess, client: RecordingClient, project: Path
 ) -> None:

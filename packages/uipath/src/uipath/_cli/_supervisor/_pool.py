@@ -249,14 +249,19 @@ class WorkerPool:
     async def start(self) -> None:
         """Start the factory and wait until the spares are ready.
 
+        With no spares one worker is still created, so that its capabilities are
+        known when this returns; it is retired like any ready worker above the
+        spares once it has been idle for `idle_seconds`.
+
         Raises:
             WorkerUnavailable: When a spare cannot be created.
         """
         await self._factory.start()
-        if self._spares <= 0:
-            return
         self._starting = asyncio.get_running_loop().create_future()
-        self._balance()
+        if self._spares <= 0:
+            self._creating.add(asyncio.ensure_future(self._create()))
+        else:
+            self._balance()
         await self._starting
 
     async def acquire(self) -> Worker:
@@ -363,7 +368,7 @@ class WorkerPool:
         if (
             self._starting is not None
             and not self._starting.done()
-            and len(self._ready) >= self._spares
+            and len(self._ready) >= max(self._spares, 1)
         ):
             self._starting.set_result(None)
 
