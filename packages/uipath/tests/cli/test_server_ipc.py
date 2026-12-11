@@ -88,6 +88,19 @@ async def _with_proxy(pipe_name: str, fn: Callable[[Any], Awaitable[Any]]) -> An
         await client.aclose()
 
 
+async def _wait_until_entered(
+    entered: threading.Event, job: "asyncio.Task[Any]", timeout: float = 30.0
+) -> None:
+    """Wait for a job's command to start; fail if the job ends first or time runs out."""
+    deadline = time.monotonic() + timeout
+    while not entered.is_set():
+        if job.done():
+            pytest.fail(f"the job ended before its command started: {job.result()!r}")
+        if time.monotonic() > deadline:
+            pytest.fail(f"the command did not start within {timeout}s")
+        await asyncio.sleep(0.01)
+
+
 def _wait_until_ready(pipe_name: str, timeout: float = 10.0) -> None:
     """Poll the pipe until the IPC server answers, instead of a fixed sleep.
 
@@ -260,6 +273,54 @@ class TestIpcServer:
             _server_core.COMMANDS.update(original)
 
         assert (result.exitCode, result.reason) == (143, "failed")
+
+    @pytest.mark.timeout(120)
+    def test_get_server_info_keeps_the_version_the_server_started_with(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "start-label")
+        pipe_name = _unique_pipe()
+        _serve_in_background(pipe_name)
+        entered = threading.Event()
+        release = threading.Event()
+
+        @click.command()
+        def blocking_cmd() -> None:
+            entered.set()
+            release.wait(30)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["blocking"] = blocking_cmd
+
+        async def scenario(proxy: Any) -> tuple[Any, Any]:
+            job = asyncio.create_task(
+                proxy.RunJob(
+                    {
+                        "command": "blocking",
+                        "environmentVariables": {
+                            "UIPATH_SERVER_RUNTIME_VERSION": "job-label"
+                        },
+                    }
+                )
+            )
+            try:
+                await _wait_until_entered(entered, job)
+                during = await proxy.GetServerInfo()
+            finally:
+                release.set()
+            await job
+            after = await proxy.GetServerInfo()
+            return during, after
+
+        try:
+            during, after = asyncio.run(_with_proxy(pipe_name, scenario))
+        finally:
+            release.set()
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert during.runtimeVersion == "start-label"
+        assert after.runtimeVersion == "start-label"
 
     def test_get_server_info_counts_a_running_job_without_a_key(self, pipe):
         entered = threading.Event()

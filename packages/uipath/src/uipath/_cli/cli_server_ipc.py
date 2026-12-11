@@ -52,6 +52,10 @@ def _job_result(
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
+    def __init__(self) -> None:
+        """Resolve the runtime version this server reports."""
+        self.runtime_version: str = runtime_version()
+
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")
         return True
@@ -156,7 +160,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
     async def GetServerInfo(self) -> PythonServerInfo:
         running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(
-            runtimeVersion=runtime_version(),
+            runtimeVersion=self.runtime_version,
             workerModel="inline",
             maxConcurrentJobs=1,
             runningJobs=running,
