@@ -1,4 +1,7 @@
 import dataclasses
+import os
+import sys
+from pathlib import Path
 
 import pytest
 from uipath_ipc.wire.serialization import from_wire
@@ -457,11 +460,62 @@ def test_an_entry_below_proc_is_reported(field: str, entry: str) -> None:
 
 
 @pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
-@pytest.mark.parametrize("entry", ["/proc", "/proc/", "/procedure", "/data/proc/x"])
-def test_proc_itself_and_look_alikes_are_accepted(field: str, entry: str) -> None:
+@pytest.mark.parametrize("entry", ["/procedure", "/data/proc/x"])
+def test_proc_look_alikes_are_accepted(field: str, entry: str) -> None:
     job = PythonJobSettings(**{field: [entry]})  # type: ignore[arg-type]
 
     assert malformed_job(PythonServerRunRequest(job=job)) is None
+
+
+@pytest.mark.parametrize("entry", ["/proc", "/proc/"])
+def test_proc_itself_is_accepted_in_the_readable_list(entry: str) -> None:
+    job = PythonJobSettings(readablePaths=[entry])
+
+    assert malformed_job(PythonServerRunRequest(job=job)) is None
+
+
+@pytest.mark.parametrize("entry", ["/proc", "/proc/", "//proc"])
+def test_proc_itself_in_the_writable_list_is_reported(entry: str) -> None:
+    job = PythonJobSettings(writablePaths=[entry])
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert "job.writablePaths" in refusal.error
+    assert entry in refusal.error
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+def test_a_link_into_proc_is_reported(field: str, tmp_path: Path) -> None:
+    link = tmp_path / "own"
+    link.symlink_to(f"/proc/{os.getpid()}")
+    job = PythonJobSettings(**{field: [str(link)]})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert f"job.{field}" in refusal.error
+    assert "only /proc itself" in refusal.error
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+def test_a_link_to_proc_itself_is_reported_in_the_writable_list(
+    tmp_path: Path,
+) -> None:
+    link = tmp_path / "proc"
+    link.symlink_to("/proc")
+    job = PythonJobSettings(writablePaths=[str(link)])
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert refusal.error is not None
+    assert "job.writablePaths" in refusal.error
 
 
 def test_confinement_without_a_working_directory_is_reported() -> None:

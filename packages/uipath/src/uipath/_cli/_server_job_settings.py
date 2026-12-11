@@ -199,8 +199,20 @@ def _is_absolute(path: str | None) -> bool:
     return bool(path) and (os.path.isabs(str(path)) or posixpath.isabs(str(path)))
 
 
+def _normalized(path: str) -> str:
+    return "/" + posixpath.normpath(path).lstrip("/")
+
+
+def _spellings(path: str) -> tuple[str, str]:
+    return _normalized(path), _normalized(os.path.realpath(path))
+
+
 def _below_proc(path: str) -> bool:
-    return ("/" + posixpath.normpath(path).lstrip("/")).startswith("/proc/")
+    return any(spelling.startswith("/proc/") for spelling in _spellings(path))
+
+
+def _is_proc(path: str) -> bool:
+    return any(spelling == "/proc" for spelling in _spellings(path))
 
 
 def _confinement_problem(
@@ -221,6 +233,8 @@ def _confinement_problem(
                     f"The entry {path!r} of 'job.{name}' is below /proc; "
                     "only /proc itself can be listed"
                 )
+            if name == "writablePaths" and _is_proc(path):
+                return f"The entry {path!r} of 'job.{name}' is /proc, which is not writable"
     return None
 
 
@@ -232,7 +246,8 @@ def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult |
     is not a map of strings to strings. It is also unusable when ``confineFileAccess`` is
     set without a ``workingDirectory`` on the request, or when an entry of
     ``readablePaths`` or ``writablePaths`` is not an absolute path or lies below
-    ``/proc`` (only ``/proc`` itself can be listed). Nothing is checked when ``job`` is
+    ``/proc`` (only ``/proc`` itself can be listed, and only in ``readablePaths``), by
+    its own spelling or once symbolic links are resolved. Nothing is checked when ``job`` is
     absent. The text names fields and type names only, never a value; the one exception
     is the answer for a path below ``/proc``, which names that path.
 
