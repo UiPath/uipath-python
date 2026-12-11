@@ -110,9 +110,10 @@ async def serve_worker(
             server shuts down (shutdown waits for a running job).
         parent_pid: The process whose end ends an unattached worker; None means
             the parent at the time of the call.
-        single_use: Whether the worker was forked to run one job only. Its caller
-            ends the process and its group after the exit hooks have run, so the
-            worker does not end the group itself at detach.
+        single_use: Whether the worker runs one job only. Its caller ends the
+            process and its group after the exit hooks have run, so the worker does
+            not end the group itself at detach; and it can confine that job's file
+            access.
     """
     parent = os.getppid() if parent_pid is None else parent_pid
 
@@ -171,7 +172,7 @@ def run_worker(
     Args:
         pipe_name: The pipe to serve on.
         parent_pid: The supervisor's pid; None means the current parent.
-        single_use: Whether the worker was forked to run one job only.
+        single_use: Whether the worker runs one job only, as a forked worker does.
     """
     coro = serve_worker(
         pipe_name,
