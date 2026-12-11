@@ -540,6 +540,64 @@ async def test_the_pool_reports_the_capabilities_of_its_newest_worker(
     assert pool.worker_capabilities == frozenset({"job-scope"})
 
 
+class _ScriptedClient:
+    instances: list["_ScriptedClient"] = []
+    info_answers = True
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.closed = False
+        self.instances.append(self)
+
+    def get_proxy(self, contract: Any) -> Any:
+        client = self
+
+        class Proxy:
+            async def Register(self) -> bool:
+                return True
+
+            async def GetServerInfo(self) -> Any:
+                if not client.info_answers:
+                    await asyncio.Event().wait()
+                return type("Info", (), {"capabilities": ["job-scope"]})()
+
+        return Proxy()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_attach_reads_the_capabilities_from_the_workers_server_info(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("uipath_ipc.IpcClient", _ScriptedClient)
+    monkeypatch.setattr(_ScriptedClient, "info_answers", True)
+    worker_id, pipe_name = new_worker_identity()
+    worker = Worker(worker_id, pipe_name, FakeTree())
+
+    await attach(worker, timeout=5.0)
+
+    assert worker.capabilities == frozenset({"job-scope"})
+    assert worker.client is not None
+
+
+async def test_attach_fails_for_a_worker_whose_server_info_never_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("uipath_ipc.IpcClient", _ScriptedClient)
+    monkeypatch.setattr(_ScriptedClient, "info_answers", False)
+    monkeypatch.setattr(_pool, "_ATTEMPT_TIMEOUT_SECONDS", 0.1)
+    _ScriptedClient.instances.clear()
+    worker_id, pipe_name = new_worker_identity()
+    worker = Worker(worker_id, pipe_name, FakeTree())
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(attach(worker, timeout=0.3), 5.0)
+
+    assert worker.client is None
+    assert worker.capabilities == frozenset()
+    assert _ScriptedClient.instances[0].closed is True
+
+
 async def test_attach_gives_up_when_the_worker_process_dies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -395,6 +395,17 @@ async def test_a_stop_finds_a_job_under_another_spelling_of_its_key(
     assert await running_jobs(service) == 0
 
 
+async def test_an_early_stop_under_one_spelling_is_taken_by_a_run_under_another(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    assert await service.StopJob(stop(GUID_IN_BRACES)) is True
+
+    result = await service.RunJob(request(GUID.upper()))
+
+    assert (result.exitCode, result.reason) == (143, "stopped")
+    assert source.acquire_count == 0
+
+
 async def test_a_second_run_under_another_spelling_is_a_duplicate(
     service: SupervisorService, source: FakeSource
 ) -> None:
