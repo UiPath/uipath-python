@@ -513,6 +513,7 @@ class Input:
     count: int = 0
     path: str = ""
     pid: int = 0
+    method: str = ""
 
 
 async def sleep(input: Input) -> dict:
@@ -538,7 +539,79 @@ async def hold(input: Input) -> dict:
     return {"pid": os.getpid()}
 
 
+def call_pipe(pipe, method, seconds):
+    import threading
+
+    from uipath_ipc import IpcClient, NamedPipeClientTransport
+
+    from uipath._cli._server_contract import IPythonRuntimeServer
+
+    async def call():
+        client = IpcClient(transport=NamedPipeClientTransport(pipe))
+        try:
+            proxy = client.get_proxy(IPythonRuntimeServer)
+            await asyncio.wait_for(getattr(proxy, method)(), seconds)
+            return "answered"
+        except Exception as error:
+            return type(error).__name__
+        finally:
+            await client.aclose()
+
+    outcome = []
+    thread = threading.Thread(target=lambda: outcome.append(asyncio.run(call())))
+    thread.start()
+    thread.join()
+    return outcome[0]
+
+
+def detach_and_call(pipe, method, seconds, path):
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            outcome = call_pipe(pipe, method, seconds)
+            with open(path + ".tmp", "w") as f:
+                f.write(outcome)
+            os.replace(path + ".tmp", path)
+        os._exit(0)
+    os._exit(0)
+
+
 def main(input: Input) -> dict:
+    if input.mode == "ipc":
+        outcome = call_pipe(input.name, input.method, input.seconds or 5)
+        return {"outcome": outcome, "pid": os.getpid()}
+    if input.mode == "ipc_detached":
+        path = "detached-" + input.key + ".txt"
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import main; main.detach_and_call(%r, %r, %r, %r)"
+                % (input.name, input.method, input.seconds or 5, path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).wait()
+        deadline = time.time() + (input.seconds or 5) + 25
+        while not os.path.exists(path):
+            if time.time() > deadline:
+                raise RuntimeError("the detached process never answered")
+            time.sleep(0.02)
+        with open(path) as f:
+            return {"outcome": f.read()}
+    if input.mode == "own_pipe":
+        with open("/proc/self/cmdline", "rb") as f:
+            words = f.read().decode().split(chr(0))
+        path = "pipe-" + input.key + ".txt"
+        with open(path + ".tmp", "w") as f:
+            f.write(words[words.index("--ipc-pipe") + 1])
+        os.replace(path + ".tmp", path)
+        deadline = time.time() + (input.seconds or 120)
+        while not os.path.exists("release-" + input.key):
+            if time.time() > deadline:
+                raise RuntimeError("the job was never released")
+            time.sleep(0.02)
+        return {"pid": os.getpid()}
     if input.mode == "barrier":
         open(os.path.join(input.directory, input.key), "w").close()
         logger.info("%s start pid=%s", input.key, os.getpid())
@@ -1041,6 +1114,21 @@ def descendants_of(pid: int) -> list[int]:
             if its_parent == parent and child not in found:
                 found.append(child)
                 frontier.append(child)
+    return found
+
+
+def zombie_children_of(pid: int) -> list[int]:
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = text[text.rindex(")") + 2 :].split()
+        if fields[0] == "Z" and int(fields[1]) == pid:
+            found.append(int(entry.name))
     return found
 
 

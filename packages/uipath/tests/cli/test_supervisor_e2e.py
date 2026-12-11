@@ -41,6 +41,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     until,
     worker_pids_of,
     write_module,
+    zombie_children_of,
 )
 from uipath._cli._server_confinement import MIN_LANDLOCK_ABI, landlock_abi
 from uipath._cli._server_contract import (
