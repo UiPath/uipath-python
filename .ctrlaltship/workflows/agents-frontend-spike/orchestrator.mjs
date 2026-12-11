@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Usage: node orchestrator.mjs jobs|cleanup [--directory <login folder>] [--since-file <file> | --since <ISO time>]. Reads UIPATH_URL and UIPATH_ACCESS_TOKEN from <folder>/.env. jobs waits until the jobs end; cleanup uninstalls and deletes the deployments made since then, and lists the debug folders that Studio Web keeps.
-import { existsSync, readFileSync } from "node:fs";
+// Usage: node orchestrator.mjs jobs|projects|cleanup [--directory <login folder>] [--since-file <file> | --since <ISO time>] [--list <file>]. Reads UIPATH_URL, UIPATH_ACCESS_TOKEN and UIPATH_TENANT_ID from <folder>/.env. jobs waits until the jobs end. projects writes the Studio Web solutions and standalone projects to the list file. cleanup deletes those that are not in the list file.
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const option = (name) => {
@@ -80,48 +80,52 @@ async function jobs() {
   for (const line of lines) console.log(line);
 }
 
-async function deploymentsSince(api) {
-  const search = await call("POST", `${api}/v3/search/deployments`, { body: { orderByColumn: "startTime", orderByDirection: "Descending", take: 50, skip: 0, packageName: null } });
-  const created = (item) => [item.deploymentCreationTime, item.startTime].filter(Boolean).map((value) => Date.parse(value)).find(Number.isFinite);
-  const all = search.json?.values ?? [];
-  console.log(`deployment search: http ${search.status}, ${all.length} in all, ${all.filter((item) => item.key && created(item) >= since.getTime()).length} since ${since.toISOString()}`);
-  return all.filter((item) => item.key && created(item) >= since.getTime());
+const studio = `${base.slice(0, base.lastIndexOf("/"))}/studio_/backend/api`;
+const studioHeaders = env.UIPATH_TENANT_ID ? { "x-uipath-tenantid": env.UIPATH_TENANT_ID } : {};
+const PAGE = 50;
+
+async function studioProjects() {
+  const solutions = [];
+  const standalone = [];
+  for (let skip = 0; skip < 2000; skip += PAGE) {
+    const page = await call("GET", `${studio}/Solution/SearchSolutionsAndProjects?pagingOptions.skip=${skip}&pagingOptions.limit=${PAGE}`, { headers: studioHeaders });
+    if (page.status !== 200 || !page.json) fail(`project search: http ${page.status} ${page.text.slice(0, 200)}`);
+    const solutionPage = page.json.solutions ?? page.json.Solutions ?? [];
+    const projectPage = page.json.standaloneProjects ?? page.json.StandaloneProjects ?? [];
+    solutions.push(...solutionPage.map((item) => ({ id: item.id ?? item.Id, name: item.name ?? item.Name, created: item.creationTime ?? item.CreationTime })));
+    standalone.push(...projectPage.map((item) => ({ id: item.id ?? item.Id, name: item.name ?? item.Name, modified: item.lastModifiedTime ?? item.LastModifiedTime })));
+    if (solutionPage.length + projectPage.length < PAGE) break;
+  }
+  return { solutions, standalone };
+}
+
+async function projects() {
+  const file = option("--list");
+  if (!file) fail("projects needs --list");
+  const found = await studioProjects();
+  writeFileSync(file, JSON.stringify(found));
+  console.log(`studio web: ${found.solutions.length} solutions, ${found.standalone.length} standalone projects: ${[...found.solutions, ...found.standalone].map((item) => item.name).join(", ")}`);
 }
 
 async function cleanup() {
-  const api = `${base}/automationsolutions_/api`;
-  const mine = await deploymentsSince(api);
-  for (const item of mine) {
-    console.log(JSON.stringify({ key: item.key, name: item.name, packageName: item.packageName, created: item.deploymentCreationTime, started: item.startTime }));
-    const detail = await call("GET", `${api}/Deployments/${item.key}`);
-    const instanceId = detail.json?.instanceId;
-    if (instanceId) {
-      const uninstall = await call("POST", `${api}/Deployments/${item.key}/uninstall?instanceId=${encodeURIComponent(instanceId)}`, { headers: { "content-length": "0" } });
-      console.log(`uninstall ${item.key}: http ${uninstall.status}`);
-      for (let attempt = 0; attempt < 36; attempt++) {
-        const current = await call("GET", `${api}/Deployments/${item.key}`);
-        if (current.json?.operation === "Uninstall" && /^successful$/i.test(current.json?.operationStatus ?? "")) break;
-        if (/^failed$/i.test(current.json?.operationStatus ?? "")) break;
-        await new Promise((done) => setTimeout(done, 5000));
-      }
-    }
-    const removal = await call("DELETE", `${api}/Deployments/${item.key}`);
-    console.log(`delete ${item.key}: http ${removal.status}`);
+  const file = option("--list");
+  if (!file || !existsSync(file)) fail("no project list from before the run: nothing deleted");
+  const before = JSON.parse(readFileSync(file, "utf8"));
+  const known = new Set([...before.solutions, ...before.standalone].map((item) => item.id));
+  const now = await studioProjects();
+  const added = [...now.solutions.map((item) => ({ ...item, kind: "Solution" })), ...now.standalone.map((item) => ({ ...item, kind: "Project" }))].filter((item) => item.id && !known.has(item.id));
+  console.log(`studio web: ${added.length} new since the list: ${added.map((item) => `${item.kind} ${item.name}`).join(", ")}`);
+  for (const item of added) {
+    const removal = await call("DELETE", `${studio}/${item.kind}/${item.id}`, { headers: studioHeaders });
+    console.log(`delete ${item.kind} ${item.id} "${item.name}": http ${removal.status}`);
   }
-  const left = await deploymentsSince(api);
-  console.log(`deployments left since ${since.toISOString()}: ${left.length} ${left.map((item) => item.key).join(" ")}`);
-  const user = await call("GET", `${base}/orchestrator_/odata/Users/UiPath.Server.Configuration.OData.GetCurrentUserExtended?$expand=PersonalWorkspace`);
-  const workspace = user.json?.PersonalWorkspace ?? user.json?.Result?.PersonalWorkspace;
-  console.log(`personal workspace: http ${user.status}, id ${workspace?.Id}`);
-  if (workspace?.Id) {
-    const children = await call("GET", `${base}/orchestrator_/api/FoldersNavigation/GetFoldersPageForCurrentUser?includePersonalWorkspace=true&skip=0&take=100&expandedParentIds=${workspace.Id}`, { headers: { "X-UIPATH-OrganizationUnitId": String(workspace.Id) } });
-    console.log(`personal workspace folders: http ${children.status}, ${children.json?.PageItems?.length ?? 0}`);
-    for (const folder of (children.json?.PageItems ?? []).filter((item) => /^Debug_/.test(item.DisplayName ?? "")))
-      console.log(`debug folder kept: ${JSON.stringify({ id: folder.Id, key: folder.Key, name: folder.DisplayName, type: folder.FolderType, parentId: folder.ParentId })}`);
-  }
+  const after = await studioProjects();
+  const left = [...after.solutions, ...after.standalone].filter((item) => !known.has(item.id));
+  console.log(`studio web after cleanup: ${after.solutions.length} solutions, ${after.standalone.length} standalone projects, new left ${left.length}${left.map((item) => ` ${item.name}`).join("")}`);
 }
 
 const command = process.argv[2];
 if (command === "jobs") await jobs();
+else if (command === "projects") await projects();
 else if (command === "cleanup") await cleanup();
-else fail("use jobs or cleanup");
+else fail("use jobs, projects or cleanup");
