@@ -344,6 +344,7 @@ class TestIpcServer:
         assert during.runtimeVersion == "start-label"
         assert after.runtimeVersion == "start-label"
 
+    @pytest.mark.timeout(120)
     def test_get_server_info_counts_a_running_job_without_a_key(self, pipe):
         entered = threading.Event()
         release = threading.Event()
@@ -359,8 +360,7 @@ class TestIpcServer:
         async def scenario(proxy: Any) -> tuple[Any, Any, Any]:
             job = asyncio.create_task(proxy.RunJob({"command": "blocking"}))
             try:
-                while not entered.is_set():
-                    await asyncio.sleep(0.01)
+                await _wait_until_entered(entered, job)
                 during = await proxy.GetServerInfo()
             finally:
                 release.set()
