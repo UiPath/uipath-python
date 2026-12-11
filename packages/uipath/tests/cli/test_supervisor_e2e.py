@@ -1310,6 +1310,50 @@ async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neig
     assert (await other).reason == "completed"
 
 
+@pytest.mark.timeout(120)
+async def test_ready_workers_killed_from_outside_do_not_stop_the_next_jobs(
+    folder: Folders, barrier: Path, worker_model: str
+) -> None:
+    keys = [job_key(191), job_key(192)]
+    with running_supervisor(
+        max_jobs=2, spares=2, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+
+        def ready_workers() -> list[int]:
+            if worker_model == "spawn":
+                return worker_pids_of(own.process.pid)
+            templates = template_pids(own)
+            return descendants_of(templates[0]) if templates else []
+
+        await until(lambda: len(ready_workers()) >= 2, 60)
+        victims = set(ready_workers())
+        for pid in victims:
+            with contextlib.suppress(OSError):
+                kill_process(pid)
+        await until(
+            lambda: not any(pid_alive(pid) for pid in victims),
+            30,
+            "the killed ready workers are still alive",
+        )
+
+        async with RecordingClient(own.pipe_name) as client:
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(
+                            folder(key),
+                            key,
+                            "barrier",
+                            directory=str(barrier),
+                            count=2,
+                        )
+                    )
+                    for key in keys
+                )
+            )
+    assert [r.reason for r in results] == ["completed"] * 2
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @pytest.mark.timeout(120)
 async def test_a_job_whose_supervisor_is_killed_takes_its_processes_with_it(

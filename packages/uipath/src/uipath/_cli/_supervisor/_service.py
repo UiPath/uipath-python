@@ -191,6 +191,8 @@ class SupervisorService(IPythonRuntimeServer):
             Capability.CONCURRENT_JOBS,
             Capability.FORCE_STOP,
             Capability.TYPED_JOB,
+            *([Capability.MEMORY_LIMIT] if self._memory is not None else []),
+            Capability.USAGE,
         ]
         if Capability.JOB_SCOPE in self._source.worker_capabilities:
             capabilities.append(Capability.JOB_SCOPE)

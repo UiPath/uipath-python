@@ -5,8 +5,12 @@ import contextlib
 import os
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Mapping
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
+
+from ._linux_proc import ENDED_STATES, read_state_and_start
 
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
 WORKER_OUTPUT_ENCODING = "utf-8"

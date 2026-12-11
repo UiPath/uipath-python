@@ -23,6 +23,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 from uipath._cli._supervisor import _process_tree
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
+    forget_process_scan,
     interpreter_options,
     normalize_exit_code,
     process_group_members,
@@ -425,6 +426,47 @@ def test_the_ipc_library_still_names_the_path_of_a_pipe() -> None:
 
     assert client == server
     assert client.endswith("CoreFxPipe_x")
+
+
+NAMED_CHILD = r"""
+import ctypes, sys, time
+ctypes.CDLL(None).prctl(15, b"\xff\xfe\xfdname")
+print("named", flush=True)
+time.sleep(60)
+"""
+
+LEADER_OF_NAMED_CHILD = f"""
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", {NAMED_CHILD!r}], stdout=subprocess.PIPE)
+assert child.stdout is not None
+child.stdout.readline()
+print(child.pid, flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc is Linux")
+@pytest.mark.timeout(120)
+def test_a_process_with_an_undecodable_name_is_still_a_group_member() -> None:
+    leader = subprocess.Popen(
+        [sys.executable, "-c", LEADER_OF_NAMED_CHILD],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert leader.stdout is not None
+    try:
+        child_pid = int(leader.stdout.readline())
+        forget_process_scan()
+
+        members = process_group_members(leader.pid)
+
+        assert child_pid in members
+        assert leader.pid in members
+    finally:
+        forget_process_scan()
+        end_group(leader.pid)
+        leader.wait()
+        leader.stdout.close()
 
 
 @pytest.mark.parametrize("setting", [None, "cp1252:backslashreplace"])
