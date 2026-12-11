@@ -501,6 +501,8 @@ print(result.result, result.reason, result.flagged_attachment_ids)
 
 `id` is the Orchestrator attachment id. `with_detection_scope` adds the files to the detection scope, since `pii_detection` defaults to text. `result.flagged_attachment_ids` names the files that caused a `VALIDATION_FAILED`.
 
+`result.inspected_attachment_ids` names the supplied files whose content the check read. It is `None` when the service does not say (no attachments, an error result or an older service) and `[]` when the check read none of them. `result.not_evaluated_reason` says why a check passed without reading any supplied file, for example `noReadableFileContent`, `fileContentRejected` or `fileContentTooShort`.
+
 ---
 
 ## API Reference

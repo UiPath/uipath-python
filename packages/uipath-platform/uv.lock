@@ -1084,7 +1084,7 @@ wheels = [
 
 [[package]]
 name = "uipath-core"
-version = "0.6.0"
+version = "0.6.1"
 source = { editable = "../uipath-core" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
@@ -1116,7 +1116,7 @@ dev = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.34"
+version = "0.3.35"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
