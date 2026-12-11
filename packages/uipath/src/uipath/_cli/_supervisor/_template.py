@@ -230,10 +230,14 @@ def _serve(
         },
     )
 
+    if sys.platform != "linux":
+        raise RuntimeError("The fork template runs on Linux only")
     children: set[int] = set()
     buffer = b""
+    poller = select.poll()
+    poller.register(control, select.POLLIN)
     while True:
-        readable, _, _ = select.select([control], [], [], _REAP_INTERVAL_SECONDS)
+        readable = poller.poll(_REAP_INTERVAL_SECONDS * 1000)
         _reap(control, children)
         if not readable:
             continue

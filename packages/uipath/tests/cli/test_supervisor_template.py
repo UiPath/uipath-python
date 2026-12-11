@@ -517,6 +517,48 @@ def test_a_fork_that_fails_is_reported_and_the_template_keeps_serving(
 
 
 @pytest.mark.timeout(120)
+def test_the_template_forks_on_a_control_descriptor_of_1024_or_more(
+    pipe: str, tmp_path: Path
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("the fork template runs on Linux only")
+    import resource
+
+    wanted = 1100
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard <= wanted:
+        pytest.skip("the hard limit on open descriptors is too low")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, wanted + 1), hard))
+    parent_end, child_end = socket.socketpair()
+    high_fd = os.dup2(child_end.fileno(), wanted)
+    child_end.close()
+    command, base_env = server_command("--fork-template", "--control-fd", str(high_fd))
+    try:
+        with (tmp_path / "template.log").open("wb") as log:
+            process = subprocess.Popen(
+                command,
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                pass_fds=[high_fd],
+            )
+        os.close(high_fd)
+        template = TemplateProcess(process, parent_end)
+        try:
+            template.ready = template.next_event("ready", timeout=120)
+
+            forked = template.fork("w1", pipe)
+
+            assert forked["workerId"] == "w1"
+            assert pid_alive(forked["pid"])
+        finally:
+            template.close()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.timeout(120)
 def test_the_template_exits_when_the_control_socket_closes(
     template: TemplateProcess,
 ) -> None:
