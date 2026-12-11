@@ -159,13 +159,21 @@ class _SupervisorPipeRule:
 
 
 def _guard_pipe(transport: ServerTransport) -> ServerTransport:
-    if not become_subreaper():
-        logger.warning(
-            "The server cannot adopt orphaned processes, so jobs can reach its pipe"
-        )
-        return transport
     rule = _SupervisorPipeRule()
     return PeerCheckedTransport(transport, rule, rule.describe)
+
+
+def _adopt_orphans() -> "asyncio.Task[None] | None":
+    if sys.platform != "linux":
+        return None
+    if not become_subreaper():
+        logger.warning(
+            "The server cannot adopt orphaned processes: a process whose parents "
+            "inside the server have ended is adopted elsewhere and is served as one "
+            "outside it"
+        )
+        return None
+    return asyncio.create_task(_reap_orphans())
 
 
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
@@ -282,8 +290,7 @@ async def _serve(config: SupervisorConfig) -> None:
     server: Any = None
     reaper: asyncio.Task[None] | None = None
     try:
-        if sys.platform == "linux" and become_subreaper():
-            reaper = asyncio.create_task(_reap_orphans())
+        reaper = _adopt_orphans()
         pool = await create_source(config, hub)
         await pool.start()
         service = SupervisorService(

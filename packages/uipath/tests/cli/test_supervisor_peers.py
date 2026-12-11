@@ -371,20 +371,63 @@ def test_the_supervisors_pipe_is_wrapped_once_the_supervisor_adopts_orphans(
 
 
 @linux_only
-def test_the_supervisors_pipe_stays_open_with_a_warning_when_orphans_are_not_adopted(
+def test_the_supervisors_pipe_is_wrapped_when_orphans_cannot_be_adopted(
     monkeypatch: pytest.MonkeyPatch,
     ipc_servers: list[dict[str, Any]],
-    caplog: pytest.LogCaptureFixture,
+    children: list[subprocess.Popen[bytes]],
 ) -> None:
     monkeypatch.setattr(_app, "become_subreaper", lambda: False)
+    child = _start(children, "import sys; sys.stdin.read()")
+
+    _app._new_pipe_server("pipe-name", _SERVICE)
+
+    transport = ipc_servers[0]["transport"]
+    assert type(transport) is PeerCheckedTransport
+    assert transport._allowed(child.pid) is False
+    assert transport._allowed(os.getpid()) is True
+
+
+@linux_only
+async def test_the_reaper_is_not_started_and_the_loss_is_logged_when_orphans_cannot_be_adopted(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    started: list[str] = []
+
+    async def reap() -> None:
+        started.append("reaper")
+
+    monkeypatch.setattr(_app, "become_subreaper", lambda: False)
+    monkeypatch.setattr(_app, "_reap_orphans", reap)
 
     with caplog.at_level(logging.WARNING, logger=_app.__name__):
-        _app._new_pipe_server("pipe-name", _SERVICE)
+        reaper = _app._adopt_orphans()
+    await asyncio.sleep(0)
 
-    assert type(ipc_servers[0]["transport"]) is NamedPipeServerTransport
+    assert reaper is None
+    assert started == []
     assert [record.getMessage() for record in caplog.records] == [
-        "The server cannot adopt orphaned processes, so jobs can reach its pipe"
+        "The server cannot adopt orphaned processes: a process whose parents inside "
+        "the server have ended is adopted elsewhere and is served as one outside it"
     ]
+
+
+@linux_only
+async def test_the_reaper_is_started_when_orphans_can_be_adopted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[str] = []
+
+    async def reap() -> None:
+        started.append("reaper")
+
+    monkeypatch.setattr(_app, "become_subreaper", lambda: True)
+    monkeypatch.setattr(_app, "_reap_orphans", reap)
+
+    reaper = _app._adopt_orphans()
+    assert reaper is not None
+    await reaper
+
+    assert started == ["reaper"]
 
 
 @linux_only
