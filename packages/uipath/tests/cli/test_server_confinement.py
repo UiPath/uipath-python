@@ -540,3 +540,95 @@ def test_a_relative_entry_of_the_search_path_makes_no_rule(
     readable, _ = confinement_paths(request_in(tmp_path))
 
     assert "relative" not in readable
+
+
+class FakeLibc:
+    def __init__(self, failing: str | None = None) -> None:
+        self.failing = failing
+        self.rules = 0
+
+    def syscall(self, number: int, *args: object) -> int:
+        if number == 444:
+            return os.open(os.devnull, os.O_RDONLY)
+        if number == 445:
+            self.rules += 1
+            return -1 if self.failing == "landlock_add_rule" else 0
+        return -1 if self.failing == "landlock_restrict_self" else 0
+
+    def prctl(self, *args: object) -> int:
+        return -1 if self.failing == "prctl" else 0
+
+
+@pytest.fixture
+def open_descriptors(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    held: set[int] = set()
+    real_open, real_close = os.open, os.close
+
+    def counting_open(*args: Any, **kwargs: Any) -> int:
+        descriptor = real_open(*args, **kwargs)
+        held.add(descriptor)
+        return descriptor
+
+    def counting_close(descriptor: int) -> None:
+        held.discard(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(os, "open", counting_open)
+    monkeypatch.setattr(os, "close", counting_close)
+    return held
+
+
+def use_fake_libc(monkeypatch: pytest.MonkeyPatch, libc: FakeLibc) -> None:
+    import ctypes
+
+    monkeypatch.setattr(_server_confinement, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(_server_confinement, "thread_count", lambda: 1)
+    monkeypatch.setattr(_server_confinement, "_libc", lambda: libc)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: errno.EACCES)
+
+
+@pytest.mark.skipif(not on_linux, reason="the system calls are Linux-only")
+def test_every_descriptor_confine_opens_is_closed_on_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, open_descriptors: set[int]
+) -> None:
+    (tmp_path / "file.txt").write_text("")
+    libc = FakeLibc()
+    use_fake_libc(monkeypatch, libc)
+
+    confine([str(tmp_path), str(tmp_path / "file.txt")], [str(tmp_path)])
+
+    assert libc.rules == 3
+    assert open_descriptors == set()
+
+
+@pytest.mark.skipif(not on_linux, reason="the system calls are Linux-only")
+def test_a_path_that_cannot_be_opened_gets_no_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, open_descriptors: set[int]
+) -> None:
+    libc = FakeLibc()
+    use_fake_libc(monkeypatch, libc)
+
+    confine([str(tmp_path), str(tmp_path / "missing")], [str(tmp_path / "gone")])
+
+    assert libc.rules == 1
+    assert open_descriptors == set()
+
+
+@pytest.mark.skipif(not on_linux, reason="the system calls are Linux-only")
+@pytest.mark.parametrize(
+    "call", ["landlock_add_rule", "prctl", "landlock_restrict_self"]
+)
+def test_a_failing_call_raises_with_its_error_text_and_closes_every_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    open_descriptors: set[int],
+    call: str,
+) -> None:
+    use_fake_libc(monkeypatch, FakeLibc(failing=call))
+
+    with pytest.raises(ConfinementUnavailable) as raised:
+        confine([str(tmp_path)], [str(tmp_path)])
+
+    assert call in str(raised.value)
+    assert os.strerror(errno.EACCES) in str(raised.value)
+    assert open_descriptors == set()

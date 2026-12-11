@@ -1631,3 +1631,94 @@ async def test_a_confined_job_that_lists_proc_reads_what_the_kernel_allows_there
     assert status["outcome"] == "ok"
     assert command_line["outcome"] == "ok"
     assert environment["outcome"] == "PermissionError"
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_landlock_refuses_what_the_kernel_guards_even_when_proc_is_listed(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first_dir, second_dir = two_directories
+    listed = PythonJobSettings(confineFileAccess=True, readablePaths=["/proc"])
+    first_key = job_key(370)
+    first = asyncio.ensure_future(
+        run_in(confining, first_dir, 370, "announce", listed, seconds=60)
+    )
+    first_pid = (await read_pids(first_dir, first_key))["worker"]
+    try:
+        reads = {}
+        for number, name in enumerate(("cmdline", "environ", "maps"), start=371):
+            _, reads[name] = await run_in(
+                confining, second_dir, number, "proc", listed, name=name, pid=first_pid
+            )
+        _, cwd = await run_in(
+            confining, second_dir, 374, "list", listed, path=f"/proc/{first_pid}/cwd"
+        )
+        controls = {}
+        for number, name in enumerate(("cmdline", "environ", "maps"), start=375):
+            _, controls[name] = await run_in(
+                confining, second_dir, number, "proc", None, name=name, pid=first_pid
+            )
+        _, cwd_control = await run_in(
+            confining, second_dir, 378, "list", None, path=f"/proc/{first_pid}/cwd"
+        )
+    finally:
+        release_job(first_dir, first_key)
+    await first
+
+    assert reads["cmdline"]["outcome"] == "ok"
+    assert reads["environ"]["outcome"] == "PermissionError"
+    assert reads["maps"]["outcome"] == "PermissionError"
+    assert cwd["outcome"] == "PermissionError"
+    assert {name: found["outcome"] for name, found in controls.items()} == {
+        "cmdline": "ok",
+        "environ": "ok",
+        "maps": "ok",
+    }
+    assert cwd_control["outcome"] == "ok"
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_is_stopped_gracefully_and_the_server_goes_on(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first = two_directories[0]
+    key = job_key(380)
+    running = asyncio.ensure_future(run_in(confining, first, 380, "sleep", seconds=300))
+    await until(started(confining, key), 30)
+
+    answered = await confining.proxy.StopJob(
+        PythonServerStopJobRequest(jobKey=key, forceStop=False)
+    )
+    stopped, _ = await running
+    next_result, _ = await run_in(confining, first, 381, "sleep", seconds=0.2)
+    unconfined, _ = await run_in(confining, first, 382, "sleep", None, seconds=0.2)
+
+    assert answered is True
+    assert (stopped.exitCode, stopped.reason) == (143, "stopped")
+    assert next_result.reason == "completed"
+    assert unconfined.reason == "completed"
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_is_stopped_by_force_and_the_server_goes_on(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first = two_directories[0]
+    key = job_key(390)
+    running = asyncio.ensure_future(run_in(confining, first, 390, "block", seconds=300))
+    pids = await read_pids(first, key)
+
+    answered = await confining.proxy.StopJob(
+        PythonServerStopJobRequest(jobKey=key, forceStop=True)
+    )
+    killed, _ = await running
+    next_result, _ = await run_in(confining, first, 391, "sleep", seconds=0.2)
+
+    assert answered is True
+    assert (killed.exitCode, killed.reason) == (143, "killed")
+    assert await gone(pids["worker"], 10)
+    assert await gone(pids["child"], 10)
+    assert next_result.reason == "completed"

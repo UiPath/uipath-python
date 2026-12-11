@@ -1520,7 +1520,7 @@ async def test_a_request_without_confinement_runs_as_before_on_a_single_use_serv
     assert not (tmp_path / "__uipath").exists()
 
 
-async def test_a_service_that_confined_a_job_no_longer_offers_confinement(
+async def test_a_service_that_confined_a_job_does_not_offer_confinement_again(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
     recorder: _RunRecorder,
