@@ -116,7 +116,9 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     """Run the preload in a child interpreter and report whether the template may fork.
 
     The child gets the environment the fork template gets, worker-only settings
-    included.
+    included, and pipes for its standard streams as the template has; what it prints is
+    forwarded to this process's standard error. Whatever this process's own standard
+    streams are does not change the result.
 
     Args:
         timeout: Seconds the child may take.
@@ -150,14 +152,16 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
                 [sys.executable, "-m", __name__, str(report_path)],
                 env=env,
                 stdin=subprocess.DEVNULL,
-                stdout=2,
-                stderr=2,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 timeout=timeout,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
+            _forward(expired.stdout)
             raise PreloadCheckError(
                 f"the preload check did not finish within {timeout:g} seconds"
             ) from None
+        _forward(finished.stdout)
         if finished.returncode != 0:
             raise PreloadCheckError(
                 _failure_in(report_path)
@@ -169,6 +173,12 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
             raise PreloadCheckError(
                 f"the preload check left no readable report: {error}"
             ) from None
+
+
+def _forward(output: bytes | None) -> None:
+    if output:
+        sys.stderr.write(output.decode(errors="replace"))
+        sys.stderr.flush()
 
 
 def _failure_in(report_path: Path) -> str | None:

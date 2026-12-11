@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -66,6 +67,29 @@ def run_json(
     return done.returncode, json.loads(done.stdout), done.stderr
 
 
+def run_json_with_a_socket_as_stderr(
+    tmp_path: Path, env: dict[str, str] | None = None
+) -> tuple[int, dict[str, Any]]:
+    command, tree_env = server_command("--check-preload", "--json")
+    process_env = dict(tree_env if tree_env is not None else os.environ)
+    process_env.update(env or {})
+    ours, theirs = socket.socketpair()
+    try:
+        done = subprocess.run(
+            command,
+            env=process_env,
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=theirs.fileno(),
+            text=True,
+            timeout=300,
+        )
+    finally:
+        ours.close()
+        theirs.close()
+    return done.returncode, json.loads(done.stdout)
+
+
 def module_directory(tmp_path: Path, **modules: str) -> Path:
     directory = tmp_path / "mods"
     directory.mkdir()
@@ -126,6 +150,38 @@ def test_the_default_preload_is_fork_safe(tmp_path: Path) -> None:
     names = [item["module"] for item in report["modules"]]
     assert names[-1] == "(worker modules)"
     assert "httpx" in names
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_the_default_preload_is_fork_safe_when_the_callers_stderr_is_a_socket(
+    tmp_path: Path,
+) -> None:
+    code, report = run_json_with_a_socket_as_stderr(tmp_path)
+
+    assert code == 0
+    assert report["fork_safe"] is True
+    assert (report["threads"], report["sockets"]) == (1, 0)
+    assert report["problems"] == []
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_preload_module_that_opens_a_socket_is_named_when_the_callers_stderr_is_a_socket(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(tmp_path, pc_socket_module=SOCKET_MODULE)
+    preload(directory, "pc_socket_module")
+
+    code, report = run_json_with_a_socket_as_stderr(
+        tmp_path, {"PYTHONPATH": python_path_with(directory)}
+    )
+
+    assert code == 1
+    assert report["fork_safe"] is False
+    assert report["sockets"] == 1
+    assert finding_of(report, "pc_socket_module")["sockets_added"] == 1
+    assert any("pc_socket_module" in problem for problem in report["problems"])
 
 
 @linux_only
@@ -247,6 +303,18 @@ def test_a_preload_module_that_raises_ends_the_check_without_a_report(
     )
     assert "pc_raising_module" in message
     assert "RuntimeError" in message
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_what_the_child_prints_reaches_the_callers_stderr(tmp_path: Path) -> None:
+    directory = module_directory(tmp_path, pc_raising_module="raise RuntimeError('x')")
+    preload(directory, "pc_raising_module")
+
+    done = run_check(tmp_path, {"PYTHONPATH": python_path_with(directory)}, "--json")
+
+    assert "Traceback" in done.stderr
+    assert "RuntimeError: x" in done.stderr
 
 
 @linux_only
