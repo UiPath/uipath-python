@@ -99,7 +99,13 @@ def thread_count() -> int:
 
 
 def _existing(paths: Iterable[str | None]) -> list[str]:
-    return list(dict.fromkeys(p for p in paths if p and os.path.exists(p)))
+    return list(
+        dict.fromkeys(
+            p
+            for p in paths
+            if p and (os.path.isabs(p) or posixpath.isabs(p)) and os.path.exists(p)
+        )
+    )
 
 
 def _certificate_paths() -> list[str | None]:
@@ -135,8 +141,12 @@ def confinement_paths(request: PythonServerRunRequest) -> tuple[list[str], list[
     Returns:
         The readable paths and the writable paths.
     """
-    # Nothing here comes from environment variables: a job's own variables are merged
-    # into its environment, so a path read from there would let a job widen its rule set.
+    # Nothing here comes from the job's variables: they are merged into the job's
+    # environment, so a path read from there would let a job widen its rule set. The
+    # interpreter's search path and the certificate locations are those of the server
+    # process, which this runs in before the job's environment is applied. A string that
+    # is not an absolute path makes no rule: it would resolve against the worker's
+    # directory, not the job's.
     job = request.job
     readable: list[str | None] = [
         *_SYSTEM_READABLE,

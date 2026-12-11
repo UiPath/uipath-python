@@ -399,6 +399,32 @@ def test_a_path_list_that_is_not_a_list_of_strings_is_reported(
     )
 
 
+@pytest.mark.parametrize("working_directory", ["work", "./work", "../work"])
+def test_confinement_with_a_relative_working_directory_is_reported(
+    working_directory: str,
+) -> None:
+    request = PythonServerRunRequest(
+        workingDirectory=working_directory,
+        job=PythonJobSettings(confineFileAccess=True),
+    )
+
+    refusal = malformed_job(request)
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert "workingDirectory" in refusal.error
+    assert "absolute" in refusal.error
+
+
+def test_a_relative_working_directory_is_accepted_without_confinement() -> None:
+    request = PythonServerRunRequest(
+        workingDirectory="work", job=PythonJobSettings(confineFileAccess=False)
+    )
+
+    assert malformed_job(request) is None
+
+
 @pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
 def test_a_relative_path_entry_is_reported(field: str) -> None:
     job = PythonJobSettings(**{field: ["/abs", "relative/dir"]})  # type: ignore[arg-type]

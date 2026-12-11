@@ -195,6 +195,10 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     )
 
 
+def _is_absolute(path: str | None) -> bool:
+    return bool(path) and (os.path.isabs(str(path)) or posixpath.isabs(str(path)))
+
+
 def _below_proc(path: str) -> bool:
     return ("/" + posixpath.normpath(path).lstrip("/")).startswith("/proc/")
 
@@ -202,11 +206,14 @@ def _below_proc(path: str) -> bool:
 def _confinement_problem(
     request: PythonServerRunRequest, job: PythonJobSettings
 ) -> str | None:
-    if job.confineFileAccess and not request.workingDirectory:
-        return "The 'job.confineFileAccess' field needs a 'workingDirectory'"
+    if job.confineFileAccess and not _is_absolute(request.workingDirectory):
+        return (
+            "The 'job.confineFileAccess' field needs a 'workingDirectory' that is "
+            "an absolute path"
+        )
     for name in ("readablePaths", "writablePaths"):
         paths = getattr(job, name) or []
-        if not all(os.path.isabs(path) or posixpath.isabs(path) for path in paths):
+        if not all(_is_absolute(path) for path in paths):
             return f"Every entry of 'job.{name}' must be an absolute path"
         for path in paths:
             if _below_proc(path):

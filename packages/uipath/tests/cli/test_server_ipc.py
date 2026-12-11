@@ -1540,3 +1540,38 @@ async def test_a_service_that_confined_a_job_no_longer_offers_confinement(
     info = await service.GetServerInfo()
 
     assert "file-confinement" not in info.capabilities
+
+
+async def test_a_confined_job_with_a_missing_working_directory_makes_no_directory(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    missing = tmp_path / "missing"
+
+    await PythonRuntimeService(single_use=True).RunJob(_confined_request(missing))
+
+    assert not missing.exists()
+    assert "TMPDIR" not in recorder.calls[0][2]
+
+
+@pytest.mark.usefixtures("fresh_server_state")
+async def test_a_confined_job_with_a_missing_working_directory_fails_like_an_unconfined_one(
+    tmp_path: Any, confined: list[tuple[Any, Any]]
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    _server_core._state.init()
+    missing = tmp_path / "missing"
+    unconfined = _server_core_request(
+        workingDirectory=str(missing), job=PythonJobSettings()
+    )
+
+    expected = await PythonRuntimeService(single_use=True).RunJob(unconfined)
+    result = await PythonRuntimeService(single_use=True).RunJob(
+        _confined_request(missing, jobKey="job-2")
+    )
+
+    assert (result.exitCode, result.reason) == (expected.exitCode, expected.reason)
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None
+    assert "Cannot change to working directory" in result.error
+    assert not missing.exists()

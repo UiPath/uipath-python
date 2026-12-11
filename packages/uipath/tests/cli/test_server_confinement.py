@@ -476,3 +476,67 @@ def test_proc_is_readable_when_the_job_lists_it(tmp_path: Path) -> None:
 
     assert "/proc" in readable
     assert "/proc" not in writable
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "packageDirectory",
+        "governanceDirectory",
+        "sslCertFile",
+        "sslCertDir",
+        "configPath",
+        "readablePaths",
+    ],
+)
+def test_a_relative_readable_value_makes_no_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    (tmp_path / "relative").mkdir()
+    monkeypatch.chdir(tmp_path)
+    value: Any = ["relative"] if field == "readablePaths" else "relative"
+    request = request_in(tmp_path, **{field: value})
+
+    readable, writable = confinement_paths(request)
+
+    assert "relative" not in readable
+    assert "relative" not in writable
+
+
+@pytest.mark.parametrize("field", ["jobWorkingDirectory", "writablePaths"])
+def test_a_relative_writable_value_makes_no_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    (tmp_path / "relative").mkdir()
+    monkeypatch.chdir(tmp_path)
+    value: Any = ["relative"] if field == "writablePaths" else "relative"
+    request = request_in(tmp_path, **{field: value})
+
+    readable, writable = confinement_paths(request)
+
+    assert "relative" not in readable
+    assert "relative" not in writable
+
+
+def test_a_relative_working_directory_makes_no_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "relative").mkdir()
+    monkeypatch.chdir(tmp_path)
+    request = PythonServerRunRequest(workingDirectory="relative")
+
+    _, writable = confinement_paths(request)
+
+    assert "relative" not in writable
+
+
+def test_a_relative_entry_of_the_search_path_makes_no_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "relative").mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [*sys.path, "relative"])
+
+    readable, _ = confinement_paths(request_in(tmp_path))
+
+    assert "relative" not in readable
