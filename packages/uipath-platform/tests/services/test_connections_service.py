@@ -8,6 +8,10 @@ from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.common import jsonschema_to_pydantic
+from uipath.platform.common._bindings import (
+    ConnectionResourceOverwrite,
+    _resource_overwrites,
+)
 from uipath.platform.connections import (
     ActivityMetadata,
     ActivityParameterLocationInfo,
@@ -425,6 +429,44 @@ class TestConnectionsService:
             == f"UiPath.Python.Sdk/UiPath.Python.Sdk.Activities.ConnectionsService.retrieve_token/{version}"
         )
 
+    def test_retrieve_token_resolves_connection_binding(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        binding_key = "my-connection-binding"
+        connection_id = "resolved-connection-id"
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/connections_/api/v1/Connections/{connection_id}/token?tokenType=direct",
+            status_code=200,
+            json={"accessToken": "test-token"},
+        )
+
+        context_token = _resource_overwrites.set(
+            {
+                f"connection.{binding_key}": ConnectionResourceOverwrite(
+                    resource_type="connection",
+                    connection_id=connection_id,
+                    folder_key="test-folder-key",
+                )
+            }
+        )
+        try:
+            token = service.retrieve_token(key=binding_key)
+        finally:
+            _resource_overwrites.reset(context_token)
+
+        assert token.access_token == "test-token"
+        sent_request = httpx_mock.get_request()
+        assert sent_request is not None
+        assert (
+            sent_request.url
+            == f"{base_url}{org}{tenant}/connections_/api/v1/Connections/{connection_id}/token?tokenType=direct"
+        )
+
     @pytest.mark.anyio
     async def test_retrieve_token_async(
         self,
@@ -467,6 +509,45 @@ class TestConnectionsService:
         assert (
             sent_request.headers[HEADER_USER_AGENT]
             == f"UiPath.Python.Sdk/UiPath.Python.Sdk.Activities.ConnectionsService.retrieve_token_async/{version}"
+        )
+
+    @pytest.mark.anyio
+    async def test_retrieve_token_async_resolves_connection_binding(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        binding_key = "my-connection-binding"
+        connection_id = "resolved-connection-id"
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/connections_/api/v1/Connections/{connection_id}/token?tokenType=direct",
+            status_code=200,
+            json={"accessToken": "test-token"},
+        )
+
+        context_token = _resource_overwrites.set(
+            {
+                f"connection.{binding_key}": ConnectionResourceOverwrite(
+                    resource_type="connection",
+                    connection_id=connection_id,
+                    folder_key="test-folder-key",
+                )
+            }
+        )
+        try:
+            token = await service.retrieve_token_async(key=binding_key)
+        finally:
+            _resource_overwrites.reset(context_token)
+
+        assert token.access_token == "test-token"
+        sent_request = httpx_mock.get_request()
+        assert sent_request is not None
+        assert (
+            sent_request.url
+            == f"{base_url}{org}{tenant}/connections_/api/v1/Connections/{connection_id}/token?tokenType=direct"
         )
 
     def test_list_no_filters(
