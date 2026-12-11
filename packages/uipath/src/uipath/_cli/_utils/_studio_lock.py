@@ -245,7 +245,10 @@ class ClientDrivenLockProvider:
 
     def __init__(self, uipath: UiPath, project_id: str) -> None:
         self._uipath = uipath
-        self._base_url = f"{STUDIO_BACKEND_API}/Project/{project_id}/Lock"
+        # Quoted so the id stays one path segment whatever the environment holds.
+        self._base_url = (
+            f"{STUDIO_BACKEND_API}/Project/{quote(project_id, safe='')}/Lock"
+        )
         self._borrowed = False
 
     async def _get(self) -> LockInfo:
@@ -275,7 +278,12 @@ class ClientDrivenLockProvider:
         except EnrichedException as e:
             raise_if_lock_conflict(e)
             raise
-        return await self._get()
+        lock_info = await self._get()
+        if not lock_info.project_lock_key:
+            raise ProjectLockUnavailableError(
+                "Studio Web did not return a project lock key after acquiring the lock."
+            )
+        return lock_info
 
     async def release(self, lock_info: LockInfo) -> None:
         """Delete the project key acquired; skipped for a borrowed lock."""

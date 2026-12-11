@@ -733,6 +733,8 @@ class TestPush:
 
             result = runner.invoke(cli, ["push", "./", "--ignore-resources"])
             assert result.exit_code == 1
+            # Click's exit from the check must not be reported as a second failure.
+            assert "Failed to push" not in result.output
             assert (
                 "The targeted Studio Web project is not of type coded agent"
                 in result.output
@@ -922,6 +924,8 @@ class TestPush:
             result = runner.invoke(cli, ["push", "./", "--ignore-resources"])
             assert result.exit_code == 1
             assert "already contains TypeScript/JavaScript sources" in result.output
+            # Click's exit from the check must not be reported as a second failure.
+            assert "Failed to push" not in result.output
 
     def test_push_with_nolock_flag(
         self,
