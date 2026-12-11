@@ -27,6 +27,7 @@ from uipath.platform.errors import EnrichedException
 from uipath.tracing import traced
 
 from ._studio_lock import (
+    EMPTY_GUID,
     LockInfo,
     ProjectLockUnavailableError,
     create_lock_provider,
@@ -573,8 +574,33 @@ class StudioProjectMetadata(BaseModel):
     code_version: str = Field(alias="codeVersion")
 
 
+PROJECT_ID_FORBIDDEN_CHARACTERS = frozenset("/\\?#")
+
+
+def validate_project_id(project_id: str) -> str:
+    """Reject a project id that would not stay a single path segment.
+
+    The id comes from ``UIPATH_PROJECT_ID`` and is interpolated into
+    authenticated Studio Web URLs. A dot segment or a path, query or fragment
+    delimiter would re-route those requests, so they are refused up front.
+    Ordinary non-GUID ids are accepted.
+    """
+    if (
+        not project_id
+        or project_id in (".", "..")
+        or any(character.isspace() for character in project_id)
+        or PROJECT_ID_FORBIDDEN_CHARACTERS.intersection(project_id)
+    ):
+        raise ValueError(
+            f"Invalid Studio Web project id {project_id!r}: it must be a single "
+            "path segment without '/', '\\', '?', '#', whitespace or dot segments."
+        )
+    return project_id
+
+
 class StudioClient:
     def __init__(self, project_id: str, uipath: Optional[UiPath] = None):
+        project_id = validate_project_id(project_id)
         self.uipath: UiPath = uipath or UiPath()
         self.file_operations_base_url: str = (
             f"/studio_/backend/api/Project/{project_id}/FileOperations"
@@ -660,6 +686,20 @@ class StudioClient:
         UiPathConfig.studio_solution_id = details.get("solutionId")
         return UiPathConfig.studio_solution_id
 
+    async def _require_solution_id(self) -> str:
+        """The solution id for a solution-scoped resource-builder request.
+
+        Locking tolerates a standalone project; a resource import does not,
+        so the request is refused here rather than sent to ``/solutions/None``.
+        """
+        solution_id = await self._get_solution_id()
+        if not solution_id or solution_id == EMPTY_GUID:
+            raise RuntimeError(
+                f"Studio Web project {self._project_id} is not part of a solution, "
+                "so its resources cannot be imported. Push with --ignore-resources."
+            )
+        return solution_id
+
     async def get_project_type_async(self) -> Optional[str]:
         return (await self._get_project_details()).get("projectType")
 
@@ -721,7 +761,7 @@ class StudioClient:
         if self._resources_cache is not None:
             return self._resources_cache
 
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         response = await self.uipath.api_client.request_async(
             "GET",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/entities",
@@ -779,7 +819,7 @@ class StudioClient:
             file_content.decode(),
         )
 
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
         files = [
@@ -909,7 +949,7 @@ class StudioClient:
         if any(r["name"] == name and r["kind"] == kind for r in existing_resources):
             return VirtualResourceResult(status=Status.UNCHANGED)
 
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         response = await self._request_resource_write(
             "POST",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/virtual",
@@ -937,7 +977,7 @@ class StudioClient:
         """
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         response = await self._request_resource_write(
             "POST",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/reference",
@@ -952,7 +992,7 @@ class StudioClient:
     async def _update_resource_specs(
         self, resource_key: str, new_specs: dict[str, Any]
     ):
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
         await self._request_resource_write(
