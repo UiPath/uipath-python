@@ -96,11 +96,16 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
         A pool whose workers are forked from a template or spawned, according to the
         platform and `config.worker_model`; not yet started.
     """
-    return WorkerPool(
-        SpawnFactory(output, config.worker_environment),
-        config.spares,
-        config.reuse_limit,
-    )
+    factory: WorkerFactory
+    if fork_supported() and config.worker_model in ("auto", "fork"):
+        factory = _ForkOrSpawnFactory(output)
+    else:
+        if config.worker_model == "fork":
+            console.warning(
+                "Forked workers need Linux, so the server is using spare workers."
+            )
+        factory = SpawnFactory(output, config.worker_environment)
+    return WorkerPool(factory, config.spares, config.reuse_limit)
 
 
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:

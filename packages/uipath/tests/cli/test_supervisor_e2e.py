@@ -748,6 +748,142 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
             assert await gone(pids["worker"], 20)
 
 
+linux_only = pytest.mark.skipif(not on_linux, reason="forked workers need Linux")
+FORK_ENV = {"UIPATH_SERVER_WORKER_MODEL": "fork"}
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_thirty_two_jobs_run_at_once_on_forked_workers(
+    folder: Folders, barrier: Path
+) -> None:
+    keys = [job_key(n) for n in range(201, 233)]
+    with running_supervisor(max_jobs=32, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(
+                            folder(k),
+                            k,
+                            "barrier",
+                            directory=str(barrier),
+                            count=32,
+                            seconds=90,
+                        )
+                    )
+                    for k in keys
+                )
+            )
+            info = await client.proxy.GetServerInfo()
+    assert [r.reason for r in results] == ["completed"] * 32
+    assert info.workerModel == "fork"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_each_forked_job_runs_in_a_process_of_its_own(folder: Folders) -> None:
+    keys = [job_key(n) for n in range(241, 245)]
+    with running_supervisor(max_jobs=4, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(folder(k), k, "env", name="E2E_UNSET")
+                    )
+                    for k in keys
+                )
+            )
+            pids = [client.results[k].outputArguments["pid"] for k in keys]
+    assert [r.reason for r in results] == ["completed"] * 4
+    assert len(set(pids)) == 4
+    assert own.process.pid not in pids
+    assert len(template_pids(own)) == 1
+    assert not set(template_pids(own)) & set(pids)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_jobs_keep_running_after_the_template_is_killed(
+    folder: Folders,
+) -> None:
+    keys = [job_key(n) for n in range(251, 254)]
+    with running_supervisor(max_jobs=4, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            first_two = [start_gated(client, folder, k) for k in keys[:2]]
+            await until(started(client, *keys[:2]), 30)
+            (first_template,) = template_pids(own)
+            end_process(first_template)
+            third = await client.proxy.RunJob(
+                run_request(folder(keys[2]), keys[2], "sleep", seconds=0.2)
+            )
+            await until(lambda: len(template_pids(own)) >= 2, 30)
+            assert [job.done() for job in first_two] == [False, False]
+            for key in keys[:2]:
+                release_job(folder(key), key)
+            results = [*await asyncio.gather(*first_two), third]
+            info = await client.proxy.GetServerInfo()
+    assert [r.reason for r in results] == ["completed"] * 3
+    ready = template_pids(own)
+    assert len(ready) == 2
+    assert ready[0] == first_template
+    assert ready[1] != first_template
+    assert info.workerModel == "fork"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_an_unsafe_preload_makes_the_server_use_spares(
+    tmp_path: Path, project: Path
+) -> None:
+    directory = tmp_path / "mods"
+    directory.mkdir()
+    write_module(directory, "e2e_thread_module", THREAD_MODULE)
+    fake_distribution(
+        directory,
+        "uipath.preload",
+        "e2e_thread_loader",
+        names_returning("e2e_thread_module"),
+    )
+    inherited = os.environ.get("PYTHONPATH")
+    path = str(directory) if not inherited else f"{directory}{os.pathsep}{inherited}"
+    with running_supervisor(
+        max_jobs=2, spares=1, env={**FORK_ENV, "PYTHONPATH": path}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, job_key(261), "sleep", seconds=0.2)
+            )
+            info = await client.proxy.GetServerInfo()
+    assert result.reason == "completed"
+    assert info.workerModel == "spawn"
+    assert "using spare workers" in own.output()
+    assert template_pids(own) == []
+
+
+@pytest.mark.timeout(120)
+async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neighbour(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    target, neighbour = job_key(181), job_key(182)
+    running = asyncio.ensure_future(
+        client.proxy.RunJob(run_request(folder(target), target, "sleep", seconds=300))
+    )
+    other = start_gated(client, folder, neighbour)
+    await until(started(client, target, neighbour), 30)
+
+    answered = await client.proxy.StopJob(
+        PythonServerStopJobRequest(jobKey=target, forceStop=False)
+    )
+    stopped = await running
+
+    assert answered is True
+    assert (stopped.exitCode, stopped.reason) == (143, "stopped")
+    assert other.done() is False
+    release_job(folder(neighbour), neighbour)
+    assert (await other).reason == "completed"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @pytest.mark.timeout(120)
 async def test_a_job_whose_supervisor_is_killed_takes_its_processes_with_it(
@@ -756,7 +892,11 @@ async def test_a_job_whose_supervisor_is_killed_takes_its_processes_with_it(
     key = job_key(162)
     pids: dict[str, int] = {}
     try:
-        with running_supervisor(max_jobs=1, spares=1) as own:
+        with running_supervisor(
+            max_jobs=1,
+            spares=1,
+            env={"UIPATH_SERVER_WORKER_MODEL": "spawn"},
+        ) as own:
             async with RecordingClient(own.pipe_name) as client:
                 running = asyncio.ensure_future(
                     client.proxy.RunJob(run_request(project, key, "block", seconds=3))

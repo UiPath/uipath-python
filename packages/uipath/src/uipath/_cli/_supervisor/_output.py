@@ -38,8 +38,8 @@ class OutputHub:
 
     The event loop never writes: labelled lines go into a bounded queue that one daemon
     thread empties by calling `emit`. A line that finds the queue full, or that would
-    take the queued characters over their budget, is dropped and counted, and the next line that finds room is preceded by a line saying how many
-    were dropped.
+    take the queued characters over their budget, is dropped and counted, and the next
+    line that finds room is preceded by a line saying how many were dropped.
     """
 
     def __init__(self, emit: Callable[[str], None] | None = None) -> None:
@@ -181,10 +181,58 @@ class OutputHub:
             )
             self._writer.start()
 
-    @staticmethod
-    def _label_of(worker: Worker) -> str | None:
+    def _track(self, task: "asyncio.Task[Any]") -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _connected(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._track(task)
+        worker_id: str | None = None
         try:
-            return worker.label
+            first = await self._read_first_line(reader)
+            if first is None:
+                return
+            worker_id, rest = first
+
+            def label() -> str:
+                worker = self._expected.get(worker_id) if worker_id else None
+                return worker.label if worker else f"worker {worker_id}"
+
+            await self._pump(label, reader, rest)
+        finally:
+            if worker_id is not None:
+                self._expected.pop(worker_id, None)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def _read_first_line(
+        self, reader: asyncio.StreamReader
+    ) -> tuple[str, bytes] | None:
+        buffer = b""
+        while b"\n" not in buffer:
+            if len(buffer) > _MAX_ID_BYTES:
+                return None
+            try:
+                data = await reader.read(_READ_BYTES)
+            except Exception:
+                return None
+            if not data:
+                return None
+            buffer += data
+        line, rest = buffer.split(b"\n", 1)
+        if len(line) > _MAX_ID_BYTES:
+            return None
+        return line.decode("utf-8", errors="replace"), rest
+
+    @staticmethod
+    def _label_of(label: Callable[[], str]) -> str | None:
+        try:
+            return label()
         except Exception:
             logger.debug("Could not label a line of worker output", exc_info=True)
             return None
@@ -212,7 +260,9 @@ class OutputHub:
             self._queued_chars += len(text)
             return True
 
-    async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
+    async def _pump(
+        self, label: Callable[[], str], output: asyncio.StreamReader, head: bytes = b""
+    ) -> None:
         decoder = codecs.getincrementaldecoder(WORKER_OUTPUT_ENCODING)(errors="replace")
         pending = ""
         pending_label: str | None = None
@@ -227,21 +277,42 @@ class OutputHub:
                     break
             text = decoder.decode(data, final=not data)
             if text:
-                label = self._label_of(worker)
-                if pending and label != pending_label:
+                current = self._label_of(label)
+                if pending and current != pending_label:
                     self._line(pending_label, pending.removesuffix("\r"))
                     pending = ""
                 if not pending:
-                    pending_label = label
+                    pending_label = current
                 pending += text
                 lines = pending.split("\n")
                 pending = lines.pop()
                 for line in lines:
-                    self._line(label, line.removesuffix("\r"))
+                    self._line(current, line.removesuffix("\r"))
                 while len(pending) > _MAX_LINE_CHARS:
-                    self._line(label, pending[:_MAX_LINE_CHARS])
+                    self._line(current, pending[:_MAX_LINE_CHARS])
                     pending = pending[_MAX_LINE_CHARS:]
             if not data:
                 break
         if pending:
             self._line(pending_label, pending.removesuffix("\r"))
+
+
+def connect_output(socket_path: str, worker_id: str) -> None:
+    """Send this process's standard output and error to the hub's socket.
+
+    Args:
+        socket_path: The path `OutputHub.listen` returned.
+        worker_id: The id the hub expects the output under.
+    """
+    if sys.platform == "win32":  # pragma: no cover
+        raise RuntimeError("The output socket needs Unix domain sockets")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection.connect(socket_path)
+        connection.sendall(f"{worker_id}\n".encode())
+        os.dup2(connection.fileno(), 1)
+        os.dup2(connection.fileno(), 2)
+    finally:
+        connection.close()

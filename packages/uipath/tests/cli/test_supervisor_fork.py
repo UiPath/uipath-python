@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 import types
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,14 @@ from uipath._cli._supervisor._process_tree import (
 linux_only = pytest.mark.skipif(
     sys.platform != "linux", reason="the fork template runs on Linux only"
 )
+
+TEMPLATE_ONLY_HANG_MODULE = """
+import sys
+import time
+
+if "--fork-template" in sys.argv:
+    time.sleep(3600)
+"""
 
 BLOCK_FORK_MODULE = """
 import os
@@ -1102,7 +1110,7 @@ class FakeFork:
         await asyncio.sleep(0)
         if self.create_error is not None:
             raise self.create_error
-        raise AssertionError("the fake fork factory makes no workers")
+        return Worker(f"f{self.created}", f"pipe-f{self.created}", FakeTree())
 
     async def aclose(self) -> None:
         self.closed += 1
@@ -1150,7 +1158,9 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Any:
         Fakes.fork = FakeFork(output)
         return Fakes.fork
 
-    def make_spawn(output: OutputHub) -> FakeSpawn:
+    def make_spawn(
+        output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> FakeSpawn:
         Fakes.spawn = FakeSpawn(output)
         return Fakes.spawn
 
@@ -1246,10 +1256,10 @@ async def test_a_template_that_cannot_come_back_switches_to_spares(
     serving_on(monkeypatch, True)
     monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
     pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
-    await pool.start()
     assert pool.model == "fork"
 
     with logs.at_level(logging.WARNING, logger=_app.__name__):
+        await pool.start()
         worker = await pool.acquire()
     try:
         assert worker.worker_id == "s1"
@@ -1274,9 +1284,9 @@ async def test_concurrent_creates_that_hit_a_gone_template_switch_once(
     serving_on(monkeypatch, True)
     monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
     pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
-    await pool.start()
 
     with logs.at_level(logging.WARNING, logger=_app.__name__):
+        await pool.start()
         created = await asyncio.gather(*(pool.acquire() for _ in range(3)))
     try:
         assert len({worker.worker_id for worker in created}) == 3
@@ -1297,7 +1307,7 @@ async def test_a_template_that_never_comes_up_falls_back_to_spares(
     monkeypatch: pytest.MonkeyPatch,
     logs: LogCapture,
 ) -> None:
-    preload_in_template("fork_hang", HANG_MODULE)
+    preload_in_template("fork_hang", TEMPLATE_ONLY_HANG_MODULE)
     monkeypatch.setattr(_fork, "TEMPLATE_START_TIMEOUT_SECONDS", 1.0)
     pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
 
@@ -1320,8 +1330,8 @@ async def test_a_create_in_flight_during_the_fallback_still_gets_a_spawned_worke
     monkeypatch.setattr(FakeFork, "first_create_waits_for_close", True)
     monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
     pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
-    await pool.start()
 
+    starting = asyncio.ensure_future(pool.start())
     first = asyncio.ensure_future(pool.acquire())
     await settle()
     second = await pool.acquire()
@@ -1330,6 +1340,8 @@ async def test_a_create_in_flight_during_the_fallback_still_gets_a_spawned_worke
         assert second.worker_id.startswith("s")
         assert pool.model == "spawn"
     finally:
+        starting.cancel()
+        await asyncio.gather(starting, return_exceptions=True)
         await pool.aclose()
 
 
@@ -1340,9 +1352,9 @@ async def test_a_failing_close_of_the_fork_factory_does_not_fail_the_create(
     monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
     monkeypatch.setattr(FakeFork, "close_error", RuntimeError("close failed"))
     pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
-    await pool.start()
 
     with logs.at_level(logging.WARNING, logger=_app.__name__):
+        await pool.start()
         worker = await pool.acquire()
     try:
         assert worker.worker_id == "s1"
@@ -1360,7 +1372,7 @@ async def test_the_spawn_factory_is_started_once_when_serving_switches_to_it(
     monkeypatch.setattr(FakeFork, "create_error", TemplateGone("cannot restart"))
     pool = await _app.create_source(SupervisorConfig("p", 4, 0, "auto", 9), hub)
     await pool.start()
-    assert fakes.spawn.started == 0
+    assert fakes.spawn.started == 1
 
     created = await asyncio.gather(*(pool.acquire() for _ in range(3)))
     try:
