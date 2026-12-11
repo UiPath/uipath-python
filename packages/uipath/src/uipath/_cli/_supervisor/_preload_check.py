@@ -86,7 +86,8 @@ class PreloadReport:
 
     Attributes:
         supported: False where workers are never forked, so nothing was checked.
-        fork_safe: Whether the template would fork and a fork worked.
+        fork_safe: Whether the template would fork and a fork worked; None when
+            nothing was checked.
         threads: Native threads after the preload.
         sockets: Open sockets after the preload.
         children: Child processes of the interpreter after the preload.
@@ -98,7 +99,7 @@ class PreloadReport:
     """
 
     supported: bool
-    fork_safe: bool
+    fork_safe: bool | None
     threads: int
     sockets: int
     children: int
@@ -133,7 +134,7 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     if not _supported():
         return PreloadReport(
             supported=False,
-            fork_safe=False,
+            fork_safe=None,
             threads=0,
             sockets=0,
             children=0,

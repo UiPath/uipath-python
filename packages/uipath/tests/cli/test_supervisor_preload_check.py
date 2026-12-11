@@ -344,6 +344,7 @@ def test_nothing_is_checked_and_no_process_is_started_where_workers_are_not_fork
     report = check_preload()
 
     assert report.supported is False
+    assert report.fork_safe is None
     assert report.modules == []
     assert "only forked on Linux" in format_report(report)
     assert "nothing was checked" in format_report(report)
@@ -360,6 +361,7 @@ def test_the_command_exits_0_and_says_nothing_was_checked_off_linux(
     assert "nothing was checked" in text.stdout
     assert as_json[0] == 0
     assert as_json[1]["supported"] is False
+    assert as_json[1]["fork_safe"] is None
 
 
 @pytest.mark.parametrize(
@@ -417,6 +419,19 @@ def test_the_command_exits_with_2_and_the_reason_when_there_is_no_report(
 
     assert result.exit_code == 2
     assert "the child failed" in result.output
+
+
+def test_json_prints_no_fork_safety_where_nothing_is_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_preload_check, "_supported", lambda: False)
+
+    result = CliRunner().invoke(cli_server.server, ["--check-preload", "--json"])
+
+    parsed = json.loads(result.stdout)
+    assert result.exit_code == 0
+    assert parsed["supported"] is False
+    assert parsed["fork_safe"] is None
 
 
 def test_json_prints_the_report_as_one_object(
