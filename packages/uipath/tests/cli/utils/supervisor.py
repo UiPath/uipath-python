@@ -595,6 +595,25 @@ def main(input: Input) -> dict:
             block[offset] = 1
         time.sleep(input.seconds)
         return {"size": len(block)}
+    if input.mode == "alloc_child":
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time; "
+                "block = bytearray(int(sys.argv[1]) * 1024 * 1024); "
+                "[block.__setitem__(i, 1) for i in range(0, len(block), 4096)]; "
+                "time.sleep(float(sys.argv[2]))",
+                str(input.mib),
+                str(input.seconds),
+            ]
+        )
+        path = "pids-" + input.key + ".json"
+        with open(path + ".tmp", "w") as f:
+            json.dump({"worker": os.getpid(), "child": child.pid}, f)
+        os.replace(path + ".tmp", path)
+        child.wait()
+        return {"pid": os.getpid()}
     if input.mode == "big":
         return {"data": "x" * (input.mib * 1024 * 1024)}
     if input.mode == "token":

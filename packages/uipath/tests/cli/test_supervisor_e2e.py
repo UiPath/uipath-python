@@ -1252,6 +1252,40 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
     assert info.runningJobs == 0
 
 
+@pytest.mark.skipif(not memory_supported(), reason="memory is not measured here")
+@pytest.mark.timeout(120)
+async def test_a_job_over_its_memory_limit_in_a_child_process_is_ended(
+    client: RecordingClient, folder: Folders
+) -> None:
+    baseline = await client.proxy.RunJob(
+        run_request(folder(job_key(174)), job_key(174), "sleep", seconds=0.2)
+    )
+    assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
+    start = baseline.usage.peakMemoryMb
+    key = job_key(175)
+    started_at = time.monotonic()
+    run = asyncio.ensure_future(
+        client.proxy.RunJob(
+            run_request(
+                folder(key),
+                key,
+                "alloc_child",
+                seconds=30,
+                mib=400,
+                job=PythonJobSettings(memoryLimitMb=start + 200),
+            )
+        )
+    )
+    pids = await read_pids(folder(key), key)
+    result = await run
+    elapsed = time.monotonic() - started_at
+    assert (result.exitCode, result.reason) == (137, "memory_limit")
+    assert elapsed < 20
+    assert result.usage is not None and result.usage.peakMemoryMb is not None
+    assert result.usage.peakMemoryMb > start + 200
+    assert await gone(pids["child"], 10)
+
+
 @pytest.mark.timeout(120)
 async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neighbour(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
