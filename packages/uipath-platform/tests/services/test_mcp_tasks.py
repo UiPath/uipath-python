@@ -1559,3 +1559,64 @@ class TestMcpTaskWatch:
         assert "com.uipath/task" not in meta
         declared = meta["io.modelcontextprotocol/clientCapabilities"]["extensions"]
         assert declared["com.uipath/tasks"] == {"resumeTriggerTypes": ["Job"]}
+
+
+class TestPublishedPollClassification:
+    """``McpService.poll_failure_is_transient``: the waiter's own rule, published.
+
+    A caller that drives its own ``tasks/get`` loop -- asking for a watch, say
+    -- has to tell a mishap it should re-ask after from an answer it should
+    surface, and must reach the same verdict the waiter does.
+    """
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            httpx.ConnectError("no route"),
+            httpx.ReadTimeout("slow"),
+            McpToolCallError(-32603, "internal", status_code=200),
+            McpToolCallError(-32000, "bad gateway", status_code=502),
+            McpToolCallError(-32000, "unavailable", status_code=503),
+            McpToolCallError(-32000, "too many", status_code=429),
+            McpToolCallError(-32000, "timeout", status_code=408),
+        ],
+        ids=[
+            "connect",
+            "read-timeout",
+            "jsonrpc-internal",
+            "502",
+            "503",
+            "429",
+            "408",
+        ],
+    )
+    def test_a_mishap_leaves_the_task_worth_asking_about(
+        self, failure: Exception
+    ) -> None:
+        assert McpService.poll_failure_is_transient(failure) is True
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            McpToolCallError(-32602, "unknown task", status_code=404),
+            McpToolCallError(-32601, "no such method", status_code=404),
+            McpToolCallError(-32000, "forbidden", status_code=403),
+            McpToolCallError(-32000, "unauthorized", status_code=401),
+            McpToolCallError(-32602, "bad params", status_code=400),
+            McpToolCallError(-32602, "bad params", status_code=None),
+        ],
+        ids=["unknown-task", "no-method", "403", "401", "400", "no-status"],
+    )
+    def test_an_answer_is_not_worth_re_asking(self, failure: Exception) -> None:
+        assert McpService.poll_failure_is_transient(failure) is False
+
+    def test_it_is_the_same_rule_the_waiter_polls_on(self) -> None:
+        # Published as a delegation, so the two cannot drift apart.
+        for failure in (
+            httpx.ConnectError("no route"),
+            McpToolCallError(-32602, "unknown task", status_code=404),
+            McpToolCallError(-32000, "bad gateway", status_code=502),
+        ):
+            assert McpService.poll_failure_is_transient(
+                failure
+            ) == McpService._poll_is_transient(failure)

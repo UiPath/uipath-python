@@ -943,6 +943,23 @@ class McpService(FolderContext, BaseService):
         return failures
 
     @staticmethod
+    def poll_failure_is_transient(failure: Exception) -> bool:
+        """Whether a failed ``tasks/get`` leaves the task worth asking about again.
+
+        The same classification the waiter polls on, published for a caller
+        that drives its own ``tasks/get`` loop -- asking for a watch, say --
+        and has to tell a mishap it should re-ask after from an answer it
+        should surface. Re-asking after an answer only defers it.
+
+        Args:
+            failure (Exception): What a ``tasks/get`` raised.
+
+        Returns:
+            bool: True when the failure says nothing about the task.
+        """
+        return McpService._poll_is_transient(failure)
+
+    @staticmethod
     def _poll_is_transient(failure: Exception) -> bool:
         """Whether *failure* leaves the task worth asking about again.
 
