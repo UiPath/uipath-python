@@ -33,6 +33,9 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+EXCLUDE=$(cd "$WORK" && git rev-parse --path-format=absolute --git-path info/exclude)
+mkdir -p "$(dirname "$EXCLUDE")"
+printf '%s\n' '/.pnpm-store/' '/.uipath/' >> "$EXCLUDE"
 export NODE_USE_ENV_PROXY=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 if [ -f "$HERE/npm-token" ]; then
   GH_NPM_REGISTRY_TOKEN=$(cat "$HERE/npm-token")
@@ -86,5 +89,6 @@ done
 log "remoteEntry http=$c seconds=$(( $(date +%s) - s ))"
 strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Unauthorized|Initialization failed|Missing" | tail -8 | sed 's/^/stack: robot: /'
 rm -f "$HERE/npm-token"
+(cd "$WORK" && git status --porcelain | head -5 | sed "s/^/stack: untracked: /"; du -sk .pnpm-store 2>/dev/null | sed "s/^/stack: store kb: /")
 log ready
 sleep 2147483647
