@@ -415,6 +415,36 @@ async def test_a_lines_label_is_taken_when_the_line_is_read() -> None:
     assert blocked.lines == ["[job a] one", "[job a] two"]
 
 
+async def test_a_fragment_is_printed_under_the_label_it_arrived_under(
+    emitted: list[str],
+) -> None:
+    hub = OutputHub(emitted.append)
+    worker = make_worker("job A")
+    reader = watched(hub, worker)
+    reader.feed_data(b"x")
+    await settle()
+    worker.label = "job B"
+    reader.feed_data(b"y\n")
+    reader.feed_eof()
+    await hub.aclose()
+
+    assert emitted == ["[job A] x", "[job B] y"]
+
+
+async def test_output_of_one_job_that_spans_several_reads_is_one_line(
+    emitted: list[str],
+) -> None:
+    hub = OutputHub(emitted.append)
+    reader = watched(hub, make_worker("job A"))
+    reader.feed_data(b"par")
+    await settle()
+    reader.feed_data(b"tial\n")
+    reader.feed_eof()
+    await hub.aclose()
+
+    assert emitted == ["[job A] partial"]
+
+
 async def test_closing_the_hub_twice_is_harmless(emitted: list[str]) -> None:
     hub = OutputHub(emitted.append)
     reader = watched(hub, make_worker("w"))

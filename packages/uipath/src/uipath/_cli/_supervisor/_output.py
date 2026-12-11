@@ -119,14 +119,18 @@ class OutputHub:
             )
             self._writer.start()
 
-    def _line(self, worker: Worker, text: str) -> None:
-        if self._closed:
-            return
+    @staticmethod
+    def _label_of(worker: Worker) -> str | None:
         try:
-            labelled = f"[{worker.label}] {text}"
+            return worker.label
         except Exception:
             logger.debug("Could not label a line of worker output", exc_info=True)
+            return None
+
+    def _line(self, label: str | None, text: str) -> None:
+        if self._closed or label is None:
             return
+        labelled = f"[{label}] {text}"
         self._report_dropped(len(labelled))
         self._start_writer()
         if not self._enqueue(labelled, 0):
@@ -150,6 +154,7 @@ class OutputHub:
     async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
+        pending_label: str | None = None
         while True:
             try:
                 data = await output.read(_READ_BYTES)
@@ -158,15 +163,21 @@ class OutputHub:
                 break
             text = decoder.decode(data, final=not data)
             if text:
+                label = self._label_of(worker)
+                if pending and label != pending_label:
+                    self._line(pending_label, pending.removesuffix("\r"))
+                    pending = ""
+                if not pending:
+                    pending_label = label
                 pending += text
                 lines = pending.split("\n")
                 pending = lines.pop()
                 for line in lines:
-                    self._line(worker, line.removesuffix("\r"))
+                    self._line(label, line.removesuffix("\r"))
                 while len(pending) > _MAX_LINE_CHARS:
-                    self._line(worker, pending[:_MAX_LINE_CHARS])
+                    self._line(label, pending[:_MAX_LINE_CHARS])
                     pending = pending[_MAX_LINE_CHARS:]
             if not data:
                 break
         if pending:
-            self._line(worker, pending.removesuffix("\r"))
+            self._line(pending_label, pending.removesuffix("\r"))
