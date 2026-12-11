@@ -7,6 +7,7 @@ from .conversational_prompts import (
     PromptUserSettings,
     get_chat_system_prompt,
     get_conversational_output_hint_section,
+    get_forced_answer_prompt,
     get_generate_output_prompt,
     strip_conversational_output_hint_section,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "PromptUserSettings",
     "get_chat_system_prompt",
     "get_conversational_output_hint_section",
+    "get_forced_answer_prompt",
     "get_generate_output_prompt",
     "get_voice_system_prompt",
     "strip_conversational_output_hint_section",

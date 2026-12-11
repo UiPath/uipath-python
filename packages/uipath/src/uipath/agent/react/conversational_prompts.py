@@ -307,6 +307,23 @@ def strip_conversational_output_hint_section(assembled_system_prompt: str) -> st
     )
 
 
+_FORCED_ANSWER_INSTRUCTION = """Your turn has reached the maximum allowed iterations of tool-calls, so you should now simply provide a conversational response to the user. DO NOT call any tools as they will be ignored.
+
+This instruction is not part of the conversation. Your work is simply paused; the user's next message starts a new turn with a fresh budget of tool-call iterations, and you can pick up from where you are now.
+
+Write to the user whatever fits the current status of your work, without describing this max-iteration limit. For example, you may summarize the current state and what needs to be done next, then ask whether to carry on."""
+
+
+def get_forced_answer_prompt() -> str:
+    """Return the framework-internal instruction for a turn's last model call.
+
+    Appended as a final user-message when the turn reaches its maximum allowed
+    iterations: it instructs the agent not to call any tools and to provide a
+    conversational response instead.
+    """
+    return _FORCED_ANSWER_INSTRUCTION
+
+
 _GENERATE_OUTPUT_INSTRUCTION = """The conversational response for this turn has already been delivered to the user. Call the `set_conversational_output` tool to record the structured output fields for the CURRENT TURN ONLY. These structured outputs may be read and used by later steps in the surrounding process for routing/processing.
 
 This instruction is not part of the conversation. The turn you are recording is the user's most recent message (not a tool-result) before this instruction, together with every message after it.
