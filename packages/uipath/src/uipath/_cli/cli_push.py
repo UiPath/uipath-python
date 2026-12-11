@@ -254,7 +254,13 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
         tree under the lock, so no other push can change that tree between the
         check and the migration built from it.
         """
-        async with studio_client.lock_session():
+        async with studio_client.lock_session() as lock_info:
+            if not lock_info.exclusive:
+                console.warning(
+                    "Studio Web locks this project per item, so the push holds only a "
+                    "shared project lock: files being edited in Studio Web while the "
+                    "push runs are not protected."
+                )
             await ensure_coded_project(studio_client)
             if not overwrite and not await may_override_files(studio_client, "remote"):
                 console.info("Operation aborted.")

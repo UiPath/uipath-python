@@ -31,6 +31,7 @@ LOCKS_URL = f"{BASE_URL}/studio_/backend/api/Locks"
 PROJECT_URL = f"{BASE_URL}/studio_/backend/api/Project/{PROJECT_ID}"
 LEGACY_LOCK_URL = f"{PROJECT_URL}/Lock"
 DELETE_ITEM_URL = f"{PROJECT_URL}/FileOperations/Delete/item-1"
+UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 SERVER_DRIVEN_CONFIGURATION = {
     "lockSolutionPerProject": True,
@@ -75,6 +76,20 @@ def mock_locked_write(httpx_mock: HTTPXMock, lock_key: str) -> None:
     )
 
 
+def mock_scoped_releases(httpx_mock: HTTPXMock, shared_only: str = "true") -> None:
+    """A push releases its project key at project scope and its solution key at solution scope."""
+    httpx_mock.add_response(
+        method="DELETE",
+        url=f"{LOCKS_URL}/srv-project-key?pId={PROJECT_ID}&sId={SOLUTION_ID}&sharedOnly={shared_only}",
+        status_code=204,
+    )
+    httpx_mock.add_response(
+        method="DELETE",
+        url=f"{LOCKS_URL}/srv-solution-key?sId={SOLUTION_ID}&sharedOnly={shared_only}",
+        status_code=204,
+    )
+
+
 def requests_to(
     httpx_mock: HTTPXMock, method: str, path_prefix: str
 ) -> list[httpx.Request]:
@@ -96,6 +111,9 @@ class TestServerDrivenLocking:
             status_code=204,
         )
         httpx_mock.add_response(
+            method="GET", url=f"{LOCKS_URL}?sId={SOLUTION_ID}", status_code=204
+        )
+        httpx_mock.add_response(
             method="PUT",
             url=re.compile(
                 rf"{LOCKS_URL}/[0-9a-f-]{{36}}\?pId={PROJECT_ID}&sId={SOLUTION_ID}$"
@@ -104,12 +122,7 @@ class TestServerDrivenLocking:
             json=ACQUIRED_LOCKS,
         )
         mock_locked_write(httpx_mock, "srv-project-key")
-        for key in ("srv-project-key", "srv-solution-key"):
-            httpx_mock.add_response(
-                method="DELETE",
-                url=f"{LOCKS_URL}/{key}?pId={PROJECT_ID}&sId={SOLUTION_ID}&sharedOnly=true",
-                status_code=204,
-            )
+        mock_scoped_releases(httpx_mock)
 
         client = StudioClient(PROJECT_ID)
         async with client.lock_session() as lock_info:
@@ -160,7 +173,10 @@ class TestServerDrivenLocking:
     ):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), status_code=409
@@ -181,7 +197,10 @@ class TestServerDrivenLocking:
     ):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), status_code=status_code
@@ -194,17 +213,15 @@ class TestServerDrivenLocking:
     async def test_lock_is_released_when_the_body_fails(self, httpx_mock: HTTPXMock):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
         )
-        for key in ("srv-project-key", "srv-solution-key"):
-            httpx_mock.add_response(
-                method="DELETE",
-                url=f"{LOCKS_URL}/{key}?pId={PROJECT_ID}&sId={SOLUTION_ID}&sharedOnly=true",
-                status_code=204,
-            )
+        mock_scoped_releases(httpx_mock)
 
         with pytest.raises(RuntimeError, match="boom"):
             async with StudioClient(PROJECT_ID).lock_session():
@@ -217,7 +234,10 @@ class TestServerDrivenLocking:
     ):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
@@ -229,7 +249,7 @@ class TestServerDrivenLocking:
         )
         httpx_mock.add_response(
             method="DELETE",
-            url=f"{LOCKS_URL}/srv-solution-key?pId={PROJECT_ID}&sId={SOLUTION_ID}&sharedOnly=true",
+            url=f"{LOCKS_URL}/srv-solution-key?sId={SOLUTION_ID}&sharedOnly=true",
             status_code=204,
         )
 
@@ -287,7 +307,10 @@ class TestServerDrivenLocking:
     ):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=500
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=500,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT",
@@ -345,6 +368,161 @@ class TestServerDrivenLocking:
         assert requests_to(httpx_mock, "PUT", LOCKS_URL) == []
 
 
+class TestLockOwnership:
+    """Which locks a push releases is read from the PUT's lockState, scope by scope."""
+
+    async def test_lookup_falls_back_to_the_solution_lock_on_per_solution_tenants(
+        self, httpx_mock: HTTPXMock
+    ):
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{LOCKS_URL}?pId={PROJECT_ID}&sId={SOLUTION_ID}",
+            status_code=204,
+        )
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{LOCKS_URL}?sId={SOLUTION_ID}",
+            json={
+                "lockKey": "browser-sol-key",
+                "resourceType": "Solution",
+                "isShared": False,
+                "lockState": "Ok",
+            },
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LOCKS_URL}/browser-sol-key?pId={PROJECT_ID}&sId={SOLUTION_ID}",
+            match_json={"sharedOnly": False},
+            json=[
+                {
+                    "lockKey": "browser-sol-key",
+                    "resourceType": "Solution",
+                    "lockState": "Ok",
+                }
+            ],
+        )
+        mock_locked_write(httpx_mock, "browser-sol-key")
+
+        client = StudioClient(PROJECT_ID)
+        async with client.lock_session() as lock_info:
+            assert lock_info.solution_lock_key == "browser-sol-key"
+            await client.delete_item_async("item-1")
+
+        assert requests_to(httpx_mock, "DELETE", LOCKS_URL) == []
+
+    async def test_only_locks_the_put_created_are_released_each_at_its_scope(
+        self, httpx_mock: HTTPXMock
+    ):
+        """A renewed browser project key stays; the solution key the push created goes, at solution scope."""
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{LOCKS_URL}?pId={PROJECT_ID}&sId={SOLUTION_ID}",
+            json={
+                "lockKey": "browser-key",
+                "resourceType": "Project",
+                "isShared": False,
+            },
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LOCKS_URL}/browser-key?pId={PROJECT_ID}&sId={SOLUTION_ID}",
+            json=[
+                {
+                    "lockKey": "browser-key",
+                    "resourceType": "Project",
+                    "lockState": "Ok",
+                },
+                {
+                    "lockKey": "browser-key",
+                    "resourceType": "Solution",
+                    "lockState": "LockAcquired",
+                },
+            ],
+        )
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{LOCKS_URL}/browser-key?sId={SOLUTION_ID}&sharedOnly=false",
+            status_code=204,
+        )
+
+        async with StudioClient(PROJECT_ID).lock_session():
+            pass
+
+        (release,) = requests_to(httpx_mock, "DELETE", LOCKS_URL)
+        assert "pId" not in release.url.params
+
+    async def test_a_lock_the_browser_released_before_the_put_is_owned_by_the_push(
+        self, httpx_mock: HTTPXMock
+    ):
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url=f"{LOCKS_URL}?pId={PROJECT_ID}&sId={SOLUTION_ID}",
+            json={
+                "lockKey": "browser-key",
+                "resourceType": "Project",
+                "isShared": False,
+            },
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=f"{LOCKS_URL}/browser-key?pId={PROJECT_ID}&sId={SOLUTION_ID}",
+            json=[
+                {
+                    "lockKey": "browser-key",
+                    "resourceType": "Project",
+                    "lockState": "LockAcquired",
+                }
+            ],
+        )
+        httpx_mock.add_response(
+            method="DELETE",
+            url=f"{LOCKS_URL}/browser-key?pId={PROJECT_ID}&sId={SOLUTION_ID}&sharedOnly=false",
+            status_code=204,
+        )
+
+        async with StudioClient(PROJECT_ID).lock_session():
+            pass
+
+        assert len(requests_to(httpx_mock, "DELETE", LOCKS_URL)) == 1
+
+    async def test_a_shared_project_lock_is_reported_as_not_exclusive(
+        self, httpx_mock: HTTPXMock
+    ):
+        """Per-item tenants grant a shared project lock to a project-level request."""
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{LOCKS_URL}/.*"),
+            json=[
+                {
+                    "lockKey": "srv-project-key",
+                    "resourceType": "Project",
+                    "isShared": True,
+                    "lockState": "LockAcquired",
+                },
+                {
+                    "lockKey": "srv-solution-key",
+                    "resourceType": "Solution",
+                    "isShared": True,
+                    "lockState": "LockAcquired",
+                },
+            ],
+        )
+        mock_scoped_releases(httpx_mock)
+
+        async with StudioClient(PROJECT_ID).lock_session() as lock_info:
+            assert lock_info.exclusive is False
+
+
 class TestLeaseRenewal:
     """Studio Web locks live 60 s; the session must keep renewing for as long as the push runs."""
 
@@ -358,7 +536,10 @@ class TestLeaseRenewal:
     ):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT",
@@ -389,7 +570,10 @@ class TestLeaseRenewal:
     async def test_lost_lease_stops_further_writes(self, httpx_mock: HTTPXMock):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
@@ -419,7 +603,10 @@ class TestLeaseRenewal:
     ):
         mock_server_driven_tenant(httpx_mock)
         httpx_mock.add_response(
-            method="GET", url=re.compile(rf"{LOCKS_URL}\?.*"), status_code=204
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
         )
         httpx_mock.add_response(
             method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
@@ -448,6 +635,47 @@ class TestLeaseRenewal:
 
         assert len(requests_to(httpx_mock, "PUT", LOCKS_URL)) >= 3
 
+    async def test_renewal_that_had_to_reacquire_stops_the_push(
+        self, httpx_mock: HTTPXMock
+    ):
+        """A lapsed lease re-acquired on renewal means another session may have written meanwhile."""
+        mock_server_driven_tenant(httpx_mock)
+        httpx_mock.add_response(
+            method="GET",
+            url=re.compile(rf"{LOCKS_URL}\?.*"),
+            status_code=204,
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            method="PUT", url=re.compile(rf"{LOCKS_URL}/.*"), json=ACQUIRED_LOCKS
+        )
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{LOCKS_URL}/.*"),
+            json=[
+                {
+                    "lockKey": "srv-project-key",
+                    "resourceType": "Project",
+                    "lockState": "LockAcquired",
+                },
+                {
+                    "lockKey": "srv-solution-key",
+                    "resourceType": "Solution",
+                    "lockState": "LockAcquired",
+                },
+            ],
+            is_reusable=True,
+        )
+        mock_scoped_releases(httpx_mock)
+
+        client = StudioClient(PROJECT_ID)
+        with pytest.raises(ProjectLockUnavailableError, match="lapsed"):
+            async with client.lock_session():
+                await asyncio.sleep(0.05)
+                await client.delete_item_async("item-1")
+
+        assert requests_to(httpx_mock, "DELETE", DELETE_ITEM_URL) == []
+
     async def test_legacy_lease_is_renewed_with_the_project_key(
         self, httpx_mock: HTTPXMock
     ):
@@ -459,41 +687,34 @@ class TestLeaseRenewal:
         )
         httpx_mock.add_response(
             method="PUT",
-            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
-            status_code=200,
-        )
-        httpx_mock.add_response(
-            method="GET",
-            url=LEGACY_LOCK_URL,
-            json={"projectLockKey": "legacy-key", "solutionLockKey": None},
-        )
-        httpx_mock.add_response(
-            method="PUT",
-            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=200,
             is_reusable=True,
         )
         httpx_mock.add_response(
             method="DELETE",
-            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=200,
         )
 
-        async with StudioClient(PROJECT_ID).lock_session():
+        async with StudioClient(PROJECT_ID).lock_session() as lock_info:
             await asyncio.sleep(0.05)
 
         renewals = [
             r
             for r in requests_to(httpx_mock, "PUT", LEGACY_LOCK_URL)
-            if r.url.path.endswith("/legacy-key")
+            if r.url.path.endswith(f"/{lock_info.project_lock_key}")
         ]
-        assert renewals, "no legacy renewal happened while the session was open"
+        assert len(renewals) >= 2, (
+            "no legacy renewal happened while the session was open"
+        )
 
 
 class TestClientDrivenLocking:
     async def test_configuration_404_acquires_through_the_legacy_endpoint(
         self, httpx_mock: HTTPXMock
     ):
+        """A fresh legacy lock gets a key of its own (exclusive), sent on writes and released after."""
         httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
         httpx_mock.add_response(
             method="GET",
@@ -502,25 +723,57 @@ class TestClientDrivenLocking:
         )
         httpx_mock.add_response(
             method="PUT",
-            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=200,
         )
-        httpx_mock.add_response(
-            method="GET",
-            url=LEGACY_LOCK_URL,
-            json={"projectLockKey": "legacy-key", "solutionLockKey": None},
-        )
-        mock_locked_write(httpx_mock, "legacy-key")
         httpx_mock.add_response(
             method="DELETE",
-            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=200,
         )
+        httpx_mock.add_response(method="DELETE", url=DELETE_ITEM_URL, status_code=204)
 
         client = StudioClient(PROJECT_ID)
         async with client.lock_session() as lock_info:
-            assert lock_info.project_lock_key == "legacy-key"
+            key = lock_info.project_lock_key
+            assert key and re.fullmatch(UUID_PATTERN, key)
             await client.delete_item_async("item-1")
+
+        (acquire,) = requests_to(httpx_mock, "PUT", LEGACY_LOCK_URL)
+        (write,) = requests_to(httpx_mock, "DELETE", DELETE_ITEM_URL)
+        (release,) = requests_to(httpx_mock, "DELETE", LEGACY_LOCK_URL)
+        assert acquire.url.path.endswith(f"/{key}")
+        assert write.headers[HEADER_SW_LOCK_KEY] == key
+        assert release.url.path.endswith(f"/{key}")
+
+    async def test_each_fresh_legacy_lock_uses_its_own_key(self, httpx_mock: HTTPXMock):
+        """Two pushes must not share a key: the server would treat the second as a renewal of the first."""
+        for _ in range(2):
+            httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+            httpx_mock.add_response(
+                method="GET",
+                url=LEGACY_LOCK_URL,
+                json={"projectLockKey": None, "solutionLockKey": None},
+            )
+        httpx_mock.add_response(
+            method="PUT",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
+            status_code=200,
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            method="DELETE",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
+            status_code=200,
+            is_reusable=True,
+        )
+
+        keys = []
+        for _ in range(2):
+            async with StudioClient(PROJECT_ID).lock_session() as lock_info:
+                keys.append(lock_info.project_lock_key)
+
+        assert len(set(keys)) == 2
 
     async def test_existing_legacy_lock_is_reused_and_not_released(
         self, httpx_mock: HTTPXMock
@@ -552,53 +805,27 @@ class TestClientDrivenLocking:
         )
         httpx_mock.add_response(
             method="PUT",
-            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=200,
         )
-        httpx_mock.add_response(
-            method="GET",
-            url=LEGACY_LOCK_URL,
-            json={"projectLockKey": "legacy-key", "solutionLockKey": "held-sol"},
-        )
-        mock_locked_write(httpx_mock, "legacy-key")
         httpx_mock.add_response(
             method="DELETE",
-            url=f"{LEGACY_LOCK_URL}/legacy-key?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=200,
         )
+        httpx_mock.add_response(method="DELETE", url=DELETE_ITEM_URL, status_code=204)
 
         client = StudioClient(PROJECT_ID)
         async with client.lock_session() as lock_info:
-            assert lock_info.project_lock_key == "legacy-key"
+            assert lock_info.solution_lock_key == "held-sol"
+            key = lock_info.project_lock_key
+            assert key and key != "held-sol"
             await client.delete_item_async("item-1")
 
+        (write,) = requests_to(httpx_mock, "DELETE", DELETE_ITEM_URL)
+        assert write.headers[HEADER_SW_LOCK_KEY] == key
         (release,) = requests_to(httpx_mock, "DELETE", LEGACY_LOCK_URL)
-        assert release.url.path.endswith("/legacy-key")
-
-    async def test_legacy_acquire_without_a_project_key_read_back_fails(
-        self, httpx_mock: HTTPXMock
-    ):
-        """A read-back carrying only a solution key must not open a session for file writes."""
-        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
-        httpx_mock.add_response(
-            method="GET",
-            url=LEGACY_LOCK_URL,
-            json={"projectLockKey": None, "solutionLockKey": None},
-        )
-        httpx_mock.add_response(
-            method="PUT",
-            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
-            status_code=200,
-        )
-        httpx_mock.add_response(
-            method="GET",
-            url=LEGACY_LOCK_URL,
-            json={"projectLockKey": None, "solutionLockKey": "held-sol"},
-        )
-
-        with pytest.raises(ProjectLockUnavailableError, match="project lock key"):
-            async with StudioClient(PROJECT_ID).lock_session():
-                raise AssertionError("the body must not run without a project key")
+        assert release.url.path.endswith(f"/{key}")
 
     async def test_legacy_conflict_raises_lock_unavailable(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
@@ -609,13 +836,26 @@ class TestClientDrivenLocking:
         )
         httpx_mock.add_response(
             method="PUT",
-            url=f"{LEGACY_LOCK_URL}/dummy-uuid-Shared?api-version=2",
+            url=re.compile(rf"{LEGACY_LOCK_URL}/{UUID_PATTERN}\?api-version=2$"),
             status_code=423,
         )
 
         with pytest.raises(ProjectLockUnavailableError):
             async with StudioClient(PROJECT_ID).lock_session():
                 pass
+
+    async def test_legacy_lookup_answered_with_423_raises_lock_unavailable(
+        self, httpx_mock: HTTPXMock
+    ):
+        """Another user's lock already rejects the first GET; it must read as contention, not a generic failure."""
+        httpx_mock.add_response(url=CONFIGURATION_URL, status_code=404)
+        httpx_mock.add_response(method="GET", url=LEGACY_LOCK_URL, status_code=423)
+
+        with pytest.raises(ProjectLockUnavailableError):
+            async with StudioClient(PROJECT_ID).lock_session():
+                raise AssertionError("the body must not run")
+
+        assert requests_to(httpx_mock, "PUT", LEGACY_LOCK_URL) == []
 
     async def test_configuration_says_client_driven(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(
