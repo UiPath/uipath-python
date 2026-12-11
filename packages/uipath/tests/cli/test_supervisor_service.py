@@ -2152,6 +2152,63 @@ async def test_the_tree_is_read_in_a_thread_before_and_after_the_job(
     assert threading.get_ident() not in trees[0].read_threads
 
 
+class GatedReadTree(FakeTree):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading = threading.Event()
+        self.release_read = threading.Event()
+        self._gated = True
+
+    def pids(self) -> list[int]:
+        if self._gated:
+            self._gated = False
+            self.reading.set()
+            assert self.release_read.wait(30)
+        return super().pids()
+
+
+async def stop_during_the_first_read(
+    service: SupervisorService, source: FakeSource, force: bool
+) -> tuple[PythonServerRunJobResult, Worker]:
+    source.make_tree = GatedReadTree
+    run = asyncio.ensure_future(service.RunJob(request("a")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    tree = cast(GatedReadTree, worker.tree)
+    try:
+        await until(tree.reading.is_set, WAIT)
+        stopping = asyncio.ensure_future(service.StopJob(stop("a", force=force)))
+        await until(
+            lambda: tree.killed if force else bool(worker.proxy.stop_requests), WAIT
+        )
+    finally:
+        tree.release_read.set()
+    result = await outcome(run)
+    assert await asyncio.wait_for(stopping, WAIT) is True
+    return result, worker
+
+
+async def test_a_force_stop_during_the_first_process_read_never_starts_the_job(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    result, worker = await stop_during_the_first_read(service, source, force=True)
+
+    assert (result.exitCode, result.reason) == (143, "killed")
+    assert worker.proxy.run_requests == []
+    assert source.released == [(worker, False)]
+    assert await running_jobs(service) == 0
+
+
+async def test_a_graceful_stop_during_the_first_process_read_never_starts_the_job(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    result, worker = await stop_during_the_first_read(service, source, force=False)
+
+    assert (result.exitCode, result.reason) == (143, "stopped")
+    assert worker.proxy.run_requests == []
+    assert source.released == [(worker, False)]
+    assert await running_jobs(service) == 0
+
+
 async def test_a_single_use_worker_does_not_have_its_tree_read(
     service: SupervisorService, source: FakeSource
 ) -> None:

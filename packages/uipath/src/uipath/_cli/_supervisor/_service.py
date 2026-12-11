@@ -359,15 +359,12 @@ class SupervisorService(IPythonRuntimeServer):
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)
-        before = None if worker.single_use else await self._read_tree(worker, name)
-        job.started_at = time.perf_counter()
         call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
         job.call = call
         # A detached client can leave a late exception on the worker RPC.
         call.add_done_callback(_read_outcome)
         await asyncio.wait({call})
         result, clean = await self._outcome(job, worker, call, name)
-        result = self._with_usage(job, result)
         if job.killed:
             await self._confirm_exit(job, worker, name)
             if job.exit_unconfirmed:
