@@ -48,7 +48,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     write_module,
 )
 from uipath._cli import cli_server
-from uipath._cli._supervisor import _output
+from uipath._cli._supervisor import _output, _template
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._peer_credentials import peer_pid
 from uipath._cli._supervisor._pool import Worker
@@ -1055,3 +1055,46 @@ def test_a_forked_worker_is_single_use(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert json.loads(seen.read_text())["single_use"] is True
+
+
+FORK_WITH_SUPERVISOR_SCRIPT = FORK_ONE_WORKER_SCRIPT.replace(
+    '{"workerId": "w", "pipe": "p"}, None)',
+    '{"workerId": "w", "pipe": "p"}, None, 4242)',
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the fork template is Linux-only")
+def test_a_forked_worker_is_told_its_supervisor(tmp_path: Path) -> None:
+    seen = tmp_path / "seen.json"
+
+    result = subprocess.run(
+        [sys.executable, "-c", FORK_WITH_SUPERVISOR_SCRIPT, str(seen)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(seen.read_text())["supervisor_pid"] == 4242
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the fork template is Linux-only")
+def test_the_template_takes_its_parent_for_the_supervisor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    served: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(_template, "_preload", lambda: [])
+
+    def serve(control: socket.socket, *args: Any) -> None:
+        served.append(args)
+        control.close()
+
+    monkeypatch.setattr(_template, "_serve", serve)
+    control, other = socket.socketpair()
+    try:
+        _template.run_template(os.dup(control.fileno()), None)
+    finally:
+        control.close()
+        other.close()
+
+    assert [args[-1] for args in served] == [os.getppid()]

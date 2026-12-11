@@ -221,6 +221,7 @@ def _fork_worker(
     children: set[int],
     request: dict[str, Any],
     output_socket: str | None,
+    supervisor_pid: int | None = None,
 ) -> None:
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
@@ -246,7 +247,12 @@ def _fork_worker(
 
                 connect_output(output_socket, worker_id)
             reseed_after_fork()
-            run_worker(request["pipe"], parent_pid=template_pid, single_use=True)
+            run_worker(
+                request["pipe"],
+                parent_pid=template_pid,
+                single_use=True,
+                supervisor_pid=supervisor_pid,
+            )
             code = 0
         except SystemExit as exit_request:
             if exit_request.code is None:
@@ -283,6 +289,7 @@ def run_template(
     """
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
+    supervisor_pid = os.getppid()
     with socket.socket(fileno=control_fd) as control:
         # pass_fds made this inheritable for the launch. Keep it out of helpers
         # started by runtime initialization and preload providers.
@@ -295,7 +302,14 @@ def run_template(
             excluded_loaded = _preload()
             preload_seconds = round(time.perf_counter() - started, 2)
         try:
-            _serve(control, control_fd, output_socket, preload_seconds, excluded_loaded)
+            _serve(
+                control,
+                control_fd,
+                output_socket,
+                preload_seconds,
+                excluded_loaded,
+                supervisor_pid,
+            )
         except ConnectionError:
             return
 
@@ -318,6 +332,7 @@ def _serve(
     output_socket: str | None,
     preload_seconds: float,
     excluded_loaded: list[str],
+    supervisor_pid: int,
 ) -> None:
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
@@ -352,7 +367,7 @@ def _serve(
             line, buffer = buffer.split(b"\n", 1)
             request = _parse_fork_request(line)
             if request is not None:
-                _fork_worker(control, children, request, output_socket)
+                _fork_worker(control, children, request, output_socket, supervisor_pid)
 
 
 def _parse_fork_request(line: bytes) -> dict[str, Any] | None:

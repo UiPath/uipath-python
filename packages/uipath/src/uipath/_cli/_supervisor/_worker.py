@@ -25,6 +25,7 @@ WORKER_MODULES = (
     "uipath._cli._server_core",
     "uipath._cli.cli_server_ipc",
     "uipath._cli._supervisor._output",
+    "uipath._cli._supervisor._peers",
 )
 
 
@@ -89,12 +90,17 @@ async def _wait_for_attach(
     return True
 
 
+def _only_the_supervisor(supervisor_pid: int) -> Callable[[int | None], bool]:
+    return lambda pid: pid == supervisor_pid
+
+
 async def serve_worker(
     pipe_name: str,
     attach_timeout: float = ATTACH_TIMEOUT_SECONDS,
     on_detach: Callable[[], None] | None = None,
     parent_pid: int | None = None,
     single_use: bool = False,
+    supervisor_pid: int | None = None,
 ) -> None:
     """Serve the job contract on a private pipe until the supervisor is gone.
 
@@ -135,6 +141,15 @@ async def serve_worker(
     # must not attach the worker.
     attached = asyncio.Event()
 
+    transport: ServerTransport = NamedPipeServerTransport(pipe_name)
+    if supervisor_pid is not None and sys.platform == "linux":
+        from ._peers import PeerCheckedTransport
+
+        transport = PeerCheckedTransport(
+            transport,
+            _only_the_supervisor(supervisor_pid),
+            "only the supervisor may use a worker's pipe",
+        )
     server = IpcServer(
         transport=NamedPipeServerTransport(pipe_name),
         services={
@@ -184,7 +199,10 @@ def _exit_even_if_a_job_is_stuck() -> None:
 
 
 def run_worker(
-    pipe_name: str, parent_pid: int | None = None, single_use: bool = False
+    pipe_name: str,
+    parent_pid: int | None = None,
+    single_use: bool = False,
+    supervisor_pid: int | None = None,
 ) -> None:
     """Run ``serve_worker`` on the event loop the platform needs.
 
@@ -198,6 +216,7 @@ def run_worker(
         on_detach=_exit_even_if_a_job_is_stuck,
         parent_pid=parent_pid,
         single_use=single_use,
+        supervisor_pid=supervisor_pid,
     )
     if sys.platform == "win32":  # pragma: no cover
         with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
