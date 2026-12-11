@@ -413,6 +413,15 @@ async def connect(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter
     return await asyncio.open_unix_connection(path)
 
 
+async def serve_unix(
+    handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    path: str,
+) -> asyncio.Server:
+    if sys.platform == "win32":
+        raise RuntimeError("Unix sockets are a Linux matter here")
+    return await asyncio.start_unix_server(handler, path)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def no_default_event_loop() -> None:
     # pytest-asyncio creates the main thread's default loop on demand when none was
