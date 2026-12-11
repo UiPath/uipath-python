@@ -224,7 +224,12 @@ async def test_a_workers_exit_code_decides_the_reason_and_its_error_is_kept(
 
 @pytest.mark.parametrize(
     ("exit_code", "reason"),
-    [(78, "runtime_mismatch"), (75, "busy"), (137, "memory_limit")],
+    [
+        (78, "runtime_mismatch"),
+        (75, "busy"),
+        (137, "memory_limit"),
+        (78, "confinement_unavailable"),
+    ],
 )
 async def test_a_workers_own_reason_is_passed_on(
     service: SupervisorService, source: FakeSource, exit_code: int, reason: str

@@ -79,6 +79,7 @@ class JobEndReason:
     RUNTIME_MISMATCH = "runtime_mismatch"
     TENANT_MISMATCH = "tenant_mismatch"
     MEMORY_LIMIT = "memory_limit"
+    CONFINEMENT_UNAVAILABLE = "confinement_unavailable"
 
 
 class Capability:
@@ -98,6 +99,7 @@ class Capability:
     # A scope provider is registered in the processes that run jobs. A provider that
     # fails on entry is logged as a warning and that job runs without its scope.
     JOB_SCOPE = "job-scope"
+    FILE_CONFINEMENT = "file-confinement"
 
 
 @dataclass
@@ -132,6 +134,9 @@ class PythonJobSettings:
     governanceCondensedTraces: bool | None = None
     runtimeVersion: str | None = None
     memoryLimitMb: int | None = None
+    confineFileAccess: bool | None = None
+    readablePaths: list[str] | None = None
+    writablePaths: list[str] | None = None
 
 
 @dataclass

@@ -9,7 +9,7 @@ from uipath._cli._server_job_settings import job_environment, malformed_job
 
 KEY = "00000000-0000-4000-8000-000000000001"
 
-DESCRIPTION_VALUES: dict[str, str | bool | int] = {
+DESCRIPTION_VALUES: dict[str, str | bool | int | list[str]] = {
     "organizationId": "org-id",
     "tenantId": "tenant-id",
     "tenantName": "tenant-name",
@@ -38,6 +38,9 @@ DESCRIPTION_VALUES: dict[str, str | bool | int] = {
     "governanceCondensedTraces": True,
     "runtimeVersion": "2.10.0",
     "memoryLimitMb": 512,
+    "confineFileAccess": True,
+    "readablePaths": ["/data/in"],
+    "writablePaths": ["/data/out"],
 }
 
 EXPECTED = {
@@ -184,6 +187,26 @@ def test_the_request_and_its_maps_are_left_unchanged() -> None:
     assert environment == {"A": "1"}
     assert users == {"X": "1"}
     assert request.job == PythonJobSettings(tenantId="t")
+
+
+def test_the_confinement_fields_decode_from_the_wire() -> None:
+    request = from_wire(
+        {
+            "jobKey": KEY,
+            "workingDirectory": "/work",
+            "job": {
+                "confineFileAccess": True,
+                "readablePaths": ["/a"],
+                "writablePaths": ["/b", "/c"],
+            },
+        },
+        PythonServerRunRequest,
+    )
+
+    assert request.job is not None
+    assert request.job.confineFileAccess is True
+    assert request.job.readablePaths == ["/a"]
+    assert request.job.writablePaths == ["/b", "/c"]
 
 
 def test_a_typed_request_decodes_from_the_wire() -> None:
@@ -334,6 +357,71 @@ def test_the_maps_are_not_checked_without_a_description() -> None:
     request = PythonServerRunRequest(job=None, userVariables=["a"])  # type: ignore[arg-type]
 
     assert malformed_job(request) is None
+
+
+def test_the_confinement_fields_add_no_environment_variable() -> None:
+    request = PythonServerRunRequest(
+        workingDirectory="/work",
+        job=PythonJobSettings(
+            confineFileAccess=True,
+            readablePaths=["/data/in"],
+            writablePaths=["/data/out"],
+        ),
+    )
+
+    assert job_environment(request) == {}
+
+
+def test_lists_of_strings_are_not_reported() -> None:
+    job = PythonJobSettings(
+        confineFileAccess=True, readablePaths=["/a", "/b"], writablePaths=[]
+    )
+
+    assert malformed_job(PythonServerRunRequest(workingDirectory="/w", job=job)) is None
+
+
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+@pytest.mark.parametrize(
+    ("value", "type_name"), [("/a", "str"), (["/a", 3], "list"), ({"/a"}, "set")]
+)
+def test_a_path_list_that_is_not_a_list_of_strings_is_reported(
+    field: str, value: object, type_name: str
+) -> None:
+    job = PythonJobSettings(**{field: value})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert (
+        refusal.error
+        == f"The 'job.{field}' field must be a list of strings (got {type_name})"
+    )
+
+
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+def test_a_relative_path_entry_is_reported(field: str) -> None:
+    job = PythonJobSettings(**{field: ["/abs", "relative/dir"]})  # type: ignore[arg-type]
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert f"job.{field}" in refusal.error
+    assert "absolute" in refusal.error
+    assert "relative/dir" not in refusal.error
+
+
+def test_confinement_without_a_working_directory_is_reported() -> None:
+    job = PythonJobSettings(confineFileAccess=True)
+
+    refusal = malformed_job(PythonServerRunRequest(job=job))
+
+    assert refusal is not None
+    assert (refusal.exitCode, refusal.reason) == (1, "failed")
+    assert refusal.error is not None
+    assert "workingDirectory" in refusal.error
 
 
 def test_a_description_with_well_typed_fields_is_not_reported() -> None:
