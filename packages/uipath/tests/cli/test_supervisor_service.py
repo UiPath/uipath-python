@@ -960,6 +960,7 @@ async def test_get_server_info_lists_job_scope_when_the_workers_report_it(
         "completion-reason",
         "concurrent-jobs",
         "force-stop",
+        "typed-job",
         "job-scope",
     ]
 

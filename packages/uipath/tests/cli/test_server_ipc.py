@@ -359,7 +359,11 @@ class TestIpcServer:
         without, with_provider = asyncio.run(_with_proxy(pipe, scenario))
 
         assert "job-scope" not in without.capabilities
-        assert with_provider.capabilities == ["completion-reason", "job-scope"]
+        assert with_provider.capabilities == [
+            "completion-reason",
+            "typed-job",
+            "job-scope",
+        ]
 
     @pytest.mark.timeout(120)
     def test_get_server_info_keeps_the_version_the_server_started_with(

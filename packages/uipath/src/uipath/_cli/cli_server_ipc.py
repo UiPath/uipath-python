@@ -50,9 +50,15 @@ def _job_result(
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
-    def __init__(self) -> None:
-        """Resolve the runtime version this server reports."""
+    def __init__(self, admission: Admission | None = None) -> None:
+        """Create the service and resolve the runtime version it reports.
+
+        Args:
+            admission: The check applied to every request; by default one for
+                the runtime version resolved here.
+        """
         self.runtime_version: str = runtime_version()
+        self._admission = admission or Admission(self.runtime_version)
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")
@@ -161,7 +167,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         )
 
     async def GetServerInfo(self) -> PythonServerInfo:
-        capabilities = [Capability.COMPLETION_REASON]
+        capabilities = [Capability.COMPLETION_REASON, Capability.TYPED_JOB]
         if _state.job_scope_provider is not None:
             capabilities.append(Capability.JOB_SCOPE)
         running = int(_state.lock is not None and _state.lock.locked())

@@ -169,6 +169,7 @@ class SupervisorService(IPythonRuntimeServer):
             Capability.COMPLETION_REASON,
             Capability.CONCURRENT_JOBS,
             Capability.FORCE_STOP,
+            Capability.TYPED_JOB,
         ]
         if Capability.JOB_SCOPE in self._source.worker_capabilities:
             capabilities.append(Capability.JOB_SCOPE)
