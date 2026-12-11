@@ -247,6 +247,24 @@ async def test_a_worker_reports_the_detach_of_its_supervisor(pipe: str) -> None:
     assert detached.is_set() is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket files")
+def test_a_pipes_socket_path_is_the_file_its_listener_binds(pipe: str) -> None:
+    assert _process_tree.pipe_socket_path(pipe) == str(_pipe_file(pipe))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket files")
+def test_a_worker_removes_its_socket_file_once_and_ignores_a_missing_one(
+    tmp_path: Path,
+) -> None:
+    socket_file = tmp_path / "socket"
+    socket_file.write_text("")
+
+    _worker._unlink(str(socket_file))
+    _worker._unlink(str(socket_file))
+
+    assert socket_file.exists() is False
+
+
 async def _detach_while_the_parent_is(
     monkeypatch: pytest.MonkeyPatch, pipe: str, gone: bool, single_use: bool
 ) -> list[str]:

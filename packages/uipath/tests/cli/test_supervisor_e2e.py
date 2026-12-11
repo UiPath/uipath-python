@@ -1722,3 +1722,51 @@ async def test_a_confined_job_is_stopped_by_force_and_the_server_goes_on(
     assert await gone(pids["worker"], 10)
     assert await gone(pids["child"], 10)
     assert next_result.reason == "completed"
+
+
+def worker_exit_codes(output: str) -> list[str]:
+    return re.findall(r"Worker \S+ \(pid \d+\) exited with code (\d+)", output)
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_worker_shuts_down_cleanly(folder: Folders) -> None:
+    with running_supervisor(max_jobs=2, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            if info.workerModel != "fork":
+                pytest.skip("the fork template is not safe to use here")
+            result, _ = await run_in(client, folder("job"), 395, "env")
+        await until(lambda: len(worker_exit_codes(own.output())) >= 1, 30)
+        output = own.output()
+    assert result.reason == "completed"
+    assert worker_exit_codes(output) == ["0"]
+    assert "Traceback" not in output
+    assert "Unable to clean up" not in output
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_worker_whose_template_is_gone_shuts_down_cleanly(
+    folder: Folders,
+) -> None:
+    key = job_key(396)
+    with running_supervisor(max_jobs=2, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            if info.workerModel != "fork":
+                pytest.skip("the fork template is not safe to use here")
+            running = asyncio.ensure_future(run_in(client, folder("job"), 396, "gate"))
+            await until(started(client, key), 30)
+            (template,) = template_pids(own)
+            end_process(template)
+            await until(lambda: not pid_alive(template), 30)
+            release_job(folder("job"), key)
+            result, outputs = await running
+        await until(lambda: not worker_pids_of(own.process.pid), 30)
+        await asyncio.sleep(2)
+        output = own.output()
+    assert result.reason == "completed"
+    assert outputs["pid"] > 0
+    assert "Traceback" not in output
+    assert "Unable to clean up" not in output

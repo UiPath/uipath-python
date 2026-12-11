@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import importlib
 import os
 import signal
@@ -10,6 +11,8 @@ from contextlib import contextmanager
 from typing import Callable
 
 from uipath._cli._server_contract import EXIT_CODE_STOPPED, STOP_GRACE_SECONDS
+
+from ._process_tree import pipe_socket_path
 
 ATTACH_TIMEOUT_SECONDS = 300.0
 _POLL_SECONDS = 0.1
@@ -125,6 +128,8 @@ async def serve_worker(
 
     _state.init()
 
+    socket_path = pipe_socket_path(pipe_name) if single_use else None
+
     # Attachment is the first call, not the connection count: a count polled
     # between a connect and its drop never sees it, and a probe that only connects
     # must not attach the worker.
@@ -133,7 +138,13 @@ async def serve_worker(
     server = IpcServer(
         transport=NamedPipeServerTransport(pipe_name),
         services={
-            IPythonRuntimeServer: PythonRuntimeService(single_use=single_use, report_start_failure=True)
+            IPythonRuntimeServer: PythonRuntimeService(
+                report_start_failure=True,
+                single_use=single_use,
+                before_confine=(
+                    None if socket_path is None else lambda: _unlink(socket_path)
+                ),
+            )
         },
         request_timeout=None,
         before_call=lambda call: attached.set(),
@@ -148,6 +159,14 @@ async def serve_worker(
             on_detach()
         if not single_use and sys.platform != "win32" and os.getppid() != parent:
             _end_own_tree()
+
+
+def _unlink(path: str) -> None:
+    # A confined worker may not remove files outside its rule set, and closing the
+    # listener unlinks its socket file. Removed in advance, the later unlinks find
+    # nothing to do; the supervisor's open connection is not affected.
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
 
 
 def _end_own_tree() -> None:

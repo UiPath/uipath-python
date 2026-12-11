@@ -115,17 +115,30 @@ def server_command(
     ], env
 
 
+def pipe_socket_path(pipe_name: str) -> str | None:
+    """The file a pipe's listener binds on POSIX, as `uipath_ipc` builds its path.
+
+    Args:
+        pipe_name: The pipe name.
+
+    Returns:
+        The socket path, or None where pipes are not socket files.
+    """
+    if sys.platform == "win32":  # pragma: no cover
+        return None
+    from uipath_ipc import NamedPipeClientTransport
+
+    path = getattr(NamedPipeClientTransport(pipe_name), "_posix_address", None)
+    return None if path is None else str(path)
+
+
 def remove_stale_pipe(pipe_name: str) -> None:
     """Remove the socket file a killed process left behind for its pipe name.
 
     Args:
         pipe_name: The pipe name the process listened on.
     """
-    if sys.platform == "win32":  # pragma: no cover
-        return
-    from uipath_ipc import NamedPipeClientTransport
-
-    path = getattr(NamedPipeClientTransport(pipe_name), "_posix_address", None)
+    path = pipe_socket_path(pipe_name)
     if path is None:
         return
     with contextlib.suppress(OSError):

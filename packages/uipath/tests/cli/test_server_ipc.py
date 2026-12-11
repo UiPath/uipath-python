@@ -1416,6 +1416,55 @@ async def test_a_single_use_service_refuses_a_job_it_cannot_confine(
     assert recorder.calls == []
 
 
+async def test_a_single_use_service_runs_its_step_before_it_confines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, recorder: _RunRecorder
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        cli_server_ipc, "confine", lambda read, write: events.append("confine")
+    )
+    service = PythonRuntimeService(
+        single_use=True, before_confine=lambda: events.append("step")
+    )
+
+    result = await service.RunJob(_confined_request(tmp_path))
+
+    assert result.reason == "completed"
+    assert events == ["step", "confine"]
+
+
+async def test_a_job_is_refused_without_confinement_when_the_step_fails(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    def fail() -> None:
+        raise PermissionError("no removal here")
+
+    service = PythonRuntimeService(single_use=True, before_confine=fail)
+
+    result = await service.RunJob(_confined_request(tmp_path))
+
+    assert (result.exitCode, result.reason) == (78, "confinement_unavailable")
+    assert "no removal here" in str(result.error)
+    assert confined == []
+    assert recorder.calls == []
+
+
+async def test_a_job_that_does_not_ask_for_confinement_skips_the_step(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    steps: list[str] = []
+    service = PythonRuntimeService(
+        single_use=True, before_confine=lambda: steps.append("step")
+    )
+
+    result = await service.RunJob(_server_core_request(workingDirectory=str(tmp_path)))
+
+    assert result.reason == "completed"
+    assert steps == []
+
+
 async def test_a_single_use_service_confines_with_the_paths_of_the_request(
     tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
 ) -> None:

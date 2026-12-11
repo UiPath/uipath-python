@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+from collections.abc import Callable
 from typing import Any
 
 from ._server_admission import WORKER_START_FAILED, Admission
@@ -67,18 +68,26 @@ class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
     def __init__(
-        self, admission: Admission | None = None, *, single_use: bool = False, report_start_failure: bool = False
+        self,
+        admission: Admission | None = None,
+        *,
+        report_start_failure: bool = False,
+        single_use: bool = False,
+        before_confine: Callable[[], None] | None = None,
     ) -> None:
         """Create the service and resolve the runtime version it reports.
 
         Args:
             admission: The check applied to every request; by default one for
                 the runtime version resolved here.
+            report_start_failure: Tell the supervisor when a command failed before
+                it started. Only enabled on the private worker connection.
             single_use: Whether this process runs one job only. Only then can it
                 confine a job's file access, because the restriction stays for the
                 life of the process.
-            report_start_failure: Tell the supervisor when a command failed before
-                it started. Only enabled on the private worker connection.
+            before_confine: Called once, right before the rule set is applied, for
+                what has to be done while the process can still touch paths outside
+                it. A job whose call raises is refused and never runs.
         """
         self._admission = admission or Admission(runtime_version())
         self._report_start_failure = report_start_failure

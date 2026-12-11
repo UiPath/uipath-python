@@ -458,9 +458,17 @@ class WorkerPool:
         tree = worker.tree
         try:
             await detach(worker)
-            if await tree.wait(RETIRE_GRACE_SECONDS) is None:
+            code = await tree.wait(RETIRE_GRACE_SECONDS)
+            if code is None:
                 tree.kill()
                 await tree.wait(_KILL_CONFIRM_SECONDS)
+            else:
+                logger.info(
+                    "Worker %s (pid %s) exited with code %s",
+                    worker.worker_id,
+                    tree.pid,
+                    code,
+                )
         except Exception:
             logger.warning(
                 "Failed to retire worker %s", worker.worker_id, exc_info=True
