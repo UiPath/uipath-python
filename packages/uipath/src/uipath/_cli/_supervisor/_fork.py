@@ -143,6 +143,7 @@ class ForkedTree:
 class _Pending:
     tree: ForkedTree
     answer: "asyncio.Future[dict[str, Any] | None]"
+    pipe_name: str
 
 
 @dataclass
@@ -247,8 +248,12 @@ class _Control:
         tree = pending.tree if pending is not None else ForkedTree(self)
         tree.bind(int(event["pid"]), int(event["startTicks"]))
         self.exits[tree.pid] = tree
-        if pending is None or pending.answer.done():
+        if pending is None:
             tree.kill()
+        elif pending.answer.done():
+            tree.kill()
+            # The worker may have bound the pipe again after its create removed it.
+            remove_stale_pipe(pending.pipe_name)
         else:
             pending.answer.set_result(event)
 
@@ -467,7 +472,7 @@ class ForkFactory:
         answer: asyncio.Future[dict[str, Any] | None] = (
             asyncio.get_running_loop().create_future()
         )
-        control.pending[worker_id] = _Pending(tree, answer)
+        control.pending[worker_id] = _Pending(tree, answer, pipe_name)
         self._output.expect(worker)
         try:
             await self._ask(

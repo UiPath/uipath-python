@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -76,6 +77,7 @@ import time
 
 _real_fork = os.fork
 _marker = os.environ.get("FORK_DELAY_MARKER")
+_release = os.environ.get("FORK_RELEASE_MARKER")
 
 
 def _fork():
@@ -83,6 +85,10 @@ def _fork():
     pid = _real_fork()
     if pid and _marker:
         open(_marker, "w").close()
+    if pid and _release:
+        deadline = time.time() + 60
+        while not os.path.exists(_release) and time.time() < deadline:
+            time.sleep(0.01)
     return pid
 
 
@@ -797,6 +803,14 @@ async def test_aclose_is_idempotent_and_ends_the_template(
     assert await gone(pid, 30)
 
 
+def posix_socket_of(pipe_name: str) -> str:
+    from uipath_ipc import NamedPipeClientTransport
+
+    address = NamedPipeClientTransport(pipe_name)._posix_address
+    assert isinstance(address, str)
+    return address
+
+
 def children_of(pid: int) -> list[int]:
     text = Path(f"/proc/{pid}/task/{pid}/children").read_text()
     return [int(child) for child in text.split()]
@@ -953,7 +967,9 @@ async def test_a_create_cancelled_while_it_waits_gets_its_late_worker_ended(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     forked = tmp_path / "forked"
+    released = tmp_path / "released"
     monkeypatch.setenv("FORK_DELAY_MARKER", str(forked))
+    monkeypatch.setenv("FORK_RELEASE_MARKER", str(released))
     preload_in_template("fork_delay", DELAY_FORK_MODULE)
     await factory.start()
     template = factory.template_pid
@@ -965,10 +981,17 @@ async def test_a_create_cancelled_while_it_waits_gets_its_late_worker_ended(
     with pytest.raises(asyncio.CancelledError):
         await creating
     await until(forked.exists, 30, "the delayed fork never happened")
+    pipe_name = hub.forgotten[0].pipe_name
+    socket_file = posix_socket_of(pipe_name)
+    await until(
+        lambda: os.path.exists(socket_file), 60, "the late worker never bound its pipe"
+    )
+    released.write_text("")
     await until(lambda: children_of(template) == [], 30, "the late worker lives")
 
     assert len(hub.forgotten) == 1
     assert hub.expected_ids == []
+    assert not os.path.exists(socket_file)
 
 
 @linux_only
