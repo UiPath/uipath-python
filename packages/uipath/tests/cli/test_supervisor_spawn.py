@@ -202,7 +202,9 @@ async def test_a_spawned_worker_serves_and_retires(
 
 def patch_command(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
     monkeypatch.setattr(
-        _spawn, "server_command", lambda *args: ([sys.executable, "-c", code], None)
+        _spawn,
+        "server_command",
+        lambda *args, **kwargs: ([sys.executable, "-c", code], None),
     )
 
 
@@ -212,7 +214,7 @@ async def test_the_worker_is_told_the_supervisors_pid(
 ) -> None:
     commands: list[tuple[str, ...]] = []
 
-    def recording_command(*args: str) -> tuple[list[str], None]:
+    def recording_command(*args: str, **kwargs: Any) -> tuple[list[str], None]:
         commands.append(args)
         return [sys.executable, "-c", "raise SystemExit(3)"], None
 

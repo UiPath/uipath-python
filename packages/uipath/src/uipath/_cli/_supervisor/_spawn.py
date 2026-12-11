@@ -51,11 +51,7 @@ class SpawnFactory:
             "--worker",
             "--parent-pid",
             str(os.getpid()),
-            **(
-                {"extra_environment": self._worker_environment}
-                if self._worker_environment
-                else {}
-            ),
+            extra_environment=self._worker_environment,
         )
         tree = await spawn_tree(command, env)
         try:
