@@ -8,6 +8,7 @@ import os
 import signal
 import socket
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -269,14 +270,19 @@ class ForkFactory:
     model = "fork"
     reusable = False
 
-    def __init__(self, output: OutputHub) -> None:
+    def __init__(
+        self, output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> None:
         """Create a factory.
 
         Args:
             output: Where the template's and the workers' output goes. The caller
                 closes it.
+            worker_environment: Variables set in the template, and so in every worker
+                forked from it.
         """
         self._output = output
+        self._worker_environment = worker_environment
         self._control: _Control | None = None
         self._restarting: asyncio.Future[_Control] | None = None
         self._closed = False
@@ -402,6 +408,7 @@ class ForkFactory:
                 str(theirs.fileno()),
                 "--output-socket",
                 output_path,
+                extra_environment=self._worker_environment,
             )
             env = dict(os.environ if base_env is None else base_env)
             env.setdefault("OPENBLAS_NUM_THREADS", "1")

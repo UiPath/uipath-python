@@ -5,7 +5,7 @@ import contextlib
 import logging
 import signal
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from uipath._cli._job_api import _MAX_MESSAGE_BYTES
@@ -37,9 +37,11 @@ def fork_supported() -> bool:
 class _ForkOrSpawnFactory:
     """Forks workers from a template, and spawns them once the template is unusable."""
 
-    def __init__(self, output: OutputHub) -> None:
-        self._fork = ForkFactory(output)
-        self._spawn = SpawnFactory(output)
+    def __init__(
+        self, output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> None:
+        self._fork = ForkFactory(output, worker_environment)
+        self._spawn = SpawnFactory(output, worker_environment)
         self._active: WorkerFactory = self._fork
         self._spawn_start: asyncio.Future[None] | None = None
         self.model = self._fork.model
@@ -98,7 +100,7 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
     """
     factory: WorkerFactory
     if fork_supported() and config.worker_model in ("auto", "fork"):
-        factory = _ForkOrSpawnFactory(output)
+        factory = _ForkOrSpawnFactory(output, config.worker_environment)
     else:
         if config.worker_model == "fork":
             console.warning(

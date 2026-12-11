@@ -47,6 +47,7 @@ from uipath._cli._supervisor._pool import Worker, WorkerUnavailable, detach
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     remove_stale_pipe,
+    server_command,
     spawn_tree,
 )
 
@@ -447,7 +448,7 @@ async def test_a_ready_template_that_loaded_an_excluded_module_is_refused(
     short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_command(*args: str) -> tuple[list[str], None]:
+    def fake_command(*args: str, **kwargs: Any) -> tuple[list[str], None]:
         fd = args[args.index("--control-fd") + 1]
         return [sys.executable, "-c", READY_TEMPLATE, fd, '["pkg_b", "pkg_a"]'], None
 
@@ -470,7 +471,7 @@ async def test_a_ready_template_with_no_excluded_module_loaded_is_accepted(
     short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_command(*args: str) -> tuple[list[str], None]:
+    def fake_command(*args: str, **kwargs: Any) -> tuple[list[str], None]:
         fd = args[args.index("--control-fd") + 1]
         return [sys.executable, "-c", READY_TEMPLATE, fd, excluded], None
 
@@ -522,7 +523,7 @@ async def test_the_template_starts_with_one_blas_thread_unless_told_otherwise(
     short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_command(*args: str) -> tuple[list[str], None]:
+    def fake_command(*args: str, **kwargs: Any) -> tuple[list[str], None]:
         fd = args[args.index("--control-fd") + 1]
         return [sys.executable, "-c", FAKE_TEMPLATE, fd, "quiet"], None
 
@@ -538,6 +539,61 @@ async def test_the_template_starts_with_one_blas_thread_unless_told_otherwise(
     assert env is not None
     assert env["OPENBLAS_NUM_THREADS"] == expected
     assert len(spawns.calls[0][2]) == 1
+
+
+def template_command_with_real_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    def fake_command(
+        *args: str, **kwargs: Any
+    ) -> tuple[list[str], dict[str, str] | None]:
+        _, env = server_command(*args, **kwargs)
+        fd = args[args.index("--control-fd") + 1]
+        return [sys.executable, "-c", FAKE_TEMPLATE, fd, "quiet"], env
+
+    monkeypatch.setattr(_fork, "server_command", fake_command)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_the_template_is_started_with_the_worker_environment(
+    hub: RecordingHub,
+    spawns: Spawns,
+    short_close_grace: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template_command_with_real_environment(monkeypatch)
+    factory = ForkFactory(hub, {"UIPATH_TEST_WORKER_ONLY": "1"})
+    try:
+        await factory.start()
+
+        env = spawns.calls[0][1]
+        assert env is not None
+        assert env["UIPATH_TEST_WORKER_ONLY"] == "1"
+    finally:
+        await factory.aclose()
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_only_blas_setting_wins_over_the_default(
+    hub: RecordingHub,
+    spawns: Spawns,
+    short_close_grace: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template_command_with_real_environment(monkeypatch)
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    factory = ForkFactory(hub, {"OPENBLAS_NUM_THREADS": "3"})
+    try:
+        await factory.start()
+
+        env = spawns.calls[0][1]
+        assert env is not None
+        assert env["OPENBLAS_NUM_THREADS"] == "3"
+    finally:
+        await factory.aclose()
 
 
 @linux_only
@@ -689,7 +745,7 @@ async def test_a_fork_request_that_cannot_be_sent_is_unavailable_within_the_dead
     short_close_grace: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_command(*args: str) -> tuple[list[str], None]:
+    def fake_command(*args: str, **kwargs: Any) -> tuple[list[str], None]:
         fd = args[args.index("--control-fd") + 1]
         return [sys.executable, "-c", READY_TEMPLATE, fd, "[]"], None
 
@@ -800,7 +856,7 @@ async def test_an_unreadable_event_is_treated_as_the_template_being_gone(
     monkeypatch: pytest.MonkeyPatch,
     logs: LogCapture,
 ) -> None:
-    def fake_command(*args: str) -> tuple[list[str], None]:
+    def fake_command(*args: str, **kwargs: Any) -> tuple[list[str], None]:
         fd = args[args.index("--control-fd") + 1]
         return [sys.executable, "-c", FAKE_TEMPLATE, fd, kind], None
 
@@ -1091,7 +1147,10 @@ class FakeFork:
     close_error: Exception | None = None
     first_create_waits_for_close = False
 
-    def __init__(self, output: OutputHub) -> None:
+    def __init__(
+        self, output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> None:
+        self.worker_environment = worker_environment
         self.started = 0
         self.closed = 0
         self.created = 0
@@ -1123,7 +1182,10 @@ class FakeSpawn:
     model = "spawn"
     reusable = True
 
-    def __init__(self, output: OutputHub) -> None:
+    def __init__(
+        self, output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> None:
+        self.worker_environment = worker_environment
         self.started = 0
         self.closed = 0
         self.created = 0
@@ -1154,14 +1216,16 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Any:
         fork: FakeFork
         spawn: FakeSpawn
 
-    def make_fork(output: OutputHub) -> FakeFork:
-        Fakes.fork = FakeFork(output)
+    def make_fork(
+        output: OutputHub, worker_environment: Mapping[str, str] | None = None
+    ) -> FakeFork:
+        Fakes.fork = FakeFork(output, worker_environment)
         return Fakes.fork
 
     def make_spawn(
         output: OutputHub, worker_environment: Mapping[str, str] | None = None
     ) -> FakeSpawn:
-        Fakes.spawn = FakeSpawn(output)
+        Fakes.spawn = FakeSpawn(output, worker_environment)
         return Fakes.spawn
 
     monkeypatch.setattr(_app, "ForkFactory", make_fork)
@@ -1211,6 +1275,29 @@ async def test_the_worker_model_follows_the_platform_and_the_setting(
     if warned:
         assert "Linux" in fakes.console.warnings[0]
         assert "using spare workers" in fakes.console.warnings[0]
+
+
+async def test_both_factories_get_the_worker_environment(hub: OutputHub) -> None:
+    worker_environment = {"UIPATH_TEST_WORKER_ONLY": "1"}
+
+    factory = _app._ForkOrSpawnFactory(hub, worker_environment)
+
+    assert factory._fork._worker_environment is worker_environment
+    assert factory._spawn._worker_environment is worker_environment
+
+
+async def test_the_pool_gives_the_configured_worker_environment_to_its_factories(
+    fakes: Any, hub: OutputHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serving_on(monkeypatch, True)
+    config = SupervisorConfig(
+        "p", 4, 0, "auto", 9, worker_environment={"UIPATH_TEST_WORKER_ONLY": "1"}
+    )
+
+    await _app.create_source(config, hub)
+
+    assert fakes.fork.worker_environment == {"UIPATH_TEST_WORKER_ONLY": "1"}
+    assert fakes.spawn.worker_environment == {"UIPATH_TEST_WORKER_ONLY": "1"}
 
 
 @pytest.mark.parametrize(
