@@ -467,6 +467,22 @@ async def test_the_model_is_read_from_the_factory_each_time(
     assert pool.model == "fork"
 
 
+async def test_the_relay_forwards_a_token_reply_unconverted() -> None:
+    class Target:
+        def __init__(self, reply: Any) -> None:
+            self.reply = reply
+
+        async def GetUserAccessToken(self, request: Any) -> Any:
+            return self.reply
+
+    relay = JobApiRelay()
+
+    relay.target = Target(None)
+    assert await relay.GetUserAccessToken("request") is None
+    relay.target = Target("tok")
+    assert await relay.GetUserAccessToken("request") == "tok"
+
+
 async def test_the_relay_forwards_to_its_target_only() -> None:
     relay = JobApiRelay()
     recorder = Recorder()

@@ -50,8 +50,8 @@ class JobApiRelay:
             return False
         return bool(await target.SetResult(result))
 
-    async def GetUserAccessToken(self, request: Any) -> str:
-        """Forward a token request.
+    async def GetUserAccessToken(self, request: Any) -> Any:
+        """Forward a token request and return the client's reply as it is.
 
         Raises:
             RuntimeError: When there is no target.
@@ -59,7 +59,7 @@ class JobApiRelay:
         target = self.target
         if target is None:
             raise RuntimeError("No client is attached to this job")
-        return str(await target.GetUserAccessToken(request))
+        return await target.GetUserAccessToken(request)
 
 
 @dataclass
