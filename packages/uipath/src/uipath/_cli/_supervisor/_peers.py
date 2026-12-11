@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 from collections.abc import Callable
+from typing import Literal
 
 from uipath_ipc.transport.base import ConnectionHandler, ServerHandle, ServerTransport
 
@@ -14,9 +15,12 @@ from ._linux_proc import read_stat, stat_fields
 
 logger = logging.getLogger(__name__)
 
+Ancestry = Literal["inside", "outside", "unknown"]
+
 _PR_SET_CHILD_SUBREAPER = 36
 _PEER_CREDENTIALS_BYTES = 12
 _MAX_PARENT_STEPS = 64
+_MAX_WALKS = 3
 _PARENT_FIELD = 1
 
 
@@ -44,29 +48,50 @@ def peer_pid(writer: asyncio.StreamWriter) -> int | None:
         return None
 
 
-def is_descendant(pid: int, ancestor: int) -> bool:
-    """Whether `pid` is `ancestor` or has it among its parents (Linux `/proc`).
+def _parent_of(pid: int) -> int:
+    return int(stat_fields(read_stat(pid))[_PARENT_FIELD])
 
-    Args:
-        pid: The process to look at.
-        ancestor: The process it may descend from.
 
-    Returns:
-        True when walking up the parent pids from `pid` reaches `ancestor`; False when
-        it reaches pid 1 first, when the walk is longer than 64 steps, or when a
-        process on the way cannot be read.
-    """
+def _walk_up(
+    pid: int, server: int, read_parent: Callable[[int], int]
+) -> Ancestry | None:
     current = pid
     for _ in range(_MAX_PARENT_STEPS):
-        if current == ancestor:
-            return True
+        if current == server:
+            return "inside"
         if current <= 1:
-            return False
+            return "outside"
         try:
-            current = int(stat_fields(read_stat(current))[_PARENT_FIELD])
+            current = read_parent(current)
         except (OSError, ValueError, IndexError):
-            return False
-    return False
+            return None
+    return None
+
+
+def trace_ancestry(
+    pid: int, server: int, read_parent: Callable[[int], int] = _parent_of
+) -> Ancestry:
+    """Follow the parent pids of a process (Linux `/proc`) and say where they lead.
+
+    A walk that fails to read a process is repeated, up to three walks in all, because
+    a parent that ends during a walk gives its children to another process.
+
+    Args:
+        pid: The process to trace.
+        server: The pid of the server.
+        read_parent: Returns the parent pid of a process; raises `OSError` when it
+            cannot be read.
+
+    Returns:
+        "inside" when `pid` is `server` or a walk meets it; "outside" when a walk
+        reads every process on the way and reaches pid 1 or 0 without meeting it;
+        "unknown" when no walk completes, or the chain is longer than 64 steps.
+    """
+    for _ in range(_MAX_WALKS):
+        verdict = _walk_up(pid, server, read_parent)
+        if verdict is not None:
+            return verdict
+    return "unknown"
 
 
 def become_subreaper() -> bool:
@@ -123,7 +148,7 @@ class PeerCheckedTransport(ServerTransport):
         self,
         inner: ServerTransport,
         allowed: Callable[[int | None], bool],
-        describe: str,
+        describe: str | Callable[[int | None], str],
     ) -> None:
         """Wrap a transport.
 
@@ -131,7 +156,8 @@ class PeerCheckedTransport(ServerTransport):
             inner: The transport that listens.
             allowed: Tells whether the process with this pid, or None when it cannot
                 be read, may use the connection.
-            describe: Why a connection is refused, for the log.
+            describe: Why a connection is refused, for the log; a function receives
+                the peer's pid and is called right after `allowed` refused it.
         """
         self._inner = inner
         self._allowed = allowed
@@ -153,9 +179,8 @@ class PeerCheckedTransport(ServerTransport):
             pid = peer_pid(writer)
             if self._allowed(pid):
                 return on_connection(reader, writer)
-            logger.warning(
-                "Refused a connection from process %s: %s", pid, self._describe
-            )
+            reason = self._describe(pid) if callable(self._describe) else self._describe
+            logger.warning("Refused a connection from process %s: %s", pid, reason)
             writer.close()
             return None
 

@@ -576,7 +576,49 @@ def detach_and_call(pipe, method, seconds, path):
     os._exit(0)
 
 
+def keep_socket(socket_path, result):
+    import socket
+
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(socket_path)
+    parent = os.getpid()
+    if os.fork() != 0:
+        os._exit(0)
+    while os.getppid() == parent:
+        time.sleep(0.01)
+    outcome = "silent"
+    sock.settimeout(5)
+    try:
+        sock.sendall(b"x")
+        outcome = "reply" if sock.recv(1) else "closed"
+    except ConnectionError:
+        outcome = "closed"
+    except OSError:
+        pass
+    with open(result + ".tmp", "w") as f:
+        f.write(outcome)
+    os.replace(result + ".tmp", result)
+
+
 def main(input: Input) -> dict:
+    if input.mode == "ipc_kept":
+        result = "kept-" + input.key + ".txt"
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import main; main.keep_socket(%r, %r)" % (input.path, result),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).wait()
+        deadline = time.time() + 30
+        while not os.path.exists(result):
+            if time.time() > deadline:
+                raise RuntimeError("the child never reported")
+            time.sleep(0.02)
+        with open(result) as f:
+            return {"outcome": f.read()}
     if input.mode == "ipc":
         outcome = call_pipe(input.name, input.method, input.seconds or 5)
         return {"outcome": outcome, "pid": os.getpid()}

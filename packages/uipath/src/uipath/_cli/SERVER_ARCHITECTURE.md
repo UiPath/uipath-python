@@ -393,16 +393,20 @@ every job, and file confinement does not restrict connecting to them. The server
 who is at the other end of each connection, on Linux, by the process id the kernel records for the
 peer of a unix socket.
 
-The supervisor's pipe serves any process of the user that does not run inside the server: the
-supervisor itself and every process that is not among its descendants. A process runs inside the
-server when the parent pids, read from `/proc`, lead from it to the supervisor. A process that a
-job detaches (a fork, `setsid`, another fork, the intermediate processes ending) is adopted by the
-supervisor, which makes itself a child subreaper at start, so it is still found. The supervisor
-reaps the ended processes it adopts every 5 seconds, and never one it started and waits for
-itself: the fork template and the spawned workers are kept in a registry until their exit has been
-seen. A connection from a process inside the server, or from one whose pid cannot be read, is
-closed and logged. A supervisor that cannot become a subreaper logs a warning and serves every
-process of the user, since it can no longer tell which ones run inside it.
+The supervisor's pipe serves the supervisor itself and every process it can show to be outside the
+server. It shows that by walking the parent pids from the peer, read from `/proc`: the peer is
+outside when the walk reads every process on the way and reaches pid 1 without meeting the
+supervisor, and inside when it meets the supervisor. A walk that cannot read a process on the way
+is repeated, three walks at most; a chain longer than 64 steps counts as unread. A peer whose pid
+cannot be read, or whose process cannot be traced, is refused like one inside the server, and the
+log says which of the two it was. Refusing what is unknown is safe because the supervisor is a child
+subreaper: a process a job detaches (a fork, `setsid`, another fork, the intermediate processes
+ending) is adopted by it, so every process a job creates stays a descendant of the supervisor for as
+long as it lives, and a pid that is free again is taken only by another such process or by one that
+really is outside. The supervisor reaps the ended processes it adopts every 5 seconds, and never one
+it started and waits for itself: the fork template and the spawned workers are kept in a registry
+until their exit has been seen. A supervisor that cannot become a subreaper logs a warning and
+serves every process of the user, since it can no longer tell which ones run inside it.
 
 A worker's pipe serves its supervisor only: the worker compares the peer's pid with the
 supervisor's, which a spawned worker takes from `--parent-pid` and a forked worker from the

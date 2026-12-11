@@ -105,31 +105,95 @@ _GRANDCHILD_CODE = (
 
 
 @linux_only
-def test_a_child_and_a_grandchild_descend_from_the_process(
+def test_a_child_and_a_grandchild_are_traced_to_the_process(
     children: list[subprocess.Popen[bytes]],
 ) -> None:
     child = _start(children, _GRANDCHILD_CODE)
     assert child.stdout is not None
     grandchild = int(child.stdout.readline())
 
-    assert _peers.is_descendant(child.pid, os.getpid()) is True
-    assert _peers.is_descendant(grandchild, os.getpid()) is True
+    assert _peers.trace_ancestry(child.pid, os.getpid()) == "inside"
+    assert _peers.trace_ancestry(grandchild, os.getpid()) == "inside"
 
 
 @linux_only
-def test_the_process_and_its_parent_do_not_descend_from_a_child(
+def test_the_parent_of_the_process_is_traced_to_outside_the_process(
     children: list[subprocess.Popen[bytes]],
 ) -> None:
     child = _start(children, "import sys; sys.stdin.read()")
 
-    assert _peers.is_descendant(os.getpid(), os.getpid()) is True
-    assert _peers.is_descendant(os.getppid(), os.getpid()) is False
-    assert _peers.is_descendant(os.getpid(), child.pid) is False
+    assert _peers.trace_ancestry(os.getpid(), os.getpid()) == "inside"
+    assert _peers.trace_ancestry(os.getppid(), os.getpid()) == "outside"
+    assert _peers.trace_ancestry(os.getpid(), child.pid) == "outside"
 
 
 @linux_only
-def test_a_pid_that_does_not_exist_is_not_a_descendant() -> None:
-    assert _peers.is_descendant(2**31 - 1, os.getpid()) is False
+def test_a_pid_that_does_not_exist_cannot_be_traced() -> None:
+    assert _peers.trace_ancestry(2**31 - 1, os.getpid()) == "unknown"
+
+
+def _parents(table: dict[int, int], failures: dict[int, int] | None = None) -> Any:
+    remaining = dict(failures or {})
+    reads: list[int] = []
+
+    def read_parent(pid: int) -> int:
+        reads.append(pid)
+        if remaining.get(pid, 0) > 0:
+            remaining[pid] -= 1
+            raise FileNotFoundError(pid)
+        return table[pid]
+
+    read_parent.reads = reads  # type: ignore[attr-defined]
+    return read_parent
+
+
+def test_a_complete_chain_that_does_not_hold_the_server_is_outside() -> None:
+    read = _parents({50: 40, 40: 30, 30: 1})
+
+    assert _peers.trace_ancestry(50, 99, read) == "outside"
+
+
+def test_a_chain_that_holds_the_server_is_inside() -> None:
+    read = _parents({50: 40, 40: 99, 99: 1})
+
+    assert _peers.trace_ancestry(50, 99, read) == "inside"
+
+
+def test_a_chain_ending_at_pid_zero_is_outside() -> None:
+    assert _peers.trace_ancestry(50, 99, _parents({50: 0})) == "outside"
+
+
+def test_a_read_that_fails_once_in_the_middle_is_walked_again() -> None:
+    read = _parents({50: 40, 40: 30, 30: 1}, failures={40: 1})
+
+    assert _peers.trace_ancestry(50, 99, read) == "outside"
+    assert read.reads == [50, 40, 50, 40, 30]
+
+
+def test_a_read_that_fails_once_in_the_middle_still_finds_the_server() -> None:
+    read = _parents({50: 40, 40: 99, 99: 1}, failures={40: 1})
+
+    assert _peers.trace_ancestry(50, 99, read) == "inside"
+
+
+def test_three_failing_walks_leave_the_peer_unknown() -> None:
+    read = _parents({50: 40, 40: 1}, failures={40: 3})
+
+    assert _peers.trace_ancestry(50, 99, read) == "unknown"
+    assert read.reads == [50, 40, 50, 40, 50, 40]
+
+
+def test_a_peer_without_a_process_entry_is_unknown() -> None:
+    read = _parents({}, failures={50: 3})
+
+    assert _peers.trace_ancestry(50, 99, read) == "unknown"
+
+
+def test_a_chain_longer_than_the_limit_is_unknown() -> None:
+    table = {pid: pid - 1 for pid in range(2, 301)}
+    table[1] = 0
+
+    assert _peers.trace_ancestry(200, 99999, _parents(table)) == "unknown"
 
 
 async def test_an_allowed_peer_reaches_the_connection_handler(
@@ -190,6 +254,25 @@ async def test_a_refused_peer_is_closed_and_logged_once(
     assert writer.closed is True
     assert [record.getMessage() for record in caplog.records] == [
         f"Refused a connection from process {pid}: it runs inside this server"
+    ]
+
+
+async def test_a_refusal_is_logged_with_the_reason_the_function_gives(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(_peers, "peer_pid", lambda writer: 41)
+    inner = _FakeInner()
+    transport = PeerCheckedTransport(
+        inner,  # type: ignore[arg-type]
+        lambda peer: False,
+        lambda peer: f"nobody like {peer}",
+    )
+    await transport.serve(lambda reader, writer: None)
+    with caplog.at_level(logging.WARNING, logger=_peers.__name__):
+        inner.handler("reader", _FakeWriter())
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Refused a connection from process 41: nobody like 41"
     ]
 
 
@@ -309,12 +392,27 @@ def test_the_supervisors_pipe_serves_its_own_process_and_processes_outside_the_s
     children: list[subprocess.Popen[bytes]],
 ) -> None:
     child = _start(children, "import sys; sys.stdin.read()")
+    rule = _app._SupervisorPipeRule()
 
-    assert _app._may_use_supervisors_pipe(os.getpid()) is True
-    assert _app._may_use_supervisors_pipe(os.getppid()) is True
-    assert _app._may_use_supervisors_pipe(1) is True
-    assert _app._may_use_supervisors_pipe(child.pid) is False
-    assert _app._may_use_supervisors_pipe(None) is False
+    assert rule(os.getpid()) is True
+    assert rule(os.getppid()) is True
+    assert rule(1) is True
+    assert rule(child.pid) is False
+    assert rule.describe(child.pid) == "it runs inside this server"
+
+
+@linux_only
+def test_the_supervisors_pipe_refuses_a_peer_that_cannot_be_traced(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    ended = _start(children, "pass")
+    ended.wait(30)
+    rule = _app._SupervisorPipeRule()
+
+    assert rule(None) is False
+    assert rule.describe(None) == "its process could not be traced"
+    assert rule(ended.pid) is False
+    assert rule.describe(ended.pid) == "its process could not be traced"
 
 
 async def test_orphans_are_reaped_every_interval_but_never_the_supervisors_own_processes(

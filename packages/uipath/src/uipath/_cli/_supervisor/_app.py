@@ -27,8 +27,8 @@ from ._output import OutputHub
 from ._peers import (
     PeerCheckedTransport,
     become_subreaper,
-    is_descendant,
     reap_adopted,
+    trace_ancestry,
 )
 from ._pool import Worker, WorkerFactory, WorkerPool
 from ._process_tree import is_own_process
@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 _LOGGER_NAME = "uipath._cli._supervisor"
 _REAP_INTERVAL_SECONDS = 5.0
+_INSIDE = "it runs inside this server"
+_UNTRACED = "its process could not be traced"
 
 
 class PipeUnavailable(RuntimeError):
@@ -128,9 +130,24 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
     return WorkerPool(factory, config.spares, config.reuse_limit)
 
 
-def _may_use_supervisors_pipe(pid: int | None) -> bool:
-    me = os.getpid()
-    return pid is not None and (pid == me or not is_descendant(pid, me))
+class _SupervisorPipeRule:
+    """Serves the supervisor and the processes it can show to be outside the server."""
+
+    def __init__(self) -> None:
+        self._refusal = _UNTRACED
+
+    def __call__(self, pid: int | None) -> bool:
+        me = os.getpid()
+        if pid == me:
+            return True
+        verdict = "unknown" if pid is None else trace_ancestry(pid, me)
+        if verdict == "outside":
+            return True
+        self._refusal = _INSIDE if verdict == "inside" else _UNTRACED
+        return False
+
+    def describe(self, pid: int | None) -> str:
+        return self._refusal
 
 
 def _guard_pipe(transport: ServerTransport) -> ServerTransport:
@@ -139,9 +156,8 @@ def _guard_pipe(transport: ServerTransport) -> ServerTransport:
             "The server cannot adopt orphaned processes, so jobs can reach its pipe"
         )
         return transport
-    return PeerCheckedTransport(
-        transport, _may_use_supervisors_pipe, "it runs inside this server"
-    )
+    rule = _SupervisorPipeRule()
+    return PeerCheckedTransport(transport, rule, rule.describe)
 
 
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
