@@ -65,7 +65,9 @@ async def serve_worker(
 
     The supervisor's first call attaches the worker. If none arrives within
     ``attach_timeout``, or its process ends first, the worker returns; after it, the
-    worker returns when the supervisor's connection closes.
+    worker returns when the supervisor's connection closes. On POSIX, when the
+    supervisor's process is gone by then, the worker ends its own process group
+    instead, so that nothing a job left there outlives the supervisor.
 
     Args:
         pipe_name: The pipe to serve on.
@@ -104,6 +106,8 @@ async def serve_worker(
             await asyncio.sleep(_POLL_SECONDS)
         if on_detach is not None:
             on_detach()
+        if sys.platform != "win32" and os.getppid() != parent:
+            _end_own_tree()
 
 
 def _end_own_tree() -> None:

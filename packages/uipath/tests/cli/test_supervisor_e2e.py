@@ -684,3 +684,24 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
             assert result.reason == "completed"
             assert await gone(pids["child"], 20)
             assert await gone(pids["worker"], 20)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.timeout(120)
+async def test_a_process_left_by_a_finished_job_ends_with_the_supervisor(
+    project: Path,
+) -> None:
+    key = job_key(162)
+    child = 0
+    try:
+        with running_supervisor(max_jobs=1, spares=1) as own:
+            async with RecordingClient(own.pipe_name) as client:
+                result = await client.proxy.RunJob(run_request(project, key, "leave"))
+                assert result.reason == "completed"
+                child = (await read_pids(project, key))["child"]
+                assert pid_alive(child)
+                own.process.kill()
+        assert await gone(child, 20)
+    finally:
+        if child and pid_alive(child):
+            kill_process(child)

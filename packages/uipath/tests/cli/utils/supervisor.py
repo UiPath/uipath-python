@@ -322,6 +322,15 @@ def main(input: Input) -> dict:
         logger.info("%s start pid=%s", input.key, os.getpid())
         time.sleep(input.seconds or 600)
         return {"pid": os.getpid()}
+    if input.mode == "leave":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(300)"]
+        )
+        path = "pids-" + input.key + ".json"
+        with open(path + ".tmp", "w") as f:
+            json.dump({"worker": os.getpid(), "child": child.pid}, f)
+        os.replace(path + ".tmp", path)
+        return {"pid": os.getpid()}
     if input.mode == "exit":
         os._exit(7)
     if input.mode == "chatty":
