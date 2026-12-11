@@ -2099,6 +2099,7 @@ class GroupTree(FakeTree):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="process groups are Linux")
+@pytest.mark.timeout(120)
 async def test_a_process_started_after_the_kept_scan_is_left_behind_by_the_job(
     service: SupervisorService,
     source: FakeSource,
@@ -2124,7 +2125,9 @@ async def test_a_process_started_after_the_kept_scan_is_left_behind_by_the_job(
         run, worker = await start_job(service, source)
         leader.stdin.write(b"go\n")
         leader.stdin.flush()
-        child_pid = int(leader.stdout.readline())
+        child_pid = int(
+            await asyncio.wait_for(asyncio.to_thread(leader.stdout.readline), 30)
+        )
         worker.proxy.finish()
 
         result = await outcome(run)
