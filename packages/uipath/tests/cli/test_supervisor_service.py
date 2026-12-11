@@ -804,6 +804,21 @@ async def test_a_request_with_an_empty_job_key_runs_counts_and_cannot_be_stopped
     assert (await outcome(second)).reason == "completed"
 
 
+async def test_a_request_with_a_job_key_that_is_not_text_runs_and_cannot_be_stopped(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
+    key = cast(Any, None)
+    run, worker = await start_job(service, source, key)
+    assert await service.StopJob(stop(key, force=True)) is True
+    await settle()
+    assert cast(FakeTree, worker.tree).killed is False
+    assert worker.proxy.stop_requests == []
+    worker.proxy.finish()
+    assert (await outcome(run)).reason == "completed"
+    assert await running_jobs(service) == 0
+
+
 async def test_register_answers_true(service: SupervisorService) -> None:
     assert await service.Register() is True
 

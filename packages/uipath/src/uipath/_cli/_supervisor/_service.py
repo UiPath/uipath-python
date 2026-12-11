@@ -64,10 +64,11 @@ class WorkerSource(Protocol):
 
 def _table_key(request: PythonServerRunRequest | PythonServerStopJobRequest) -> _JobKey:
     text = request.jobKey
-    try:
-        text = str(uuid.UUID(text))
-    except ValueError:
-        pass
+    if isinstance(text, str):
+        try:
+            text = str(uuid.UUID(text))
+        except ValueError:
+            pass
     return (text, request.resumeVersion)
 
 
