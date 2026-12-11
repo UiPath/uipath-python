@@ -1,8 +1,18 @@
 import asyncio
+import os
+import tempfile
 from typing import Any
 
 from ._server_admission import WORKER_START_FAILED, Admission
+from ._server_confinement import (
+    ConfinementUnavailable,
+    confine,
+    confinement_paths,
+    landlock_abi,
+    thread_count,
+)
 from ._server_contract import (
+    EXIT_CODE_REFUSED,
     Capability,
     IPythonRuntimeServer,
     Message,
@@ -47,17 +57,26 @@ def _job_result(
     return PythonServerRunJobResult(exitCode=exit_code, error=error, reason=reason)
 
 
+def _confinement_refused(error: str) -> PythonServerRunJobResult:
+    return PythonServerRunJobResult(
+        EXIT_CODE_REFUSED, error, JobEndReason.CONFINEMENT_UNAVAILABLE
+    )
+
+
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
     def __init__(
-        self, admission: Admission | None = None, *, report_start_failure: bool = False
+        self, admission: Admission | None = None, *, single_use: bool = False, report_start_failure: bool = False
     ) -> None:
         """Create the service and resolve the runtime version it reports.
 
         Args:
             admission: The check applied to every request; by default one for
                 the runtime version resolved here.
+            single_use: Whether this process runs one job only. Only then can it
+                confine a job's file access, because the restriction stays for the
+                life of the process.
             report_start_failure: Tell the supervisor when a command failed before
                 it started. Only enabled on the private worker connection.
         """
@@ -204,6 +223,8 @@ class PythonRuntimeService(IPythonRuntimeServer):
         capabilities = [Capability.COMPLETION_REASON, Capability.TYPED_JOB]
         if _state.job_scope_provider is not None:
             capabilities.append(Capability.JOB_SCOPE)
+        if self._single_use and landlock_abi() >= 1 and thread_count() == 1:
+            capabilities.append(Capability.FILE_CONFINEMENT)
         running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(
             runtimeVersion=self.runtime_version,

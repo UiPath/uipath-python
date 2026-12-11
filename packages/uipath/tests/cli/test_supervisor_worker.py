@@ -402,3 +402,64 @@ def test_every_module_a_worker_imports_when_it_starts_is_named_by_the_preload(
 
     assert imported
     assert imported <= set(_worker.WORKER_MODULES)
+
+
+async def test_a_worker_serves_a_service_that_confines_only_when_it_is_single_use(
+    pipe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+    thread = _serve_in_background(pipe, single_use=True)
+
+    info = await with_proxy(pipe, lambda proxy: proxy.GetServerInfo())
+    await asyncio.to_thread(thread.join, 10)
+
+    assert "file-confinement" in info.capabilities
+
+
+async def test_a_worker_is_not_single_use_by_default(
+    pipe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+    thread = _serve_in_background(pipe)
+
+    info = await with_proxy(pipe, lambda proxy: proxy.GetServerInfo())
+    await asyncio.to_thread(thread.join, 10)
+
+    assert "file-confinement" not in info.capabilities
+
+
+@pytest.mark.parametrize("single_use", [True, False])
+async def test_run_worker_passes_single_use_on(
+    monkeypatch: pytest.MonkeyPatch, single_use: bool
+) -> None:
+    received: dict[str, Any] = {}
+
+    async def serve(pipe_name: str, **kwargs: Any) -> None:
+        received.update(kwargs)
+
+    monkeypatch.setattr(_worker, "serve_worker", serve)
+
+    await asyncio.to_thread(_worker.run_worker, "p", single_use=single_use)
+
+    assert received["single_use"] is single_use
+
+
+async def test_run_worker_is_not_single_use_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: dict[str, Any] = {}
+
+    async def serve(pipe_name: str, **kwargs: Any) -> None:
+        received.update(kwargs)
+
+    monkeypatch.setattr(_worker, "serve_worker", serve)
+
+    await asyncio.to_thread(_worker.run_worker, "p")
+
+    assert received["single_use"] is False

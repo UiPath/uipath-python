@@ -132,7 +132,7 @@ async def serve_worker(
     server = IpcServer(
         transport=NamedPipeServerTransport(pipe_name),
         services={
-            IPythonRuntimeServer: PythonRuntimeService(report_start_failure=True)
+            IPythonRuntimeServer: PythonRuntimeService(single_use=single_use, report_start_failure=True)
         },
         request_timeout=None,
         before_call=lambda call: attached.set(),
