@@ -312,15 +312,20 @@ async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
         worker_alive_when_accepted = True
         deadline = time.monotonic() + 90
         async with RecordingClient(own.pipe_name) as second:
-            resend = run_request(project, key, "sleep", seconds=1)
+            resend = run_request(project, key, "gate")
             while time.monotonic() < deadline:
-                result = await second.proxy.RunJob(resend)
-                if "already running" in (result.error or ""):
+                attempt = asyncio.ensure_future(second.proxy.RunJob(resend))
+                while not attempt.done() and key not in second.logs:
+                    await asyncio.sleep(0.05)
+                if attempt.done():
+                    result = attempt.result()
+                    assert "already running" in (result.error or "")
                     refused.append(result)
                     await asyncio.sleep(0.5)
                     continue
                 worker_alive_when_accepted = pid_alive(first_worker)
-                accepted = result
+                release_job(project, key)
+                accepted = await attempt
                 break
         assert refused and all("already running" in r.error for r in refused)
         assert not worker_alive_when_accepted
