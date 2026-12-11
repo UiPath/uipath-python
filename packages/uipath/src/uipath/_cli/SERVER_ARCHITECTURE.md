@@ -63,8 +63,9 @@ exist on Linux only.
 runs the job: the inline server, or a worker. A supervisor never runs a job, so a provider
 registered in the supervisor process is never entered; a provider has to be registered in the
 workers. Settings meant for the workers only are given as `UIPATH_SERVER_WORKER_ENV_<NAME>`
-(section 9), and a server whose workers have a provider lists the capability `job-scope` (section
-4). A client that requires a scope checks for the capability before it sends such a job.
+(section 9). The capability `job-scope` (section 4) reports that a provider is registered in every
+worker that can take a job. It does not promise that a scope is entered for every job: a provider
+that fails on entry is logged as a warning and that job runs without its scope.
 
 The SDK's own policy check, governance, is a separate matter. It is resolved inside the job, by
 `resolve_governance()` in `cli_run.py` and `cli_debug.py`, after the job's environment is applied,
@@ -205,15 +206,19 @@ text, sets nothing. Booleans of the governance settings are written as `true` or
 | `typed-job` | The server understands `job` and `userVariables`. |
 | `memory-limit` | The server enforces `job.memoryLimitMb`. |
 | `usage` | Results carry `usage`. |
-| `job-scope` | The processes that run jobs enter a registered job scope around every job (section 2). |
+| `job-scope` | A job scope provider is registered in the processes that run jobs; a provider that fails on entry leaves that job unscoped (section 2). |
 
 The inline server announces `completion-reason` and `typed-job`, and `job-scope` when a job scope
-provider is registered in its process. The supervised server announces all of them but `job-scope`;
-`memory-limit` only on a platform where memory is measured (section 8); and `job-scope` when the
-worker the pool created last lists it, which the supervisor learns from that worker's own
-`GetServerInfo` when it attaches the worker. A server without `typed-job` ignores `job` and
-`userVariables` without any error and runs the request with `environmentVariables` alone, so a
-client must check the capability before it sends them.
+provider is registered in its process. The supervised server always announces `completion-reason`,
+`concurrent-jobs`, `force-stop`, `typed-job` and `usage`. It announces `memory-limit` only on a
+platform where memory is measured (section 8), and `job-scope` only when every worker that can take
+a job lists it: the pool reports a worker capability when the worker created last and every ready
+worker list it, which the supervisor learns from each worker's own `GetServerInfo` when it attaches
+the worker. With no worker yet, no worker capability is announced.
+
+A server without `typed-job` ignores `job` and `userVariables` without any error and runs the
+request with `environmentVariables` alone, so a client must check the capability before it sends
+them.
 
 ### Reasons and exit codes
 
