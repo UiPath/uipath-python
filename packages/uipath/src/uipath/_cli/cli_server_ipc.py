@@ -158,6 +158,9 @@ class PythonRuntimeService(IPythonRuntimeServer):
         )
 
     async def GetServerInfo(self) -> PythonServerInfo:
+        capabilities = [Capability.COMPLETION_REASON]
+        if _state.job_scope_provider is not None:
+            capabilities.append(Capability.JOB_SCOPE)
         running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(
             runtimeVersion=self.runtime_version,
@@ -165,7 +168,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             maxConcurrentJobs=1,
             runningJobs=running,
             readyWorkers=1 - running,
-            capabilities=[Capability.COMPLETION_REASON],
+            capabilities=capabilities,
         )
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:

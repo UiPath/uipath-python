@@ -81,6 +81,8 @@ class Capability:
     TYPED_JOB = "typed-job"
     MEMORY_LIMIT = "memory-limit"
     USAGE = "usage"
+    # The processes that run jobs enter a registered per-job scope around every job.
+    JOB_SCOPE = "job-scope"
 
 
 @dataclass

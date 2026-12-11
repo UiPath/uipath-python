@@ -85,6 +85,7 @@ def test_exact_contract_values() -> None:
     assert Capability.TYPED_JOB == "typed-job"
     assert Capability.MEMORY_LIMIT == "memory-limit"
     assert Capability.USAGE == "usage"
+    assert Capability.JOB_SCOPE == "job-scope"
 
 
 @pytest.mark.parametrize(

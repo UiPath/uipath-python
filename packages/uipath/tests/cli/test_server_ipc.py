@@ -17,7 +17,8 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Awaitable, Callable, cast
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 import click
 import pytest
@@ -273,6 +274,27 @@ class TestIpcServer:
             _server_core.COMMANDS.update(original)
 
         assert (result.exitCode, result.reason) == (143, "failed")
+
+    def test_get_server_info_lists_the_job_scope_capability_only_with_a_provider(
+        self, pipe
+    ):
+        @asynccontextmanager
+        async def scope() -> AsyncIterator[None]:
+            yield
+
+        async def scenario(proxy: Any) -> tuple[Any, Any]:
+            without = await proxy.GetServerInfo()
+            _server_core.register_job_scope_provider(scope)
+            try:
+                with_provider = await proxy.GetServerInfo()
+            finally:
+                _server_core.register_job_scope_provider(None)
+            return without, with_provider
+
+        without, with_provider = asyncio.run(_with_proxy(pipe, scenario))
+
+        assert "job-scope" not in without.capabilities
+        assert with_provider.capabilities == ["completion-reason", "job-scope"]
 
     @pytest.mark.timeout(120)
     def test_get_server_info_keeps_the_version_the_server_started_with(
