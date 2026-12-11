@@ -564,6 +564,20 @@ def call_pipe(pipe, method, seconds):
     return outcome[0]
 
 
+def reach(pipe):
+    import socket
+
+    path = os.path.join(os.environ.get("TMPDIR") or "/tmp", "CoreFxPipe_" + pipe)
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.connect(path)
+        return "connected"
+    except OSError as error:
+        return type(error).__name__
+    finally:
+        sock.close()
+
+
 def detach_and_call(pipe, method, seconds, path):
     if os.fork() == 0:
         os.setsid()
@@ -620,8 +634,9 @@ def main(input: Input) -> dict:
         with open(result) as f:
             return {"outcome": f.read()}
     if input.mode == "ipc":
+        reachable = reach(input.name)
         outcome = call_pipe(input.name, input.method, input.seconds or 5)
-        return {"outcome": outcome, "pid": os.getpid()}
+        return {"reachable": reachable, "outcome": outcome, "pid": os.getpid()}
     if input.mode == "ipc_detached":
         path = "detached-" + input.key + ".txt"
         subprocess.Popen(
