@@ -62,6 +62,42 @@ function proxySettings() {
   };
 }
 
+function recordDebugSession(context, record) {
+  const shorten = (url) => {
+    const [path, query = ""] = url.split("?");
+    return query ? `${path}?${query.replace(/((?:access_|id_|refresh_)?token)=[^&]*/gi, "$1=redacted").slice(0, 300)}` : path;
+  };
+  const pick = (text, names) => {
+    try {
+      const body = JSON.parse(text ?? "");
+      return names.map((name) => `${name}=${body?.[name] ?? body?.[name[0].toLowerCase() + name.slice(1)] ?? ""}`).join(" ");
+    } catch {
+      return "";
+    }
+  };
+  const watchSocket = (socket) => {
+    record(`websocket open ${shorten(socket.url())}`);
+    socket.on("close", () => record(`websocket close ${shorten(socket.url())}`));
+  };
+  const watchPage = (page) => page.on("websocket", (socket) => /\/signalr\/robotdebug/i.test(socket.url()) && watchSocket(socket));
+  context.pages().forEach(watchPage);
+  context.on("page", watchPage);
+  context.on("request", (request) => {
+    const url = request.url();
+    if (/\/signalr\/robotdebug/i.test(url)) record(`request ${request.method()} ${shorten(url)}`);
+    if (/RobotDebug\/BeginSession/i.test(url)) record(`begin-session request ${pick(request.postData(), ["TraceId", "RuntimeType"])}`);
+  });
+  context.on("response", async (response) => {
+    const url = response.url();
+    const status = `${response.status()} ${response.request().method()}`;
+    if (/\/signalr\/robotdebug/i.test(url)) record(`response ${status} ${shorten(url)}`);
+    if (/RobotDebug\/BeginSession/i.test(url)) record(`begin-session response ${status} ${pick(await response.text().catch(() => ""), ["jobKey", "key"])}`);
+    else if (/odata\/Jobs/i.test(url) && /Key/.test(url)) record(`job poll ${status} ${shorten(url)}`);
+    else if (/llmopstenant_|Traces/i.test(url)) record(`trace response ${status} ${shorten(url)}`);
+  });
+  context.on("console", (message) => /^\[(Agent Hub Debug|OrchestratorService)\]/.test(message.text()) && record(`console ${message.type()} ${message.text().slice(0, 300)}`));
+}
+
 async function main() {
   const accountFile = resolve(option("--account") ?? ".uipath/account.env");
   if (!existsSync(accountFile)) fail("account file not found");
@@ -94,6 +130,7 @@ async function main() {
     context.on("response", (response) => overridden(response.url()) && record(`response ${response.status()} ${response.request().method()} ${response.url()}`));
     context.on("requestfailed", (request) => overridden(request.url()) && record(`failed ${request.method()} ${request.url()} ${request.failure()?.errorText ?? ""}`));
     context.on("console", (message) => /MFE override/i.test(message.text()) && record(`console ${message.type()} ${message.text().slice(0, 300)}`));
+    recordDebugSession(context, record);
   }
   const timer = setTimeout(() => fail("timed out before the projects page"), TIMEOUT_MS);
   try {

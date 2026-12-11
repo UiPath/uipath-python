@@ -75,7 +75,7 @@ async function jobs() {
     console.log(`job folder: http ${folder.status} ${JSON.stringify({ name: folder.json?.DisplayName, path: folder.json?.FullyQualifiedName, type: folder.json?.FolderType, parentId: folder.json?.ParentId })}`);
     const single = await call("GET", `${base}/orchestrator_/odata/Jobs(${job.Id})`, { headers });
     const detail = single.json ?? job;
-    lines.push(`job ${job.Key} state=${detail.State} odata=http ${single.status} input=${detail.InputArguments} output=${detail.OutputArguments}`);
+    lines.push(`job ${job.Key} state=${detail.State} runtime=${detail.RuntimeType} host=${detail.HostMachineName} type=${detail.Type} start=${detail.StartTime} end=${detail.EndTime} trace=${detail.TraceId} folder=${detail.OrganizationUnitId} ${detail.OrganizationUnitFullyQualifiedName} odata=http ${single.status} input=${detail.InputArguments} output=${detail.OutputArguments}`);
   }
   for (const line of lines) console.log(line);
 }

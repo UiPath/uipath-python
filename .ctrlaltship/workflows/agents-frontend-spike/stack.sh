@@ -32,6 +32,13 @@ if [ "$mode" = evidence ]; then
   grep "Z response .* http://127.0.0.1:5101/remoteEntry.js" "$NET" | head -3
   grep -E "Z console .*MFE overrides" "$NET" | head -3
   grep "Z override " "$NET"
+  echo "== debug session"
+  grep -E "Z (websocket|request .*signalr/robotdebug|response .*signalr/robotdebug|begin-session|job poll|trace response|console .*\[(Agent Hub Debug|OrchestratorService)\])" "$NET" | head -30
+  if [ -f "$ROBOT/.env" ]; then
+    echo "robot env names: $(sed -n 's/^\([A-Z_]*\)=.*/\1/p' "$ROBOT/.env" | sort | tr '\n' ' ')"
+    sed -n 's/^UIPATH_URL=/robot UIPATH_URL=/p' "$ROBOT/.env"
+  fi
+  [ -f "$HERE/robot.log" ] && strip < "$HERE/robot.log" | grep -E "Missing env vars|Attempt [0-9]+ failed with status code|Failed to establish WebSocket|Execution started|Execution completed|Sent command|Closing the SignalR connection|trace" | tail -30
   echo "== memory"
   echo "max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null) cpus=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)"
   grep -E "^oom" /sys/fs/cgroup/memory.events 2>/dev/null
