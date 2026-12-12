@@ -63,6 +63,8 @@ Uses **click** framework. Commands are organized as `cli_<command>.py` files.
 | `cli_debug.py` | `debug` | Debug execution |
 | `cli_resources.py` | `resources` | Declare the project's platform resources in `uipath_resources.py` (`add`, `list`, `remove`) and derive `bindings.json` from it (`generate-bindings`); `pack`, `push`, `debug` and `eval` regenerate the bindings first. Parsing and editing live in `_declarations/` |
 
+The design of the `server` command is described in `src/uipath/_cli/SERVER_ARCHITECTURE.md`.
+
 Sub-commands: `services/cli_assets.py` (asset management), `services/cli_buckets.py` (bucket management).
 
 ## Agent Framework (`src/uipath/agent/`)
