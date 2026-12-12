@@ -1,8 +1,18 @@
 import asyncio
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+from ._server_contract import (
+    Capability,
+    IPythonRuntimeServer,
+    Message,
+    PythonServerInfo,
+    PythonServerRunJobResult,
+    PythonServerRunRequest,
+    PythonServerStopJobRequest,
+    reason_for_exit_code,
+    run_id,
+    runtime_version,
+)
 from ._server_core import (
     COMMANDS,
     _run_command_isolated,
@@ -12,70 +22,25 @@ from ._server_core import (
 )
 from ._utils._console import ConsoleLogger
 
-if TYPE_CHECKING:
-    from uipath_ipc import Message
-else:
-    # uipath-ipc is a base dependency, so this only fires on a broken install. The annotation stays a
-    # string forward-ref, so this placeholder is never subscripted.
-    try:
-        from uipath_ipc import Message
-    except ImportError:  # pragma: no cover - no IPC means Register is never dispatched
-        Message = object
-
 console = ConsoleLogger()
 
+_run_id = run_id
 
-def _run_id(job_key: str, resume_version: int | None) -> str:
-    return job_key if resume_version is None else f"{job_key}-{resume_version}"
-
-
-@dataclass
-class PythonServerRunRequest:
-    """camelCase fields match the wire keys."""
-
-    jobKey: str = ""
-    resumeVersion: int | None = None
-    command: str = ""
-    # The peer sends a single string; HTTP callers and tests may pass a
-    # pre-split list. parse_args accepts both.
-    args: str | list[str] | None = None
-    workingDirectory: str | None = None
-    environmentVariables: dict[str, str] = field(default_factory=dict)
-    streamOutputOverIpc: bool = False
+__all__ = [
+    "IPythonRuntimeServer",
+    "Message",
+    "PythonRuntimeService",
+    "PythonServerRunJobResult",
+    "PythonServerRunRequest",
+    "PythonServerStopJobRequest",
+    "start_ipc_server",
+]
 
 
-@dataclass
-class PythonServerStopJobRequest:
-    jobKey: str = ""
-    resumeVersion: int | None = None
-    forceStop: bool = False
-
-
-@dataclass
-class PythonServerRunJobResult:
-    exitCode: int = 0
-    error: str | None = None
-
-
-class IPythonRuntimeServer(ABC):
-    """Contract the job executor calls over uipath-ipc."""
-
-    @abstractmethod
-    async def Register(self, message: "Message[None]") -> bool:
-        """Prove the connection is up."""
-
-    @abstractmethod
-    async def RunJob(
-        self, request: PythonServerRunRequest, *, message: "Message[None] | None" = None
-    ) -> PythonServerRunJobResult:
-        """Run a job → PythonServerRunJobResult(exitCode, error).
-
-        ``message`` is injected by the dispatcher, which reads this contract — not the impl.
-        """
-
-    @abstractmethod
-    async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
-        """Stop what runs under a job key; True once it no longer runs (bool avoids fire-and-forget)."""
+def _job_result(exit_code: int, error: str | None) -> PythonServerRunJobResult:
+    return PythonServerRunJobResult(
+        exitCode=exit_code, error=error, reason=reason_for_exit_code(exit_code)
+    )
 
 
 class PythonRuntimeService(IPythonRuntimeServer):
@@ -90,15 +55,11 @@ class PythonRuntimeService(IPythonRuntimeServer):
     ) -> PythonServerRunJobResult:
         command_name = request.command
         if not isinstance(command_name, str) or not command_name:
-            return PythonServerRunJobResult(
-                exitCode=1, error="Missing or invalid field: 'command'"
-            )
+            return _job_result(1, "Missing or invalid field: 'command'")
 
         cmd = COMMANDS.get(command_name)
         if cmd is None:
-            return PythonServerRunJobResult(
-                exitCode=1, error=f"Unknown command: {command_name}"
-            )
+            return _job_result(1, f"Unknown command: {command_name}")
 
         args = parse_args(request.args)
 
@@ -130,9 +91,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 problem = "is only available when RunJob is invoked over IPC"
 
             if problem is not None and stream_output:
-                return PythonServerRunJobResult(
-                    exitCode=1, error=f"streamOutputOverIpc {problem}"
-                )
+                return _job_result(1, f"streamOutputOverIpc {problem}")
             # Token renewal rides along; a host that cannot renew ends it.
             if client is not None and problem is None:
                 # get_callback only wraps the connection, so this cannot tell us whether the peer
@@ -184,9 +143,17 @@ class PythonRuntimeService(IPythonRuntimeServer):
             if handler is not None:
                 await handler.aflush_pending()
 
-        # IPC contract (PythonServerRunJobResult) carries only exitCode + error.
-        return PythonServerRunJobResult(
-            exitCode=result["ExitCode"], error=result["Error"]
+        return _job_result(result["ExitCode"], result["Error"])
+
+    async def GetServerInfo(self) -> PythonServerInfo:
+        running = int(_state.lock is not None and _state.lock.locked())
+        return PythonServerInfo(
+            runtimeVersion=runtime_version(),
+            workerModel="inline",
+            maxConcurrentJobs=1,
+            runningJobs=running,
+            readyWorkers=1 - running,
+            capabilities=[Capability.COMPLETION_REASON],
         )
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
