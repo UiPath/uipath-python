@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
@@ -24,6 +25,7 @@ from uipath._cli._server_contract import (
     run_id,
     runtime_version,
 )
+from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
 from ._pool import Worker
@@ -102,6 +104,7 @@ class SupervisorService(IPythonRuntimeServer):
         *,
         stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS,
         kill_confirm: float = KILL_CONFIRM_SECONDS,
+        admission: Admission | None = None,
     ) -> None:
         """Create the service.
 
@@ -110,7 +113,9 @@ class SupervisorService(IPythonRuntimeServer):
             max_jobs: How many jobs may run at once.
             stop_timeout: Seconds a worker has to answer a graceful stop.
             kill_confirm: Seconds a killed worker has to be seen exiting.
+            admission: The check applied to every request; None checks nothing.
         """
+        self._admission = admission
         self._source = source
         self._max_jobs = max_jobs
         self._stop_timeout = stop_timeout
@@ -138,6 +143,7 @@ class SupervisorService(IPythonRuntimeServer):
                 Capability.COMPLETION_REASON,
                 Capability.CONCURRENT_JOBS,
                 Capability.FORCE_STOP,
+                Capability.TYPED_JOB,
             ],
         )
 
@@ -145,6 +151,18 @@ class SupervisorService(IPythonRuntimeServer):
         self, request: PythonServerRunRequest, *, message: Any = None
     ) -> PythonServerRunJobResult:
         """Run a job on a worker and report how it ended."""
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
+        if self._admission is not None:
+            refusal = self._admission.refusal(request)
+            if refusal is not None:
+                logger.warning(
+                    "Refused job %s: %s",
+                    run_id(request.jobKey, request.resumeVersion),
+                    refusal.reason,
+                )
+                return refusal
         if self._closing:
             return _failed("The server is shutting down")
         key = (request.jobKey, request.resumeVersion)
@@ -159,6 +177,8 @@ class SupervisorService(IPythonRuntimeServer):
                 f"The server is at capacity ({self._max_jobs} jobs)",
                 JobEndReason.BUSY,
             )
+        if self._admission is not None:
+            self._admission.admit(request)
         table_key = key if request.jobKey else (uuid.uuid4().hex, None)
         job = _Job(request, table_key)
         self._jobs[table_key] = job

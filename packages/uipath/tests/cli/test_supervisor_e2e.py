@@ -39,6 +39,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     write_module,
 )
 from uipath._cli._server_contract import (
+    PythonJobSettings,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
@@ -465,6 +466,95 @@ async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
     assert second["variable"] is None
     assert second["cwd"] == str(project)
     assert second["pid"] == first["pid"]
+
+
+@default_model
+@pytest.mark.timeout(120)
+async def test_a_typed_job_sees_its_settings_as_environment(
+    client: RecordingClient, project: Path
+) -> None:
+    key = job_key(95)
+    request = run_request(
+        project,
+        key,
+        "envs",
+        names="UIPATH_TENANT_ID,X,UIPATH_JOB_KEY",
+        job=PythonJobSettings(tenantId=SHARED_TENANT),
+        userVariables={"X": "1"},
+    )
+
+    result = await client.proxy.RunJob(request)
+    info = await client.proxy.GetServerInfo()
+
+    assert result.reason == "completed"
+    seen = client.results[key].outputArguments["variables"]
+    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == (SHARED_TENANT, "1")
+    assert seen["UIPATH_JOB_KEY"] == request.jobKey
+    assert "typed-job" in info.capabilities
+
+
+@default_model
+@pytest.mark.timeout(120)
+async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime(
+    project: Path, worker_model: str
+) -> None:
+    keys = [job_key(n) for n in (151, 152, 153, 154)]
+    with running_supervisor(
+        max_jobs=2,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
+            "UIPATH_SERVER_RUNTIME_VERSION": "9.9.9",
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            first = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[0],
+                    "sleep",
+                    seconds=0.1,
+                    job=PythonJobSettings(organizationId="o", tenantId="t1"),
+                )
+            )
+            other_tenant = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[1],
+                    "sleep",
+                    seconds=0.1,
+                    job=PythonJobSettings(organizationId="o", tenantId="t2"),
+                )
+            )
+            other_runtime = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[2],
+                    "sleep",
+                    seconds=0.1,
+                    resume_version=1,
+                    job=PythonJobSettings(
+                        organizationId="o", tenantId="t1", runtimeVersion="1.0.0"
+                    ),
+                )
+            )
+            same_tenant = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[3],
+                    "sleep",
+                    seconds=0.1,
+                    job=PythonJobSettings(organizationId="o", tenantId="T1"),
+                )
+            )
+            after = await client.proxy.GetServerInfo()
+    assert info.runtimeVersion == "9.9.9"
+    assert (first.exitCode, first.reason) == (0, "completed")
+    assert (other_tenant.exitCode, other_tenant.reason) == (78, "tenant_mismatch")
+    assert (other_runtime.exitCode, other_runtime.reason) == (78, "runtime_mismatch")
+    assert (same_tenant.exitCode, same_tenant.reason) == (0, "completed")
+    assert after.runningJobs == 0
 
 
 @default_model

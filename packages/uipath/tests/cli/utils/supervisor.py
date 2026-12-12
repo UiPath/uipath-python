@@ -30,7 +30,11 @@ from uipath._cli._job_api import (
     PythonJobResultDto,
     PythonUserAccessTokenRequestDto,
 )
-from uipath._cli._server_contract import IPythonRuntimeServer, PythonServerRunRequest
+from uipath._cli._server_contract import (
+    IPythonRuntimeServer,
+    PythonJobSettings,
+    PythonServerRunRequest,
+)
 from uipath._cli._supervisor._process_tree import server_command
 
 T = TypeVar("T")
@@ -452,6 +456,7 @@ class Input:
     name: str = ""
     value: str = ""
     set: bool = False
+    names: str = ""
     directory: str = ""
     count: int = 0
 
@@ -527,6 +532,8 @@ def main(input: Input) -> dict:
             "cwd": os.getcwd(),
             "pid": os.getpid(),
         }
+    if input.mode == "envs":
+        return {"variables": {n: os.environ.get(n) for n in input.names.split(",")}}
     if input.mode == "big":
         return {"data": "x" * (input.mib * 1024 * 1024)}
     if input.mode == "token":
@@ -602,6 +609,8 @@ def run_request(
     stream: bool = True,
     resume_version: int | None = None,
     env: dict[str, str] | None = None,
+    job: PythonJobSettings | None = None,
+    userVariables: dict[str, str] | None = None,
     **extra: Any,
 ) -> PythonServerRunRequest:
     input_file = project / f"input-{key}.json"
@@ -623,6 +632,8 @@ def run_request(
         workingDirectory=str(project),
         environmentVariables=dict(env or {}),
         streamOutputOverIpc=stream,
+        job=job,
+        userVariables=dict(userVariables or {}),
     )
 
 

@@ -11,6 +11,7 @@ import click
 from click.core import ParameterSource
 
 from ._server_contract import (
+    RUNTIME_VERSION_ENV,
     IPythonRuntimeServer,
     PythonServerRunJobResult,
     PythonServerRunRequest,
@@ -215,6 +216,14 @@ async def start_ipc_server(pipe_name: str) -> None:
     help="With --supervisor: how many idle workers to keep ready "
     f"(default: {DEFAULT_SPARES}; ${SPARES_ENV}).",
 )
+@click.option(
+    "--runtime-version",
+    type=str,
+    default=None,
+    envvar=RUNTIME_VERSION_ENV,
+    help="The version this server reports, and the one a resumed job must have "
+    f"started on (default: installed uipath version; ${RUNTIME_VERSION_ENV}).",
+)
 @click.option("--worker", is_flag=True, hidden=True)
 @click.option("--fork-template", is_flag=True, hidden=True)
 @click.option("--control-fd", type=int, default=None, hidden=True)
@@ -229,6 +238,7 @@ def server(
     supervisor: bool,
     max_jobs: int | None,
     spares: int | None,
+    runtime_version: str | None,
     worker: bool,
     fork_template: bool,
     control_fd: int | None,
@@ -238,6 +248,8 @@ def server(
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
     from . import _ensure_runtime_initialized
 
+    if runtime_version:
+        os.environ[RUNTIME_VERSION_ENV] = runtime_version
     switched_on_by_flag = (
         supervisor
         and click.get_current_context().get_parameter_source("supervisor")
