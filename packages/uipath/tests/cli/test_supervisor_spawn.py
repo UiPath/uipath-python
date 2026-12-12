@@ -11,6 +11,7 @@ import pytest
 from tests.cli.test_supervisor_pool import FakeFactory
 from tests.cli.utils.supervisor import (  # noqa: F401
     FakeTree,
+    connect,
     gone,
     no_default_event_loop,
     settle,
@@ -70,6 +71,31 @@ async def test_the_hub_follows_a_label_change(
     await settle()
     await hub.aclose()
     assert emitted == ["[worker w1] first", "[job abc] second"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the output socket is a Unix socket"
+)
+async def test_a_forgotten_worker_is_not_expected_any_more(
+    hub: OutputHub, emitted: list[str]
+) -> None:
+    path = await hub.listen()
+    forgotten = Worker("x1", "pipe-x1", FakeTree(), label="job x")
+    kept = Worker("x2", "pipe-x2", FakeTree(), label="job y")
+    hub.expect(forgotten)
+    hub.expect(kept)
+
+    hub.forget(forgotten)
+    hub.forget(forgotten)
+    for worker_id in ("x1", "x2"):
+        _, writer = await connect(path)
+        writer.write(f"{worker_id}\nhello\n".encode())
+        await writer.drain()
+        writer.close()
+    await until(lambda: len(emitted) == 2)
+    await hub.aclose()
+
+    assert sorted(emitted) == ["[job y] hello", "[worker x1] hello"]
 
 
 async def test_the_hub_keeps_undecodable_bytes(

@@ -74,6 +74,7 @@ class Worker:
     proxy: Any = None
     jobs_run: int = 0
     label: str = ""
+    single_use: bool = False
     ready_since: float = 0.0
 
 
@@ -288,6 +289,7 @@ class WorkerPool:
             clean
             and not self._closed
             and self._factory.reusable
+            and not worker.single_use
             and worker.tree.alive()
             and worker.jobs_run < self._reuse_limit
         ):

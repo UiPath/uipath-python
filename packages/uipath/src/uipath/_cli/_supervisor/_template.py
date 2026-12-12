@@ -1,0 +1,264 @@
+"""The fork template of the supervised server (Linux only).
+
+It imports the preload once and then forks one worker per request from the supervisor.
+It must stay a process that only imports: a thread or an open connection held here is
+copied, broken, into every worker.
+"""
+
+import atexit
+import contextlib
+import gc
+import json
+import os
+import select
+import signal
+import socket
+import sys
+import time
+import traceback
+from typing import Any
+
+from ._linux_proc import parse_start_ticks
+from ._process_tree import normalize_exit_code
+from ._worker import WORKER_MODULES, import_worker_modules, run_worker
+
+NOT_FORK_SAFE_GROUP = "uipath.preload.not_fork_safe"
+NOT_FORK_SAFE_ENV = "UIPATH_SERVER_NOT_FORK_SAFE_MODULES"
+
+_REAP_INTERVAL_SECONDS = 0.1
+
+
+def not_fork_safe_modules() -> frozenset[str]:
+    """Preload modules the template must not import.
+
+    Returns:
+        The names returned by every `uipath.preload.not_fork_safe` entry point plus
+        those in the comma-separated `UIPATH_SERVER_NOT_FORK_SAFE_MODULES`.
+    """
+    from importlib.metadata import entry_points
+
+    from .._utils._console import ConsoleLogger
+
+    names: set[str] = set()
+    for entry_point in entry_points(group=NOT_FORK_SAFE_GROUP):
+        try:
+            names.update(entry_point.load()())
+        except Exception as error:
+            ConsoleLogger().warning(
+                f"Failed to load entry point {entry_point.name}: {error}"
+            )
+    raw = os.environ.get(NOT_FORK_SAFE_ENV, "")
+    names.update(name.strip() for name in raw.split(",") if name.strip())
+    return frozenset(names)
+
+
+def reseed_after_fork() -> None:
+    """Give a forked worker its own numpy random stream, if numpy is loaded."""
+    numpy = sys.modules.get("numpy")
+    if numpy is not None:
+        numpy.random.seed()
+
+
+def _native_thread_count() -> int:
+    return len(os.listdir("/proc/self/task"))
+
+
+def _open_sockets(control_fd: int) -> int:
+    count = 0
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            target = os.readlink(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+        if target.startswith("socket:") and int(name) != control_fd:
+            count += 1
+    return count
+
+
+def _start_ticks(pid: int) -> int:
+    with open(f"/proc/{pid}/stat") as stat:
+        content = stat.read()
+    return parse_start_ticks(content)
+
+
+def _send(control: socket.socket, event: dict[str, Any]) -> None:
+    control.sendall(json.dumps(event).encode() + b"\n")
+
+
+def _reap(control: socket.socket, children: set[int]) -> None:
+    if sys.platform != "linux":
+        raise RuntimeError("The fork template runs on Linux only")
+    while children:
+        try:
+            exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            children.clear()
+            return
+        if exited is None:
+            return
+        pid = exited.si_pid
+        # Until it is reaped the worker's pid, and so its group id, cannot be reused:
+        # this is the last moment the group can be ended safely.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
+        _, status = os.waitpid(pid, 0)
+        children.discard(pid)
+        _send(
+            control,
+            {
+                "event": "exit",
+                "pid": pid,
+                "exitCode": normalize_exit_code(os.waitstatus_to_exitcode(status)),
+            },
+        )
+
+
+def _exit_worker(code: int) -> None:
+    # os._exit keeps the worker from unwinding into the template's loop; the exit
+    # hooks are run by hand so telemetry and log handlers still flush.
+    try:
+        atexit._run_exitfuncs()
+    except Exception:
+        traceback.print_exc()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
+def _fork_worker(
+    control: socket.socket,
+    children: set[int],
+    request: dict[str, Any],
+    output_socket: str | None,
+) -> None:
+    if sys.platform != "linux":
+        raise RuntimeError("The fork template runs on Linux only")
+    worker_id = request["workerId"]
+    template_pid = os.getpid()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        pid = os.fork()
+    except OSError as error:
+        _send(
+            control, {"event": "forkFailed", "workerId": worker_id, "error": str(error)}
+        )
+        return
+    if pid == 0:
+        code = 1
+        try:
+            control.close()
+            os.setsid()
+            if output_socket is not None:
+                from ._output import connect_output
+
+                connect_output(output_socket, worker_id)
+            reseed_after_fork()
+            run_worker(request["pipe"], parent_pid=template_pid)
+            code = 0
+        except SystemExit as exit_request:
+            if exit_request.code is None:
+                code = 0
+            elif isinstance(exit_request.code, int):
+                code = exit_request.code
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            _exit_worker(code)
+    children.add(pid)
+    _send(
+        control,
+        {
+            "event": "forked",
+            "workerId": worker_id,
+            "pid": pid,
+            "startTicks": _start_ticks(pid),
+        },
+    )
+
+
+def run_template(control_fd: int, output_socket: str | None) -> None:
+    """Preload, report readiness, then fork a worker for each request on ``control_fd``.
+
+    Args:
+        control_fd: A connected socket to the supervisor; the template ends when it
+            closes.
+        output_socket: The hub's output socket that forked workers send their output
+            to; None leaves their output where it is.
+    """
+    if sys.platform != "linux":
+        raise RuntimeError("The fork template runs on Linux only")
+    control = socket.socket(fileno=control_fd)
+    started = time.perf_counter()
+    _preload()
+    preload_seconds = round(time.perf_counter() - started, 2)
+    try:
+        _serve(control, control_fd, output_socket, preload_seconds)
+    except ConnectionError:
+        return
+
+
+def _preload() -> None:
+    from uipath._cli.cli_server import preload_modules
+
+    preload_modules(skip=not_fork_safe_modules())
+    import_worker_modules()
+    gc.collect()
+    # Keeps the preloaded objects out of the collector, so workers do not copy their pages.
+    gc.freeze()
+
+
+def _serve(
+    control: socket.socket,
+    control_fd: int,
+    output_socket: str | None,
+    preload_seconds: float,
+) -> None:
+    _send(
+        control,
+        {
+            "event": "ready",
+            "pid": os.getpid(),
+            "threads": _native_thread_count(),
+            "sockets": _open_sockets(control_fd),
+            "preloadSeconds": preload_seconds,
+            "workerModulesLoaded": all(name in sys.modules for name in WORKER_MODULES),
+        },
+    )
+
+    children: set[int] = set()
+    buffer = b""
+    while True:
+        readable, _, _ = select.select([control], [], [], _REAP_INTERVAL_SECONDS)
+        _reap(control, children)
+        if not readable:
+            continue
+        chunk = control.recv(65536)
+        if not chunk:
+            return
+        buffer += chunk
+        while b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            request = _parse_fork_request(line)
+            if request is not None:
+                _fork_worker(control, children, request, output_socket)
+
+
+def _parse_fork_request(line: bytes) -> dict[str, Any] | None:
+    try:
+        request = json.loads(line)
+        if not isinstance(request, dict):
+            raise ValueError("the request is not an object")
+        if request.get("op") != "fork":
+            return None
+        for key in ("workerId", "pipe"):
+            if not isinstance(request.get(key), str):
+                raise ValueError(f"the request has no {key}")
+    except ValueError as error:
+        print(f"fork template: skipped a bad request ({error})", file=sys.stderr)
+        sys.stderr.flush()
+        return None
+    return request

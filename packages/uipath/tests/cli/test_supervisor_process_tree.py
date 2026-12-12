@@ -1,11 +1,14 @@
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 from uipath_ipc import NamedPipeClientTransport, NamedPipeServerTransport
 
+from tests.cli.utils import supervisor as helpers
 from tests.cli.utils.supervisor import (  # noqa: F401
     gone,
     no_default_event_loop,
@@ -210,6 +213,72 @@ async def test_a_process_is_ended_when_job_setup_fails_unexpectedly(
         assert await gone(tree.pid, 10)
     finally:
         tree.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="descriptor inheritance is POSIX")
+@pytest.mark.timeout(120)
+async def test_a_descriptor_in_pass_fds_is_inherited(tmp_path: Path) -> None:
+    ours, theirs = socket.socketpair()
+    script = (
+        "import socket, sys; "
+        "s = socket.socket(fileno=int(sys.argv[1])); "
+        "s.sendall(b'hello'); s.close()"
+    )
+    tree = await spawn_tree(
+        [sys.executable, "-c", script, str(theirs.fileno())],
+        pass_fds=(theirs.fileno(),),
+    )
+    try:
+        theirs.close()
+        ours.settimeout(30)
+        assert ours.recv(5) == b"hello"
+        assert await tree.wait(30) == 0
+    finally:
+        ours.close()
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="descriptor inheritance is POSIX")
+@pytest.mark.timeout(120)
+async def test_a_descriptor_outside_pass_fds_is_not_inherited() -> None:
+    ours, theirs = socket.socketpair()
+    script = (
+        "import os, sys; "
+        "sys.exit(9 if os.path.exists('/proc/self/fd/' + sys.argv[1]) else 0)"
+    )
+    tree = await spawn_tree([sys.executable, "-c", script, str(theirs.fileno())])
+    try:
+        assert await tree.wait(30) == 0
+    finally:
+        ours.close()
+        theirs.close()
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows refuses descriptors")
+async def test_pass_fds_is_refused_on_windows() -> None:
+    with pytest.raises(ValueError, match="pass_fds"):
+        await spawn_tree([sys.executable, "-c", "pass"], pass_fds=(3,))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows hands pids out again")
+@pytest.mark.timeout(120)
+async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as_gone() -> (
+    None
+):
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        # Windows reuses pids; an earlier test may have recorded this one.
+        helpers._first_seen.pop(process.pid, None)
+        assert pid_alive(process.pid) is True
+
+        helpers._first_seen[process.pid] = time.time() - 3600
+
+        assert pid_alive(process.pid) is False
+        assert await gone(process.pid, 1) is True
+    finally:
+        process.kill()
+        process.wait()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="named pipes are sockets only here")

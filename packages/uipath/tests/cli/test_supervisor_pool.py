@@ -267,6 +267,20 @@ async def test_a_single_use_factory_never_reuses(
     assert await pool.acquire() is not worker
 
 
+async def test_a_single_use_worker_is_never_reused_whatever_the_factory_says(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    pool = make_pool(FakeFactory(reusable=True), spares=0)
+    worker = await pool.acquire()
+    worker.single_use = True
+
+    pool.release(worker, clean=True)
+    await settle()
+
+    assert fake(worker).closed is True
+    assert await pool.acquire() is not worker
+
+
 async def test_a_released_worker_loses_its_relay_target(
     make_pool: Callable[..., WorkerPool],
 ) -> None:

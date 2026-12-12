@@ -309,7 +309,9 @@ if sys.platform == "win32":  # pragma: no cover
         return OSError(f"could not {step}: {error}")
 
     async def spawn_tree(
-        command: list[str], env: dict[str, str] | None = None
+        command: list[str],
+        env: dict[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> SpawnedTree:
         """Start a process that is ended together with everything it starts.
 
@@ -319,13 +321,17 @@ if sys.platform == "win32":  # pragma: no cover
         Args:
             command: The command line.
             env: The environment, or None to inherit.
+            pass_fds: Descriptors the process inherits; Windows accepts none.
 
         Returns:
             The running tree; its `output` carries stdout and stderr merged.
 
         Raises:
+            ValueError: If `pass_fds` is not empty.
             OSError: If the process cannot be started or placed in its job.
         """
+        if pass_fds:
+            raise ValueError("pass_fds is not supported on Windows")
         transport, protocol = await asyncio.get_running_loop().subprocess_exec(
             _Protocol,
             *command,
@@ -371,13 +377,16 @@ else:
             self._release()
 
     async def spawn_tree(
-        command: list[str], env: dict[str, str] | None = None
+        command: list[str],
+        env: dict[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> SpawnedTree:
         """Start a process in its own session, ended together with its group.
 
         Args:
             command: The command line.
             env: The environment, or None to inherit.
+            pass_fds: Descriptors the process inherits.
 
         Returns:
             The running tree; its `output` carries stdout and stderr merged.
@@ -392,6 +401,7 @@ else:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
+            pass_fds=pass_fds,
             start_new_session=True,
         )
         return _PosixTree(transport, protocol)

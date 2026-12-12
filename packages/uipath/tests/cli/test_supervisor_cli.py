@@ -1,5 +1,9 @@
 import asyncio
+import contextlib
+import importlib
+import io
 import logging
+import os
 import queue
 import signal
 import subprocess
@@ -18,7 +22,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 )
 from uipath._cli import _telemetry, cli_server
 from uipath._cli._server_contract import Capability
-from uipath._cli._supervisor import _app, _worker
+from uipath._cli._supervisor import _app, _template, _worker
 from uipath._cli._supervisor._config import (
     COOPERATIVE_STOP_TIMEOUT_SECONDS,
     SUPERVISOR_ENV,
@@ -168,6 +172,7 @@ class _Calls:
         self.supervisor: list[SupervisorConfig] = []
         self.classic: list[tuple[Any, ...]] = []
         self.worker: list[tuple[str, int | None]] = []
+        self.template: list[tuple[int, str | None]] = []
         self.preload = 0
         self.runtime_initialised = 0
 
@@ -195,6 +200,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
         recorded.worker.append((pipe_name, parent_pid))
 
     monkeypatch.setattr(_worker, "run_worker", run_worker)
+
+    def run_template(control_fd: int, output_socket: str | None) -> None:
+        recorded.template.append((control_fd, output_socket))
+
+    monkeypatch.setattr(_template, "run_template", run_template)
+    monkeypatch.setattr(cli_server, "_fork_template_supported", lambda: True)
     return recorded
 
 
@@ -352,6 +363,97 @@ def test_a_worker_with_the_supervisor_flag_is_a_usage_error(calls: _Calls) -> No
     assert "--supervisor" in result.output
     assert calls.worker == []
     assert calls.supervisor == []
+
+
+def test_the_fork_template_option_runs_the_template(calls: _Calls) -> None:
+    result = invoke(["--fork-template", "--control-fd", "7", "--output-socket", "/s"])
+    bare = invoke(["--fork-template", "--control-fd", "8"])
+
+    assert (result.exit_code, bare.exit_code) == (0, 0)
+    assert calls.template == [(7, "/s"), (8, None)]
+    assert calls.runtime_initialised == 2
+    assert calls.preload == 0
+    assert calls.supervisor == []
+    assert calls.classic == []
+    assert calls.worker == []
+
+
+def test_the_fork_template_ignores_the_supervisor_environment_switch(
+    calls: _Calls,
+) -> None:
+    result = invoke(
+        ["--fork-template", "--control-fd", "7", "--ipc-pipe", "p"],
+        env={SUPERVISOR_ENV: "1"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls.template == [(7, None)]
+    assert calls.supervisor == []
+    assert calls.classic == []
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--fork-template"], "--fork-template needs --control-fd"),
+        (
+            ["--fork-template", "--control-fd", "7", "--worker", "--ipc-pipe", "p"],
+            "--fork-template cannot be combined with --worker",
+        ),
+        (
+            ["--fork-template", "--control-fd", "7", "--supervisor"],
+            "--fork-template cannot be combined with --supervisor",
+        ),
+        (["--fork-template", "--control-fd", "7", "--port", "1"], "--port"),
+        (["--fork-template", "--control-fd", "7", "--tcp"], "--tcp"),
+        (["--fork-template", "--control-fd", "7", "--client-socket", "x"], "--client"),
+        (["--fork-template", "--control-fd", "7", "--server-socket", "x"], "--server"),
+    ],
+)
+def test_the_fork_template_usage_errors(
+    calls: _Calls, args: list[str], message: str
+) -> None:
+    result = invoke(args)
+
+    assert result.exit_code == 2
+    assert message in result.output
+    assert calls.template == []
+    assert calls.runtime_initialised == 0
+
+
+def test_the_fork_template_is_refused_off_linux(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_server, "_fork_template_supported", lambda: False)
+
+    result = invoke(["--fork-template", "--control-fd", "7"])
+
+    assert result.exit_code == 2
+    assert "--fork-template is supported on Linux only" in result.output
+    assert calls.template == []
+
+
+def test_the_fork_template_is_supported_only_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert cli_server._fork_template_supported() is False
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert cli_server._fork_template_supported() is True
+
+
+def test_preloading_leaves_out_the_skipped_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    imported: list[str] = []
+    monkeypatch.setattr(cli_server, "DEFAULT_PRELOAD_MODULES", ["mod_a", "mod_b"])
+    monkeypatch.setattr(cli_server, "entry_points", lambda group: [])
+    monkeypatch.setattr(cli_server, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib, "import_module", imported.append)
+
+    cli_server.preload_modules(skip=frozenset({"mod_b"}))
+
+    assert imported == ["mod_a"]
 
 
 def test_the_help_lists_the_supervisor_options() -> None:
@@ -593,11 +695,17 @@ async def test_an_error_while_serving_is_not_reported_as_an_unservable_pipe(
     assert str(result.exception) == "serving failed"
 
 
-@pytest.fixture
-def clean_supervisor_logger() -> Iterator[logging.Logger]:
-    logger = logging.getLogger(_SUPERVISOR_LOGGER)
-    handlers, level = list(logger.handlers), logger.level
-    logger.handlers.clear()
+_CHAIN = (_SUPERVISOR_LOGGER, "uipath._cli", "uipath")
+
+
+@contextlib.contextmanager
+def _fresh_logger_chain() -> Iterator[logging.Logger]:
+    chain = [logging.getLogger(name) for name in _CHAIN]
+    saved = [(item.handlers[:], item.level, item.propagate) for item in chain]
+    for item in chain:
+        item.handlers.clear()
+        item.setLevel(logging.NOTSET)
+        item.propagate = True
     children = [
         child
         for name, child in logging.root.manager.loggerDict.items()
@@ -607,11 +715,45 @@ def clean_supervisor_logger() -> Iterator[logging.Logger]:
     propagation = [child.propagate for child in children]
     for child in children:
         child.propagate = True
-    yield logger
-    for child, propagates in zip(children, propagation, strict=True):
-        child.propagate = propagates
-    logger.handlers[:] = handlers
-    logger.setLevel(level)
+    try:
+        yield chain[0]
+    finally:
+        for child, propagates in zip(children, propagation, strict=True):
+            child.propagate = propagates
+        for item, (kept, kept_level, propagates) in zip(chain, saved, strict=True):
+            item.handlers[:] = kept
+            item.setLevel(kept_level)
+            item.propagate = propagates
+
+
+@pytest.fixture
+def clean_supervisor_logger() -> Iterator[logging.Logger]:
+    with _fresh_logger_chain() as logger:
+        yield logger
+
+
+def test_the_fresh_logger_chain_propagates_whatever_ran_before() -> None:
+    chain = [logging.getLogger(name) for name in _CHAIN]
+    found = [item.propagate for item in chain]
+    for item in chain:
+        item.propagate = False
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    try:
+        with _fresh_logger_chain():
+            logging.getLogger("uipath").addHandler(handler)
+            logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").warning("a pool message")
+            inside = [item.propagate for item in chain]
+        after = [item.propagate for item in chain]
+    finally:
+        for item, propagates in zip(chain, found, strict=True):
+            item.propagate = propagates
+        logging.getLogger("uipath").removeHandler(handler)
+
+    assert "a pool message" in stream.getvalue()
+    assert inside == [True, True, True]
+    assert after == [False, False, False]
+    assert handler not in logging.getLogger("uipath").handlers
 
 
 async def _run_with_idle_supervisor(
@@ -667,6 +809,55 @@ async def test_no_log_handler_is_added_when_the_logger_has_one(
     await _run_with_idle_supervisor(monkeypatch)
 
     assert clean_supervisor_logger.handlers == [own]
+
+
+def _cli_logging(level: int) -> io.StringIO:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    cli_logger = logging.getLogger("uipath")
+    cli_logger.addHandler(handler)
+    cli_logger.setLevel(level)
+    cli_logger.propagate = False
+    return stream
+
+
+async def test_a_supervisor_record_is_written_once_under_the_cli_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_supervisor_logger: logging.Logger,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stream = _cli_logging(logging.INFO)
+
+    await _run_with_idle_supervisor(monkeypatch)
+    logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").info("a pool message")
+
+    assert stream.getvalue() == "a pool message\n"
+    assert "a pool message" not in capsys.readouterr().err
+    assert clean_supervisor_logger.handlers == []
+
+
+async def test_an_info_record_gets_through_when_the_inherited_level_is_higher(
+    monkeypatch: pytest.MonkeyPatch, clean_supervisor_logger: logging.Logger
+) -> None:
+    stream = _cli_logging(logging.WARNING)
+
+    await _run_with_idle_supervisor(monkeypatch)
+    logging.getLogger(f"{_SUPERVISOR_LOGGER}._pool").info("a pool message")
+
+    assert stream.getvalue() == "a pool message\n"
+    assert clean_supervisor_logger.handlers == []
+
+
+async def test_an_inherited_debug_level_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch, clean_supervisor_logger: logging.Logger
+) -> None:
+    _cli_logging(logging.DEBUG)
+
+    await _run_with_idle_supervisor(monkeypatch)
+
+    assert clean_supervisor_logger.level == logging.NOTSET
+    assert clean_supervisor_logger.getEffectiveLevel() == logging.DEBUG
 
 
 async def test_an_interrupt_is_a_clean_exit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -781,7 +972,9 @@ async def test_create_source_builds_a_pool_of_spawned_workers() -> None:
     from uipath._cli._supervisor._output import OutputHub
     from uipath._cli._supervisor._spawn import SpawnFactory
 
-    pool = await _app.create_source(SupervisorConfig("p", 4, 2, "fork", 9), OutputHub())
+    pool = await _app.create_source(
+        SupervisorConfig("p", 4, 2, "spawn", 9), OutputHub()
+    )
 
     assert pool.model == SpawnFactory.model
     assert pool.ready_count == 0
@@ -831,7 +1024,10 @@ async def test_the_supervisor_serves_server_info() -> None:
     lines: queue.Queue[str | None] = queue.Queue()
     process = subprocess.Popen(
         command,
-        env=env,
+        env={
+            **(os.environ if env is None else env),
+            "UIPATH_SERVER_WORKER_MODEL": "spawn",
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

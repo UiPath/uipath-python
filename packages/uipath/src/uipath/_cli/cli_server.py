@@ -87,8 +87,12 @@ DEFAULT_PRELOAD_MODULES = [
 ]
 
 
-def preload_modules() -> None:
-    """Pre-load modules registered by all uipath packages."""
+def preload_modules(skip: frozenset[str] = frozenset()) -> None:
+    """Pre-load modules registered by all uipath packages.
+
+    Args:
+        skip: Names of modules to leave out.
+    """
     console.info("Pre-loading modules...")
     start = time.perf_counter()
 
@@ -101,7 +105,7 @@ def preload_modules() -> None:
         except Exception as e:
             console.warning(f"Failed to load entry point {ep.name}: {e}")
 
-    for module_name in modules_to_load:
+    for module_name in modules_to_load - skip:
         if module_name in sys.modules:
             continue
         try:
@@ -212,6 +216,9 @@ async def start_ipc_server(pipe_name: str) -> None:
     f"(default: {DEFAULT_SPARES}; ${SPARES_ENV}).",
 )
 @click.option("--worker", is_flag=True, hidden=True)
+@click.option("--fork-template", is_flag=True, hidden=True)
+@click.option("--control-fd", type=int, default=None, hidden=True)
+@click.option("--output-socket", type=str, default=None, hidden=True)
 @click.option("--parent-pid", type=int, default=None, hidden=True)
 def server(
     client_socket: str | None,
@@ -223,6 +230,9 @@ def server(
     max_jobs: int | None,
     spares: int | None,
     worker: bool,
+    fork_template: bool,
+    control_fd: int | None,
+    output_socket: str | None,
     parent_pid: int | None,
 ) -> None:
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
@@ -244,6 +254,27 @@ def server(
         if given
     ]
     http_option_given = bool(http_options_given)
+    if fork_template:
+        if control_fd is None:
+            raise click.UsageError("--fork-template needs --control-fd")
+        if worker:
+            raise click.UsageError("--fork-template cannot be combined with --worker")
+        if switched_on_by_flag:
+            raise click.UsageError(
+                "--fork-template cannot be combined with --supervisor"
+            )
+        if http_option_given:
+            raise click.UsageError(
+                "--fork-template serves no HTTP: drop --client-socket, "
+                "--server-socket, --port and --tcp"
+            )
+        if not _fork_template_supported():
+            raise click.UsageError("--fork-template is supported on Linux only")
+        from ._supervisor._template import run_template
+
+        _ensure_runtime_initialized()
+        run_template(control_fd, output_socket)
+        return
     if worker:
         if switched_on_by_flag:
             raise click.UsageError("--worker cannot be combined with --supervisor")
@@ -291,6 +322,10 @@ def server(
     track_command("server")(_preload_and_run)(
         client_socket, server_socket, ipc_pipe, port, tcp
     )
+
+
+def _fork_template_supported() -> bool:
+    return sys.platform == "linux"
 
 
 def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> None:
