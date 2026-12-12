@@ -1,0 +1,397 @@
+"""Start one process and end it together with everything it started."""
+
+import asyncio
+import contextlib
+import os
+import subprocess
+import sys
+from typing import Protocol, cast
+
+_CLI_ENTRY = "from uipath._cli import cli; cli()"
+_KILLED_EXIT_CODE = 137
+_START_TICKS_INDEX = 19
+
+
+def server_command(*server_args: str) -> tuple[list[str], dict[str, str] | None]:
+    """Command and environment (None: inherit) that run `uipath server <args>`.
+
+    Args:
+        *server_args: Arguments passed to `uipath server`.
+
+    Returns:
+        The command line and the environment to start it with, or None to inherit.
+    """
+    executable = sys.executable
+    env: dict[str, str] | None = None
+    base = getattr(sys, "_base_executable", None)
+    # In a Windows venv sys.executable is a launcher that runs the real interpreter
+    # as its child, which would leave the caller holding the launcher's handle and pid.
+    if (  # pragma: no cover
+        sys.platform == "win32"
+        and base
+        and os.path.normcase(base) != os.path.normcase(sys.executable)
+    ):
+        executable = base
+        env = dict(os.environ)
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+    return [executable, "-c", _CLI_ENTRY, "server", *server_args], env
+
+
+def remove_stale_pipe(pipe_name: str) -> None:
+    """Remove the socket file a killed process left behind for its pipe name.
+
+    Args:
+        pipe_name: The pipe name the process listened on.
+    """
+    if sys.platform == "win32":  # pragma: no cover
+        return
+    from uipath_ipc import NamedPipeClientTransport
+
+    path = getattr(NamedPipeClientTransport(pipe_name), "_posix_address", None)
+    if path is None:
+        return
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def normalize_exit_code(code: int | None) -> int:
+    """Map a process exit status to a shell-style exit code.
+
+    Args:
+        code: The exit status; negative for a signal, None when unknown.
+
+    Returns:
+        1 for None, 128 + N for signal N, otherwise the code itself.
+    """
+    if code is None:
+        return 1
+    if code < 0:
+        return 128 - code
+    return code
+
+
+class ProcessTree(Protocol):
+    """A process together with everything it started."""
+
+    pid: int
+
+    def alive(self) -> bool:
+        """Whether the first process of the tree is still running."""
+        ...
+
+    def kill(self) -> None:
+        """End the process and everything it started; harmless after exit."""
+        ...
+
+    async def wait(self, timeout: float) -> int | None:
+        """Wait for the process to exit.
+
+        Returns:
+            The normalized exit code, or None when the timeout passed first.
+        """
+        ...
+
+    def close(self) -> None:
+        """End whatever is left of the tree and free handles; idempotent."""
+        ...
+
+
+class SpawnedTree(ProcessTree, Protocol):
+    """A process tree started by `spawn_tree`."""
+
+    output: asyncio.StreamReader
+
+
+class _Protocol(asyncio.SubprocessProtocol):
+    # asyncio.subprocess.Process.wait() also waits for the output pipe to close,
+    # and a child that outlives its parent keeps it open.
+    def __init__(self) -> None:
+        self.output = asyncio.StreamReader()
+        self.exited: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        self.transport: asyncio.SubprocessTransport
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = cast(asyncio.SubprocessTransport, transport)
+        pipe = self.transport.get_pipe_transport(1)
+        if pipe is not None:
+            self.output.set_transport(cast(asyncio.ReadTransport, pipe))
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        self.output.feed_data(data)
+
+    def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+        if fd == 1:
+            self.output.feed_eof()
+
+    def process_exited(self) -> None:
+        if not self.exited.done():
+            self.exited.set_result(self.transport.get_returncode() or 0)
+
+
+class _BaseTree:
+    def __init__(
+        self, transport: asyncio.SubprocessTransport, protocol: _Protocol
+    ) -> None:
+        self._transport = transport
+        self._protocol = protocol
+        self.pid: int = transport.get_pid()
+        self.output: asyncio.StreamReader = protocol.output
+        protocol.exited.add_done_callback(lambda _: self._on_exit())
+
+    def _on_exit(self) -> None:
+        pass
+
+    def alive(self) -> bool:
+        return self._transport.get_returncode() is None
+
+    async def wait(self, timeout: float) -> int | None:
+        try:
+            code = await asyncio.wait_for(
+                asyncio.shield(self._protocol.exited), timeout
+            )
+        except asyncio.TimeoutError:
+            return None
+        return normalize_exit_code(code)
+
+    def _release(self) -> None:
+        self._transport.close()
+
+
+if sys.platform == "win32":  # pragma: no cover
+    import ctypes
+    from ctypes import wintypes
+
+    _CREATE_SUSPENDED = 0x00000004
+    _PROCESS_TERMINATE = 0x0001
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_SUSPEND_RESUME = 0x0800
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _STILL_ACTIVE = 259
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            (name, ctypes.c_ulonglong)
+            for name in (
+                "ReadOperationCount",
+                "WriteOperationCount",
+                "OtherOperationCount",
+                "ReadTransferCount",
+                "WriteTransferCount",
+                "OtherTransferCount",
+            )
+        ]
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    def _load_kernel32() -> ctypes.WinDLL:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return kernel32
+
+    def _load_ntdll() -> ctypes.WinDLL:
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        return ntdll
+
+    class _WindowsTree(_BaseTree):
+        def __init__(
+            self, transport: asyncio.SubprocessTransport, protocol: _Protocol
+        ) -> None:
+            super().__init__(transport, protocol)
+            self._kernel32 = _load_kernel32()
+            self._job: int | None = None
+            self._process: int | None = None
+
+        def alive(self) -> bool:
+            if self._transport.get_returncode() is not None:
+                return False
+            if self._process is None:
+                return True
+            code = wintypes.DWORD()
+            if not self._kernel32.GetExitCodeProcess(self._process, ctypes.byref(code)):
+                return False
+            return code.value == _STILL_ACTIVE
+
+        def attach(self) -> None:
+            """Put the suspended process in a kill-on-close job, then resume it."""
+            kernel32 = self._kernel32
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                raise _win_error("create the job object")
+            self._job = job
+            limits = _ExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = (
+                _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            )
+            if not kernel32.SetInformationJobObject(
+                job,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(limits),
+                ctypes.sizeof(limits),
+            ):
+                raise _win_error("configure the job object")
+            handle = kernel32.OpenProcess(
+                _PROCESS_TERMINATE
+                | _PROCESS_SET_QUOTA
+                | _PROCESS_SUSPEND_RESUME
+                | _PROCESS_QUERY_LIMITED_INFORMATION,
+                False,
+                self.pid,
+            )
+            if not handle:
+                raise _win_error("open the process")
+            self._process = handle
+            try:
+                if not kernel32.AssignProcessToJobObject(job, handle):
+                    raise _win_error("assign the process to the job object")
+                if _load_ntdll().NtResumeProcess(handle) < 0:
+                    raise OSError("could not resume the process")
+            except BaseException:
+                self._process = None
+                kernel32.CloseHandle(handle)
+                raise
+
+        def kill(self) -> None:
+            if self._job:
+                self._kernel32.TerminateJobObject(self._job, _KILLED_EXIT_CODE)
+
+        def close(self) -> None:
+            job, self._job = self._job, None
+            process, self._process = self._process, None
+            if job:
+                self._kernel32.CloseHandle(job)
+            if process:
+                self._kernel32.CloseHandle(process)
+            self._release()
+
+    def _win_error(step: str) -> OSError:
+        error = ctypes.WinError(ctypes.get_last_error())
+        return OSError(f"could not {step}: {error}")
+
+    async def spawn_tree(
+        command: list[str], env: dict[str, str] | None = None
+    ) -> SpawnedTree:
+        """Start a process that is ended together with everything it starts.
+
+        The process starts suspended and runs only once it is in a kill-on-close job
+        object, so it cannot start a child outside the job first.
+
+        Args:
+            command: The command line.
+            env: The environment, or None to inherit.
+
+        Returns:
+            The running tree; its `output` carries stdout and stderr merged.
+
+        Raises:
+            OSError: If the process cannot be started or placed in its job.
+        """
+        transport, protocol = await asyncio.get_running_loop().subprocess_exec(
+            _Protocol,
+            *command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=_CREATE_SUSPENDED,
+        )
+        tree: _WindowsTree | None = None
+        try:
+            tree = _WindowsTree(transport, protocol)
+            tree.attach()
+        except BaseException:
+            transport.kill()
+            if tree is not None:
+                tree.close()
+            else:
+                transport.close()
+            raise
+        return tree
+
+else:
+    import signal
+
+    class _PosixTree(_BaseTree):
+        def _signal_group(self) -> None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.pid, signal.SIGKILL)
+
+        def _on_exit(self) -> None:
+            self._signal_group()
+
+        def kill(self) -> None:
+            # The group id is the leader's pid, which may be reused once the leader
+            # has been reaped. The group is signalled while the leader runs and once
+            # more as its exit is seen (_on_exit), never later.
+            if self.alive():
+                self._signal_group()
+
+        def close(self) -> None:
+            self.kill()
+            self._release()
+
+    async def spawn_tree(
+        command: list[str], env: dict[str, str] | None = None
+    ) -> SpawnedTree:
+        """Start a process in its own session, ended together with its group.
+
+        Args:
+            command: The command line.
+            env: The environment, or None to inherit.
+
+        Returns:
+            The running tree; its `output` carries stdout and stderr merged.
+
+        Raises:
+            OSError: If the process cannot be started.
+        """
+        transport, protocol = await asyncio.get_running_loop().subprocess_exec(
+            _Protocol,
+            *command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        return _PosixTree(transport, protocol)

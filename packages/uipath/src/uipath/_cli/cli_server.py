@@ -8,12 +8,21 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import click
+from click.core import ParameterSource
 
 from ._server_contract import (
     IPythonRuntimeServer,
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
+)
+from ._supervisor._config import (
+    DEFAULT_MAX_JOBS,
+    DEFAULT_SPARES,
+    MAX_JOBS_ENV,
+    SPARES_ENV,
+    SUPERVISOR_ENV,
+    SupervisorConfig,
 )
 from ._utils._console import ConsoleLogger
 
@@ -181,21 +190,121 @@ async def start_ipc_server(pipe_name: str) -> None:
     is_flag=True,
     help="Force TCP mode even on Unix systems.",
 )
+@click.option(
+    "--supervisor",
+    is_flag=True,
+    envvar=SUPERVISOR_ENV,
+    help="Run each job in a worker process of its own. Serves the IPC channel "
+    f"only, so it needs --ipc-pipe (default: off; also switched on by ${SUPERVISOR_ENV}).",
+)
+@click.option(
+    "--max-jobs",
+    type=int,
+    default=None,
+    help="With --supervisor: how many jobs may run at once "
+    f"(default: {DEFAULT_MAX_JOBS}; ${MAX_JOBS_ENV}).",
+)
+@click.option(
+    "--spares",
+    type=int,
+    default=None,
+    help="With --supervisor: how many idle workers to keep ready "
+    f"(default: {DEFAULT_SPARES}; ${SPARES_ENV}).",
+)
+@click.option("--worker", is_flag=True, hidden=True)
+@click.option("--parent-pid", type=int, default=None, hidden=True)
 def server(
     client_socket: str | None,
     server_socket: str | None,
     ipc_pipe: str | None,
     port: int | None,
     tcp: bool,
+    supervisor: bool,
+    max_jobs: int | None,
+    spares: int | None,
+    worker: bool,
+    parent_pid: int | None,
 ) -> None:
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
     from . import _ensure_runtime_initialized
+
+    switched_on_by_flag = (
+        supervisor
+        and click.get_current_context().get_parameter_source("supervisor")
+        == ParameterSource.COMMANDLINE
+    )
+    http_options_given = [
+        name
+        for name, given in (
+            ("--client-socket", client_socket is not None),
+            ("--server-socket", server_socket is not None),
+            ("--port", port is not None),
+            ("--tcp", tcp),
+        )
+        if given
+    ]
+    http_option_given = bool(http_options_given)
+    if worker:
+        if switched_on_by_flag:
+            raise click.UsageError("--worker cannot be combined with --supervisor")
+        if not ipc_pipe:
+            raise click.UsageError("--worker needs --ipc-pipe")
+        if http_option_given:
+            raise click.UsageError(
+                "--worker serves only the pipe: drop --client-socket, "
+                "--server-socket, --port and --tcp"
+            )
+        from ._supervisor._worker import run_worker
+
+        _ensure_runtime_initialized()
+        preload_modules()
+        run_worker(ipc_pipe, parent_pid=parent_pid)
+        return
+    if supervisor:
+        reason = None
+        if not ipc_pipe:
+            reason = "--supervisor needs --ipc-pipe"
+        elif http_option_given:
+            reason = "--supervisor serves the IPC channel only"
+        if reason is not None and switched_on_by_flag:
+            if http_option_given:
+                reason = f"{reason}; drop {', '.join(http_options_given)}"
+            raise click.UsageError(reason)
+        if reason is not None:
+            console.warning(
+                f"{SUPERVISOR_ENV} is set but {reason[len('--supervisor ') :]}; "
+                "running the server without the supervisor"
+            )
+            supervisor = False
+    if supervisor:
+        assert ipc_pipe is not None
+        _run_supervisor(ipc_pipe, max_jobs, spares)
+        return
+    if max_jobs is not None or spares is not None:
+        console.warning(
+            "--max-jobs and --spares are ignored without --supervisor; "
+            "running the server without the supervisor"
+        )
     from ._telemetry import track_command
 
     _ensure_runtime_initialized()
     track_command("server")(_preload_and_run)(
         client_socket, server_socket, ipc_pipe, port, tcp
     )
+
+
+def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> None:
+    from ._supervisor._app import PipeUnavailable, run_supervisor
+    from ._supervisor._pool import WorkerUnavailable
+
+    try:
+        config = SupervisorConfig.resolve(ipc_pipe, max_jobs, spares)
+    except ValueError as error:
+        raise click.UsageError(str(error)) from None
+    try:
+        run_supervisor(config)
+    except (WorkerUnavailable, PipeUnavailable) as error:
+        raise click.ClickException(str(error)) from None
 
 
 def _preload_and_run(
