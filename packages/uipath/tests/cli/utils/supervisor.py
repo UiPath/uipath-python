@@ -159,11 +159,17 @@ class FakeTree:
         self.survives_kill = survives_kill
         self.killed = False
         self.closed = False
+        self.members: list[int] | None = None
         self._code: int | None = None
         self._exited = asyncio.Event()
 
     def alive(self) -> bool:
         return self._code is None
+
+    def pids(self) -> list[int]:
+        if self._code is not None:
+            return []
+        return [self.pid] if self.members is None else list(self.members)
 
     def kill(self) -> None:
         self.killed = True
@@ -184,6 +190,16 @@ class FakeTree:
 
     def close(self) -> None:
         self.closed = True
+
+
+class ScanClock:
+    """A clock a test moves by hand, in place of the one that ages the kept scan."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 def end_group(pid: int) -> None:
@@ -534,6 +550,12 @@ def main(input: Input) -> dict:
         }
     if input.mode == "envs":
         return {"variables": {n: os.environ.get(n) for n in input.names.split(",")}}
+    if input.mode == "alloc":
+        block = bytearray(input.mib * 1024 * 1024)
+        for offset in range(0, len(block), 4096):
+            block[offset] = 1
+        time.sleep(input.seconds)
+        return {"size": len(block)}
     if input.mode == "big":
         return {"data": "x" * (input.mib * 1024 * 1024)}
     if input.mode == "token":

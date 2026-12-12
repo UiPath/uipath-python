@@ -14,7 +14,13 @@ from typing import Any
 from ._linux_proc import ENDED_STATES, read_state_and_start
 from ._output import OutputHub
 from ._pool import Worker, WorkerUnavailable, attach, new_worker_identity
-from ._process_tree import SpawnedTree, remove_stale_pipe, server_command, spawn_tree
+from ._process_tree import (
+    SpawnedTree,
+    process_group_members,
+    remove_stale_pipe,
+    server_command,
+    spawn_tree,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +79,12 @@ class ForkedTree:
         if self.pid <= 0:
             return not self._control.gone
         return self._running()
+
+    def pids(self) -> list[int]:
+        """The live processes of the worker's process group; empty once it exited."""
+        if self.pid <= 0 or not self.alive():
+            return []
+        return process_group_members(self.pid)
 
     def kill(self) -> None:
         """End the worker's process group, unless it is known to have exited."""

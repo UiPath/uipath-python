@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -17,6 +18,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     HANG_MODULE,
     THREAD_MODULE,
     FakeTree,
+    ScanClock,
     end_group,
     end_process,
     fake_distribution,
@@ -32,7 +34,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     wait_without_yielding,
     write_module,
 )
-from uipath._cli._supervisor import _app, _fork
+from uipath._cli._supervisor import _app, _fork, _process_tree
 from uipath._cli._supervisor._config import SupervisorConfig
 from uipath._cli._supervisor._fork import (
     ForkedTree,
@@ -45,6 +47,8 @@ from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, WorkerUnavailable, detach
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
+    forget_process_scan,
+    process_group_members,
     remove_stale_pipe,
     spawn_tree,
 )
@@ -295,6 +299,50 @@ async def test_kill_ends_a_forked_worker_and_its_exit_is_seen(
     assert await worker.tree.wait(10) == 137
     assert worker.tree.alive() is False
     assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@on_the_shared_template
+@pytest.mark.timeout(120)
+async def test_a_forked_workers_pids_hold_the_worker(
+    shared_factory: ForkFactory, shared_workers: list[Worker]
+) -> None:
+    worker = await new_worker(shared_factory, shared_workers)
+    forget_process_scan()
+
+    assert worker.tree.pids() == [worker.tree.pid]
+
+
+@linux_only
+@on_the_shared_template
+@pytest.mark.timeout(120)
+async def test_a_forked_worker_is_listed_when_the_kept_scan_predates_it(
+    shared_factory: ForkFactory,
+    shared_workers: list[Worker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
+    forget_process_scan()
+    process_group_members(os.getpid())
+
+    worker = await new_worker(shared_factory, shared_workers)
+
+    assert worker.tree.pids() == [worker.tree.pid]
+
+
+@linux_only
+@on_the_shared_template
+@pytest.mark.timeout(120)
+async def test_a_forked_workers_pids_are_empty_after_it_exited(
+    shared_factory: ForkFactory, shared_workers: list[Worker]
+) -> None:
+    worker = await new_worker(shared_factory, shared_workers)
+
+    worker.tree.kill()
+    assert await worker.tree.wait(10) == 137
+    forget_process_scan()
+
+    assert worker.tree.pids() == []
 
 
 @linux_only
