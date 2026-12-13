@@ -15,6 +15,7 @@ from uipath.core.guardrails import (
     GuardrailScope,
     GuardrailSelector,
     GuardrailValidationErrorType,
+    GuardrailValidationResult,
     GuardrailValidationResultType,
 )
 
@@ -1477,7 +1478,9 @@ class TestGuardrailFlaggedAttachmentIds:
             "reason": "PII detected",
             "spanId": None,
             "flaggedAttachmentIds": [_ATTACHMENT_ID],
+            "inspectedAttachmentIds": [_ATTACHMENT_ID, "other"],
             "errorType": None,
+            "notEvaluatedReason": None,
         }
 
 
@@ -1587,6 +1590,325 @@ class TestGuardrailErrorType:
         assert result.error_type is None
         assert result.reason == "Evaluated"
         assert not [r for r in caplog.records if r.name == _SERVICE_LOGGER]
+
+
+_OTHER_ATTACHMENT_ID = "0d9b7a61-5c2e-4f80-b3a4-91e6f2d7c5aa"
+
+
+class TestGuardrailInspectedAttachments:
+    """evaluate_guardrail reports which supplied files the service inspected."""
+
+    def _evaluate(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        url: str,
+        body: dict[str, object],
+        status_code: int = 200,
+    ) -> GuardrailValidationResult:
+        httpx_mock.add_response(url=url, status_code=status_code, json=body)
+        other = GuardrailAttachment(
+            id=_OTHER_ATTACHMENT_ID, file_name="cv.pdf", mime_type="application/pdf"
+        )
+        return service.evaluate_guardrail(
+            "x", _judge_guardrail(), attachments=[_attachment(), other]
+        )
+
+    def test_files_only_pass_without_inspection_reports_both_fields(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = self._evaluate(
+                httpx_mock,
+                service,
+                f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+                {
+                    "result": "PASSED",
+                    "details": "Not evaluated: no readable file content.",
+                    "inspectedAttachmentIds": [],
+                    "notEvaluatedReason": "noReadableFileContent",
+                },
+            )
+
+        assert result.result == GuardrailValidationResultType.PASSED
+        assert result.inspected_attachment_ids == []
+        assert result.not_evaluated_reason == "noReadableFileContent"
+        assert result.flagged_attachment_ids is None
+        assert not [r for r in caplog.records if r.name == _SERVICE_LOGGER]
+
+    def test_violation_reports_flagged_and_inspected_ids(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {
+                "result": "VALIDATION_FAILED",
+                "details": "PII detected",
+                "flaggedAttachmentIds": [_ATTACHMENT_ID],
+                "inspectedAttachmentIds": [_ATTACHMENT_ID, _OTHER_ATTACHMENT_ID],
+            },
+        )
+
+        assert result.result == GuardrailValidationResultType.VALIDATION_FAILED
+        assert result.flagged_attachment_ids == [_ATTACHMENT_ID]
+        assert result.inspected_attachment_ids == [
+            _ATTACHMENT_ID,
+            _OTHER_ATTACHMENT_ID,
+        ]
+        assert result.not_evaluated_reason is None
+
+    def test_pass_that_inspected_some_files(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {
+                "result": "PASSED",
+                "details": "",
+                "inspectedAttachmentIds": [_OTHER_ATTACHMENT_ID],
+            },
+        )
+
+        assert result.result == GuardrailValidationResultType.PASSED
+        assert result.inspected_attachment_ids == [_OTHER_ATTACHMENT_ID]
+        assert result.not_evaluated_reason is None
+
+    def test_fields_are_none_when_absent(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        """An older backend sends neither key."""
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {"result": "PASSED", "details": ""},
+        )
+
+        assert result.inspected_attachment_ids is None
+        assert result.not_evaluated_reason is None
+
+    def test_fields_are_none_when_null(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = self._evaluate(
+                httpx_mock,
+                service,
+                f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+                {
+                    "result": "PASSED",
+                    "details": "",
+                    "inspectedAttachmentIds": None,
+                    "notEvaluatedReason": None,
+                },
+            )
+
+        assert result.inspected_attachment_ids is None
+        assert result.not_evaluated_reason is None
+        assert not [r for r in caplog.records if r.name == _SERVICE_LOGGER]
+
+    def test_empty_reason_is_none(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {"result": "PASSED", "details": "", "notEvaluatedReason": ""},
+        )
+
+        assert result.not_evaluated_reason is None
+
+    def test_inspected_ids_items_are_coerced_to_str(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {
+                "result": "PASSED",
+                "details": "",
+                "inspectedAttachmentIds": [_ATTACHMENT_ID, 42],
+            },
+        )
+
+        assert result.inspected_attachment_ids == [_ATTACHMENT_ID, "42"]
+
+    @pytest.mark.parametrize("value", [_ATTACHMENT_ID, {"id": _ATTACHMENT_ID}, 1, True])
+    def test_malformed_inspected_ids_are_none_and_logged(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+        value: object,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = self._evaluate(
+                httpx_mock,
+                service,
+                f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+                {
+                    "result": "VALIDATION_FAILED",
+                    "details": "PII detected",
+                    "flaggedAttachmentIds": [_ATTACHMENT_ID],
+                    "inspectedAttachmentIds": value,
+                },
+            )
+
+        assert result.result == GuardrailValidationResultType.VALIDATION_FAILED
+        assert result.flagged_attachment_ids == [_ATTACHMENT_ID]
+        assert result.inspected_attachment_ids is None
+        assert any(
+            record.levelno == logging.WARNING
+            and "inspectedAttachmentIds" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "value", [["noReadableFileContent"], {"code": "x"}, 1, True]
+    )
+    def test_malformed_reason_is_none_and_logged(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        caplog: pytest.LogCaptureFixture,
+        value: object,
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            result = self._evaluate(
+                httpx_mock,
+                service,
+                f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+                {
+                    "result": "PASSED",
+                    "details": "",
+                    "inspectedAttachmentIds": [],
+                    "notEvaluatedReason": value,
+                },
+            )
+
+        assert result.result == GuardrailValidationResultType.PASSED
+        assert result.inspected_attachment_ids == []
+        assert result.not_evaluated_reason is None
+        assert any(
+            record.levelno == logging.WARNING
+            and "notEvaluatedReason" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_error_result_has_neither_field(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {"result": "PROVIDER_ERROR", "details": "Provider unavailable"},
+        )
+
+        assert result.result == GuardrailValidationResultType.VALIDATION_FAILED
+        assert result.error_type == GuardrailValidationErrorType.PROVIDER_ERROR
+        assert result.inspected_attachment_ids is None
+        assert result.not_evaluated_reason is None
+
+    def test_error_result_keeps_fields_the_backend_sends(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {
+                "result": "PROVIDER_ERROR",
+                "details": "Provider unavailable",
+                "inspectedAttachmentIds": [_ATTACHMENT_ID],
+            },
+        )
+
+        assert result.result == GuardrailValidationResultType.VALIDATION_FAILED
+        assert result.error_type == GuardrailValidationErrorType.PROVIDER_ERROR
+        assert result.inspected_attachment_ids == [_ATTACHMENT_ID]
+
+    @pytest.mark.parametrize(
+        "result_value", ["FEATURE_DISABLED", "ENTITLEMENTS_MISSING"]
+    )
+    def test_fields_are_none_on_403_bodies(
+        self,
+        httpx_mock: HTTPXMock,
+        service: GuardrailsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        result_value: str,
+    ) -> None:
+        result = self._evaluate(
+            httpx_mock,
+            service,
+            f"{base_url}{org}{tenant}{_VALIDATE_PATH}",
+            {"result": result_value, "details": "Not available"},
+            status_code=403,
+        )
+
+        assert result.inspected_attachment_ids is None
+        assert result.not_evaluated_reason is None
 
 
 @pytest.fixture

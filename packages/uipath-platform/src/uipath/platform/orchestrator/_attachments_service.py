@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, Tuple, overload
 
+import anyio
 import httpx
 from httpx import Response
 from httpx._types import RequestContent
@@ -21,6 +22,7 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
+from ..errors import EnrichedException
 
 
 def _upload_attachment_input_processor(inputs: dict[str, Any]) -> dict[str, Any]:
@@ -34,6 +36,25 @@ def _upload_attachment_input_processor(inputs: dict[str, Any]) -> dict[str, Any]
         else:
             processed_inputs["content"] = "<Redacted Binary Content>"
     return processed_inputs
+
+
+def _is_not_found(error: Exception) -> bool:
+    if isinstance(error, EnrichedException):
+        return error.status_code == 404
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code == 404
+    return False
+
+
+def _raise_for_blob_status(response: Response) -> None:
+    if response.is_success:
+        return
+    url = response.request.url.copy_with(query=None)
+    raise httpx.HTTPStatusError(
+        f"Blob storage returned {response.status_code} for {url}",
+        request=response.request,
+        response=response,
+    )
 
 
 class AttachmentsService(FolderContext, BaseService):
@@ -282,25 +303,25 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             }
 
-            with open(destination_path, "wb") as file:
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    response = self.request(
-                        "GET", download_uri, headers=headers, stream=True
-                    )
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                response = self.request("GET", download_uri, headers=headers)
+                with open(destination_path, "wb") as file:
                     for chunk in response.iter_bytes(chunk_size=8192):
                         file.write(chunk)
-                else:
-                    with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        with client.stream(
-                            "GET", download_uri, headers=headers
-                        ) as response:
+            else:
+                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                    with client.stream(
+                        "GET", download_uri, headers=headers
+                    ) as response:
+                        _raise_for_blob_status(response)
+                        with open(destination_path, "wb") as file:
                             for chunk in response.iter_bytes(chunk_size=8192):
                                 file.write(chunk)
 
             return attachment_name
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
@@ -400,25 +421,29 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             }
 
-            with open(destination_path, "wb") as file:
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    response = await self.request_async(
-                        "GET", download_uri, headers=headers, stream=True
-                    )
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                response = await self.request_async(
+                    "GET", download_uri, headers=headers
+                )
+                async with await anyio.open_file(destination_path, "wb") as file:
                     async for chunk in response.aiter_bytes(chunk_size=8192):
-                        file.write(chunk)
-                else:
-                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                        async with client.stream(
-                            "GET", download_uri, headers=headers
-                        ) as response:
+                        await file.write(chunk)
+            else:
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    async with client.stream(
+                        "GET", download_uri, headers=headers
+                    ) as response:
+                        _raise_for_blob_status(response)
+                        async with await anyio.open_file(
+                            destination_path, "wb"
+                        ) as file:
                             async for chunk in response.aiter_bytes(chunk_size=8192):
-                                file.write(chunk)
+                                await file.write(chunk)
 
             return attachment_name
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
@@ -560,7 +585,11 @@ class AttachmentsService(FolderContext, BaseService):
                     )
                 else:
                     with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        client.put(upload_uri, headers=headers, content=file_content)
+                        _raise_for_blob_status(
+                            client.put(
+                                upload_uri, headers=headers, content=file_content
+                            )
+                        )
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -571,7 +600,9 @@ class AttachmentsService(FolderContext, BaseService):
                 self.request("PUT", upload_uri, headers=headers, content=content)
             else:
                 with httpx.Client(**get_httpx_client_kwargs()) as client:
-                    client.put(upload_uri, headers=headers, content=content)
+                    _raise_for_blob_status(
+                        client.put(upload_uri, headers=headers, content=content)
+                    )
 
         return attachment_key
 
@@ -688,15 +719,18 @@ class AttachmentsService(FolderContext, BaseService):
 
         if source_path:
             # Upload from file
-            with open(source_path, "rb") as file:
-                file_content = file.read()
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    await self.request_async(
-                        "PUT", upload_uri, headers=headers, content=file_content
+            file_content = await anyio.Path(source_path).read_bytes()
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                await self.request_async(
+                    "PUT", upload_uri, headers=headers, content=file_content
+                )
+            else:
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    _raise_for_blob_status(
+                        await client.put(
+                            upload_uri, headers=headers, content=file_content
+                        )
                     )
-                else:
-                    with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        client.put(upload_uri, headers=headers, content=file_content)
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -708,8 +742,10 @@ class AttachmentsService(FolderContext, BaseService):
                     "PUT", upload_uri, headers=headers, content=content
                 )
             else:
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
-                    client.put(upload_uri, headers=headers, content=content)
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    _raise_for_blob_status(
+                        await client.put(upload_uri, headers=headers, content=content)
+                    )
 
         return attachment_key
 
@@ -883,7 +919,7 @@ class AttachmentsService(FolderContext, BaseService):
             )
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID
@@ -955,7 +991,7 @@ class AttachmentsService(FolderContext, BaseService):
             )
         except Exception as e:
             # If not found in UiPath, check local storage
-            if "404" in str(e):
+            if _is_not_found(e):
                 # Check if file exists in temp directory
                 if os.path.exists(self._temp_dir):
                     # Look for any file starting with our UUID

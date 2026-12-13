@@ -126,6 +126,7 @@ class AgentToolType(str, CaseInsensitiveEnum):
     INTERNAL = "Internal"
     IXP = "Ixp"
     CLIENT_SIDE = "ClientSide"
+    BUSINESS_RULE = "BusinessRule"
     UNKNOWN = "Unknown"  # fallback branch discriminator
 
 
@@ -1416,6 +1417,49 @@ class AgentClientSideToolResourceConfig(BaseAgentToolResourceConfig):
     arguments: Optional[Dict[str, Any]] = Field(default_factory=dict)
 
 
+class AgentBusinessRuleToolProperties(BaseResourceProperties):
+    """Agent business rule tool properties model.
+
+    ``entry_point_path`` names a decision by id and is design-time only; ``decision_names`` is
+    what the evaluate call sends. Absent ``version`` means the rule's default version.
+    """
+
+    business_rule_name: Optional[str] = Field(None, alias="businessRuleName")
+    folder_path: Optional[str] = Field(None, alias="folderPath")
+    entry_point_path: Optional[str] = Field(None, alias="entryPointPath")
+    decision_names: Optional[List[str]] = Field(None, alias="decisionNames")
+    version: Optional[str] = Field(None, alias="version")
+
+
+class AgentBusinessRuleToolSettings(BaseCfg):
+    """Business rule tool settings: a timeout only, as there is no job to retry.
+
+    Fractional, because the storage contract declares the timeout as a number: an int here
+    rejects ``0.5`` and fails validation for the whole agent, not just the tool.
+    """
+
+    timeout: Optional[float] = Field(None)
+
+
+class AgentBusinessRuleToolResourceConfig(BaseAgentToolResourceConfig):
+    """Agent business rule tool resource configuration model.
+
+    Standalone, not part of ``AgentProcessToolResourceConfig``: the runtime evaluates the rule
+    through the Business Rules API rather than starting a job, so it has no job-retry settings.
+    """
+
+    type: Literal[AgentToolType.BUSINESS_RULE] = AgentToolType.BUSINESS_RULE
+    output_schema: Dict[str, Any] = Field(EMPTY_SCHEMA, alias="outputSchema")
+    properties: AgentBusinessRuleToolProperties
+    settings: AgentBusinessRuleToolSettings = Field(
+        default_factory=AgentBusinessRuleToolSettings
+    )
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+    argument_properties: Dict[str, AgentToolArgumentProperties] = Field(
+        {}, alias="argumentProperties"
+    )
+
+
 class AgentUnknownToolResourceConfig(BaseAgentToolResourceConfig):
     """Fallback for unknown tool types (parent normalizer sets type='Unknown')."""
 
@@ -1431,6 +1475,7 @@ ToolResourceConfig = Annotated[
         AgentInternalToolResourceConfig,
         AgentIxpExtractionResourceConfig,
         AgentClientSideToolResourceConfig,
+        AgentBusinessRuleToolResourceConfig,
         AgentUnknownToolResourceConfig,  # when parent sets type="Unknown"
     ],
     Field(discriminator="type"),
@@ -1778,6 +1823,25 @@ class AdvancedAgentSettings(BaseCfg):
         return tools
 
 
+class AdvancedSubagent(BaseCfg):
+    """A subagent of an advanced-mode agent (``settings.subagents[]``).
+
+    ``model`` absent means the parent agent's model; ``tools`` absent means every
+    parent tool, while an explicit list names parent tool resource ids. An entry
+    that doesn't parse is logged and dropped by ``AgentSettings``, so it never
+    fails parsing of the agent definition.
+    """
+
+    id: str
+    name: str
+    description: str
+    system_prompt: str | None = Field(None, alias="systemPrompt")
+    model: str | None = None
+    byom_properties: AgentByomProperties | None = Field(None, alias="byomProperties")
+    mode: Literal["isolated", "fork"] = "isolated"
+    tools: list[str] | None = None
+
+
 class AgentSettings(BaseCfg):
     """Agent settings model."""
 
@@ -1789,7 +1853,34 @@ class AgentSettings(BaseCfg):
     max_iterations: Optional[int] = Field(None, alias="maxIterations")
     persona: Optional[str] = Field(None, alias="persona")
     model_settings: Optional[ModelSettings] = Field(None, alias="modelSettings")
+    mode: str | None = None
+    subagents: list[AdvancedSubagent] | None = None
     advanced_agent: Optional[AdvancedAgentSettings] = Field(None, alias="advancedAgent")
+
+    @field_validator("subagents", mode="before")
+    @classmethod
+    def _drop_malformed_subagents(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            logger.warning(
+                "Ignoring settings.subagents: expected a list, got %s",
+                type(value).__name__,
+            )
+            return None
+        subagents: List[AdvancedSubagent] = []
+        for index, entry in enumerate(value):
+            try:
+                subagents.append(AdvancedSubagent.model_validate(entry))
+            except ValidationError as exc:
+                name = entry.get("name") if isinstance(entry, dict) else None
+                logger.warning(
+                    "Ignoring subagent %r at settings.subagents[%d]: %s",
+                    name,
+                    index,
+                    exc.errors(include_url=False),
+                )
+        return subagents
 
     @field_validator("advanced_agent", mode="before")
     @classmethod
@@ -1904,6 +1995,7 @@ class AgentDefinition(BaseModel):
             "internal": "Internal",
             "ixp": "Ixp",
             "clientside": "ClientSide",
+            "businessrule": "BusinessRule",
             "unknown": "Unknown",
         }
         CONTEXT_MODE_MAP = {
