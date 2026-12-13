@@ -10,7 +10,12 @@ from typing import Any
 import pytest
 from uipath_ipc import NamedPipeServerTransport
 
-from tests.cli.utils.supervisor import connect, serve_unix, until
+from tests.cli.utils.supervisor import (  # noqa: F401
+    caplog_reaches_pipe_check_loggers,
+    connect,
+    serve_unix,
+    until,
+)
 from uipath._cli._supervisor import _app, _peers, _process_tree, _worker
 from uipath._cli._supervisor._linux_proc import read_state_and_start
 from uipath._cli._supervisor._peers import PeerCheckedTransport, peer_pid

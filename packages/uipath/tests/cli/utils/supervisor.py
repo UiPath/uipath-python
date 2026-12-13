@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import itertools
 import json
+import logging
 import os
 import re
 import signal
@@ -44,6 +45,34 @@ from uipath._cli._supervisor._linux_proc import (
 from uipath._cli._supervisor._process_tree import server_command
 
 T = TypeVar("T")
+
+_PIPE_CHECK_LOGGERS = (
+    "uipath._cli._supervisor._peers",
+    "uipath._cli._supervisor._app",
+)
+
+
+@pytest.fixture(autouse=True)
+def caplog_reaches_pipe_check_loggers(
+    caplog: pytest.LogCaptureFixture,
+) -> Iterator[None]:
+    """Give caplog the records of the pipe check's loggers whatever ran before.
+
+    The Click CLI leaves the ``uipath`` logger with ``propagate = False``, so
+    records of the loggers below it never reach the root handler caplog uses.
+    """
+    loggers = [logging.getLogger(name) for name in _PIPE_CHECK_LOGGERS]
+    saved = [logger.propagate for logger in loggers]
+    for logger in loggers:
+        logger.propagate = False
+        logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        for logger, propagate in zip(loggers, saved, strict=True):
+            logger.removeHandler(caplog.handler)
+            logger.propagate = propagate
+
 
 HEAVY = (
     "aiohttp",
