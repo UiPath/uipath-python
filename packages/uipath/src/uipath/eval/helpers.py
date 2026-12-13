@@ -96,12 +96,15 @@ class EvalHelpers:
         eval_set_path: str,
         eval_ids: list[str] | None = None,
         input_overrides: dict[str, Any] | None = None,
+        evaluator_ids: list[str] | None = None,
     ) -> tuple[EvaluationSet, str]:
         """Load the evaluation set from file.
 
         Args:
             eval_set_path: Path to the evaluation set file
             eval_ids: Optional list of evaluation IDs to filter
+            evaluator_ids: Optional nonempty subset of referenced evaluator IDs.
+                Applies only to this loaded instance; the saved file is unchanged.
             input_overrides: Optional input field overrides per evaluation ID.
                 For conversational agents, file overrides are applied to attachments
                 before the legacy-to-messages conversion so that overridden IDs
@@ -222,6 +225,33 @@ class EvalHelpers:
             ) from e
         if eval_ids:
             eval_set.extract_selected_evals(eval_ids)
+        if evaluator_ids is not None:
+            if (
+                not isinstance(evaluator_ids, list)
+                or not evaluator_ids
+                or any(
+                    not isinstance(value, str) or not value.strip()
+                    for value in evaluator_ids
+                )
+            ):
+                raise ValueError("evaluator_ids must be a nonempty list of string IDs")
+            selected_ids = set(evaluator_ids)
+            referenced_ids = (
+                {config.ref for config in eval_set.evaluator_configs}
+                if eval_set.evaluator_configs
+                else set(eval_set.evaluator_refs)
+            )
+            unknown_ids = selected_ids - referenced_ids
+            if unknown_ids:
+                raise ValueError(f"Unknown evaluator IDs: {sorted(unknown_ids)}")
+            eval_set.evaluator_configs = [
+                config
+                for config in eval_set.evaluator_configs
+                if config.ref in selected_ids
+            ]
+            eval_set.evaluator_refs = [
+                ref for ref in eval_set.evaluator_refs if ref in selected_ids
+            ]
         return eval_set, resolved_path
 
     @staticmethod
