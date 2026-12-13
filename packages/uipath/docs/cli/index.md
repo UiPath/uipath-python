@@ -529,11 +529,20 @@ Next: analyze_sentiment
 
 Runs an evaluation set against your project. Entry point and eval set are auto-discovered from the project if not passed explicitly. Evaluations run in parallel (see `--workers`) and, unless `--no-report` is passed, results are reported back to Studio Web when `UIPATH_PROJECT_ID` is set.
 
+To select evaluators for a single run, pass a Python-style list of their IDs:
+
+```shell
+uipath eval --evaluator-ids '["output-evaluator-id"]'
+```
+
+The list must be nonempty and contain IDs referenced by the evaluation set. Unknown IDs fail validation. Omitting this option uses all saved evaluators. Selection preserves evaluator weights and does not rewrite the saved evaluation set, so later runs retain their original evaluators.
+
 ### Common flags
 
 | Flag | Purpose |
 |------|---------|
 | `--eval-ids` | Run only a subset of evaluations by id. |
+| `--evaluator-ids` | Use only the specified referenced evaluators for this run. |
 | `--workers` | Parallel workers for running evaluations (default 1). |
 | `--no-report` | Skip reporting results back to UiPath. |
 | `--enable-mocker-cache` | Cache LLM mocker responses across runs. |

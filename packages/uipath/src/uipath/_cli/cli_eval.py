@@ -225,6 +225,12 @@ def _discover_eval_sets() -> list[Path]:
 @click.argument("eval_set", required=False)
 @click.option("--eval-ids", cls=LiteralOption, default="[]")
 @click.option(
+    "--evaluator-ids",
+    cls=LiteralOption,
+    default="None",
+    help="Run only these referenced evaluator IDs (a nonempty list); omitted runs all saved evaluators.",
+)
+@click.option(
     "--eval-set-run-id",
     required=False,
     type=str,
@@ -319,6 +325,7 @@ def eval(
     input_overrides: dict[str, Any],
     resume: bool,
     verbose: bool,
+    evaluator_ids: list[str] | None = None,
 ) -> None:
     """Run an evaluation set against the agent.
 
@@ -326,6 +333,7 @@ def eval(
         entrypoint: Path to the agent script to evaluate (optional, will auto-discover if not specified)
         eval_set: Path to the evaluation set JSON file (optional, will auto-discover if not specified)
         eval_ids: Optional list of evaluation IDs
+        evaluator_ids: Optional nonempty subset of referenced evaluator IDs
         eval_set_run_id: Custom evaluation set run ID (optional, will generate UUID if not specified)
         workers: Number of parallel workers for running evaluations
         no_report: Do not report the evaluation results
@@ -426,7 +434,10 @@ def eval(
                         # Load eval set and resolve the path
                         loaded_eval_set, resolved_eval_set_path = (
                             EvalHelpers.load_eval_set(
-                                eval_set_path, eval_ids, input_overrides=input_overrides
+                                eval_set_path,
+                                eval_ids,
+                                input_overrides=input_overrides,
+                                evaluator_ids=evaluator_ids,
                             )
                         )
 
