@@ -1,19 +1,21 @@
 import inspect
 import json
 import logging
+import mimetypes
 import os
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import IntEnum, StrEnum
 from functools import lru_cache
 from os import environ as env
 from typing import Any, Dict, List, Optional, TypeVar
 
 from opentelemetry import context as context_api
+from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
-from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, ConfigDict, Field
+from opentelemetry.trace import StatusCode, format_span_id
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from uipath.core.serialization import serialize_json
 
 from uipath.platform.constants import (
@@ -28,6 +30,20 @@ from uipath.platform.constants import (
 )
 
 from ._reference_context import ReferenceContextAccessor
+
+
+def _utc_iso(moment: datetime) -> str:
+    """ISO 8601 in UTC with a ``Z`` suffix, whatever the machine's time zone."""
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _utc_iso_from_ns(epoch_ns: int) -> str:
+    """An OTEL timestamp (nanoseconds since the epoch) as `_utc_iso`."""
+    return _utc_iso(datetime.fromtimestamp(epoch_ns / 1e9, tz=timezone.utc))
+
+
+def _utc_now_iso() -> str:
+    return _utc_iso(datetime.now(timezone.utc))
 
 
 def _inject_reference_hierarchy(span: Span) -> None:
@@ -222,6 +238,15 @@ class SpanAttachment(BaseModel):
         default=AttachmentDirection.NONE, alias="direction"
     )
 
+    @model_validator(mode="after")
+    def _default_blank_mime_type(self) -> "SpanAttachment":
+        # The traces API rejects the whole span when an attachment has no MIME type.
+        if not self.mime_type.strip():
+            self.mime_type = (
+                mimetypes.guess_type(self.file_name)[0] or "application/octet-stream"
+            )
+        return self
+
 
 @dataclass
 class UiPathSpan:
@@ -236,15 +261,15 @@ class UiPathSpan:
     name: str
     attributes: str | Dict[str, Any]  # Support both str (legacy) and dict (optimized)
     parent_id: Optional[str] = None  # 16-char hex (OTEL span ID format)
-    start_time: str = field(default_factory=lambda: datetime.now().isoformat())
+    start_time: str = field(default_factory=_utc_now_iso)
     # None means the span has not ended yet. Serialized as null — the LLMOps v3
     # ingest contract (SpanV3Req.EndTime) is nullable, and downstream consumers
     # (traceview UI, Insights OTLP export) rely on "EndTime set" meaning "span
     # ended": fabricating a value here makes in-progress snapshots look terminal.
     end_time: Optional[str] = None
     status: SpanStatus = SpanStatus.OK
-    created_at: str = field(default_factory=lambda: datetime.now().isoformat() + "Z")
-    updated_at: str = field(default_factory=lambda: datetime.now().isoformat() + "Z")
+    created_at: str = field(default_factory=_utc_now_iso)
+    updated_at: str = field(default_factory=_utc_now_iso)
     # Default to None (not "") when unset; to_dict() then omits these keys
     # entirely. The v3 ingest endpoint binds them to Guid fields: "" crashes the
     # serializer, and even null fails for the required OrganizationId/FolderKey.
@@ -372,6 +397,23 @@ class _SpanUtils:
             raise ValueError(f"Invalid span ID format: {value}")
 
     @staticmethod
+    def current_span() -> trace.Span:
+        from uipath.core.tracing.span_utils import UiPathSpanUtils
+
+        return UiPathSpanUtils.get_external_current_span() or trace.get_current_span()
+
+    @staticmethod
+    def current_span_id() -> Optional[str]:
+        try:
+            span_context = _SpanUtils.current_span().get_span_context()
+            span_id = span_context.span_id
+            if span_context.is_valid and isinstance(span_id, int) and span_id:
+                return format_span_id(span_id)
+        except Exception:
+            logger.debug("Could not read the current span id", exc_info=True)
+        return None
+
+    @staticmethod
     def otel_span_to_uipath_span(
         otel_span: ReadableSpan,
         custom_trace_id: Optional[str] = None,
@@ -387,6 +429,8 @@ class _SpanUtils:
         """
         # Extract the context information from the OTel span
         span_context = otel_span.get_span_context()
+        if span_context is None:
+            raise ValueError(f"Span {otel_span.name!r} has no span context")
 
         # Convert to OTEL hex format (32 chars for trace_id, 16 chars for span_id)
         trace_id = format(span_context.trace_id, "032x")
@@ -542,18 +586,14 @@ class _SpanUtils:
                 pass
 
         # Create UiPathSpan from OpenTelemetry span
-        start_time = datetime.fromtimestamp(
-            (otel_span.start_time or 0) / 1e9
-        ).isoformat()
+        start_time = _utc_iso_from_ns(otel_span.start_time or 0)
 
         # A live (not-yet-ended) OTel span has end_time None — preserve that rather
         # than stamping now(): a fabricated EndTime makes in-progress upserts
         # (upsert_span RUNNING → OK lifecycle) indistinguishable from ended spans.
         end_time_str = None
         if otel_span.end_time is not None:
-            end_time_str = datetime.fromtimestamp(
-                (otel_span.end_time or 0) / 1e9
-            ).isoformat()
+            end_time_str = _utc_iso_from_ns(otel_span.end_time or 0)
 
         return UiPathSpan(
             id=span_id,

@@ -1,11 +1,26 @@
 """W3C-style trace context headers for LLM Gateway requests."""
 
 from opentelemetry import trace
-from uipath.core.feature_flags import FeatureFlags
 from uipath.core.tracing.span_utils import UiPathSpanUtils
 
 from ..common._config import UiPathConfig
+from ..common._reference_context import ReferenceContextAccessor
 from ..common._span_utils import _SpanUtils, resolve_project_id
+
+
+def _current_agent_reference_id() -> str | None:
+    """The innermost agent in the ambient reference context.
+
+    The agent run pushes the id it stamps as its spans' ReferenceId, so a run with
+    no project id configured (a local run) still names its agent to the server.
+    """
+    ctx = ReferenceContextAccessor.get()
+    if not ctx:
+        return None
+    for entry in reversed(ctx.entries):
+        if entry.service_type == "agent":
+            return entry.reference_id
+    return None
 
 
 def build_trace_context_headers(
@@ -21,12 +36,9 @@ def build_trace_context_headers(
         extra_baggage: Additional baggage entries (e.g. ``["source=agents"]``)
             that callers can inject alongside the platform-level entries.
 
-    Returns an empty dict when the ``EnableTraceContextHeaders`` feature flag
-    is not enabled, or when no active span is present.
+    Returns an empty dict when there is no active span and no platform-level
+    baggage to send.
     """
-    if not FeatureFlags.is_flag_enabled("EnableTraceContextHeaders"):
-        return {}
-
     headers: dict[str, str] = {}
     llmops_span = UiPathSpanUtils.get_external_current_span()
     span = llmops_span or trace.get_current_span()
@@ -46,7 +58,7 @@ def build_trace_context_headers(
     baggage_parts: list[str] = list(extra_baggage) if extra_baggage else []
     if folder_key := UiPathConfig.folder_key:
         baggage_parts.append(f"folderKey={folder_key}")
-    if agent_id := resolve_project_id():
+    if agent_id := resolve_project_id() or _current_agent_reference_id():
         baggage_parts.append(f"agentId={agent_id}")
     if process_uuid := UiPathConfig.process_uuid:
         baggage_parts.append(f"processKey={process_uuid}")

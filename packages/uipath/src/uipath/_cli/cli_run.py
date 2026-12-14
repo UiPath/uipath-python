@@ -1,4 +1,3 @@
-import asyncio
 from typing import Any
 
 import click
@@ -9,7 +8,10 @@ from uipath._cli._debug._bridge import ConsoleDebugBridge
 from uipath._cli._utils._common import read_resource_overwrites_from_file
 from uipath._cli._utils._debug import setup_debugging
 from uipath._cli._utils._tracing import create_trace_manager
+from uipath._utils._dispose import dispose_all
+from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
+from uipath.eval.mocks._simulation_model import get_agent_max_tokens
 from uipath.platform.common import (
     ExecutionSourceContext,
     ResourceOverwritesContext,
@@ -35,6 +37,7 @@ from uipath.tracing import (
 )
 
 from ._errors import EntrypointDiscoveryException
+from ._execution_control import run_execution_loop
 from ._governance_bootstrap import GovernanceBootstrap, resolve_governance
 from ._run_telemetry import RunTelemetry
 from ._telemetry import track_command
@@ -124,7 +127,7 @@ class _RunDiscoveryError(EntrypointDiscoveryException):
     help="Named pipe to stream this job's logs and result over uipath-ipc instead of writing them to files.",
 )
 @track_command("run")
-def run(
+def run(  # NOSONAR: one parameter per click option
     entrypoint: str | None,
     input: str | None,
     resume: bool,
@@ -237,12 +240,14 @@ def run(
                     ),
                 ):
                     with ExecutionSourceContext(ctx.execution_source), ctx:
+                        factory_runtime: UiPathRuntimeProtocol | None = None
                         base_runtime: UiPathRuntimeProtocol | None = None
                         runtime: UiPathRuntimeProtocol | None = None
                         chat_runtime: UiPathRuntimeProtocol | None = None
                         factory: UiPathRuntimeFactoryProtocol | None = None
                         governance_bootstrap: GovernanceBootstrap | None = None
                         run_telemetry: RunTelemetry | None = None
+                        failure: BaseException | None = None
                         try:
                             factory = UiPathRuntimeFactoryRegistry.get(context=ctx)
 
@@ -293,11 +298,12 @@ def run(
                                     governance_bootstrap.evaluator
                                 )
 
-                            base_runtime = await factory.new_runtime(
+                            factory_runtime = await factory.new_runtime(
                                 resolved_entrypoint,
                                 governance_runtime_id,
                                 **new_runtime_kwargs,
                             )
+                            base_runtime = factory_runtime
 
                             if governance_bootstrap is not None:
                                 base_runtime = governance_bootstrap.wrap_runtime(
@@ -305,6 +311,15 @@ def run(
                                     agent_name=resolved_entrypoint,
                                     runtime_id=governance_runtime_id,
                                 )
+
+                            base_runtime = await wrap_with_managed_workspace(
+                                base_runtime,
+                                factory=factory,
+                                settings=factory_settings,
+                                runtime_id=governance_runtime_id,
+                                job_id=ctx.job_id,
+                                conversation_id=ctx.conversation_id,
+                            )
 
                             runtime = base_runtime
 
@@ -316,7 +331,9 @@ def run(
                                         "model"
                                     )
                                 mocking_context = build_mocking_context(
-                                    simulation_config, agent_model
+                                    simulation_config,
+                                    agent_model,
+                                    get_agent_max_tokens(schema),
                                 )
                                 if mocking_context:
                                     runtime = UiPathMockRuntime(
@@ -350,25 +367,33 @@ def run(
                             if run_telemetry is not None:
                                 run_telemetry.finished(ctx.result)
                         except Exception as e:
+                            failure = e
                             if run_telemetry is not None:
                                 run_telemetry.failed(e)
                             raise
+                        except BaseException as e:
+                            failure = e
+                            raise
                         finally:
                             try:
-                                if chat_runtime:
-                                    await chat_runtime.dispose()
-                                if runtime is not None and runtime is not base_runtime:
-                                    await runtime.dispose()
-                                if base_runtime is not None:
-                                    await base_runtime.dispose()
+                                await dispose_all(
+                                    chat_runtime,
+                                    runtime if runtime is not base_runtime else None,
+                                    base_runtime,
+                                    factory_runtime
+                                    if governance_bootstrap is not None
+                                    and base_runtime is not factory_runtime
+                                    else None,
+                                    factory,
+                                    error=failure,
+                                    result=ctx.result,
+                                )
+                            finally:
                                 if governance_bootstrap is not None:
                                     governance_bootstrap.dispose()
-                                if factory:
-                                    await factory.dispose()
-                            finally:
                                 trace_manager.shutdown()
 
-            asyncio.run(execute())
+            run_execution_loop(execute())
 
         except _RunDiscoveryError as e:
             click.echo("\n".join(e.get_usage_help()))
@@ -378,7 +403,7 @@ def run(
                     "uipath.json spec:",
                     "https://github.com/UiPath/uipath-python/blob/main/packages/uipath/specs/uipath.spec.md",
                 )
-            return
+            click.get_current_context().exit(1)
         except UiPathRuntimeError as e:
             console.error(f"{e.error_info.title} - {e.error_info.detail}")
         except Exception as e:

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from typing import Any, cast, get_args
 
 import click
@@ -10,8 +11,11 @@ from uipath._cli._debug._bridge import DebugAttachMode, get_debug_bridge
 from uipath._cli._utils._debug import setup_debugging
 from uipath._cli._utils._studio_project import StudioClient
 from uipath._cli._utils._tracing import create_trace_manager
+from uipath._utils._dispose import dispose_all
+from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
 from uipath.eval.mocks._mock_runtime import load_simulation_config
+from uipath.eval.mocks._simulation_model import get_agent_max_tokens
 from uipath.platform.common import (
     ExecutionSourceContext,
     ResourceOverwritesContext,
@@ -28,6 +32,7 @@ from uipath.runtime.chat import UiPathChatProtocol, UiPathChatRuntime
 from uipath.runtime.debug import UiPathDebugProtocol, UiPathDebugRuntime
 from uipath.tracing import LiveTrackingSpanProcessor, LlmOpsHttpExporter
 
+from ._execution_control import run_execution_loop
 from ._governance_bootstrap import GovernanceBootstrap, resolve_governance
 from ._run_telemetry import RunTelemetry
 from ._telemetry import track_command
@@ -156,6 +161,7 @@ def debug(
                     factory: UiPathRuntimeFactoryProtocol | None = None
                     governance_bootstrap: GovernanceBootstrap | None = None
                     run_telemetry: RunTelemetry | None = None
+                    failure: BaseException | None = None
 
                     try:
                         trigger_poll_interval: float = 5.0
@@ -215,76 +221,112 @@ def debug(
                                 new_runtime_kwargs["evaluator"] = (
                                     governance_bootstrap.evaluator
                                 )
-                            runtime = await factory.new_runtime(
+                            factory_runtime = await factory.new_runtime(
                                 entrypoint,
                                 governance_runtime_id,
                                 **new_runtime_kwargs,
                             )
+                            runtime: UiPathRuntimeProtocol = factory_runtime
 
-                            if governance_bootstrap is not None:
-                                runtime = governance_bootstrap.wrap_runtime(
+                            debug_runtime: UiPathDebugRuntime | None = None
+                            delegate_runtime: (
+                                UiPathDebugRuntime | UiPathMockRuntime | None
+                            ) = None
+                            run_failure: BaseException | None = None
+                            try:
+                                if governance_bootstrap is not None:
+                                    runtime = governance_bootstrap.wrap_runtime(
+                                        runtime,
+                                        agent_name=entrypoint,
+                                        runtime_id=governance_runtime_id,
+                                    )
+
+                                runtime = await wrap_with_managed_workspace(
                                     runtime,
-                                    agent_name=entrypoint,
+                                    factory=factory,
+                                    settings=factory_settings,
                                     runtime_id=governance_runtime_id,
+                                    job_id=ctx.job_id,
+                                    conversation_id=ctx.conversation_id,
                                 )
 
-                            delegate = runtime
-                            if ctx.conversation_id and ctx.exchange_id:
-                                chat_bridge: UiPathChatProtocol = get_chat_bridge(
-                                    context=ctx
-                                )
-                                chat_runtime = UiPathChatRuntime(
-                                    delegate=delegate, chat_bridge=chat_bridge
-                                )
-                                delegate = chat_runtime
+                                delegate = runtime
+                                if ctx.conversation_id and ctx.exchange_id:
+                                    chat_bridge: UiPathChatProtocol = get_chat_bridge(
+                                        context=ctx
+                                    )
+                                    chat_runtime = UiPathChatRuntime(
+                                        delegate=delegate, chat_bridge=chat_bridge
+                                    )
+                                    delegate = chat_runtime
 
-                            debug_runtime = UiPathDebugRuntime(
-                                delegate=delegate,
-                                debug_bridge=debug_bridge,
-                                trigger_poll_interval=trigger_poll_interval,
-                            )
-
-                            # Build mocking context with agent model for simulations
-                            schema = await runtime.get_schema()
-                            agent_model = None
-                            if schema.metadata and "settings" in schema.metadata:
-                                agent_model = schema.metadata["settings"].get("model")
-
-                            delegate_runtime: UiPathDebugRuntime | UiPathMockRuntime = (
-                                debug_runtime
-                            )
-                            if simulation_config:
-                                mocking_context = build_mocking_context(
-                                    simulation_config, agent_model
+                                debug_runtime = UiPathDebugRuntime(
+                                    delegate=delegate,
+                                    debug_bridge=debug_bridge,
+                                    trigger_poll_interval=trigger_poll_interval,
                                 )
-                                if mocking_context:
+
+                                # Build mocking context with agent model for simulations
+                                schema = await runtime.get_schema()
+                                agent_model = None
+                                if schema.metadata and "settings" in schema.metadata:
+                                    agent_model = schema.metadata["settings"].get(
+                                        "model"
+                                    )
+                                agent_max_tokens = get_agent_max_tokens(schema)
+
+                                delegate_runtime = debug_runtime
+                                if simulation_config:
+                                    mocking_context = build_mocking_context(
+                                        simulation_config, agent_model, agent_max_tokens
+                                    )
+                                    if mocking_context:
+                                        delegate_runtime = UiPathMockRuntime(
+                                            delegate=debug_runtime,
+                                            mocking_context=mocking_context,
+                                        )
+                                else:
+                                    mocking_context = load_simulation_config(
+                                        agent_model=agent_model,
+                                        agent_max_tokens=agent_max_tokens,
+                                    )
                                     delegate_runtime = UiPathMockRuntime(
                                         delegate=debug_runtime,
                                         mocking_context=mocking_context,
                                     )
-                            else:
-                                mocking_context = load_simulation_config(
-                                    agent_model=agent_model
-                                )
-                                delegate_runtime = UiPathMockRuntime(
-                                    delegate=debug_runtime,
-                                    mocking_context=mocking_context,
-                                )
 
-                            try:
                                 ctx.result = await delegate_runtime.execute(
                                     ctx.get_input(),
                                     options=UiPathExecuteOptions(resume=resume),
                                 )
+                            except BaseException as e:
+                                run_failure = e
+                                raise
                             finally:
-                                if delegate_runtime is not debug_runtime:
-                                    await delegate_runtime.dispose()
-                                await debug_runtime.dispose()
-                                if chat_runtime:
-                                    await chat_runtime.dispose()
-                                await runtime.dispose()
+                                await dispose_all(
+                                    delegate_runtime
+                                    if delegate_runtime is not debug_runtime
+                                    else None,
+                                    debug_runtime,
+                                    chat_runtime,
+                                    runtime,
+                                    factory_runtime
+                                    if governance_bootstrap is not None
+                                    and runtime is not factory_runtime
+                                    else None,
+                                    error=run_failure,
+                                    result=ctx.result,
+                                )
 
                         if project_id := UiPathConfig.project_id:
+                            # The overrides Studio Web returns are keyed by the
+                            # bindings it is sent, which are derived from
+                            # uipath_resources.py.
+                            from .cli_resources import regenerate_bindings
+
+                            await asyncio.to_thread(
+                                regenerate_bindings, os.getcwd(), via_logger=True
+                            )
                             studio_client = StudioClient(project_id)
 
                             async with ResourceOverwritesContext(
@@ -300,19 +342,22 @@ def debug(
                         if run_telemetry is not None:
                             run_telemetry.finished(ctx.result)
                     except Exception as e:
+                        failure = e
                         if run_telemetry is not None:
                             run_telemetry.failed(e)
                         raise
+                    except BaseException as e:
+                        failure = e
+                        raise
                     finally:
                         try:
+                            await dispose_all(factory, error=failure, result=ctx.result)
+                        finally:
                             if governance_bootstrap is not None:
                                 governance_bootstrap.dispose()
-                            if factory:
-                                await factory.dispose()
-                        finally:
                             trace_manager.shutdown()
 
-            asyncio.run(execute_debug_runtime())
+            run_execution_loop(execute_debug_runtime())
         except Exception as e:
             console.error(
                 f"Error occurred: {e or 'Execution failed'}", include_traceback=True

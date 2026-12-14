@@ -8,10 +8,11 @@ from uipath.platform.common.retry import (
     extract_retry_after_from_chain,
     is_retryable_platform_exception,
     is_retryable_response,
+    is_retryable_unless_read_timeout,
     parse_retry_after,
     platform_wait_strategy,
 )
-from uipath.platform.errors import EnrichedException
+from uipath.platform.errors import BucketFileReadError, EnrichedException
 
 
 class TestParseRetryAfter:
@@ -153,6 +154,17 @@ class TestIsRetryablePlatformException:
         err = httpx.ConnectError("[Errno 104] Connection reset by peer")
         assert is_retryable_platform_exception(err) is True
 
+    def test_bucket_file_read_error(self):
+        """The request sending the file was cut short, so it can be sent again."""
+        err = BucketFileReadError("loan-123.pdf")
+        err.__cause__ = httpx.ReadError("connection reset")
+        assert is_retryable_platform_exception(err) is True
+
+    def test_read_error_not_retryable(self):
+        """The service may have the request: only a source read failure retries."""
+        err = httpx.ReadError("connection reset")
+        assert is_retryable_platform_exception(err) is False
+
     def test_enriched_408(self):
         http_err = _make_http_status_error(408)
         err = EnrichedException(http_err)
@@ -199,6 +211,32 @@ class TestIsRetryablePlatformException:
 
     def test_unrelated_exception_not_retryable(self):
         assert is_retryable_platform_exception(ValueError("nope")) is False
+
+
+class TestIsRetryableUnlessReadTimeout:
+    def test_read_timeout_not_retryable(self):
+        err = httpx.ReadTimeout("The read operation timed out")
+        assert is_retryable_unless_read_timeout(err) is False
+
+    def test_connect_timeout_still_retryable(self):
+        err = httpx.ConnectTimeout("timed out")
+        assert is_retryable_unless_read_timeout(err) is True
+
+    def test_pool_timeout_still_retryable(self):
+        err = httpx.PoolTimeout("timed out")
+        assert is_retryable_unless_read_timeout(err) is True
+
+    def test_connect_error_still_retryable(self):
+        err = httpx.ConnectError("[Errno 104] Connection reset by peer")
+        assert is_retryable_unless_read_timeout(err) is True
+
+    def test_enriched_429_still_retryable(self):
+        err = EnrichedException(_make_http_status_error(429))
+        assert is_retryable_unless_read_timeout(err) is True
+
+    def test_enriched_400_not_retryable(self):
+        err = EnrichedException(_make_http_status_error(400))
+        assert is_retryable_unless_read_timeout(err) is False
 
 
 class TestIsRetryableResponse:

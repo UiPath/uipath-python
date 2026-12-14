@@ -6,10 +6,16 @@ and platform-specific retry strategy for BaseService.
 
 import random
 
-from httpx import ConnectError, HTTPStatusError, Response, TimeoutException
+from httpx import (
+    ConnectError,
+    HTTPStatusError,
+    ReadTimeout,
+    Response,
+    TimeoutException,
+)
 from tenacity import RetryCallState
 
-from ..errors import EnrichedException
+from ..errors import BucketFileReadError, EnrichedException
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 502, 503, 504, 524})
 NON_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 413, 422})
@@ -70,9 +76,26 @@ def is_retryable_platform_exception(exception: BaseException) -> bool:
     # A failed connect never sent the request, so any method is safe to retry.
     if isinstance(exception, (ConnectError, TimeoutException)):
         return True
+    # Reading the bucket file the request was sending failed, so the request
+    # was not sent in full: sending it again is safe, and sends the whole file
+    # from a new download.
+    if isinstance(exception, BucketFileReadError):
+        return True
     if isinstance(exception, EnrichedException):
         return exception.status_code in RETRYABLE_STATUS_CODES
     return False
+
+
+def is_retryable_unless_read_timeout(exception: BaseException) -> bool:
+    """Like is_retryable_platform_exception, but never retries a read timeout.
+
+    A read timeout means the request was sent and the service may still be
+    working on it. For a slow call that is not idempotent, sending it again
+    starts the same work a second time.
+    """
+    if isinstance(exception, ReadTimeout):
+        return False
+    return is_retryable_platform_exception(exception)
 
 
 def is_retryable_response(response: Response) -> bool:

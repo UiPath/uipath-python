@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 import pytest
@@ -22,6 +22,7 @@ from uipath.platform.common._reference_context import (
 from uipath.platform.common._span_utils import (
     _SOURCE_BY_INT,
     ExecutionType,
+    SpanAttachment,
     SpanSource,
     SpanStatus,
     VerbosityLevel,
@@ -213,6 +214,14 @@ class TestOTelToUiPathSpan:
         ) in self.ATTRIBUTE_FIELD_MAP:
             assert getattr(uipath_span, span_field) == expected_output, span_field
             assert span_dict[top_level_key] == expected_output, top_level_key
+
+    def test_missing_span_context_raises(self) -> None:
+        mock_span = Mock(spec=OTelSpan)
+        mock_span.get_span_context.return_value = None
+        mock_span.name = "no-context-span"
+
+        with pytest.raises(ValueError, match="no-context-span"):
+            _SpanUtils.otel_span_to_uipath_span(mock_span)
 
     @patch.dict(os.environ, {"UIPATH_ORGANIZATION_ID": "test-org"})
     def test_verbosity_level_omitted_when_unset(self) -> None:
@@ -1245,3 +1254,92 @@ class TestLiveSpanEndTime:
 
         assert uipath_span.end_time is not None
         assert uipath_span.to_dict()["EndTime"] == uipath_span.end_time
+
+
+class TestSpanTimestampsUtc:
+    """Span times are written in UTC with a ``Z``, whatever the machine's time zone.
+
+    They used to be the machine's local time (StartTime/EndTime with no offset,
+    CreatedAt/UpdatedAt with a ``Z`` that claimed UTC), which the server stores as
+    UTC: a run on a UTC+2 machine landed two hours in the future.
+    """
+
+    # 2026-01-01T00:00:00Z
+    _EPOCH_NS = 1_767_225_600 * 1_000_000_000
+
+    @patch.dict(os.environ, {"UIPATH_ORGANIZATION_ID": "test-org"})
+    def test_start_and_end_time_are_utc(self) -> None:
+        mock_span = _make_otel_span({})
+        mock_span.start_time = self._EPOCH_NS
+        mock_span.end_time = self._EPOCH_NS + 1_500_000_000
+
+        span_dict = _SpanUtils.otel_span_to_uipath_span(mock_span).to_dict()
+
+        assert span_dict["StartTime"] == "2026-01-01T00:00:00Z"
+        assert span_dict["EndTime"] == "2026-01-01T00:00:01.500000Z"
+
+    def test_default_timestamps_are_utc(self) -> None:
+        before = datetime.now(timezone.utc)
+        span = UiPathSpan(id="0" * 16, trace_id="0" * 32, name="span", attributes={})
+        after = datetime.now(timezone.utc)
+
+        for value in (span.start_time, span.created_at, span.updated_at):
+            assert value.endswith("Z")
+            assert "+" not in value
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            assert before <= parsed <= after
+
+
+class TestSpanAttachmentMimeType:
+    @pytest.mark.parametrize(
+        ("file_name", "mime_type", "expected"),
+        [
+            ("report.pdf", "", "application/pdf"),
+            ("client.ovpn", "", "application/octet-stream"),
+            ("client.ovpn", "   ", "application/octet-stream"),
+            ("", "", "application/octet-stream"),
+            ("client.ovpn", "text/plain", "text/plain"),
+        ],
+    )
+    def test_blank_mime_type_is_replaced(self, file_name, mime_type, expected):
+        attachment = SpanAttachment(
+            id="0f877427-f8ab-457e-1df3-08df4715cc29",
+            file_name=file_name,
+            mime_type=mime_type,
+        )
+
+        assert attachment.mime_type == expected
+
+    def test_span_with_untyped_attachment_serializes_a_mime_type(self):
+        mock_span = Mock(spec=OTelSpan)
+        mock_span.get_span_context.return_value = SpanContext(
+            trace_id=0x123456789ABCDEF0123456789ABCDEF0,
+            span_id=0x0123456789ABCDEF,
+            is_remote=False,
+        )
+        mock_span.name = "Agent run - Agent"
+        mock_span.parent = None
+        mock_span.status.status_code = StatusCode.OK
+        mock_span.attributes = {
+            "attachments": json.dumps(
+                [
+                    {
+                        "id": "81584504-38b3-406b-1df4-08df4715cc29",
+                        "fileName": "test-client-1.ovpn",
+                        "mimeType": "",
+                        "provider": 0,
+                        "direction": 1,
+                    }
+                ]
+            )
+        }
+        mock_span.events = []
+        mock_span.links = []
+        mock_span.start_time = int(datetime.now().timestamp() * 1e9)
+        mock_span.end_time = mock_span.start_time + 1_000_000
+
+        payload = _SpanUtils.otel_span_to_uipath_span(mock_span).to_dict()
+
+        assert [att["MimeType"] for att in payload["Attachments"]] == [
+            "application/octet-stream"
+        ]

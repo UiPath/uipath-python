@@ -6,10 +6,13 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from uipath.agent.models.agent import (
+    AdvancedAgentSettings,
+    AdvancedSubagent,
     AgentA2aResourceConfig,
     AgentBooleanOperator,
     AgentBooleanRule,
     AgentBuiltInValidatorGuardrail,
+    AgentBusinessRuleToolResourceConfig,
     AgentClientSideToolResourceConfig,
     AgentContextResourceConfig,
     AgentContextRetrievalMode,
@@ -4866,6 +4869,125 @@ class TestAgentModelSettings:
         assert settings.model_dump(by_alias=True)["modelSettings"] == native
 
 
+class TestAdvancedAgentSettings:
+    """settings.advancedAgent carries the advanced harness's built-in tool choices."""
+
+    def _agent_settings(self, **extra: Any) -> dict[str, Any]:
+        return {
+            "engine": "basic-v2",
+            "model": "anthropic.claude-opus-4-6-v1",
+            "maxTokens": 49047,
+            "temperature": 0.63,
+            "mode": "advanced",
+            **extra,
+        }
+
+    def _built_in_tools(self, built_in_tools: Any) -> Any:
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent={"builtInTools": built_in_tools})
+        )
+        assert settings.advanced_agent is not None
+        return settings.advanced_agent.built_in_tools
+
+    def test_absent_advanced_agent_is_none(self):
+        settings = AgentSettings.model_validate(self._agent_settings())
+        assert settings.advanced_agent is None
+
+    @pytest.mark.parametrize(
+        "advanced_agent",
+        [{}, {"builtInTools": None}, {"builtInTools": ["task", "ls"]}],
+        ids=["absent", "null", "not-an-object"],
+    )
+    def test_built_in_tools_without_a_map_is_none(self, advanced_agent: Any):
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent=advanced_agent)
+        )
+        assert settings.advanced_agent is not None
+        assert settings.advanced_agent.built_in_tools is None
+
+    def test_empty_built_in_tools_is_kept_empty(self):
+        assert self._built_in_tools({}) == {}
+
+    def test_contract_round_trips_by_alias(self):
+        advanced_agent = {
+            "builtInTools": {
+                "read_file": {"enabled": True, "config": {}},
+                "delete": {"enabled": False, "config": {}},
+                "eval": {"enabled": True, "config": {"timeoutSeconds": 5}},
+                "move_file": {"enabled": True, "config": {}},
+            },
+        }
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent=advanced_agent)
+        )
+        assert settings.advanced_agent is not None
+        tools = settings.advanced_agent.built_in_tools
+        assert tools is not None
+        assert tools["eval"].enabled is True
+        assert tools["eval"].config == {"timeoutSeconds": 5}
+        assert tools["delete"].enabled is False
+        dumped = settings.model_dump(by_alias=True)["advancedAgent"]
+        assert dumped == advanced_agent
+
+    def test_tool_without_enabled_is_off(self):
+        tools = self._built_in_tools({"write_file": {}})
+        assert tools["write_file"].enabled is False
+        assert tools["write_file"].config == {}
+
+    def test_malformed_tool_entry_is_dropped_and_others_kept(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            tools = self._built_in_tools(
+                {
+                    "task": True,
+                    "grep": {"enabled": "maybe"},
+                    "ls": {"enabled": True},
+                }
+            )
+        assert set(tools) == {"ls"}
+        assert "task" in caplog.text
+        assert "grep" in caplog.text
+
+    @pytest.mark.parametrize("advanced_agent", ["x", ["task"], 5])
+    def test_malformed_advanced_agent_is_ignored(
+        self, advanced_agent: Any, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            settings = AgentSettings.model_validate(
+                self._agent_settings(advancedAgent=advanced_agent)
+            )
+        assert settings.advanced_agent is None
+        assert "advancedAgent" in caplog.text
+
+    @pytest.mark.parametrize("config", [None, "fork", ["mode"]])
+    def test_malformed_config_keeps_the_tool(
+        self, config: Any, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            tools = self._built_in_tools({"task": {"enabled": True, "config": config}})
+        assert tools["task"].enabled is True
+        assert tools["task"].config == {}
+        assert "config" in caplog.text
+
+    @pytest.mark.parametrize("enabled", ["yes", "true", 1])
+    def test_a_non_boolean_enabled_drops_the_tool(self, enabled: Any):
+        tools = self._built_in_tools({"task": {"enabled": enabled}})
+        assert "task" not in tools
+
+    def test_a_settings_object_is_kept(self):
+        advanced_agent = AdvancedAgentSettings.model_validate(
+            {"builtInTools": {"ls": {"enabled": True}}}
+        )
+        settings = AgentSettings.model_validate(
+            self._agent_settings(advancedAgent=advanced_agent)
+        )
+        assert settings.advanced_agent is not None
+        tools = settings.advanced_agent.built_in_tools
+        assert tools is not None
+        assert tools["ls"].enabled is True
+
+
 class TestSearchDuringIngestion:
     """settings.searchDuringIngestion opts a context resource into mid-ingestion search."""
 
@@ -5255,3 +5377,275 @@ class TestConversationalAgentToolSettings:
         (reparsed,) = AgentDefinition.model_validate(dumped).resources
         assert isinstance(reparsed, AgentConversationalAgentToolResourceConfig)
         assert reparsed.settings.conversation_mode == "multiple"
+
+
+class TestAdvancedSubagents:
+    """``settings.mode`` and ``settings.subagents`` as written by Agent Builder."""
+
+    base = {"engine": "basic-v1", "model": "gpt-4o", "maxTokens": 100, "temperature": 0}
+
+    def test_absent_mode_and_subagents_are_none(self):
+        settings = AgentSettings.model_validate(self.base)
+        assert settings.mode is None
+        assert settings.subagents is None
+
+    def test_empty_list_is_kept_distinct_from_absent(self):
+        settings = AgentSettings.model_validate(
+            {**self.base, "mode": "advanced", "subagents": []}
+        )
+        assert settings.mode == "advanced"
+        assert settings.subagents == []
+
+    def test_parses_a_subagent_by_alias_with_defaults(self):
+        settings = AgentSettings.model_validate(
+            {
+                **self.base,
+                "mode": "advanced",
+                "subagents": [
+                    {"id": "s1", "name": "general-purpose", "description": "Anything"}
+                ],
+            }
+        )
+        assert settings.subagents is not None
+        (subagent,) = settings.subagents
+        assert isinstance(subagent, AdvancedSubagent)
+        assert subagent.mode == "isolated"
+        assert subagent.tools is None
+        assert subagent.model is None
+        assert subagent.system_prompt is None
+        assert subagent.byom_properties is None
+
+    def test_parses_a_fully_configured_subagent(self):
+        subagent = AdvancedSubagent.model_validate(
+            {
+                "id": "s2",
+                "name": "researcher",
+                "description": "Reads files",
+                "systemPrompt": "Be brief",
+                "model": "gpt-4o-mini",
+                "byomProperties": {
+                    "connectionId": "c1",
+                    "connectorKey": "uipath-openai",
+                },
+                "mode": "fork",
+                "tools": ["tool-1"],
+            }
+        )
+        assert subagent.system_prompt == "Be brief"
+        assert subagent.mode == "fork"
+        assert subagent.tools == ["tool-1"]
+        assert subagent.byom_properties is not None
+        assert subagent.byom_properties.connection_id == "c1"
+
+    def test_malformed_subagent_entry_is_dropped_and_others_kept(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            settings = AgentSettings.model_validate(
+                {
+                    **self.base,
+                    "mode": "advanced",
+                    "subagents": [
+                        {"name": "no-description"},
+                        {
+                            "id": "s1",
+                            "name": "future",
+                            "description": "d",
+                            "mode": "async",
+                        },
+                        {"name": "no-id", "description": "d"},
+                        {"id": "s2", "name": "kept", "description": "d"},
+                        "not-an-object",
+                    ],
+                }
+            )
+        assert settings.subagents is not None
+        assert [subagent.name for subagent in settings.subagents] == ["kept"]
+        assert "no-description" in caplog.text
+        assert "future" in caplog.text
+        assert "no-id" in caplog.text
+
+    @pytest.mark.parametrize("subagents", ["x", {"name": "x"}, 5])
+    def test_malformed_subagents_is_ignored(
+        self, subagents: Any, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING):
+            settings = AgentSettings.model_validate(
+                {**self.base, "mode": "advanced", "subagents": subagents}
+            )
+        assert settings.subagents is None
+        assert "subagents" in caplog.text
+
+    def test_rejects_an_unknown_mode(self):
+        with pytest.raises(ValidationError):
+            AdvancedSubagent.model_validate(
+                {"id": "s1", "name": "x", "description": "y", "mode": "handoff"}
+            )
+
+
+_BUSINESS_RULE_TOOL: dict[str, Any] = {
+    "$resourceType": "tool",
+    "id": "br-0001-0000-0000-000000000001",
+    "name": "LoanPricing",
+    "description": "Prices a loan from the applicant's credit profile",
+    "type": "businessRule",
+    "location": "solution",
+    "referenceKey": "ref-br-1",
+    "isEnabled": True,
+    "inputSchema": {
+        "type": "object",
+        "properties": {"creditScore": {"type": "number"}},
+        "required": ["creditScore"],
+    },
+    "outputSchema": {
+        "type": "object",
+        "properties": {
+            "Loan Decision": {
+                "type": "object",
+                "properties": {"decision": {"type": "string"}},
+            }
+        },
+    },
+    "settings": {"timeout": 30},
+    "properties": {
+        "businessRuleName": "Loan Pricing",
+        "folderPath": "Finance",
+        "entryPointPath": "/Rule.dmn#decision_1",
+        "decisionNames": ["Loan Decision"],
+        "version": "1.2.0",
+    },
+    "argumentProperties": {},
+}
+
+
+def _business_rule_json(resource: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "version": "1.0.0",
+        "id": "aaaaaaaa-0000-0000-0000-00000000001b",
+        "name": "Agent with Business Rule Tool",
+        "metadata": {"isConversational": False, "storageVersion": "50.0.0"},
+        "messages": [{"role": "System", "content": "You are an agentic assistant."}],
+        "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {"type": "object", "properties": {}},
+        "settings": {
+            "model": "gpt-4o-2024-11-20",
+            "maxTokens": 16384,
+            "temperature": 0,
+            "engine": "basic-v2",
+        },
+        "resources": [resource],
+        "features": [],
+    }
+
+
+class TestBusinessRuleTool:
+    def test_parses_into_the_typed_config(self):
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(_BUSINESS_RULE_TOOL)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.resource_type == AgentResourceType.TOOL
+        assert resource.type == AgentToolType.BUSINESS_RULE
+        assert resource.name == "LoanPricing"
+        assert resource.is_enabled is True
+
+    def test_maps_every_property_alias(self):
+        """extra='allow' means a misspelled alias defaults silently, so assert each one."""
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(_BUSINESS_RULE_TOOL)
+        ).resources
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+
+        assert resource.properties.business_rule_name == "Loan Pricing"
+        assert resource.properties.folder_path == "Finance"
+        assert resource.properties.entry_point_path == "/Rule.dmn#decision_1"
+        assert resource.properties.decision_names == ["Loan Decision"]
+        assert resource.properties.version == "1.2.0"
+        assert resource.input_schema["required"] == ["creditScore"]
+        assert "Loan Decision" in resource.output_schema["properties"]
+        assert resource.settings.timeout == 30
+
+    def test_lowercase_type_normalises_rather_than_falling_back_to_unknown(self):
+        """A TOOL_MAP miss does not raise; it rewrites to 'Unknown' and the tool is dropped."""
+        for written in ("businessRule", "BusinessRule", "BUSINESSRULE"):
+            record = {**_BUSINESS_RULE_TOOL, "type": written}
+            (resource,) = AgentDefinition.model_validate(
+                _business_rule_json(record)
+            ).resources
+
+            assert isinstance(resource, AgentBusinessRuleToolResourceConfig), written
+            assert resource.type == AgentToolType.BUSINESS_RULE
+
+    def test_unknown_tool_type_still_falls_back(self):
+        record = {**_BUSINESS_RULE_TOOL, "type": "somethingElse"}
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentUnknownToolResourceConfig)
+        assert resource.type == AgentToolType.UNKNOWN
+
+    def test_optional_properties_may_be_absent(self):
+        record = {
+            **_BUSINESS_RULE_TOOL,
+            "properties": {"businessRuleName": "Loan Pricing"},
+            "settings": {},
+        }
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.properties.business_rule_name == "Loan Pricing"
+        assert resource.properties.folder_path is None
+        assert resource.properties.entry_point_path is None
+        assert resource.properties.decision_names is None
+        assert resource.properties.version is None
+
+    def test_settings_expose_a_timeout_only(self):
+        """The storage schema drops job-retry settings; the typed model must not offer them."""
+        record = {
+            **_BUSINESS_RULE_TOOL,
+            "settings": {"timeout": 60, "maxAttempts": 3, "retryDelay": 5},
+        }
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert set(type(resource.settings).model_fields) == {"timeout"}
+        assert resource.settings.timeout == 60
+
+    @pytest.mark.parametrize("timeout", [1, 0.5, 30, 2.75])
+    def test_settings_accept_a_fractional_timeout(self, timeout):
+        """Storage declares the timeout as a number, so an int here would reject 0.5 and fail
+        validation for the whole agent."""
+        record = {**_BUSINESS_RULE_TOOL, "settings": {"timeout": timeout}}
+
+        (resource,) = AgentDefinition.model_validate(
+            _business_rule_json(record)
+        ).resources
+
+        assert isinstance(resource, AgentBusinessRuleToolResourceConfig)
+        assert resource.settings.timeout == timeout
+
+    def test_round_trip_by_alias(self):
+        config = AgentDefinition.model_validate(
+            _business_rule_json(_BUSINESS_RULE_TOOL)
+        )
+
+        dumped = config.model_dump(by_alias=True, mode="json")
+        (resource,) = dumped["resources"]
+        assert resource["type"] == "BusinessRule"
+        assert resource["properties"]["businessRuleName"] == "Loan Pricing"
+        assert resource["properties"]["decisionNames"] == ["Loan Decision"]
+        assert resource["properties"]["entryPointPath"] == "/Rule.dmn#decision_1"
+        assert resource["properties"]["version"] == "1.2.0"
+
+        (reparsed,) = AgentDefinition.model_validate(dumped).resources
+        assert isinstance(reparsed, AgentBusinessRuleToolResourceConfig)
+        assert reparsed.properties.decision_names == ["Loan Decision"]
