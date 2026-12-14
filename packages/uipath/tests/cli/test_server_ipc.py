@@ -251,6 +251,25 @@ class TestIpcServer:
         assert stopped is False
         assert run.reason == "completed"
 
+    def test_early_stop_does_not_pin_the_tenant_of_a_skipped_job(
+        self, pipe, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
+            assert await proxy.StopJob(attempt)
+            first = {**attempt, "command": quick_command, "job": {"tenantId": "a"}}
+            stopped = await proxy.RunJob(first)
+            other = await proxy.RunJob(
+                {"jobKey": "other", "command": quick_command, "job": {"tenantId": "b"}}
+            )
+            retry = await proxy.RunJob(first)
+            return stopped, other, retry
+
+        stopped, other, retry = asyncio.run(_with_proxy(pipe, drive))
+        assert stopped.reason == "stopped"
+        assert other.reason == "completed"
+        assert retry.reason == "tenant_mismatch"
+
     def test_bad_start_cannot_consume_a_pending_stop(self, pipe):
         async def drive(proxy: Any) -> Any:
             attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
@@ -1160,6 +1179,7 @@ async def test_todays_server_refuses_another_tenant(
     from uipath._cli._server_contract import PythonJobSettings
 
     async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["on_admit"]()
         return {"ExitCode": 0, "Error": None}
 
     monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)

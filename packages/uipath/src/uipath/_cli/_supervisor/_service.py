@@ -14,6 +14,7 @@ from uipath._cli._server_contract import (
     EXIT_CODE_BUSY,
     EXIT_CODE_STOPPED,
     PROTOCOL_VERSION,
+    SERVER_COMMANDS,
     Capability,
     IPythonRuntimeServer,
     JobEndReason,
@@ -204,6 +205,10 @@ class SupervisorService(IPythonRuntimeServer):
                 refusal.reason,
             )
             return refusal
+        if not isinstance(request.command, str) or not request.command:
+            return _failed("Missing or invalid field: 'command'")
+        if request.command not in SERVER_COMMANDS:
+            return _failed(f"Unknown command: {request.command}")
         if self._closing:
             return _failed("The server is shutting down")
         if not self._healthy:

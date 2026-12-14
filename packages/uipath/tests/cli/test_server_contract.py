@@ -32,6 +32,10 @@ FORBIDDEN = (
 )
 
 
+def test_supervisor_accepts_exactly_the_workers_commands() -> None:
+    assert _server_contract.SERVER_COMMANDS == _server_core.COMMANDS.keys()
+
+
 @pytest.mark.timeout(120)
 def test_contract_module_imports_nothing_heavy() -> None:
     code = (

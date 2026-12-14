@@ -154,7 +154,6 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 on_run_start = _install
                 on_run_end = _uninstall
 
-        self._admission.admit(request)
         result = await _run_command_isolated(
             cmd,
             args,
@@ -164,6 +163,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             on_run_end=on_run_end,
             job_key=request.jobKey or None,
             resume_version=request.resumeVersion,
+            on_admit=lambda: self._admission.admit(request),
         )
 
         # Await, don't block: these share this loop, and the peer may unregister the job once this returns.

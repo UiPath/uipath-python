@@ -36,7 +36,7 @@ def request(
     key: str = "a", resume: int | None = None, stream: bool = False
 ) -> PythonServerRunRequest:
     return PythonServerRunRequest(
-        jobKey=key, resumeVersion=resume, streamOutputOverIpc=stream
+        jobKey=key, resumeVersion=resume, command="run", streamOutputOverIpc=stream
     )
 
 
@@ -1086,6 +1086,7 @@ def typed_request(key: str, tenant: str, resume: int | None = None) -> Any:
     return PythonServerRunRequest(
         jobKey=key,
         resumeVersion=resume,
+        command="run",
         job=PythonJobSettings(organizationId="o", tenantId=tenant),
     )
 
@@ -1156,6 +1157,25 @@ async def test_a_resume_from_another_runtime_is_refused_without_a_worker(
 
     assert (result.exitCode, result.reason) == (78, "runtime_mismatch")
     assert source.acquire_count == 0
+
+
+@pytest.mark.parametrize("command", ["does_not_exist", "", None, ["run"]])
+async def test_an_invalid_command_neither_takes_a_worker_nor_pins_a_tenant(
+    source: FakeSource, command: Any
+) -> None:
+    admission = Admission("1")
+    service = SupervisorService(source, max_jobs=1, admission=admission)
+    invalid = typed_request("a", "t1")
+    invalid.command = command
+    source.acquire_error = AssertionError("an invalid command must not take a worker")
+
+    result = await service.RunJob(invalid)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error and "command" in result.error
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+    assert admission.refusal(typed_request("b", "t2")) is None
 
 
 async def test_a_memory_limit_of_the_wrong_type_is_answered_without_a_worker(

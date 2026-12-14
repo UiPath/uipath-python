@@ -28,6 +28,7 @@ __all__ = [
     "EXIT_CODE_STOPPED",
     "PROTOCOL_VERSION",
     "RUNTIME_VERSION_ENV",
+    "SERVER_COMMANDS",
     "STOP_ESCALATION_SECONDS",
     "STOP_GRACE_SECONDS",
     "Capability",
@@ -48,6 +49,8 @@ __all__ = [
 ]
 
 PROTOCOL_VERSION = 2
+# The supervisor validates commands without importing the worker's CLI modules.
+SERVER_COMMANDS = frozenset({"run", "debug", "eval"})
 
 # Distinct from any click exit code, so a stop on request is not read as a failure.
 EXIT_CODE_STOPPED = 143
