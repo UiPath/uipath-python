@@ -158,7 +158,6 @@ class UiPath:
             self._config,
             self._execution_context,
             folders_service=self.folders,
-            attachments_service=self.attachments,
         )
 
     @property

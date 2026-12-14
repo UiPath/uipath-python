@@ -5,12 +5,15 @@ import pytest
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.constants import HEADER_FOLDER_KEY
 from uipath.platform.errors import (
+    DocumentsProblem,
+    EnrichedException,
     OperationFailedException,
     SummarizationNotEnabledError,
     SummarizationTimeoutError,
 )
-from uipath.platform.orchestrator import AttachmentsService, FolderService
+from uipath.platform.orchestrator import FolderService
 from uipath.platform.summarization import (
     Checklist,
     ChecklistDraft,
@@ -26,10 +29,7 @@ SUMMARY_RUN_ID = "983dbbeb-7956-4662-f20a-08df49a82b2a"
 SECOND_RUN_ID = "33a4147c-5d21-478b-b9c5-08df4a78eccd"
 JUDGE_RUN_ID = "cb1bc115-fb26-4f58-8de5-08df4a7b0a30"
 DRAFT_RUN_ID = "a049af88-34b6-43ca-f20b-08df49a82b2a"
-BUCKET_ID = "7f3c2a10-9d84-4e1b-b6a5-2c0e8f4d1a93"
-SECOND_BUCKET_ID = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
-SIGNED_URI = "https://storage.example.net/runs/output.json?sig=read-only"
-V20 = "#UiPath.Vdbs.Domain.Api.V20Models"
+VERSION = "api-version=1.0"
 
 PROMPT = (
     "# Parties\nWho billed whom.\n## Seller\nThe vendor.\n# Amounts\nThe total due."
@@ -47,22 +47,27 @@ SCHEMA: dict[str, Any] = {
     "properties": {"total": {"type": "number", "description": "Invoice total"}},
 }
 
-JUDGE_OUTPUT: dict[str, Any] = {
-    "scores": {
-        "passed": False,
-        "coverage": 0.83,
-        "faithfulness": 1,
-        "adherence": 1.0,
-        "structure": 0.5,
-        "citationAccuracy": 1.0,
-        "mustHaveMissed": ["f5"],
-        "unsupportedClaims": ["c2"],
-        "contradictedClaims": [],
-        "forbiddenAsserted": ["x1"],
-        "miscitedClaims": [3],
-        "partialCitations": ["c4"],
-    },
+REPORT: dict[str, Any] = {
+    "scores": {"passed": False},
     "verdicts": [{"id": "f5", "verdict": "missed"}],
+}
+
+JUDGE_RESULT: dict[str, Any] = {
+    "Passed": False,
+    "Scores": {
+        "Coverage": 0.83,
+        "Faithfulness": 1,
+        "Adherence": 1.0,
+        "Structure": 0.5,
+        "CitationAccuracy": 1.0,
+    },
+    "MustHaveMissed": ["f5"],
+    "UnsupportedClaims": ["c2"],
+    "ContradictedClaims": [],
+    "ForbiddenAsserted": ["x1"],
+    "MiscitedClaims": [3],
+    "PartialCitations": ["c4"],
+    "Report": REPORT,
 }
 
 DRAFT_OUTPUT: dict[str, Any] = {
@@ -102,8 +107,8 @@ DRAFT_OUTPUT: dict[str, Any] = {
 
 
 @pytest.fixture
-def ecs(base_url: str, org: str, tenant: str) -> str:
-    return f"{base_url}{org}{tenant}/ecs_/v2"
+def api(base_url: str, org: str, tenant: str) -> str:
+    return f"{base_url}{org}{tenant}/documents_"
 
 
 @pytest.fixture
@@ -120,42 +125,61 @@ def service(
         folders_service=FolderService(
             config=config, execution_context=execution_context
         ),
-        attachments_service=AttachmentsService(
-            config=config, execution_context=execution_context
-        ),
         polling_interval=0,
     )
 
 
-def _summary_run(
-    run_id: str = SUMMARY_RUN_ID,
-    bucket: str | None = BUCKET_ID,
-    status: str = "Successful",
-    odata_type: str = f"{V20}.SummarizationPipelineRun",
+def _envelope(
+    run_id: str, capability: str, status: str, **extra: object
 ) -> dict[str, Any]:
-    run: dict[str, Any] = {"runId": run_id, "status": status, "@odata.type": odata_type}
-    if bucket is not None:
-        run["digitizerBucketId"] = bucket
-    return run
+    return {
+        "RunId": run_id,
+        "Capability": capability,
+        "Status": status,
+        "Engine": None,
+        "Result": None,
+        "Digitization": None,
+        "RunUrl": f"https://test.uipath.com/org/tenant/documents_/runs/{run_id}?{VERSION}",
+        "Error": None,
+        "CreatedAt": "2026-12-14T10:00:00+00:00",
+        "CompletedAt": None,
+        **extra,
+    }
 
 
-def _add_run(httpx_mock: HTTPXMock, ecs: str, run: dict[str, Any]) -> None:
-    httpx_mock.add_response(url=f"{ecs}/pipelineruns/{run['runId']}", json=run)
+def _judge_run(status: str, **extra: object) -> dict[str, Any]:
+    return _envelope(JUDGE_RUN_ID, "JudgeSummary", status, **extra)
 
 
-def _add_output(
-    httpx_mock: HTTPXMock, ecs: str, run_id: str, output: dict[str, Any]
+def _draft_run(status: str, **extra: object) -> dict[str, Any]:
+    return _envelope(DRAFT_RUN_ID, "DraftSummaryChecklist", status, **extra)
+
+
+def _problem(status: int, code: str, retry: str, **extra: object) -> dict[str, Any]:
+    return {
+        "Type": f"https://docs.uipath.com/documents/errors/{code}",
+        "Title": "Problem",
+        "Status": status,
+        "Code": code,
+        "Retry": retry,
+        **extra,
+    }
+
+
+def _add_start(
+    httpx_mock: HTTPXMock, api: str, route: str, run: dict[str, Any]
 ) -> None:
-    httpx_mock.add_response(
-        url=f"{ecs}/pipelineruns/{run_id}/getreaduri",
-        json={"uri": SIGNED_URI, "isProxied": False},
-    )
-    httpx_mock.add_response(url=SIGNED_URI, json=output)
+    httpx_mock.add_response(url=f"{api}/{route}?{VERSION}", status_code=202, json=run)
 
 
-def _run_once_body(httpx_mock: HTTPXMock) -> dict[str, Any]:
+def _add_run(httpx_mock: HTTPXMock, api: str, run: dict[str, Any]) -> None:
+    httpx_mock.add_response(url=f"{api}/runs/{run['RunId']}?{VERSION}", json=run)
+
+
+def _start_body(httpx_mock: HTTPXMock) -> dict[str, Any]:
     posts = [r for r in httpx_mock.get_requests() if r.method == "POST"]
     assert len(posts) == 1
+    assert posts[0].headers[HEADER_FOLDER_KEY] == FOLDER_KEY
     body: dict[str, Any] = json.loads(posts[0].content)
     return body
 
@@ -180,44 +204,35 @@ class TestSectionsFromPrompt:
 
 
 class TestJudge:
-    def test_starts_the_judge_on_the_summary_runs_digitization(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_starts_the_judge_on_the_summary_run(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
 
         run = service.start_judgement(
             SUMMARY_RUN_ID,
             checklist=CHECKLIST,
             prompt=PROMPT,
             coverage_threshold=0.8,
-            model="gpt-4.1",
+            faithfulness_threshold=0.9,
             folder_key=FOLDER_KEY,
         )
 
         assert run.run_id == JUDGE_RUN_ID
-        body = _run_once_body(httpx_mock)
-        assert body["digitizerBucketId"] == BUCKET_ID
-        processor = body["processor"]
-        assert (
-            processor["@odata.type"]
-            == f"{V20}.SummarizationScoringRunOnceProcessorRequest"
-        )
-        assert processor["summaryRunId"] == SUMMARY_RUN_ID
-        assert processor["modelOverride"] == "gpt-4.1"
-        assert "name" not in processor
-        assert json.loads(processor["judgeSettings"]) == {
-            "checklist": CHECKLIST,
-            "prompt": PROMPT,
-            "coverageThreshold": 0.8,
-            "summarySections": [
-                {"path": ["Parties"]},
-                {"path": ["Parties", "Seller"]},
-                {"path": ["Amounts"]},
-            ],
+        assert run.capability == "JudgeSummary"
+        assert _start_body(httpx_mock) == {
+            "Run": {"RunId": SUMMARY_RUN_ID},
+            "Config": {
+                "Checklist": CHECKLIST,
+                "Prompt": PROMPT,
+                "Sections": [
+                    {"Path": ["Parties"]},
+                    {"Path": ["Parties", "Seller"]},
+                    {"Path": ["Amounts"]},
+                ],
+                "CoverageThreshold": 0.8,
+                "FaithfulnessThreshold": 0.9,
+            },
         }
 
     @pytest.mark.parametrize(
@@ -229,14 +244,10 @@ class TestJudge:
         self,
         httpx_mock: HTTPXMock,
         service: SummarizationService,
-        ecs: str,
+        api: str,
         output_schema: Any,
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
 
         service.start_judgement(
             SUMMARY_RUN_ID,
@@ -245,17 +256,15 @@ class TestJudge:
             folder_key=FOLDER_KEY,
         )
 
-        settings = json.loads(_run_once_body(httpx_mock)["processor"]["judgeSettings"])
-        assert settings == {"checklist": CHECKLIST, "outputSchema": SCHEMA}
+        assert _start_body(httpx_mock)["Config"] == {
+            "Checklist": CHECKLIST,
+            "OutputSchema": SCHEMA,
+        }
 
     def test_leaves_out_a_blank_prompt_and_schema(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
 
         service.start_judgement(
             SUMMARY_RUN_ID,
@@ -265,8 +274,7 @@ class TestJudge:
             folder_key=FOLDER_KEY,
         )
 
-        settings = json.loads(_run_once_body(httpx_mock)["processor"]["judgeSettings"])
-        assert settings == {"checklist": CHECKLIST}
+        assert _start_body(httpx_mock)["Config"] == {"Checklist": CHECKLIST}
 
     @pytest.mark.parametrize(
         "output_schema, message",
@@ -289,13 +297,9 @@ class TestJudge:
         assert httpx_mock.get_requests() == []
 
     def test_sends_a_checklist_model_in_the_judges_shape(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
         checklist = Checklist(
             key_facts=[
                 ChecklistKeyFact(
@@ -311,9 +315,8 @@ class TestJudge:
             SUMMARY_RUN_ID, checklist=checklist, folder_key=FOLDER_KEY
         )
 
-        settings = json.loads(_run_once_body(httpx_mock)["processor"]["judgeSettings"])
-        assert settings == {
-            "checklist": {
+        assert _start_body(httpx_mock)["Config"] == {
+            "Checklist": {
                 "keyFacts": [
                     {
                         "id": "f1",
@@ -358,44 +361,34 @@ class TestJudge:
             )
         assert httpx_mock.get_requests() == []
 
-    @pytest.mark.parametrize(
-        "run, message",
-        [
-            (_summary_run(status="Running"), "is running, not successful"),
-            (_summary_run(bucket=None), "recorded no digitization"),
-            (
-                _summary_run(odata_type=f"{V20}.DigitizePipelineRun"),
-                "is not a Summarize run",
-            ),
-        ],
-    )
-    def test_refuses_a_run_that_is_not_a_finished_summary(
-        self,
-        httpx_mock: HTTPXMock,
-        service: SummarizationService,
-        ecs: str,
-        run: dict[str, Any],
-        message: str,
+    def test_a_summary_run_that_is_not_final_carries_the_problem(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, run)
+        httpx_mock.add_response(
+            url=f"{api}/summarize/judge?{VERSION}",
+            status_code=409,
+            json=_problem(409, "run-not-final", "Later", Pointer="/Run/RunId"),
+        )
 
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(EnrichedException) as raised:
             service.start_judgement(
                 SUMMARY_RUN_ID, checklist=CHECKLIST, folder_key=FOLDER_KEY
             )
-        assert [r.method for r in httpx_mock.get_requests()] == ["GET"]
+
+        problem = DocumentsProblem.from_exception(raised.value)
+        assert problem is not None
+        assert (problem.code, problem.retry, problem.pointer) == (
+            "run-not-final",
+            "Later",
+            "/Run/RunId",
+        )
 
     def test_judge_waits_and_reads_the_judgement(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
-        )
-        _add_run(httpx_mock, ecs, {"runId": JUDGE_RUN_ID, "status": "Running"})
-        _add_run(httpx_mock, ecs, {"runId": JUDGE_RUN_ID, "status": "Successful"})
-        _add_output(httpx_mock, ecs, JUDGE_RUN_ID, JUDGE_OUTPUT)
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
+        _add_run(httpx_mock, api, _judge_run("Running"))
+        _add_run(httpx_mock, api, _judge_run("Succeeded", Result=JUDGE_RESULT))
 
         judgement = service.judge(
             SUMMARY_RUN_ID, checklist=CHECKLIST, prompt=PROMPT, folder_key=FOLDER_KEY
@@ -403,7 +396,7 @@ class TestJudge:
 
         assert isinstance(judgement, Judgement)
         assert judgement.run_id == JUDGE_RUN_ID
-        assert judgement.status == "Successful"
+        assert judgement.status == "Succeeded"
         assert judgement.passed is False
         assert judgement.scores.coverage == 0.83
         assert judgement.scores.faithfulness == 1
@@ -415,55 +408,72 @@ class TestJudge:
         assert judgement.forbidden_asserted == ["x1"]
         assert judgement.miscited_claims == []
         assert judgement.partial_citations == ["c4"]
-        assert judgement.judgement == JUDGE_OUTPUT
+        assert judgement.judgement == REPORT
 
     def test_a_judgement_without_scores_has_not_passed(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, {"runId": JUDGE_RUN_ID, "status": "Successful"})
-        _add_output(httpx_mock, ecs, JUDGE_RUN_ID, {"verdicts": []})
+        _add_run(
+            httpx_mock,
+            api,
+            _judge_run("Succeeded", Result={"Scores": {"Coverage": None}}),
+        )
 
         judgement = service.retrieve_judgement(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
 
         assert judgement.passed is False
         assert judgement.scores.coverage is None
         assert judgement.must_have_missed == []
+        assert judgement.judgement is None
 
     def test_a_failed_judge_run_is_named_in_the_error(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
         _add_run(
             httpx_mock,
-            ecs,
-            {
-                "runId": JUDGE_RUN_ID,
-                "status": "Failed",
-                "failureReason": "Bad checklist.",
-            },
+            api,
+            _judge_run(
+                "Failed",
+                Error=_problem(
+                    400, "settings-invalid", "FixInput", Detail="Bad checklist."
+                ),
+            ),
         )
 
         with pytest.raises(
-            OperationFailedException, match="Judge run .* Bad checklist"
+            OperationFailedException,
+            match="Judge run .* settings-invalid: Bad checklist",
         ):
             service.retrieve_judgement(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
 
-    def test_wait_judgement_gives_up_with_the_run_id(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_refuses_a_run_of_another_capability(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, {"runId": JUDGE_RUN_ID, "status": "Running"})
+        _add_run(
+            httpx_mock,
+            api,
+            _envelope(JUDGE_RUN_ID, "Summarize", "Succeeded", Result={}),
+        )
+
+        with pytest.raises(ValueError, match="is a Summarize run, not a Judge run"):
+            service.retrieve_judgement(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
+
+    def test_wait_judgement_gives_up_with_the_run_id(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _judge_run("Running"))
 
         with pytest.raises(SummarizationTimeoutError, match="Judge run") as raised:
             service.wait_judgement(JUDGE_RUN_ID, timeout=0, folder_key=FOLDER_KEY)
         assert raised.value.run_id == JUDGE_RUN_ID
 
     def test_reports_summarize_turned_off(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
         httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            status_code=400,
-            json={"errorCode": "Summarization_NotEnabled"},
+            url=f"{api}/summarize/judge?{VERSION}",
+            status_code=403,
+            json=_problem(403, "capability-disabled-for-tenant", "Never"),
         )
 
         with pytest.raises(SummarizationNotEnabledError):
@@ -472,36 +482,24 @@ class TestJudge:
             )
 
     async def test_judge_async(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": JUDGE_RUN_ID, "status": "Queued"},
-        )
-        _add_run(httpx_mock, ecs, {"runId": JUDGE_RUN_ID, "status": "Successful"})
-        _add_output(httpx_mock, ecs, JUDGE_RUN_ID, JUDGE_OUTPUT)
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
+        _add_run(httpx_mock, api, _judge_run("Succeeded", Result=JUDGE_RESULT))
 
         judgement = await service.judge_async(
             SUMMARY_RUN_ID, checklist=CHECKLIST, folder_key=FOLDER_KEY
         )
 
         assert judgement.must_have_missed == ["f5"]
-        assert "summarySections" not in json.loads(
-            _run_once_body(httpx_mock)["processor"]["judgeSettings"]
-        )
+        assert "Sections" not in _start_body(httpx_mock)["Config"]
 
 
 class TestDraftChecklist:
-    def test_starts_drafting_from_distinct_runs_on_the_first_runs_digitization(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_starts_drafting_from_distinct_runs(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        _add_run(httpx_mock, ecs, _summary_run(SECOND_RUN_ID, SECOND_BUCKET_ID))
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/checklist", _draft_run("Queued"))
 
         run = service.start_checklist_draft(
             [SUMMARY_RUN_ID, f" {SECOND_RUN_ID} ", SUMMARY_RUN_ID, ""],
@@ -510,55 +508,37 @@ class TestDraftChecklist:
         )
 
         assert run.run_id == DRAFT_RUN_ID
-        body = _run_once_body(httpx_mock)
-        assert body == {
-            "processor": {
-                "@odata.type": f"{V20}.SummaryChecklistDraftingRunOnceProcessorRequest",
-                "model": "gemini-3.8-flash",
-                "runIds": [SUMMARY_RUN_ID, SECOND_RUN_ID],
-                "prompt": PROMPT,
-                "sections": [
-                    {"path": ["Parties"]},
-                    {"path": ["Parties", "Seller"]},
-                    {"path": ["Amounts"]},
+        assert _start_body(httpx_mock) == {
+            "Runs": [{"RunId": SUMMARY_RUN_ID}, {"RunId": SECOND_RUN_ID}],
+            "Config": {
+                "Prompt": PROMPT,
+                "Sections": [
+                    {"Path": ["Parties"]},
+                    {"Path": ["Parties", "Seller"]},
+                    {"Path": ["Amounts"]},
                 ],
             },
-            "digitizerBucketId": BUCKET_ID,
         }
 
     def test_sends_no_prompt_or_sections_when_none_is_given(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/checklist", _draft_run("Queued"))
 
-        service.start_checklist_draft(
-            [SUMMARY_RUN_ID], model="gpt-4.1", folder_key=FOLDER_KEY
-        )
+        service.start_checklist_draft([SUMMARY_RUN_ID], folder_key=FOLDER_KEY)
 
-        processor = _run_once_body(httpx_mock)["processor"]
-        assert processor["model"] == "gpt-4.1"
-        assert "prompt" not in processor
-        assert "sections" not in processor
-        assert "maxFactsPerSlot" not in processor
+        assert _start_body(httpx_mock)["Config"] == {}
 
     def test_sends_max_facts_per_slot(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
-        )
+        _add_start(httpx_mock, api, "summarize/checklist", _draft_run("Queued"))
 
         service.start_checklist_draft(
             [SUMMARY_RUN_ID], max_facts_per_slot=5, folder_key=FOLDER_KEY
         )
 
-        assert _run_once_body(httpx_mock)["processor"]["maxFactsPerSlot"] == 5
+        assert _start_body(httpx_mock)["Config"] == {"MaxFactsPerSlot": 5}
 
     @pytest.mark.parametrize("value", [0, 11, 2.5, True])
     def test_refuses_max_facts_per_slot_outside_1_to_10(
@@ -567,7 +547,7 @@ class TestDraftChecklist:
         with pytest.raises(ValueError, match="whole number from 1 to 10"):
             service.start_checklist_draft(
                 [SUMMARY_RUN_ID],
-                max_facts_per_slot=value,  # type: ignore[arg-type]
+                max_facts_per_slot=value,
                 folder_key=FOLDER_KEY,
             )
         assert httpx_mock.get_requests() == []
@@ -591,28 +571,31 @@ class TestDraftChecklist:
             service.start_checklist_draft(run_ids, folder_key=FOLDER_KEY)
         assert httpx_mock.get_requests() == []
 
-    def test_refuses_a_run_that_did_not_succeed(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_a_run_that_did_not_succeed_carries_the_problem(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        _add_run(httpx_mock, ecs, _summary_run(SECOND_RUN_ID, status="Failed"))
+        httpx_mock.add_response(
+            url=f"{api}/summarize/checklist?{VERSION}",
+            status_code=409,
+            json=_problem(409, "run-failed", "Never", Pointer="/Runs/1/RunId"),
+        )
 
-        with pytest.raises(ValueError, match="is failed, not successful"):
+        with pytest.raises(EnrichedException) as raised:
             service.start_checklist_draft(
                 [SUMMARY_RUN_ID, SECOND_RUN_ID], folder_key=FOLDER_KEY
             )
-        assert all(r.method == "GET" for r in httpx_mock.get_requests())
+
+        problem = DocumentsProblem.from_exception(raised.value)
+        assert problem is not None
+        assert (problem.code, problem.pointer) == ("run-failed", "/Runs/1/RunId")
 
     def test_draft_checklist_maps_the_draft_for_the_judge(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
+        _add_start(httpx_mock, api, "summarize/checklist", _draft_run("Queued"))
+        _add_run(
+            httpx_mock, api, _draft_run("Succeeded", Result={"Checklist": DRAFT_OUTPUT})
         )
-        _add_run(httpx_mock, ecs, {"runId": DRAFT_RUN_ID, "status": "Successful"})
-        _add_output(httpx_mock, ecs, DRAFT_RUN_ID, DRAFT_OUTPUT)
 
         draft = service.draft_checklist([SUMMARY_RUN_ID], folder_key=FOLDER_KEY)
 
@@ -650,41 +633,34 @@ class TestDraftChecklist:
         }
 
     def test_sends_the_prompt_checklist_items_and_reads_them_back_on_the_slots(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
-        )
-        _add_run(httpx_mock, ecs, {"runId": DRAFT_RUN_ID, "status": "Successful"})
-        _add_output(
-            httpx_mock,
-            ecs,
-            DRAFT_RUN_ID,
-            {
-                "keyFacts": [
-                    {
-                        "text": "Parties: ACME and FIS",
-                        "importance": "mustHave",
-                        "slot": "s1",
-                    },
-                    {
-                        "text": "Total: 1,250.00 EUR",
-                        "importance": "mustHave",
-                        "slot": "s2",
-                    },
-                ],
-                "slots": [
-                    {"id": "s1", "text": "The parties", "itemId": "parties"},
-                    {
-                        "id": "s2",
-                        "text": "The total",
-                        "summarySection": ["Amounts"],
-                        "required": False,
-                    },
-                ],
-            },
+        _add_start(httpx_mock, api, "summarize/checklist", _draft_run("Queued"))
+        draft_output = {
+            "keyFacts": [
+                {
+                    "text": "Parties: ACME and FIS",
+                    "importance": "mustHave",
+                    "slot": "s1",
+                },
+                {
+                    "text": "Total: 1,250.00 EUR",
+                    "importance": "mustHave",
+                    "slot": "s2",
+                },
+            ],
+            "slots": [
+                {"id": "s1", "text": "The parties", "itemId": "parties"},
+                {
+                    "id": "s2",
+                    "text": "The total",
+                    "summarySection": ["Amounts"],
+                    "required": False,
+                },
+            ],
+        }
+        _add_run(
+            httpx_mock, api, _draft_run("Succeeded", Result={"Checklist": draft_output})
         )
 
         draft = service.draft_checklist(
@@ -698,9 +674,9 @@ class TestDraftChecklist:
             folder_key=FOLDER_KEY,
         )
 
-        assert _run_once_body(httpx_mock)["processor"]["items"] == [
-            {"id": "parties", "text": "The parties", "summarySection": ["Parties"]},
-            {"id": "law", "text": "The governing law"},
+        assert _start_body(httpx_mock)["Config"]["Items"] == [
+            {"Id": "parties", "Text": "The parties", "SummarySection": ["Parties"]},
+            {"Id": "law", "Text": "The governing law"},
         ]
         dumped = draft.checklist.model_dump(by_alias=True, exclude_none=True)
         assert [fact["item"] for fact in dumped["keyFacts"]] == ["parties", "item-s2"]
@@ -727,27 +703,27 @@ class TestDraftChecklist:
         self,
         httpx_mock: HTTPXMock,
         service: SummarizationService,
-        ecs: str,
         items: list[dict[str, str]],
         message: str,
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-
         with pytest.raises(ValueError, match=message):
             service.start_checklist_draft(
                 [SUMMARY_RUN_ID], items=items, folder_key=FOLDER_KEY
             )
-        assert all(r.method == "GET" for r in httpx_mock.get_requests())
+        assert httpx_mock.get_requests() == []
 
     def test_a_draft_with_nothing_cut_has_no_cut(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, {"runId": DRAFT_RUN_ID, "status": "Successful"})
-        _add_output(
+        _add_run(
             httpx_mock,
-            ecs,
-            DRAFT_RUN_ID,
-            {"keyFacts": [], "cut": {"statements": 0, "facts": 0}},
+            api,
+            _draft_run(
+                "Succeeded",
+                Result={
+                    "Checklist": {"keyFacts": [], "cut": {"statements": 0, "facts": 0}}
+                },
+            ),
         )
 
         draft = service.retrieve_checklist_draft(DRAFT_RUN_ID, folder_key=FOLDER_KEY)
@@ -756,28 +732,27 @@ class TestDraftChecklist:
         assert draft.checklist.key_facts == []
 
     def test_wait_checklist_draft_gives_up_with_the_run_id(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, {"runId": DRAFT_RUN_ID, "status": "Queued"})
+        _add_run(httpx_mock, api, _draft_run("Queued"))
 
         with pytest.raises(SummarizationTimeoutError, match="Checklist drafting run"):
             service.wait_checklist_draft(DRAFT_RUN_ID, timeout=0, folder_key=FOLDER_KEY)
 
     async def test_draft_checklist_async(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_run(httpx_mock, ecs, _summary_run())
-        _add_run(httpx_mock, ecs, _summary_run(SECOND_RUN_ID, SECOND_BUCKET_ID))
-        httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            json={"runId": DRAFT_RUN_ID, "status": "Queued"},
+        _add_start(httpx_mock, api, "summarize/checklist", _draft_run("Queued"))
+        _add_run(
+            httpx_mock, api, _draft_run("Succeeded", Result={"Checklist": DRAFT_OUTPUT})
         )
-        _add_run(httpx_mock, ecs, {"runId": DRAFT_RUN_ID, "status": "Successful"})
-        _add_output(httpx_mock, ecs, DRAFT_RUN_ID, DRAFT_OUTPUT)
 
         draft = await service.draft_checklist_async(
             [SUMMARY_RUN_ID, SECOND_RUN_ID], prompt=PROMPT, folder_key=FOLDER_KEY
         )
 
         assert [fact.id for fact in draft.checklist.key_facts] == ["f1", "f2"]
-        assert _run_once_body(httpx_mock)["digitizerBucketId"] == BUCKET_ID
+        assert _start_body(httpx_mock)["Runs"] == [
+            {"RunId": SUMMARY_RUN_ID},
+            {"RunId": SECOND_RUN_ID},
+        ]

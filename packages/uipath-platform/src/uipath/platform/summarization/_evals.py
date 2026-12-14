@@ -1,7 +1,8 @@
 """Pure helpers for judging summaries and drafting checklists.
 
-They follow `uip documents summarize judge` and `checklist draft`
-(UiPath/cli#6859), so the SDK and the CLI send and read the same shapes.
+They follow `uip documents summarization judge` and `checklist draft`, so
+the SDK and the CLI send the Documents API (`POST /summarize/judge` and
+`POST /summarize/checklist`) the same requests and read the same results.
 """
 
 import json
@@ -19,15 +20,10 @@ from .summarization import (
     SummarizationRun,
 )
 
-V20 = "#UiPath.Vdbs.Domain.Api.V20Models"
-JUDGE_REQUEST_TYPE = f"{V20}.SummarizationScoringRunOnceProcessorRequest"
-DRAFT_REQUEST_TYPE = f"{V20}.SummaryChecklistDraftingRunOnceProcessorRequest"
-SUMMARY_RUN_TYPE = f"{V20}.SummarizationPipelineRun"
+JUDGE_CAPABILITY = "JudgeSummary"
+DRAFT_CAPABILITY = "DraftSummaryChecklist"
 
-# ECS requires a model for drafting. Flow and the CLI send Summarize's own
-# default when none is named, and so does the SDK.
-DEFAULT_DRAFTING_MODEL = "gemini-3.8-flash"
-# ECS and the drafter refuse more runs than this.
+# The API refuses more runs than this.
 MAX_DRAFTING_RUNS = 5
 # The most facts a draft can keep for each item (vdbs SummarizationLimits.MaxFactsPerSlot).
 MAX_FACTS_PER_SLOT = 10
@@ -48,7 +44,7 @@ def facts_per_slot(value: Optional[int]) -> Optional[int]:
     return value
 
 
-# ECS and the drafter refuse more prompt checklist items than this.
+# The drafter reads at most this many prompt checklist items.
 MAX_CHECKLIST_ITEMS = 60
 
 _HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
@@ -92,7 +88,7 @@ def sections_from_prompt(prompt: str) -> List[SectionPath]:
 
 
 def sections_body(sections: List[SectionPath]) -> List[Dict[str, List[str]]]:
-    return [{"path": list(path)} for path in sections]
+    return [{"Path": list(path)} for path in sections]
 
 
 def _text(value: Any) -> str:
@@ -182,7 +178,7 @@ def drafting_run_ids(run_ids: List[str]) -> List[str]:
 def items_body(
     items: Sequence[Union[ChecklistItem, Mapping[str, Any]]],
 ) -> List[Dict[str, Any]]:
-    """Prompt checklist items as the drafter takes them (vdbs `Items`), or ValueError.
+    """Prompt checklist items as the drafter takes them (`Config.Items`), or ValueError.
 
     Each needs an id and text, ids unique; at most 60.
     """
@@ -202,30 +198,19 @@ def items_body(
         if item_id in seen:
             raise ValueError(f"Checklist item id '{item_id}' is given twice.")
         seen.add(item_id)
-        entry: Dict[str, Any] = {"id": item_id, "text": text}
+        entry: Dict[str, Any] = {"Id": item_id, "Text": text}
         if item.summary_section:
-            entry["summarySection"] = list(item.summary_section)
+            entry["SummarySection"] = list(item.summary_section)
         body.append(entry)
     return body
 
 
-def summary_bucket(run: SummarizationRun) -> str:
-    """The digitization of a finished Summarize run, which the judge and drafter read.
-
-    Raises:
-        ValueError: If the run is not a successful Summarize run with a digitization.
-    """
-    if run.odata_type is not None and run.odata_type != SUMMARY_RUN_TYPE:
-        raise ValueError(f"Run '{run.run_id}' is not a Summarize run.")
-    if not run.is_successful:
+def check_capability(run: SummarizationRun, capability: str, run_name: str) -> None:
+    """Refuse a run another route started, whose result has another shape."""
+    if run.capability is not None and run.capability != capability:
         raise ValueError(
-            f"Summarize run '{run.run_id}' is {run.status.lower()}, not successful."
+            f"Run '{run.run_id}' is a {run.capability} run, not a {run_name}."
         )
-    if not run.digitizer_bucket_id:
-        raise ValueError(
-            f"Summarize run '{run.run_id}' recorded no digitization to read the document from."
-        )
-    return run.digitizer_bucket_id
 
 
 def _ids(value: Any) -> List[str]:
@@ -237,18 +222,18 @@ def _ids(value: Any) -> List[str]:
 
 
 _SCORE_KEYS = {
-    "coverage": "coverage",
-    "faithfulness": "faithfulness",
-    "adherence": "adherence",
-    "structure": "structure",
-    "citation_accuracy": "citationAccuracy",
+    "coverage": "Coverage",
+    "faithfulness": "Faithfulness",
+    "adherence": "Adherence",
+    "structure": "Structure",
+    "citation_accuracy": "CitationAccuracy",
 }
 
 
-def to_judgement(run: SummarizationRun, output: Any) -> Judgement:
-    """Map the judge's output onto a `Judgement`."""
-    body = output if isinstance(output, dict) else {}
-    scores = body.get("scores") if isinstance(body.get("scores"), dict) else {}
+def to_judgement(run: SummarizationRun) -> Judgement:
+    """Map a succeeded judge run's `Result` (a `JudgeSummaryResult`) onto a `Judgement`."""
+    body = run.result if isinstance(run.result, dict) else {}
+    scores = body.get("Scores") if isinstance(body.get("Scores"), dict) else {}
     assert isinstance(scores, dict)
     values = {
         name: scores[key]
@@ -259,15 +244,15 @@ def to_judgement(run: SummarizationRun, output: Any) -> Judgement:
     return Judgement(
         run_id=run.run_id,
         status=run.status,
-        passed=scores.get("passed") is True,
+        passed=body.get("Passed") is True,
         scores=JudgementScores(**values),
-        must_have_missed=_ids(scores.get("mustHaveMissed")),
-        unsupported_claims=_ids(scores.get("unsupportedClaims")),
-        contradicted_claims=_ids(scores.get("contradictedClaims")),
-        forbidden_asserted=_ids(scores.get("forbiddenAsserted")),
-        miscited_claims=_ids(scores.get("miscitedClaims")),
-        partial_citations=_ids(scores.get("partialCitations")),
-        judgement=output,
+        must_have_missed=_ids(body.get("MustHaveMissed")),
+        unsupported_claims=_ids(body.get("UnsupportedClaims")),
+        contradicted_claims=_ids(body.get("ContradictedClaims")),
+        forbidden_asserted=_ids(body.get("ForbiddenAsserted")),
+        miscited_claims=_ids(body.get("MiscitedClaims")),
+        partial_citations=_ids(body.get("PartialCitations")),
+        judgement=body.get("Report"),
     )
 
 
@@ -294,8 +279,9 @@ def _pages(raw: Mapping[str, Any]) -> Optional[List[int]]:
 def checklist_from_draft(output: Any) -> Checklist:
     """The drafter's output as a checklist the judge reads.
 
-    Flow's evals and the CLI map it the same way: the drafter's own ids and
-    drafter block are dropped, an item with no text or an unknown importance
+    Flow's evals map it the same way (the CLI prints the API's raw draft,
+    which the judge also reads): the drafter's own ids and drafter block are
+    dropped, an item with no text or an unknown importance
     or kind is skipped, and items get fresh ids (`f1`, `r1`) in the drafter's
     order. The drafter writes no forbidden claims; that list is left empty
     for the reviewer. Its slots become `items`, each by the id of the item it
@@ -378,8 +364,10 @@ def _count(value: Any) -> int:
     )
 
 
-def to_checklist_draft(run: SummarizationRun, output: Any) -> ChecklistDraft:
-    """Map the drafter's output onto a `ChecklistDraft`."""
+def to_checklist_draft(run: SummarizationRun) -> ChecklistDraft:
+    """Map a succeeded drafting run's `Result.Checklist`, the drafter's output, onto a `ChecklistDraft`."""
+    result = run.result if isinstance(run.result, dict) else {}
+    output = result.get("Checklist")
     body = output if isinstance(output, dict) else {}
     cut = body.get("cut") if isinstance(body.get("cut"), dict) else {}
     assert isinstance(cut, dict)

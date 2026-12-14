@@ -1,8 +1,8 @@
 """UiPath Summarize.
 
 Summaries of documents, with every claim cited to the pages and passages it
-comes from, run through the Enterprise Context Service (ECS); checklists
-drafted from them, and judgements of a summary against a checklist.
+comes from, run through the UiPath Documents API; checklists drafted from
+them, and judgements of a summary against a checklist.
 """
 
 from ._evals import sections_from_prompt
@@ -24,9 +24,11 @@ from .summarization import (
     SummarizationStatus,
     SummarizeArguments,
     Summary,
+    SummaryAttribution,
+    SummaryBox,
     SummaryCitation,
     SummaryFormat,
-    SummarySource,
+    UploadedDocument,
 )
 
 __all__ = [
@@ -48,7 +50,9 @@ __all__ = [
     "SummarizationStatus",
     "SummarizeArguments",
     "Summary",
+    "SummaryAttribution",
+    "SummaryBox",
     "SummaryCitation",
     "SummaryFormat",
-    "SummarySource",
+    "UploadedDocument",
 ]
