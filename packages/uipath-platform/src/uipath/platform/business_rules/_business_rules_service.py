@@ -1183,8 +1183,7 @@ class BusinessRulesService(FolderContext, BaseService):
         # whose query string is the access grant.
         with suppress_http_instrumentation():
             if link.requires_auth:
-                headers: Dict[str, str] = {}
-                self._add_authorization(headers)
+                headers = self._platform_auth_headers(uri)
                 response = self._client.get(uri, headers=headers)
             else:
                 with httpx.Client(**get_httpx_client_kwargs()) as client:
@@ -1197,14 +1196,32 @@ class BusinessRulesService(FolderContext, BaseService):
         uri = _download_uri(link)
         with suppress_http_instrumentation():
             if link.requires_auth:
-                headers: Dict[str, str] = {}
-                self._add_authorization(headers)
+                headers = self._platform_auth_headers(uri)
                 response = await self._client_async.get(uri, headers=headers)
             else:
                 async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
                     response = await client.get(uri)
         _raise_for_artefact_status(response)
         return response.content
+
+    def _platform_auth_headers(self, uri: str) -> Dict[str, str]:
+        """Return the token headers for a link, refusing one off the platform.
+
+        The link comes from a response, so the token goes only to the origin
+        the client was configured with.
+        """
+        platform_url = httpx.URL(self._url.base_url)
+        target_url = httpx.URL(uri)
+        if (target_url.scheme, target_url.netloc) != (
+            platform_url.scheme,
+            platform_url.netloc,
+        ):
+            raise RuntimeError(
+                "The authenticated download link does not point at the platform"
+            )
+        headers: Dict[str, str] = {}
+        self._add_authorization(headers)
+        return headers
 
     def _management_folder_key(
         self, folder_key: Optional[str], folder_path: Optional[str]

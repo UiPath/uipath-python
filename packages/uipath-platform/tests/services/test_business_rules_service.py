@@ -2596,18 +2596,38 @@ class TestDownload:
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        base_url: str,
+    ) -> None:
+        platform_uri = f"{base_url}/artefacts/rule.uirule"
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=True, downloadUri=platform_uri),
+        )
+        httpx_mock.add_response(url=platform_uri, method="GET", content=b"PK-archive")
+
+        service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
+
+        artefact_request = httpx_mock.get_requests()[1]
+        assert artefact_request.headers["authorization"] == "Bearer secret"
+
+    def test_a_link_that_requires_auth_off_the_platform_is_refused(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
     ) -> None:
         httpx_mock.add_response(
             url=f"{rule_url}/download",
             method="GET",
             json=_download_link(requiresAuth=True),
         )
-        httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
 
-        service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
+        with pytest.raises(RuntimeError, match="does not point at the platform"):
+            service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
 
-        artefact_request = httpx_mock.get_requests()[1]
-        assert artefact_request.headers["authorization"] == "Bearer secret"
+        assert len(httpx_mock.get_requests()) == 1
 
     @pytest.mark.parametrize("requires_auth", [False, True])
     def test_a_failed_fetch_does_not_name_the_link(
@@ -2616,14 +2636,20 @@ class TestDownload:
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        base_url: str,
         requires_auth: bool,
     ) -> None:
+        uri = (
+            f"{base_url}/artefacts/rule.uirule?sig=grant"
+            if requires_auth
+            else SIGNED_URI
+        )
         httpx_mock.add_response(
             url=f"{rule_url}/download",
             method="GET",
-            json=_download_link(requiresAuth=requires_auth),
+            json=_download_link(requiresAuth=requires_auth, downloadUri=uri),
         )
-        httpx_mock.add_response(url=SIGNED_URI, method="GET", status_code=403)
+        httpx_mock.add_response(url=uri, method="GET", status_code=403)
         destination = tmp_path / "rule.uirule"
 
         with pytest.raises(RuntimeError, match="HTTP 403") as excinfo:
