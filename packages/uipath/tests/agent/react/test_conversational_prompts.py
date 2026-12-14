@@ -387,12 +387,8 @@ class TestGetGenerateOutputPrompt:
 class TestGetForcedAnswerPrompt:
     """Tests for get_forced_answer_prompt function.
 
-    Appended to the last model call of a conversational turn, which keeps the
-    agent's tools declared but wants a reply instead of a tool call.
-
-    These pin behaviour, not phrasing: each asserts on a couple of signal words
-    rather than a sentence, because the wording has been tuned repeatedly
-    against live models and brittle assertions kept breaking on rewrites.
+    These assert on signal words rather than sentences: the wording is tuned
+    against live models, and sentence-level assertions keep breaking on it.
     """
 
     def test_returns_non_empty_string(self):
@@ -401,32 +397,27 @@ class TestGetForcedAnswerPrompt:
         assert instruction.strip()
 
     def test_forbids_calling_a_tool(self):
-        """The tools stay bound, so absence is not what stops the model --
-        the instruction has to prohibit the call, and say it is futile."""
+        """The tools stay bound, so the instruction must prohibit the call."""
         instruction = _flat(get_forced_answer_prompt()).lower()
 
         assert "do not call any tools" in instruction
         assert "ignored" in instruction
 
     def test_frames_the_stop_as_a_pause(self):
-        """The budget resets next exchange. Wrap-up phrasing made a sibling
-        nudge end tasks early, which commit f8dd7607 had to undo."""
+        """Wrap-up phrasing made a sibling nudge end tasks early (f8dd7607)."""
         instruction = _flat(get_forced_answer_prompt()).lower()
 
         assert "paused" in instruction
         assert "new turn" in instruction
 
     def test_excludes_itself_from_the_conversation(self):
-        """It arrives as a user message, so the model has to be told it is not
-        one -- the same qualifier _GENERATE_OUTPUT_INSTRUCTION carries."""
+        """It arrives as a user message, so it has to disclaim being one."""
         assert "This instruction is not part of the conversation." in _flat(
             get_forced_answer_prompt()
         )
 
     def test_asks_the_user_whether_to_continue(self):
-        """A spent turn is usually mid-task, so the reply should hand the user
-        something to say yes to. Measured: dropping this took four models from
-        asking to none of them asking."""
+        """Measured: dropping this took four models from asking to none."""
         instruction = _flat(get_forced_answer_prompt()).lower()
 
         assert "ask whether to carry on" in instruction
@@ -437,8 +428,7 @@ class TestGetForcedAnswerPrompt:
         assert "without describing this" in instruction
 
     def test_does_not_name_any_tool(self):
-        """Shared with the standard loop, which has no deepagents built-ins,
-        and the visible set differs per agent. The model reads its own list."""
+        """The visible set differs per agent; the model reads its own list."""
         instruction = get_forced_answer_prompt()
 
         for tool_name in ("write_todos", "read_file", "write_file", "web_search"):
