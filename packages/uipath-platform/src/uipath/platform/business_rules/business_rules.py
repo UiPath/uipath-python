@@ -254,6 +254,137 @@ class BusinessRuleValidationResult(BaseModel):
     )
 
 
+class BusinessRuleDownload(BaseModel):
+    """Which rule version a download fetched, and the link it came from."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    rule_key: Optional[str] = Field(
+        default=None,
+        alias="ruleKey",
+        description="Absent when the tenant's rules are still served from Orchestrator.",
+    )
+    name: Optional[str] = Field(
+        default=None, alias="name", description="The name as stored."
+    )
+    version: Optional[str] = Field(default=None, alias="version")
+    # Kept out of repr: the query string is the access grant.
+    download_uri: Optional[str] = Field(default=None, alias="downloadUri", repr=False)
+    expires_at: Optional[str] = Field(
+        default=None,
+        alias="expiresAt",
+        description="When the link stops working; absent when the source states none.",
+    )
+    requires_auth: bool = Field(default=False, alias="requiresAuth")
+
+
+class BusinessRuleExecutionSummary(BaseModel):
+    """One rule as it has run in one folder, with execution counts by outcome."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    rule_key: Optional[str] = Field(default=None, alias="ruleKey")
+    rule_name: Optional[str] = Field(
+        default=None,
+        alias="ruleName",
+        description="The name at the rule's most recent execution in this folder.",
+    )
+    folder_key: Optional[str] = Field(default=None, alias="folderKey")
+    folder_name: Optional[str] = Field(
+        default=None, alias="folderName", description="The fully qualified name."
+    )
+    success_count: int = Field(default=0, alias="successCount")
+    no_match_count: int = Field(default=0, alias="noMatchCount")
+    error_count: int = Field(default=0, alias="errorCount")
+    total_count: int = Field(default=0, alias="totalCount")
+    version_count: int = Field(
+        default=0,
+        alias="versionCount",
+        description="How many distinct versions ran in this folder.",
+    )
+
+
+class BusinessRuleExecutionIdentity(BaseModel):
+    """Who ran an evaluation."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    type: Optional[str] = Field(
+        default=None, alias="type", description="``User``, ``Robot`` or ``Service``."
+    )
+    key: Optional[str] = Field(
+        default=None,
+        alias="key",
+        description="A user or robot id, or an application's client id.",
+    )
+
+
+class BusinessRuleExecutionCaller(BaseModel):
+    """What invoked an evaluation, as the caller named it."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    type: Optional[str] = Field(default=None, alias="type")
+    sub_type: Optional[str] = Field(default=None, alias="subType")
+    resource_key: Optional[str] = Field(default=None, alias="resourceKey")
+    run_key: Optional[str] = Field(default=None, alias="runKey")
+    folder_key: Optional[str] = Field(default=None, alias="folderKey")
+    is_debug_run: bool = Field(default=False, alias="isDebugRun")
+
+
+class BusinessRuleExecution(BaseModel):
+    """One recorded evaluation of a rule."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    instance_id: Optional[str] = Field(default=None, alias="instanceId")
+    trace_id: Optional[str] = Field(
+        default=None,
+        alias="traceId",
+        description="Absent when the evaluation recorded no spans.",
+    )
+    root_span_id: Optional[str] = Field(
+        default=None, alias="rootSpanId", description="The business rule span."
+    )
+    rule_name: Optional[str] = Field(default=None, alias="ruleName")
+    rule_version: Optional[str] = Field(default=None, alias="ruleVersion")
+    result: Optional[str] = Field(
+        default=None,
+        alias="result",
+        description="``Success``, ``NoMatch`` or ``Error``.",
+    )
+    started_time_utc: Optional[str] = Field(default=None, alias="startedTimeUtc")
+    duration_ms: int = Field(default=0, alias="durationMs")
+    identity: Optional[BusinessRuleExecutionIdentity] = Field(
+        default=None, alias="identity"
+    )
+    caller: Optional[BusinessRuleExecutionCaller] = Field(default=None, alias="caller")
+    input_count: int = Field(default=0, alias="inputCount")
+    failed_count: int = Field(default=0, alias="failedCount")
+    error_code: Optional[str] = Field(default=None, alias="errorCode")
+    error_message: Optional[str] = Field(default=None, alias="errorMessage")
+
+
 class _WireRuleList(BaseModel):
     model_config = ConfigDict(
         validate_by_name=True, validate_by_alias=True, extra="ignore"
@@ -261,6 +392,33 @@ class _WireRuleList(BaseModel):
 
     items: List[BusinessRule] = Field(default_factory=list)
     total_count: int = Field(default=0, alias="totalCount")
+
+
+class _WireVersionList(BaseModel):
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="ignore"
+    )
+
+    items: List[BusinessRuleVersion] = Field(default_factory=list)
+    total_count: int = Field(default=0, alias="totalCount")
+
+
+class _WireExecutionSummary(BaseModel):
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="ignore"
+    )
+
+    rules: List[BusinessRuleExecutionSummary] = Field(default_factory=list)
+
+
+class _WireExecutionPage(BaseModel):
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="ignore"
+    )
+
+    instances: List[BusinessRuleExecution] = Field(default_factory=list)
+    next_page: Optional[str] = Field(default=None, alias="nextPage")
+    has_more_results: bool = Field(default=False, alias="hasMoreResults")
 
 
 class BusinessRuleError(BaseModel):
