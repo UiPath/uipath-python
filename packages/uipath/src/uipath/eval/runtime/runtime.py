@@ -27,12 +27,15 @@ from opentelemetry.trace import (
 )
 from pydantic import BaseModel, ValidationError
 
+from uipath._utils._dispose import dispose_all
+from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.core.events import EventBus
 from uipath.core.tracing import UiPathTraceManager
 from uipath.runtime import (
     UiPathExecuteOptions,
     UiPathExecutionRuntime,
     UiPathRuntimeFactoryProtocol,
+    UiPathRuntimeFactorySettings,
     UiPathRuntimeResult,
     UiPathRuntimeStatus,
     UiPathRuntimeStorageProtocol,
@@ -352,6 +355,8 @@ class UiPathEvalRuntime:
         self.coverage = coverage.Coverage(branch=True)
 
         self._storage: UiPathRuntimeStorageProtocol | None = None
+        self._factory_settings: UiPathRuntimeFactorySettings | None = None
+        self._factory_settings_loaded = False
 
     async def __aenter__(self) -> UiPathEvalRuntime:
         """Async context manager entry - initialize storage and start coverage if enabled."""
@@ -370,6 +375,12 @@ class UiPathEvalRuntime:
     async def get_schema(self) -> UiPathRuntimeSchema:
         """Get the runtime schema from context."""
         return self.context.runtime_schema
+
+    async def _get_factory_settings(self) -> UiPathRuntimeFactorySettings | None:
+        if not self._factory_settings_loaded:
+            self._factory_settings = await self.factory.get_settings()
+            self._factory_settings_loaded = True
+        return self._factory_settings
 
     @contextmanager
     def _mocker_cache(self) -> Iterator[None]:
@@ -403,7 +414,7 @@ class UiPathEvalRuntime:
                 f"Please run with a single evaluation using --eval-ids to specify one evaluation."
             )
 
-        factory_settings = await self.factory.get_settings()
+        factory_settings = await self._get_factory_settings()
         agent_type = factory_settings.agent_type if factory_settings else None
 
         await self.event_bus.publish(
@@ -1029,10 +1040,19 @@ class UiPathEvalRuntime:
         runtime_id = eval_item.id
 
         eval_runtime = None
+        failure: BaseException | None = None
+        result: UiPathRuntimeResult | None = None
         try:
             eval_runtime = await self.factory.new_runtime(
                 entrypoint=self.context.entrypoint or "",
                 runtime_id=runtime_id,
+            )
+            eval_runtime = await wrap_with_managed_workspace(
+                eval_runtime,
+                factory=self.factory,
+                settings=await self._get_factory_settings(),
+                runtime_id=runtime_id,
+                job_id=self.context.job_id,
             )
 
             delegate = eval_runtime
@@ -1127,9 +1147,11 @@ class UiPathEvalRuntime:
                 logs=logs,
                 result=result,
             )
+        except BaseException as e:
+            failure = e
+            raise
         finally:
-            if eval_runtime is not None:
-                await eval_runtime.dispose()
+            await dispose_all(eval_runtime, error=failure, result=result)
 
     def _setup_execution_logging(
         self, eval_item_id: str

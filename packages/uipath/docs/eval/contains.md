@@ -166,8 +166,8 @@ The evaluator returns a `NumericEvaluationResult` with:
 
 - **score** (`float`): 1.0 if search text is found, 0.0 otherwise (inverted when `negated=True`)
 - **details** (`BaseEvaluatorJustification`): Structured justification containing:
-    - `expected` (`str`): The search text (after case normalization if applicable)
-    - `actual` (`str`): The actual output value (after case normalization if applicable)
+    - `expected` (`str`): The search text, as configured
+    - `actual` (JSON value): The actual output value as JSON (object, array, string, number, boolean or null), before case normalization
 
 ## Best Practices
 
