@@ -7,15 +7,20 @@ session, the undeployed rule from the Studio project being debugged.
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from uuid import UUID
+
+import httpx
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 
 from ..common._base_service import BaseService
 from ..common._bindings import resource_override
 from ..common._config import UiPathApiConfig, UiPathConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext
+from ..common._http_config import get_httpx_client_kwargs
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
 from ..common.paging import PagedResult
@@ -26,13 +31,20 @@ from .business_rules import (
     BusinessRule,
     BusinessRuleCaller,
     BusinessRuleDecision,
+    BusinessRuleDownload,
     BusinessRuleError,
+    BusinessRuleExecution,
+    BusinessRuleExecutionSummary,
     BusinessRuleRunResult,
     BusinessRuleStatus,
     BusinessRuleTraceContext,
     BusinessRuleValidationResult,
+    BusinessRuleVersion,
+    _WireExecutionPage,
+    _WireExecutionSummary,
     _WireResponse,
     _WireRuleList,
+    _WireVersionList,
 )
 
 _EVALUATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/evaluate")
@@ -41,10 +53,14 @@ _RULES_ENDPOINT = Endpoint("businessrules_/api/v1/rules")
 _RULES_FROM_DMN_ENDPOINT = Endpoint("businessrules_/api/v1/rules/from-dmn")
 _RULE_ENDPOINT = Endpoint("businessrules_/api/v1/rules/{rule_key}")
 _VALIDATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/validate")
+_DOWNLOAD_BY_NAME_ENDPOINT = Endpoint("businessrules_/api/v1/rules/download")
+_EXECUTION_SUMMARY_ENDPOINT = Endpoint("businessrules_/api/v1/rules/summary")
+_EXECUTIONS_ENDPOINT = Endpoint("businessrules_/api/v1/rules/instances")
 
 _MAX_BUSINESS_RULE_NAME_LENGTH = 256
 _MAX_LIST_PAGE_SIZE = 100
 _MAX_LIST_SKIP = 10000
+_MAX_EXECUTIONS_PAGE_SIZE = 500
 
 
 @dataclass(frozen=True)
@@ -765,6 +781,472 @@ class BusinessRulesService(FolderContext, BaseService):
         )
         return BusinessRuleValidationResult.model_validate(response.json())
 
+    def list_versions(
+        self,
+        rule_key: str,
+        *,
+        is_default: Optional[bool] = None,
+        skip: int = 0,
+        top: int = 25,
+        order_by: Optional[str] = None,
+        order: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> PagedResult[BusinessRuleVersion]:
+        """List one page of a rule's version history.
+
+        Args:
+            rule_key: The rule's key, a GUID.
+            is_default: True lists the default version alone, False every other
+                one; omitted lists all.
+            skip: Rows before this page; defaults to 0, at most 10000.
+            top: Page size; defaults to 25, at most 100.
+            order_by: ``VERSION`` or ``CREATION_TIME``; the service defaults to
+                ``VERSION``.
+            order: ``ASC`` or ``DESC``; the service defaults to ``DESC``, the
+                newest version first.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            PagedResult[BusinessRuleVersion]: The page, with ``has_more`` saying
+            whether another follows.
+
+        Raises:
+            ValueError: If ``rule_key`` is not a GUID, the paging arguments are
+                out of range, or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 404 ``RULE_NOT_FOUND`` alike for an unknown key,
+                a deleted rule, and a rule that lives in another folder.
+        """
+        spec = _versions_spec(rule_key, is_default, skip, top, order_by, order)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return _to_version_page(response.json(), skip, top)
+
+    async def list_versions_async(
+        self,
+        rule_key: str,
+        *,
+        is_default: Optional[bool] = None,
+        skip: int = 0,
+        top: int = 25,
+        order_by: Optional[str] = None,
+        order: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> PagedResult[BusinessRuleVersion]:
+        """Asynchronously list one page of a rule's version history.
+
+        See ``list_versions()`` for the arguments.
+        """
+        spec = _versions_spec(rule_key, is_default, skip, top, order_by, order)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            spec.method,
+            url=spec.endpoint,
+            params=spec.params,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return _to_version_page(response.json(), skip, top)
+
+    def download(
+        self,
+        rule_key: str,
+        destination_path: Union[str, Path],
+        *,
+        version: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleDownload:
+        """Download a rule version's ``.uirule`` archive to a local file.
+
+        Only rules in the Business Rules store have keys. A tenant whose rules
+        are still served from Orchestrator answers 404 for every key; use
+        ``download_by_name()`` there.
+
+        Args:
+            rule_key: The rule's key, a GUID.
+            destination_path: The local file to write the archive to.
+            version: The version to download; defaults to the rule's default
+                version.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRuleDownload: The version that was downloaded.
+
+        Raises:
+            ValueError: If ``rule_key`` is not a GUID or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 404 ``RULE_NOT_FOUND`` (unknown key, or the
+                tenant's rules are not in the store yet) or
+                ``RULE_VERSION_NOT_FOUND``.
+            RuntimeError: If fetching the archive from the signed link fails.
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+
+            client = UiPath()
+
+            link = client.business_rules.download(
+                rule.key, "loan-pricing.uirule", folder_path="Finance"
+            )
+            print(link.version)
+            ```
+        """
+        endpoint = Endpoint(_rule_endpoint(rule_key) + "/download")
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "GET",
+            url=endpoint,
+            params=_version_param(version),
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        link = BusinessRuleDownload.model_validate(response.json())
+        Path(destination_path).write_bytes(self._fetch_artefact(link))
+        return link
+
+    async def download_async(
+        self,
+        rule_key: str,
+        destination_path: Union[str, Path],
+        *,
+        version: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleDownload:
+        """Asynchronously download a rule version's ``.uirule`` archive.
+
+        See ``download()`` for the arguments.
+        """
+        endpoint = Endpoint(_rule_endpoint(rule_key) + "/download")
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "GET",
+            url=endpoint,
+            params=_version_param(version),
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        link = BusinessRuleDownload.model_validate(response.json())
+        content = await self._fetch_artefact_async(link)
+        await asyncio.to_thread(Path(destination_path).write_bytes, content)
+        return link
+
+    def download_by_name(
+        self,
+        name: str,
+        destination_path: Union[str, Path],
+        *,
+        version: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleDownload:
+        """Download the file of the rule a folder knows by name.
+
+        Works whether the rule is in the Business Rules store or still served
+        from Orchestrator. A store rule's file is a ``.uirule`` archive; one
+        Orchestrator serves may be the DMN document itself, and its result may
+        carry no ``rule_key`` and no ``expires_at``.
+
+        A ``businessRule`` binding remaps ``name`` and the folder, as it does
+        for ``run()``.
+
+        Args:
+            name: The rule's name, compared ignoring case.
+            destination_path: The local file to write the rule's file to.
+            version: The version to download; defaults to the rule's default
+                version.
+            folder_key: The key of the folder the rule lives in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRuleDownload: The version that was downloaded.
+
+        Raises:
+            ValueError: If ``name`` is blank or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 404 ``RULE_NOT_FOUND`` or ``RULE_VERSION_NOT_FOUND``.
+            RuntimeError: If fetching the archive from the signed link fails.
+        """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
+        _validate_business_rule_name(name)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "GET",
+            url=_DOWNLOAD_BY_NAME_ENDPOINT,
+            params={"name": name, **_version_param(version)},
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        link = BusinessRuleDownload.model_validate(response.json())
+        Path(destination_path).write_bytes(self._fetch_artefact(link))
+        return link
+
+    async def download_by_name_async(
+        self,
+        name: str,
+        destination_path: Union[str, Path],
+        *,
+        version: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleDownload:
+        """Asynchronously download the file of the rule a folder knows by name.
+
+        See ``download_by_name()`` for the arguments.
+        """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
+        _validate_business_rule_name(name)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "GET",
+            url=_DOWNLOAD_BY_NAME_ENDPOINT,
+            params={"name": name, **_version_param(version)},
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        link = BusinessRuleDownload.model_validate(response.json())
+        content = await self._fetch_artefact_async(link)
+        await asyncio.to_thread(Path(destination_path).write_bytes, content)
+        return link
+
+    def list_execution_summary(
+        self, *, search: Optional[str] = None
+    ) -> List[BusinessRuleExecutionSummary]:
+        """List every rule that has run, once per folder it ran in, with counts.
+
+        Covers the folders where the caller may view business rules, so no
+        folder is sent. Unpaginated. Not available to an external application
+        acting as itself (S2S): the service needs a user.
+
+        Args:
+            search: Infix match on the rule name, ignoring case and accents.
+
+        Returns:
+            List[BusinessRuleExecutionSummary]: One row per rule and folder;
+            empty when the caller may view none.
+
+        Raises:
+            EnrichedException: If the service rejects the request.
+        """
+        response = self.request(
+            "GET",
+            url=_EXECUTION_SUMMARY_ENDPOINT,
+            params=_search_param(search),
+            scoped="tenant",
+        )
+        return _WireExecutionSummary.model_validate(response.json()).rules
+
+    async def list_execution_summary_async(
+        self, *, search: Optional[str] = None
+    ) -> List[BusinessRuleExecutionSummary]:
+        """Asynchronously list every rule that has run, with counts.
+
+        See ``list_execution_summary()`` for the arguments.
+        """
+        response = await self.request_async(
+            "GET",
+            url=_EXECUTION_SUMMARY_ENDPOINT,
+            params=_search_param(search),
+            scoped="tenant",
+        )
+        return _WireExecutionSummary.model_validate(response.json()).rules
+
+    def list_executions(
+        self,
+        rule_key: str,
+        *,
+        page_size: Optional[int] = None,
+        continuation_token: Optional[str] = None,
+        rule_version: Optional[str] = None,
+        results: Optional[Union[str, List[str]]] = None,
+        started_from: Optional[Union[str, datetime]] = None,
+        started_to: Optional[Union[str, datetime]] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> PagedResult[BusinessRuleExecution]:
+        """List one page of a rule's executions in one folder, newest first.
+
+        Not available to an external application acting as itself (S2S): the
+        service needs a user.
+
+        Args:
+            rule_key: The rule's key, a GUID.
+            page_size: Rows per page; the service defaults to 200, at most 500.
+            continuation_token: The previous page's ``continuation_token``, for
+                the page after it; omit for the first page.
+            rule_version: Only executions of this version, matched exactly.
+            results: Only executions with one of these results: ``Success``,
+                ``NoMatch`` or ``Error``; one result or a list.
+            started_from: Only executions started at or after this instant. A
+                string is ISO 8601 with an offset or ``Z``.
+            started_to: Only executions started at or before this instant.
+            folder_key: The key of the folder the rule ran in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            PagedResult[BusinessRuleExecution]: The page, with
+            ``continuation_token`` set while another follows.
+
+        Raises:
+            ValueError: If ``rule_key`` is not a GUID, ``page_size`` is out of
+                range, a datetime has no timezone, or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: 403 ``FOLDER_FORBIDDEN`` when the caller may not
+                view business rules in the folder.
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+
+            client = UiPath()
+
+            token = None
+            while True:
+                page = client.business_rules.list_executions(
+                    rule.key, results=["Error"], continuation_token=token
+                )
+                for execution in page.items:
+                    print(execution.started_time_utc, execution.error_code)
+                token = page.continuation_token
+                if not token:
+                    break
+            ```
+        """
+        params = _executions_params(
+            rule_key,
+            page_size,
+            continuation_token,
+            rule_version,
+            results,
+            started_from,
+            started_to,
+        )
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "GET",
+            url=_EXECUTIONS_ENDPOINT,
+            params=params,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return _to_execution_page(response.json())
+
+    async def list_executions_async(
+        self,
+        rule_key: str,
+        *,
+        page_size: Optional[int] = None,
+        continuation_token: Optional[str] = None,
+        rule_version: Optional[str] = None,
+        results: Optional[Union[str, List[str]]] = None,
+        started_from: Optional[Union[str, datetime]] = None,
+        started_to: Optional[Union[str, datetime]] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> PagedResult[BusinessRuleExecution]:
+        """Asynchronously list one page of a rule's executions in one folder.
+
+        See ``list_executions()`` for the arguments.
+        """
+        params = _executions_params(
+            rule_key,
+            page_size,
+            continuation_token,
+            rule_version,
+            results,
+            started_from,
+            started_to,
+        )
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "GET",
+            url=_EXECUTIONS_ENDPOINT,
+            params=params,
+            headers={HEADER_FOLDER_KEY: resolved_folder_key},
+            scoped="tenant",
+        )
+        return _to_execution_page(response.json())
+
+    def _fetch_artefact(self, link: BusinessRuleDownload) -> bytes:
+        """Fetch the archive a download link points at.
+
+        A signed link carries its own grant, so it is fetched without the
+        platform token, which must not reach a storage origin.
+        """
+        uri = _download_uri(link)
+        # Not request(): its errors and HTTP instrumentation spans name the URL,
+        # whose query string is the access grant.
+        with suppress_http_instrumentation():
+            if link.requires_auth:
+                headers = self._platform_auth_headers(uri)
+                # No redirects: a 3xx would carry the token past the origin check.
+                response = self._client.get(
+                    uri, headers=headers, follow_redirects=False
+                )
+            else:
+                with httpx.Client(**_artefact_client_kwargs()) as client:
+                    response = client.get(uri)
+        _raise_for_artefact_status(response)
+        return response.content
+
+    async def _fetch_artefact_async(self, link: BusinessRuleDownload) -> bytes:
+        """Asynchronously fetch the archive a download link points at."""
+        uri = _download_uri(link)
+        with suppress_http_instrumentation():
+            if link.requires_auth:
+                headers = self._platform_auth_headers(uri)
+                response = await self._client_async.get(
+                    uri, headers=headers, follow_redirects=False
+                )
+            else:
+                async with httpx.AsyncClient(**_artefact_client_kwargs()) as client:
+                    response = await client.get(uri)
+        _raise_for_artefact_status(response)
+        return response.content
+
+    def _platform_auth_headers(self, uri: str) -> Dict[str, str]:
+        """Return the token headers for a link, refusing one off the platform.
+
+        The link comes from a response, so the token goes only to the origin
+        the client was configured with.
+        """
+        platform_url = httpx.URL(self._url.base_url)
+        target_url = httpx.URL(uri)
+        if (target_url.scheme, target_url.netloc) != (
+            platform_url.scheme,
+            platform_url.netloc,
+        ):
+            raise RuntimeError(
+                "The authenticated download link does not point at the platform"
+            )
+        headers: Dict[str, str] = {}
+        self._add_authorization(headers)
+        return headers
+
     def _management_folder_key(
         self, folder_key: Optional[str], folder_path: Optional[str]
     ) -> str:
@@ -1103,11 +1585,14 @@ def _rule_endpoint(rule_key: str) -> Endpoint:
     The key goes into the URL path, so only something GUID-shaped belongs
     there; the service knows rules by nothing else.
     """
+    return Endpoint(_RULE_ENDPOINT.format(rule_key=_parse_rule_key(rule_key)))
+
+
+def _parse_rule_key(rule_key: str) -> str:
     try:
-        parsed_key = UUID(str(rule_key))
+        return str(UUID(str(rule_key)))
     except (ValueError, AttributeError, TypeError):
         raise ValueError("rule_key must be a GUID") from None
-    return Endpoint(_RULE_ENDPOINT.format(rule_key=parsed_key))
 
 
 def _to_rule_page(response_body: Any, skip: int, top: int) -> PagedResult[BusinessRule]:
@@ -1117,6 +1602,116 @@ def _to_rule_page(response_body: Any, skip: int, top: int) -> PagedResult[Busine
         has_more=skip + len(rule_page.items) < rule_page.total_count,
         skip=skip,
         top=top,
+    )
+
+
+def _versions_spec(
+    rule_key: str,
+    is_default: Optional[bool],
+    skip: int,
+    top: int,
+    order_by: Optional[str],
+    order: Optional[str],
+) -> RequestSpec:
+    endpoint = Endpoint(_rule_endpoint(rule_key) + "/versions")
+    validate_pagination_params(
+        skip, top, max_skip=_MAX_LIST_SKIP, max_top=_MAX_LIST_PAGE_SIZE
+    )
+    params: Dict[str, Any] = {"skip": skip, "top": top}
+    if is_default is not None:
+        params["isDefault"] = "true" if is_default else "false"
+    if _has_value(order_by):
+        params["orderBy"] = order_by
+    if _has_value(order):
+        params["order"] = order
+    return RequestSpec(method="GET", endpoint=endpoint, params=params)
+
+
+def _to_version_page(
+    response_body: Any, skip: int, top: int
+) -> PagedResult[BusinessRuleVersion]:
+    version_page = _WireVersionList.model_validate(response_body)
+    return PagedResult(
+        items=version_page.items,
+        has_more=skip + len(version_page.items) < version_page.total_count,
+        skip=skip,
+        top=top,
+    )
+
+
+def _version_param(version: Optional[str]) -> Dict[str, str]:
+    return {"version": version.strip()} if version and _has_value(version) else {}
+
+
+def _search_param(search: Optional[str]) -> Dict[str, str]:
+    return {"search": search} if search and _has_value(search) else {}
+
+
+def _download_uri(link: BusinessRuleDownload) -> str:
+    if not link.download_uri:
+        raise RuntimeError("The download response did not include a link")
+    if httpx.URL(link.download_uri).scheme != "https":
+        raise RuntimeError("The download link must use https")
+    return link.download_uri
+
+
+def _artefact_client_kwargs() -> Dict[str, Any]:
+    # A signed link needs no redirect, and following one would reach any host.
+    return {**get_httpx_client_kwargs(), "follow_redirects": False}
+
+
+def _raise_for_artefact_status(response: httpx.Response) -> None:
+    # The message leaves out the URL: its query string is the access grant.
+    # Not is_error: redirects are not followed, so a 3xx is a failure too.
+    if not response.is_success:
+        raise RuntimeError(
+            f"Fetching the business rule archive failed with HTTP {response.status_code}"
+        )
+
+
+def _executions_params(
+    rule_key: str,
+    page_size: Optional[int],
+    continuation_token: Optional[str],
+    rule_version: Optional[str],
+    results: Optional[Union[str, List[str]]],
+    started_from: Optional[Union[str, datetime]],
+    started_to: Optional[Union[str, datetime]],
+) -> Dict[str, Any]:
+    params: Dict[str, Any] = {"ruleKey": _parse_rule_key(rule_key)}
+    if page_size is not None:
+        if not 1 <= page_size <= _MAX_EXECUTIONS_PAGE_SIZE:
+            raise ValueError(
+                f"page_size must be between 1 and {_MAX_EXECUTIONS_PAGE_SIZE}"
+            )
+        params["pageSize"] = page_size
+    if continuation_token and _has_value(continuation_token):
+        params["nextPage"] = continuation_token
+    if rule_version and _has_value(rule_version):
+        params["ruleVersion"] = rule_version.strip()
+    if results:
+        params["result"] = [results] if isinstance(results, str) else list(results)
+    if started_from is not None:
+        params["startedTimeUtcStart"] = _instant(started_from, "started_from")
+    if started_to is not None:
+        params["startedTimeUtcEnd"] = _instant(started_to, "started_to")
+    return params
+
+
+def _instant(value: Union[str, datetime], argument: str) -> str:
+    if isinstance(value, str):
+        return value
+    if value.tzinfo is None:
+        raise ValueError(f"{argument} must carry a timezone, such as timezone.utc")
+    return value.isoformat()
+
+
+def _to_execution_page(response_body: Any) -> PagedResult[BusinessRuleExecution]:
+    execution_page = _WireExecutionPage.model_validate(response_body)
+    return PagedResult(
+        items=execution_page.instances,
+        continuation_token=execution_page.next_page,
+        has_more=execution_page.has_more_results,
     )
 
 
