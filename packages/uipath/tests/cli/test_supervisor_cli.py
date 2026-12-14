@@ -1236,7 +1236,7 @@ def test_the_runtime_version_option_is_exported_to_the_environment(
 
     assert result.exit_code == 0, result.output
     assert os.environ["UIPATH_SERVER_RUNTIME_VERSION"] == "9.9.9"
-    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+    assert calls.supervisor == [SupervisorConfig("p")]
 
 
 def test_the_runtime_version_from_the_variable_alone_is_used(
