@@ -1209,10 +1209,9 @@ def zombie_children_of(pid: int) -> list[int]:
         if not entry.name.isdigit():
             continue
         try:
-            text = (entry / "stat").read_text()
+            fields = stat_fields(read_stat(int(entry.name)))
         except OSError:
             continue
-        fields = text[text.rindex(")") + 2 :].split()
         if fields[0] == "Z" and int(fields[1]) == pid:
             found.append(int(entry.name))
     return found

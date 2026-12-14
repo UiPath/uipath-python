@@ -15,6 +15,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     connect,
     serve_unix,
     until,
+    zombie_children_of,
 )
 from uipath._cli._supervisor import _app, _peers, _process_tree, _worker
 from uipath._cli._supervisor._linux_proc import read_state_and_start
@@ -616,3 +617,30 @@ async def test_orphans_are_reaped_every_interval_but_never_the_supervisors_own_p
 
     assert calls[0] is _process_tree.is_own_process
     assert task.cancelled()
+
+
+NOT_TEXT_NAME_CHILD = """
+import ctypes
+import time
+
+ctypes.CDLL(None).prctl(15, b"\\xff\\xfe\\xfdname", 0, 0, 0)
+print("renamed", flush=True)
+time.sleep(600)
+"""
+
+
+@linux_only
+def test_zombie_children_are_listed_despite_a_process_name_that_is_not_text() -> None:
+    child = subprocess.Popen(
+        [sys.executable, "-c", NOT_TEXT_NAME_CHILD], stdout=subprocess.PIPE
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == b"renamed"
+
+        assert child.pid not in zombie_children_of(os.getpid())
+    finally:
+        child.kill()
+        child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
