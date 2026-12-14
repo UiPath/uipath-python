@@ -102,6 +102,135 @@ def _require_nonzero_hex(trace_part: str, field_name: str) -> None:
         raise ValueError(f"{field_name} must not be all zeros")
 
 
+class BusinessRuleChange(str, Enum):
+    """What a create-or-upgrade upload did to the rule.
+
+    The service decides this, never the caller: a free name is created at
+    version 1.0.0, a taken name gets the upload stored as a new version above
+    its highest, and a re-send of bytes the rule already stores changes
+    nothing, so a retry can never undo a newer version.
+    """
+
+    CREATED = "CREATED"
+    NEW_VERSION = "NEW_VERSION"
+    EXISTING_VERSION = "EXISTING_VERSION"
+
+
+class BusinessRuleTag(BaseModel):
+    """One label or property on a rule, as Orchestrator's tag components show it."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    name: str = Field(default="", alias="name")
+    display_name: Optional[str] = Field(default=None, alias="displayName")
+    value: Optional[str] = Field(
+        default=None, alias="value", description="Empty for a label."
+    )
+    display_value: Optional[str] = Field(
+        default=None, alias="displayValue", description="Absent for a label."
+    )
+
+
+class BusinessRuleSolutionContext(BaseModel):
+    """Which Solutions deployment installed the rule.
+
+    Absent on a rule a user created. A rule with one refuses uploads with
+    409 RULE_SOLUTION_MANAGED: the installing solution owns its versions.
+    """
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    deployment_key: Optional[str] = Field(default=None, alias="deploymentKey")
+    resource_key: Optional[str] = Field(default=None, alias="resourceKey")
+
+
+class BusinessRuleVersion(BaseModel):
+    """One version of a deployed rule."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    key: Optional[str] = Field(default=None, alias="key")
+    rule_key: Optional[str] = Field(default=None, alias="ruleKey")
+    version: Optional[str] = Field(
+        default=None,
+        alias="version",
+        description="The semantic version as written, e.g. 1.2.3.",
+    )
+    is_default: bool = Field(
+        default=False,
+        alias="isDefault",
+        description="Whether unversioned callers get this version.",
+    )
+    is_active: bool = Field(default=False, alias="isActive")
+    file_name: Optional[str] = Field(default=None, alias="fileName")
+    size_bytes: Optional[int] = Field(default=None, alias="sizeBytes")
+    creation_time: Optional[str] = Field(default=None, alias="creationTime")
+    creator_user_key: Optional[str] = Field(default=None, alias="creatorUserKey")
+
+
+class BusinessRule(BaseModel):
+    """One deployed rule, as the folder's rules grid shows it.
+
+    ``change`` is set only on the answer to a create-or-upgrade upload, naming
+    what the upload did; every read leaves it unset.
+    """
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    key: Optional[str] = Field(default=None, alias="key")
+    name: Optional[str] = Field(default=None, alias="name")
+    description: Optional[str] = Field(default=None, alias="description")
+    type: Optional[str] = Field(default=None, alias="type")
+    folder_key: Optional[str] = Field(default=None, alias="folderKey")
+    solution_context: Optional[BusinessRuleSolutionContext] = Field(
+        default=None, alias="solutionContext"
+    )
+    default_version: Optional[BusinessRuleVersion] = Field(
+        default=None,
+        alias="defaultVersion",
+        description="The version unversioned callers get.",
+    )
+    tags: List[BusinessRuleTag] = Field(default_factory=list, alias="tags")
+    creation_time: Optional[str] = Field(default=None, alias="creationTime")
+    creator_user_key: Optional[str] = Field(default=None, alias="creatorUserKey")
+    last_modification_time: Optional[str] = Field(
+        default=None, alias="lastModificationTime"
+    )
+    last_modifier_user_key: Optional[str] = Field(
+        default=None, alias="lastModifierUserKey"
+    )
+    change: Optional[BusinessRuleChange] = Field(
+        default=None,
+        alias="change",
+        description="What a create-or-upgrade upload did; unset on reads.",
+    )
+
+
+class _WireRuleList(BaseModel):
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="ignore"
+    )
+
+    items: List[BusinessRule] = Field(default_factory=list)
+    total_count: int = Field(default=0, alias="totalCount")
+
+
 class BusinessRuleError(BaseModel):
     """A code/message pair describing an input-level or decision-level error."""
 
