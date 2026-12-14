@@ -1,7 +1,11 @@
 import asyncio
+import contextlib
 import json
 import os
+import socket
+import sys
 import tempfile
+from collections.abc import Iterator
 from typing import Any
 
 from aiohttp import ClientSession, UnixConnector, web
@@ -19,9 +23,11 @@ from ._utils._console import ConsoleLogger
 console = ConsoleLogger()
 
 
-def generate_socket_path() -> str:
+def generate_socket_path(directory: str | None = None) -> str:
     """Generate a unique socket path for the HTTP server to listen on."""
-    return os.path.join(tempfile.gettempdir(), f"uipath-server-{os.getpid()}.sock")
+    return os.path.join(
+        directory or tempfile.gettempdir(), f"uipath-server-{os.getpid()}.sock"
+    )
 
 
 def get_field(message: dict[str, Any], *keys: str) -> Any:
@@ -76,8 +82,10 @@ async def handle_start(request: web.Request) -> web.Response:
         )
 
     try:
-        message: dict[str, Any] = await request.json()
-    except json.JSONDecodeError:
+        message = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        message = None
+    if not isinstance(message, dict):
         return web.json_response(
             {"success": False, "error": "Invalid JSON"},
             status=400,
@@ -186,7 +194,7 @@ async def handle_stop(request: web.Request) -> web.Response:
     if request.can_read_body:
         try:
             message = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             message = None
     if not isinstance(message, dict):
         return web.json_response(
@@ -222,7 +230,7 @@ ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 async def host_validation_middleware(
     request: web.Request, handler: Any
 ) -> web.StreamResponse:
-    """Validate the Host header to prevent DNS rebinding attacks."""
+    """Accept job requests from local runtime clients."""
     host = request.host
     if host:
         host = host.lower()
@@ -241,6 +249,11 @@ async def host_validation_middleware(
             {"error": "Forbidden: invalid Host header"},
             status=403,
         )
+    if request.method == "POST":
+        if "Origin" in request.headers:
+            return web.json_response({"error": "Forbidden origin"}, status=403)
+        if request.can_read_body and request.content_type != "application/json":
+            return web.json_response({"error": "Expected application/json"}, status=415)
     return await handler(request)
 
 
@@ -254,35 +267,46 @@ def create_app() -> web.Application:
     return app
 
 
+@contextlib.contextmanager
+def _unix_listener(path: str | None) -> Iterator[tuple[socket.socket, str]]:
+    """Bind the socket and restrict access before the server starts listening."""
+    if sys.platform == "win32":
+        raise RuntimeError("Unix sockets require a POSIX host")
+    with contextlib.ExitStack() as stack:
+        if not path:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="uip-"))
+            path = generate_socket_path(directory)
+        elif os.path.exists(path):
+            os.unlink(path)
+        listener = stack.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        )
+        listener.bind(path)
+        try:
+            os.chmod(path, 0o600)
+            yield listener, path
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+
+
 async def start_unix_server(
     ack_socket_path: str, server_socket_path: str | None = None
 ) -> None:
     """Start Unix domain socket HTTP server."""
     _state.init()
 
-    server_socket_path = server_socket_path or generate_socket_path()
-
-    if os.path.exists(server_socket_path):
-        os.unlink(server_socket_path)
-
-    app = create_app()
-    runner = web.AppRunner(app)
-    await runner.setup()
-
-    try:
-        site = web.UnixSite(runner, server_socket_path)
-        await site.start()
-
-        console.success(f"Server listening on unix://{server_socket_path}")
-
-        await send_ack(ack_socket_path, server_socket_path)
-
-        while True:
-            await asyncio.sleep(3600)
-    finally:
-        await runner.cleanup()
-        if os.path.exists(server_socket_path):
-            os.unlink(server_socket_path)
+    with _unix_listener(server_socket_path) as (listener, path):
+        runner = web.AppRunner(create_app())
+        await runner.setup()
+        try:
+            await web.SockSite(runner, listener).start()
+            console.success(f"Server listening on unix://{path}")
+            await send_ack(ack_socket_path, path)
+            while True:
+                await asyncio.sleep(3600)
+        finally:
+            await runner.cleanup()
 
 
 async def start_tcp_server(host: str, port: int) -> None:

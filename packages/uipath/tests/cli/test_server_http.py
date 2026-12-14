@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from collections.abc import AsyncIterator, Iterator
@@ -231,18 +232,41 @@ async def test_stop_rejects_a_request_without_a_job_key() -> None:
     }
 
 
-@pytest.mark.parametrize("body", ["not json", "[1, 2]", '"text"'])
-async def test_stop_rejects_a_body_that_is_not_a_json_object(
-    client: TestClient[web.Request, web.Application], body: str
+@pytest.mark.parametrize("action", ["start", "stop"])
+@pytest.mark.parametrize(
+    "body", ["not json", "[1, 2]", '"text"', "null", "false", "42"]
+)
+async def test_job_routes_reject_a_body_that_is_not_a_json_object(
+    client: TestClient[web.Request, web.Application], action: str, body: str
 ) -> None:
     response = await client.post(
-        "/jobs/job-1/stop",
+        f"/jobs/job-1/{action}",
         data=body,
         headers={"Content-Type": "application/json"},
     )
 
     assert response.status == 400
     assert await response.json() == {"success": False, "error": "Invalid JSON"}
+
+
+@pytest.mark.parametrize("action", ["start", "stop"])
+async def test_job_routes_reject_browser_origins_and_non_json_bodies(
+    client: TestClient[web.Request, web.Application], action: str
+) -> None:
+    path = f"/jobs/job-1/{action}"
+    response = await client.post(
+        path, headers={"Origin": "https://example.test"}, json={}
+    )
+    assert response.status == 403
+    response = await client.post(path, data="{}")
+    assert response.status == 415
+
+
+async def test_stop_rejects_an_origin_even_without_a_body(
+    client: TestClient[web.Request, web.Application],
+) -> None:
+    response = await client.post("/jobs/job-1/stop", headers={"Origin": "null"})
+    assert response.status == 403
 
 
 @UNIX_ONLY
@@ -257,6 +281,7 @@ async def test_unix_server_listens_then_sends_the_ack_and_serves_health(
         )
         async with running(task):
             message = await wait_for_ack(received, task)
+            assert stat.S_IMODE(os.stat(server_path).st_mode) == 0o600
             status, text = await unix_get(server_path, "/health")
 
     assert message.pop("health") == 200
@@ -287,18 +312,19 @@ async def test_unix_server_replaces_a_stale_file_at_its_socket_path(
 
 @UNIX_ONLY
 async def test_unix_server_without_a_socket_path_listens_on_a_generated_one(
-    socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    socket_dir: Path,
 ) -> None:
     ack_path = short_socket(socket_dir, "ack.sock")
-    generated = short_socket(socket_dir, "gen.sock")
-    monkeypatch.setattr(_server_http, "generate_socket_path", lambda: generated)
     async with ack_server(ack_path) as received:
         task = asyncio.create_task(_server_http.start_unix_server(ack_path))
         async with running(task):
             message = await wait_for_ack(received, task)
-            status, _ = await unix_get(generated, "/health")
+            generated = Path(message["body"]["socket"])
+            assert stat.S_IMODE(generated.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(generated.stat().st_mode) == 0o600
+            status, _ = await unix_get(str(generated), "/health")
 
-    assert message["body"]["socket"] == generated
+    assert not generated.parent.exists()
     assert status == 200
 
 
