@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import pytest
 from uipath_ipc.wire.serialization import from_wire, to_wire
 
+from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
 from uipath._cli import _server_contract, _server_core, cli_server_ipc
 from uipath._cli._server_contract import (
     Capability,

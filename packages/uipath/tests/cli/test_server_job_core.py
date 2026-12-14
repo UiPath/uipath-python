@@ -15,6 +15,7 @@ from unittest.mock import Mock
 import click
 import pytest
 
+from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
 from uipath._cli import _server_core
 from uipath._cli._utils._console import ConsoleLogger
 
