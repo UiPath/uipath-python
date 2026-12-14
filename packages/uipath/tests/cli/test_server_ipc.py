@@ -222,6 +222,70 @@ class TestIpcServer:
         )
         assert result is True
 
+    @pytest.fixture
+    def quick_command(self, monkeypatch: pytest.MonkeyPatch) -> str:
+        @click.command()
+        def quick() -> None:
+            pass
+
+        monkeypatch.setitem(_server_core.COMMANDS, "quick", quick)
+        return "quick"
+
+    @pytest.mark.parametrize("version", [True, False, 1.0, "1"])
+    def test_bad_resume_version_cannot_stop_an_integer_attempt(
+        self, pipe, version, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            stopped = await proxy.StopJob({"jobKey": JOB_ID, "resumeVersion": version})
+            run = await proxy.RunJob(
+                {
+                    "jobKey": JOB_ID,
+                    "resumeVersion": int(version),
+                    "command": quick_command,
+                }
+            )
+            return stopped, run
+
+        stopped, run = asyncio.run(_with_proxy(pipe, drive))
+        assert stopped is False
+        assert run.reason == "completed"
+
+    def test_bad_start_cannot_consume_a_pending_stop(self, pipe):
+        async def drive(proxy: Any) -> Any:
+            attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
+            assert await proxy.StopJob(attempt)
+            invalid = await proxy.RunJob(
+                {"jobKey": JOB_ID, "resumeVersion": True, "command": "run"}
+            )
+            valid = await proxy.RunJob({**attempt, "command": "run"})
+            return invalid, valid
+
+        invalid, valid = asyncio.run(_with_proxy(pipe, drive))
+        assert invalid.reason == "failed"
+        assert "resumeVersion" in invalid.error
+        assert valid.reason == "stopped"
+
+    @pytest.mark.parametrize("fields", [{"forceStop": "false"}, {"jobKey": 1}])
+    def test_stop_rejects_malformed_fields(self, pipe, fields):
+        request = {"jobKey": JOB_ID, **fields}
+        assert asyncio.run(_with_proxy(pipe, lambda p: p.StopJob(request))) is False
+
+    @pytest.mark.parametrize("key", ["", None])
+    def test_stop_for_an_empty_key_cannot_cancel_an_anonymous_run(
+        self, pipe, key, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            assert await proxy.StopJob({"jobKey": key}) is True
+            return await proxy.RunJob({"jobKey": key, "command": quick_command})
+
+        assert asyncio.run(_with_proxy(pipe, drive)).reason == "completed"
+
+    def test_run_rejects_a_non_string_job_key(self, pipe):
+        request = {"jobKey": 1, "command": "run"}
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
+        assert result.reason == "failed"
+        assert "jobKey" in result.error
+
     def test_get_server_info_describes_a_single_job_server(self, pipe):
         info = asyncio.run(_with_proxy(pipe, lambda p: p.GetServerInfo()))
 

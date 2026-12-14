@@ -10,6 +10,7 @@ from ._server_contract import (
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
+    attempt_error,
     run_id,
     runtime_version,
 )
@@ -63,6 +64,10 @@ class PythonRuntimeService(IPythonRuntimeServer):
     async def RunJob(
         self, request: PythonServerRunRequest, *, message: "Message[None] | None" = None
     ) -> PythonServerRunJobResult:
+        error = attempt_error(request)
+        if error is not None:
+            return _job_result(1, error)
+
         command_name = request.command
         if not isinstance(command_name, str) or not command_name:
             return _job_result(1, "Missing or invalid field: 'command'")
@@ -172,6 +177,11 @@ class PythonRuntimeService(IPythonRuntimeServer):
         )
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
+        error = attempt_error(request)
+        if error is not None:
+            console.warning(f"Rejected StopJob: {error}")
+            return False
+
         console.info(
             f"StopJob requested for {_run_id(request.jobKey, request.resumeVersion)} "
             f"(force={request.forceStop})"

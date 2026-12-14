@@ -1,9 +1,10 @@
 import importlib.metadata
 import subprocess
 import sys
+from dataclasses import dataclass
 
 import pytest
-from uipath_ipc.wire.serialization import from_wire
+from uipath_ipc.wire.serialization import from_wire, to_wire
 
 from uipath._cli import _server_contract, _server_core, cli_server_ipc
 from uipath._cli._server_contract import (
@@ -109,6 +110,18 @@ def test_a_result_without_a_reason_decodes() -> None:
     assert from_wire(
         {"exitCode": 3, "error": "x"}, PythonServerRunJobResult
     ) == PythonServerRunJobResult(3, "x", None)
+
+
+def test_a_legacy_client_can_read_a_result_with_a_reason() -> None:
+    @dataclass
+    class LegacyResult:
+        exitCode: int = 0
+        error: str | None = None
+
+    result = PythonServerRunJobResult(143, "Stopped on request", JobEndReason.STOPPED)
+    wire = to_wire(result)
+    assert wire["reason"] == "stopped"
+    assert from_wire(wire, LegacyResult) == LegacyResult(143, "Stopped on request")
 
 
 def test_a_result_with_a_reason_decodes() -> None:

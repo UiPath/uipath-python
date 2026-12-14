@@ -224,6 +224,7 @@ async def stop_execution(
     Its start can still be on its way, so the stop is kept for a while and a start of
     that attempt ends as stopped without running.
     """
+    job_key = _contract.canonical_job_key(job_key)
     execution = _find_execution(job_key, resume_version)
     if execution is None:
         logger.info(
@@ -350,6 +351,8 @@ async def _run_command_isolated(
     if _state.lock is None or _state.baseline_env is None:
         raise RuntimeError("Server state not initialized")
 
+    if job_key:
+        job_key = _contract.canonical_job_key(job_key)
     if job_key and _take_early_stop(job_key, resume_version):
         logger.info("Job %s was stopped before it started; not running it", job_key)
         return _stopped_outcome()

@@ -6,6 +6,7 @@ from typing import Any
 
 from aiohttp import ClientSession, UnixConnector, web
 
+from ._server_contract import valid_resume_version
 from ._server_core import (
     COMMANDS,
     _run_command_isolated,
@@ -29,11 +30,6 @@ def get_field(message: dict[str, Any], *keys: str) -> Any:
         if key in message:
             return message[key]
     return None
-
-
-def _is_int(value: Any) -> bool:
-    # A JSON true would otherwise pass as 1.
-    return isinstance(value, int) and not isinstance(value, bool)
 
 
 # --------------------------------------------------------------------------- #
@@ -116,7 +112,7 @@ async def handle_start(request: web.Request) -> web.Response:
         )
 
     resume_version = get_field(message, "resumeVersion", "ResumeVersion")
-    if resume_version is not None and not _is_int(resume_version):
+    if not valid_resume_version(resume_version):
         return web.json_response(
             {
                 "success": False,
@@ -198,7 +194,7 @@ async def handle_stop(request: web.Request) -> web.Response:
         )
 
     resume_version = get_field(message, "resumeVersion", "ResumeVersion")
-    if resume_version is not None and not _is_int(resume_version):
+    if not valid_resume_version(resume_version):
         return web.json_response(
             {
                 "success": False,
@@ -252,8 +248,9 @@ def create_app() -> web.Application:
     """Create the aiohttp application."""
     app = web.Application(middlewares=[host_validation_middleware])
     app.router.add_get("/health", handle_health)
-    app.router.add_post("/jobs/{job_key}/start", handle_start)
-    app.router.add_post("/jobs/{job_key}/stop", handle_stop)
+    # aiohttp's default path variable excludes the braces of a braced GUID.
+    app.router.add_post("/jobs/{job_key:[^/]+}/start", handle_start)
+    app.router.add_post("/jobs/{job_key:[^/]+}/stop", handle_stop)
     return app
 
 

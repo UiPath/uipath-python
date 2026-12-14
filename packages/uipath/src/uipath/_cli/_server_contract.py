@@ -5,6 +5,7 @@ Imports nothing from the job-running code, so a small process can depend on it.
 
 import importlib.metadata
 import os
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -37,9 +38,12 @@ __all__ = [
     "PythonServerRunJobResult",
     "PythonServerRunRequest",
     "PythonServerStopJobRequest",
+    "attempt_error",
+    "canonical_job_key",
     "reason_for_exit_code",
     "run_id",
     "runtime_version",
+    "valid_resume_version",
 ]
 
 PROTOCOL_VERSION = 2
@@ -144,11 +148,42 @@ class IPythonRuntimeServer(ABC):
 
     @abstractmethod
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
-        """Stop what runs under a job key; True once it no longer runs (bool avoids fire-and-forget)."""
+        """Acknowledge a stop for this attempt, including one received before its start."""
 
     async def GetServerInfo(self) -> PythonServerInfo:
         """Describe the server: protocol version, runtime version, capacity and capabilities."""
         raise NotImplementedError
+
+
+def canonical_job_key(job_key: str | None) -> str:
+    """Match equivalent GUIDs for lookup while keeping opaque keys case-sensitive."""
+    if not job_key:
+        return ""
+    try:
+        return str(uuid.UUID(job_key))
+    except ValueError:
+        return job_key
+
+
+def valid_resume_version(value: object) -> bool:
+    """A first run has no version. JSON booleans compare equal to integers in Python."""
+    return value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def attempt_error(
+    request: PythonServerRunRequest | PythonServerStopJobRequest,
+) -> str | None:
+    """Validate IPC fields before looking up an attempt or recording a stop."""
+    # Legacy clients can send an explicit null for an anonymous run.
+    if request.jobKey is not None and not isinstance(request.jobKey, str):
+        return "Invalid field: 'jobKey' must be a string"
+    if not valid_resume_version(request.resumeVersion):
+        return "Invalid field: 'resumeVersion' must be an int"
+    if isinstance(request, PythonServerStopJobRequest) and not isinstance(
+        request.forceStop, bool
+    ):
+        return "Invalid field: 'forceStop' must be a bool"
+    return None
 
 
 def run_id(job_key: str, resume_version: int | None) -> str:
