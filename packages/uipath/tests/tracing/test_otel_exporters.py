@@ -1,6 +1,8 @@
 import json
 import os
 import unittest
+from collections.abc import Iterator
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -177,37 +179,71 @@ def _exporter_seeing_auth(seen: list[str | None]) -> LlmOpsHttpExporter:
     return exporter
 
 
-def test_send_ignores_a_changed_token_when_no_renewal_runs(
+_SPANS_URL = "https://test.uipath.com/org/tenant/llmopstenant_/api/Traces/v3/spans"
+
+
+def test_send_keeps_the_starting_token_when_no_host_is_installed(
     mock_env_vars: None,
 ) -> None:
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    url = "https://test.uipath.com/org/tenant/llmopstenant_/api/Traces/v3/spans"
 
     os.environ["UIPATH_ACCESS_TOKEN"] = "changed-token"
-    exporter._send_with_retries(url, [])
+    exporter._send_with_retries(_SPANS_URL, [])
 
     assert seen == ["Bearer test-token"]
     assert exporter.auth_token == "test-token"
 
 
-def test_send_uses_the_token_currently_in_the_environment(
-    mock_env_vars: None, token_renewal_running: None
+def test_send_asks_the_host_before_each_upload_and_switches_to_its_token(
+    job_token_host: Any,
 ) -> None:
-    """A token renewed in the environment after construction goes out on the next upload."""
+    answers = iter(["host-1", "host-2"])
+    job_token_host.answer = lambda scopes: next(answers)
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    url = "https://test.uipath.com/org/tenant/llmopstenant_/api/Traces/v3/spans"
 
-    exporter._send_with_retries(url, [])
-    os.environ["UIPATH_ACCESS_TOKEN"] = "renewed-token"
-    exporter._send_with_retries(url, [])
-    del os.environ["UIPATH_ACCESS_TOKEN"]
-    exporter._send_with_retries(url, [])
+    exporter._send_with_retries(_SPANS_URL, [])
+    exporter._send_with_retries(_SPANS_URL, [])
 
-    assert seen == ["Bearer test-token", "Bearer renewed-token", "Bearer renewed-token"]
-    assert exporter.auth_token == "renewed-token"
-    assert exporter.headers["Authorization"] == "Bearer renewed-token"
+    assert job_token_host.requests == [None, None]
+    assert seen == ["Bearer host-1", "Bearer host-2"]
+    assert exporter.auth_token == "host-2"
+    assert exporter.headers["Authorization"] == "Bearer host-2"
+    assert exporter.http_client.headers["Authorization"] == "Bearer host-2"
+
+
+def test_send_keeps_the_token_it_holds_when_the_host_fails(
+    job_token_host: Any,
+) -> None:
+    def host_token_then_failure() -> Iterator[str]:
+        yield "host-1"
+        raise RuntimeError("host unavailable")
+
+    answers = host_token_then_failure()
+    job_token_host.answer = lambda scopes: next(answers)
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+
+    exporter._send_with_retries(_SPANS_URL, [])
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert job_token_host.requests == [None, None]
+    assert seen == ["Bearer host-1", "Bearer host-1"]
+    assert exporter.auth_token == "host-1"
+
+
+def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
+    monkeypatch: pytest.MonkeyPatch, job_token_host: Any
+) -> None:
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "caller-token")
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert job_token_host.requests == []
+    assert seen == ["Bearer caller-token"]
 
 
 def test_shutdown_closes_http_client(mock_env_vars):

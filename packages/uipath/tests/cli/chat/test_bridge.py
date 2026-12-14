@@ -1203,22 +1203,23 @@ class TestWaitForResumeEdgeCases:
 
 
 class TestConnectUsesTheCurrentToken:
-    """The bearer sent on connect is the token in the environment at that moment."""
+    """The bearer sent on connect is a current token from the job's host."""
 
     @pytest.mark.anyio
-    async def test_connect_sends_the_renewed_token(
-        self, monkeypatch: pytest.MonkeyPatch, token_renewal_running: None
+    async def test_connect_sends_the_hosts_token_and_asks_again_on_reconnect(
+        self, monkeypatch: pytest.MonkeyPatch, job_token_host: Any
     ) -> None:
         from unittest.mock import patch
 
         monkeypatch.delenv("CAS_WEBSOCKET_DISABLED", raising=False)
-        monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "renewed-token")
+        answers = iter(["host-1", "host-2"])
+        job_token_host.answer = lambda scopes: next(answers)
         bridge = SocketIOChatBridge(
             websocket_url="wss://test.example.com",
             websocket_path="/socket.io",
             conversation_id="conv-123",
             exchange_id="exch-456",
-            headers={"Authorization": "Bearer startup-token", "X-Keep": "yes"},
+            headers={"Authorization": "Bearer start-token", "X-Keep": "yes"},
         )
         seen: dict[str, Any] = {}
 
@@ -1240,9 +1241,7 @@ class TestConnectUsesTheCurrentToken:
             await bridge.connect(timeout=1.0)
 
         headers = seen["headers"]()
-        assert headers["Authorization"] == "Bearer renewed-token"
+        assert headers["Authorization"] == "Bearer host-1"
         assert headers["X-Keep"] == "yes"
-        assert bridge.headers["Authorization"] == "Bearer startup-token"
-        # Asked again, as on a reconnect, it carries the token of that moment.
-        monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "newer-token")
-        assert seen["headers"]()["Authorization"] == "Bearer newer-token"
+        assert bridge.headers["Authorization"] == "Bearer start-token"
+        assert seen["headers"]()["Authorization"] == "Bearer host-2"

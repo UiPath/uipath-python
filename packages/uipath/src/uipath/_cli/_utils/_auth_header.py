@@ -1,18 +1,20 @@
 """Bearer header for connections the CLI opens."""
 
-import os
 from collections.abc import Mapping
 
-from uipath.platform.common._token_renewal import token_renewal_running
-from uipath.platform.constants import ENV_UIPATH_ACCESS_TOKEN
+from uipath.platform.common._job_access_token import follow_job_access_token
+
+_BEARER = "Bearer "
 
 
 def with_current_access_token(headers: Mapping[str, str]) -> dict[str, str]:
-    """Copy ``headers``; while the token is renewed, an existing ``Authorization`` gets the environment's token."""
+    """Copy ``headers``; an ``Authorization`` with the job's starting token gets a current one."""
     result = dict(headers)
-    if not token_renewal_running():
+    authorization = result.get("Authorization")
+    if not authorization or not authorization.startswith(_BEARER):
         return result
-    token = os.environ.get(ENV_UIPATH_ACCESS_TOKEN)
-    if token and "Authorization" in result:
-        result["Authorization"] = f"Bearer {token}"
+    held = authorization[len(_BEARER) :]
+    current = follow_job_access_token(held)
+    if current != held:
+        result["Authorization"] = f"{_BEARER}{current}"
     return result

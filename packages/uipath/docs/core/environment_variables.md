@@ -126,7 +126,15 @@ The default value is `INFORMATION`
 ### Builtin Variables
 The runtime environment automatically includes certain variables (such as `UIPATH_FOLDER_KEY`, `UIPATH_ROBOT_KEY`), eliminating the need for manual configuration.
 
-### Access Token Renewal
-In a long-running job, the access token in `UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` can be renewed while the job runs. While that renewal runs, `UiPath()` clients configured from the environment read the variable on every request, so they send the current token. Otherwise a client keeps the token it has, and a client created with an explicit `secret=` keeps that secret.
+### Access Token
+`UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` hold the token the job started with, for the whole job. When your code needs a token, call `get_access_token()` right before the call that uses it:
 
-If your code reads these variables itself, read them when you need the token instead of keeping a copy.
+```python
+from uipath.platform.common import get_access_token
+
+token = get_access_token()
+```
+
+In a job connected to its host, each call asks the host for a current token. Pass `scopes` as one space-separated string to ask for those scopes; without it, the token carries the job's default scopes. Outside such a job, and on a host that does not issue tokens, `get_access_token()` returns the token in the environment. Async code calls `await get_access_token_async()`.
+
+`UiPath()` clients configured from the environment ask the same way on every request. A client created with an explicit `secret=` keeps that secret.

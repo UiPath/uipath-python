@@ -1,6 +1,9 @@
 import os
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Generator
 
@@ -8,7 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from uipath.platform import UiPathExecutionContext
-from uipath.platform.common import _token_renewal
+from uipath.platform.common import _job_access_token, _token_renewal
 
 # Ensure local source package (src/uipath) is importable before tests collect
 _PROJECT_ROOT: Path = Path(__file__).resolve().parents[1]
@@ -43,10 +46,43 @@ def no_token_renewal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_token_renewal, "_running", 0)
 
 
+@pytest.fixture(autouse=True)
+def no_job_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test with no job host answering token requests, and undo any a test installs."""
+    monkeypatch.setattr(_job_access_token, "_source", None)
+
+
+JOB_KEY = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+START_TOKEN = "start-token"
+
+
+@dataclass
+class FakeJobTokenHost:
+    """A job's host: answers each token request with ``answer(scopes)`` and records the scopes."""
+
+    answer: Callable[[str | None], str] = lambda scopes: "host-token"
+    requests: list[str | None] = field(default_factory=list)
+
+    def request(self, scopes: str | None) -> "Future[str]":
+        self.requests.append(scopes)
+        future: Future[str] = Future()
+        try:
+            future.set_result(self.answer(scopes))
+        except Exception as e:
+            future.set_exception(e)
+        return future
+
+
 @pytest.fixture
-def token_renewal_running(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Act as if the job's token is being renewed."""
-    monkeypatch.setattr(_token_renewal, "_running", 1)
+def job_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost]:
+    """Run as job ``JOB_KEY``, started with ``START_TOKEN`` in UIPATH_ACCESS_TOKEN, whose host answers token requests."""
+    monkeypatch.setenv("UIPATH_JOB_KEY", JOB_KEY)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
+    monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
+    host = FakeJobTokenHost()
+    uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
+    yield host
+    uninstall()
 
 
 @pytest.fixture

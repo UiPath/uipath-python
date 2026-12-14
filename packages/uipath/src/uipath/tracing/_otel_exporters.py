@@ -13,8 +13,8 @@ from opentelemetry.sdk.trace.export import (
 
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.platform.common import _SpanUtils
+from uipath.platform.common._job_access_token import follow_job_access_token
 from uipath.platform.common._span_utils import SpanSource, SpanStatus
-from uipath.platform.common._token_renewal import token_renewal_running
 from uipath.platform.common.retry import NON_RETRYABLE_STATUS_CODES
 from uipath.platform.constants import (
     ENV_BASE_URL,
@@ -117,6 +117,7 @@ class LlmOpsHttpExporter(SpanExporter):
         super().__init__()
         self.base_url = self._get_base_url()
         self.auth_token = os.environ.get(ENV_UIPATH_ACCESS_TOKEN)
+        self._start_token = self.auth_token
         self.headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.auth_token}",
@@ -397,11 +398,12 @@ class LlmOpsHttpExporter(SpanExporter):
         return f"{self.base_url}/api/Traces/v3/spans?traceId={trace_id}&source={source}"
 
     def _refresh_auth_token(self) -> None:
-        """Pick up the renewed token from the environment while the token is renewed."""
-        if not token_renewal_running():
+        """Ask the job's host for a current token when the exporter started with the job's token."""
+        if not self._start_token:
             return
-        token = os.environ.get(ENV_UIPATH_ACCESS_TOKEN)
-        if not token or token == self.auth_token:
+        token = follow_job_access_token(self._start_token)
+        # The starting token back means the host gave no current one: keep the one held.
+        if token in (self._start_token, self.auth_token):
             return
 
         self.auth_token = token
