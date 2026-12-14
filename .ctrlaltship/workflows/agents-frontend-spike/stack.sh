@@ -9,14 +9,15 @@ shift
 if [ "$mode" = evidence ]; then
   if [ -f "$HERE/robot.log" ]; then
     echo "== robot log"
-    strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Job |Downloading|Overridden|Environment ready|Starting process|exit code|completed|Unauthorized|failed|Failed" | tail -40
+    strip < "$HERE/robot.log" | grep -E "Loaded dependency|Connected|Service started|licensed|Listening|Job |Downloading|Overridden|Environment ready|Starting process|exit code|completed|Unauthorized|failed|Failed|SignalR" | tail -40
   fi
   echo "== job environments"
   for cfg in $(find "$ROBOT/.uipath" -maxdepth 5 -name pyvenv.cfg 2>/dev/null); do
     d=$(dirname "$cfg")
     echo "$d"
     "$d/bin/python" -c "import uipath.runtime as r; print('uipath.runtime.__file__ =', r.__file__)" 2>&1 | tail -1
-    "$d/bin/python" -c "import importlib.metadata as m; print(*(f'{p}={next((x.version for x in m.distributions(name=p)), \"missing\")}' for p in ('uipath', 'uipath-agents', 'uipath-runtime')))" 2>&1 | tail -1
+    "$d/bin/python" -c "import importlib.metadata as m; print(*(f'{p}={next((x.version for x in m.distributions(name=p)), \"missing\")}' for p in ('uipath', 'uipath-agents', 'uipath-runtime', 'pysignalr', 'websockets', 'aiohttp')))" 2>&1 | tail -1
+    PYTHONPATH=/tmp/robot-shim "$d/bin/python" -c "import aiohttp; print(f'shim applied={hasattr(aiohttp.ClientSession.__init__, \"__wrapped__\")}')" 2>&1 | tail -1
     cat "$d"/lib/python*/site-packages/uipath_runtime-*.dist-info/direct_url.json 2>/dev/null
     echo
     cat "$d"/lib/python*/site-packages/uipath_agents-*.dist-info/direct_url.json 2>/dev/null
@@ -88,7 +89,26 @@ if [ -n "$AGENTS" ]; then
   grep -E '^ *"uipath(-runtime)?(\[[a-z,]*\])?[<>=~!]' "$DEPS/uipath-agents-python/pyproject.toml" | sed 's/^ *//; s/,$//; s/^/stack: uipath-agents checkout needs /'
 fi
 log "robot toml: $(tr '\n' ' ' < "$ROBOT/uipath.robot.toml")"
-(cd "$ROBOT" && nohup uvx --from uipath-robot==0.0.20 uipath-robot --verbose > "$HERE/robot.log" 2>&1 &)
+mkdir -p /tmp/robot-shim
+cat > /tmp/robot-shim/sitecustomize.py <<'EOF'
+try:
+    import functools
+
+    import aiohttp
+
+    _init = aiohttp.ClientSession.__init__
+
+    @functools.wraps(_init)
+    def _init_trust_env(self, *args, **kwargs):
+        kwargs.setdefault("trust_env", True)
+        _init(self, *args, **kwargs)
+
+    aiohttp.ClientSession.__init__ = _init_trust_env
+except ImportError:
+    pass
+EOF
+log "robot shim: aiohttp trust_env"
+(cd "$ROBOT" && PYTHONPATH=/tmp/robot-shim nohup uvx --from uipath-robot==0.0.20 uipath-robot --verbose > "$HERE/robot.log" 2>&1 &)
 log "robot started"
 }
 [ -n "$ROBOT_ON" ] && start_robot
