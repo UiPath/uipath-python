@@ -18,7 +18,6 @@ const Input = z.object({
   agentsPullRequest: z.number().int().positive().optional().meta({ title: "Agents pull request", description: "The UiPath/Agents pull request whose frontend runs. Its head is checked out; empty for main." }),
   cleanupCheck: z.boolean().default(false).meta({ title: "Check the project cleanup", description: "The agent creates one empty agent project, which the cleanup must delete." }),
   localRobot: z.boolean().default(false).meta({ title: "Local robot", description: "Debug on a local robot with the Development runtime, not in the cloud. The robot uses uipath-agents and uipath-runtime from main." }),
-  npmToken: z.string().default("").meta({ title: "GitHub Packages token", description: "Passed to the container as GH_NPM_REGISTRY_TOKEN, for the Agents frontend install." }),
 });
 
 const OutputSchema = z.object({
@@ -42,7 +41,7 @@ export const agentsFrontendSpike = defineWorkflow({
     detail: "Runs a pull request's Agents frontend in a container, debugs an agent in the cloud from Studio Web on alpha, and checks the job in Orchestrator.",
   },
   inputs: Input,
-  needs: { connections: ["github", UIPATH_ACCOUNT_CONNECTION], connectionValues: [UIPATH_ACCOUNT_CONNECTION], environments: [UIPATH_ENVIRONMENT], agents: [studioWebTester] },
+  needs: { connections: ["github", "npm-github", UIPATH_ACCOUNT_CONNECTION], connectionValues: [UIPATH_ACCOUNT_CONNECTION], environments: [UIPATH_ENVIRONMENT], agents: [studioWebTester] },
   async run(ctx, input) {
     await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
     const robotDeps = input.localRobot
@@ -55,7 +54,7 @@ export const agentsFrontendSpike = defineWorkflow({
 
     const staged = await ctx.settle(
       "stage",
-      commands.run({ workspace, argv: ["node", "{definition}/.ctrlaltship/workflows/agents-frontend-spike/stage.mjs"], environment: UIPATH_ENVIRONMENT, env: { GH_NPM_REGISTRY_TOKEN: input.npmToken }, timeoutSeconds: 60 }),
+      commands.run({ workspace, argv: ["node", "{definition}/.ctrlaltship/workflows/agents-frontend-spike/stage.mjs"], environment: UIPATH_ENVIRONMENT, timeoutSeconds: 60 }),
       { display: { title: "Stage files", detail: "Write the stack script and the robot login folder into the working copy." } },
     );
     if (staged.status === "failed" || !staged.value.ok) return failed("Staging the stack files failed.");
@@ -85,7 +84,6 @@ export const agentsFrontendSpike = defineWorkflow({
     const cleanup = checkSignIn.signedIn
       ? await settled(ctx, "cleanup", workspace, ["cleanup", "--directory", ROBOT_DIRECTORY, "--list", PROJECT_LIST])
       : { status: "failed" as const, message: checkSignIn.reason };
-    await ctx.settle("remove-token", commands.run({ workspace, argv: ["rm", "-f", ".uipath/npm-token"], environment: UIPATH_ENVIRONMENT, timeoutSeconds: 30 }), { hidden: true });
     const evidence = summary(
       await ctx.settle("evidence", commands.run({ workspace, argv: ["sh", ".uipath/stack.sh", "evidence"], environment: UIPATH_ENVIRONMENT, timeoutSeconds: 60 }), { display: { title: "Collect the evidence" } }),
     );
@@ -115,7 +113,7 @@ function productPath(workspace: Workspace) {
 
 function instructions(org: string, agentsPath: string, cleanupCheck: boolean, localRobot: boolean, robotDeps?: { runtime: string; agents: string }): string {
   return [
-    `Your working copy is /ctrlaltship/work: UiPath/Agents (${agentsPath}). Never open, read, print or copy ${UIPATH_ACCOUNT_FILE}, .uipath/npm-token or any .env, and never type a password. The sandbox has 8 GiB of memory: keep one Studio Web tab open.`,
+    `Your working copy is /ctrlaltship/work: UiPath/Agents (${agentsPath}). Never open, read, print or copy ${UIPATH_ACCOUNT_FILE} or any .env, and never type a password. The sandbox has 8 GiB of memory: keep one Studio Web tab open.`,
     `Step 1. Run "sh .uipath/stack.sh start --work /ctrlaltship/work${localRobot ? " --robot" : ""}${robotDeps ? ` --runtime ${robotDeps.runtime} --agents ${robotDeps.agents}` : ""}" in the background with nohup, its output in .uipath/stack.log. It installs and builds the frontend (about 10 to 20 minutes), starts the dev server on 127.0.0.1:5101${localRobot ? " and the local robot (its output is in .uipath/robot.log)" : ""} and prints "stack: ready" last. Lines "stack: ... exit=" show each phase. If a phase fails, return stackReady false with the lines and stop.`,
     ...(localRobot ? ['After "stack: ready" and before you start Debug, report in notes the "stack: robot:" lines of .uipath/stack.log (they include the robot "Loaded dependency" lines) and its "stack: uipath-runtime checkout" and "stack: uipath-agents checkout" lines.'] : []),
     `Step 2. Only after "stack: ready", run "node .uipath/studio-web-browser.mjs --mfe-override '${LOCAL_REMOTE}' --network-log .uipath/browser-network.log" in the background, its output in .uipath/browser.log, and wait for a line starting "studio-web-browser: ready" (pgrep is not installed; check processes with kill -0). The line has cdp=<url> and playwright=<folder>. It signs in to https://alpha.uipath.com/${org}/studio_/ and makes Studio Web load the Agents frontend from the dev server. If it exits before it is ready, start it once more; if it fails again, return signedIn false and its message.`,

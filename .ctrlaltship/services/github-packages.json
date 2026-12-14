@@ -1,0 +1,10 @@
+{
+  "id": "github-packages",
+  "name": "GitHub Packages npm registry, read only",
+  "connection": "npm-github",
+  "hosts": ["npm.pkg.github.com"],
+  "allow": [
+    { "methods": ["GET", "HEAD"], "path": "/@{package%2F}" },
+    { "methods": ["GET", "HEAD"], "path": "/download/**" }
+  ]
+}
