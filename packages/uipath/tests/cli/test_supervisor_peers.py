@@ -13,6 +13,7 @@ from uipath_ipc import NamedPipeServerTransport
 from tests.cli.utils.supervisor import (  # noqa: F401
     caplog_reaches_pipe_check_loggers,
     connect,
+    no_default_event_loop,
     serve_unix,
     until,
     zombie_children_of,
