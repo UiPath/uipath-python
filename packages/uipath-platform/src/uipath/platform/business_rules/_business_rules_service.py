@@ -1468,7 +1468,10 @@ class BusinessRulesService(FolderContext, BaseService):
         with suppress_http_instrumentation():
             if link.requires_auth:
                 headers = self._platform_auth_headers(uri)
-                response = self._client.get(uri, headers=headers)
+                # No redirects: a 3xx would carry the token past the origin check.
+                response = self._client.get(
+                    uri, headers=headers, follow_redirects=False
+                )
             else:
                 with httpx.Client(**_artefact_client_kwargs()) as client:
                     response = client.get(uri)
@@ -1481,7 +1484,9 @@ class BusinessRulesService(FolderContext, BaseService):
         with suppress_http_instrumentation():
             if link.requires_auth:
                 headers = self._platform_auth_headers(uri)
-                response = await self._client_async.get(uri, headers=headers)
+                response = await self._client_async.get(
+                    uri, headers=headers, follow_redirects=False
+                )
             else:
                 async with httpx.AsyncClient(**_artefact_client_kwargs()) as client:
                     response = await client.get(uri)

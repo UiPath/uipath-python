@@ -5,8 +5,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -769,17 +767,6 @@ def ambient_span() -> Iterator[None]:
     )
     with trace.use_span(span):
         yield
-
-
-@pytest.fixture
-def recorded_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    """Record every span, including any @traced would open, in memory."""
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
-    yield exporter
-    provider.shutdown()
 
 
 class TestTraceContext:
@@ -2852,6 +2839,7 @@ class TestDownload:
         assert len(httpx_mock.get_requests()) == 1
 
     @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize("requires_auth", [False, True])
     async def test_a_redirect_is_not_followed(
         self,
         httpx_mock: HTTPXMock,
@@ -2859,12 +2847,19 @@ class TestDownload:
         rule_url: str,
         tmp_path: Any,
         mode: str,
+        requires_auth: bool,
+        base_url: str,
     ) -> None:
+        # The token-bearing platform fetch must not follow a 3xx either, or it
+        # could carry the token past the origin check.
+        uri = f"{base_url}/artefacts/rule.uirule" if requires_auth else SIGNED_URI
         httpx_mock.add_response(
-            url=f"{rule_url}/download", method="GET", json=_download_link()
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=requires_auth, downloadUri=uri),
         )
         httpx_mock.add_response(
-            url=SIGNED_URI,
+            url=uri,
             method="GET",
             status_code=302,
             headers={"Location": "http://169.254.169.254/latest"},
