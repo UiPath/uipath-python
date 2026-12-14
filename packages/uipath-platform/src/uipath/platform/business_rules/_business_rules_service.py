@@ -1061,7 +1061,7 @@ class BusinessRulesService(FolderContext, BaseService):
         page_size: Optional[int] = None,
         continuation_token: Optional[str] = None,
         rule_version: Optional[str] = None,
-        results: Optional[List[str]] = None,
+        results: Optional[Union[str, List[str]]] = None,
         started_from: Optional[Union[str, datetime]] = None,
         started_to: Optional[Union[str, datetime]] = None,
         folder_key: Optional[str] = None,
@@ -1079,7 +1079,7 @@ class BusinessRulesService(FolderContext, BaseService):
                 the page after it; omit for the first page.
             rule_version: Only executions of this version, matched exactly.
             results: Only executions with one of these results: ``Success``,
-                ``NoMatch`` or ``Error``.
+                ``NoMatch`` or ``Error``; one result or a list.
             started_from: Only executions started at or after this instant. A
                 string is ISO 8601 with an offset or ``Z``.
             started_to: Only executions started at or before this instant.
@@ -1141,7 +1141,7 @@ class BusinessRulesService(FolderContext, BaseService):
         page_size: Optional[int] = None,
         continuation_token: Optional[str] = None,
         rule_version: Optional[str] = None,
-        results: Optional[List[str]] = None,
+        results: Optional[Union[str, List[str]]] = None,
         started_from: Optional[Union[str, datetime]] = None,
         started_to: Optional[Union[str, datetime]] = None,
         folder_key: Optional[str] = None,
@@ -1650,7 +1650,7 @@ def _executions_params(
     page_size: Optional[int],
     continuation_token: Optional[str],
     rule_version: Optional[str],
-    results: Optional[List[str]],
+    results: Optional[Union[str, List[str]]],
     started_from: Optional[Union[str, datetime]],
     started_to: Optional[Union[str, datetime]],
 ) -> Dict[str, Any]:
@@ -1666,7 +1666,7 @@ def _executions_params(
     if rule_version and _has_value(rule_version):
         params["ruleVersion"] = rule_version.strip()
     if results:
-        params["result"] = list(results)
+        params["result"] = [results] if isinstance(results, str) else list(results)
     if started_from is not None:
         params["startedTimeUtcStart"] = _instant(started_from, "started_from")
     if started_to is not None:

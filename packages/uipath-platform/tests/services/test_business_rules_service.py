@@ -2562,13 +2562,27 @@ def _download_link(**extra: Any) -> dict[str, Any]:
     return link
 
 
+MODES = ["sync", "async"]
+
+
+async def _call(
+    mode: str, service: BusinessRulesService, method: str, *args: Any, **kwargs: Any
+) -> Any:
+    """Calls `method`, or its `_async` twin in async mode."""
+    if mode == "async":
+        return await getattr(service, f"{method}_async")(*args, **kwargs)
+    return getattr(service, method)(*args, **kwargs)
+
+
 class TestDownload:
-    def test_fetches_the_signed_link_without_the_platform_token(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_fetches_the_signed_link_without_the_platform_token(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        mode: str,
     ) -> None:
         httpx_mock.add_response(
             url=f"{rule_url}/download?version=1.0.1",
@@ -2578,8 +2592,14 @@ class TestDownload:
         httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
         destination = tmp_path / "rule.uirule"
 
-        link = service.download(
-            RULE_KEY, destination, version="1.0.1", folder_key=FOLDER_KEY
+        link = await _call(
+            mode,
+            service,
+            "download",
+            RULE_KEY,
+            destination,
+            version="1.0.1",
+            folder_key=FOLDER_KEY,
         )
 
         assert destination.read_bytes() == b"PK-archive"
@@ -2590,12 +2610,14 @@ class TestDownload:
         assert link_request.headers["authorization"] == "Bearer secret"
         assert "authorization" not in artefact_request.headers
 
-    def test_a_link_that_requires_auth_is_fetched_with_the_token(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_link_that_requires_auth_is_fetched_with_the_token(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        mode: str,
         base_url: str,
     ) -> None:
         platform_uri = f"{base_url}/artefacts/rule.uirule"
@@ -2606,17 +2628,26 @@ class TestDownload:
         )
         httpx_mock.add_response(url=platform_uri, method="GET", content=b"PK-archive")
 
-        service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
+        await _call(
+            mode,
+            service,
+            "download",
+            RULE_KEY,
+            tmp_path / "rule.uirule",
+            folder_key=FOLDER_KEY,
+        )
 
         artefact_request = httpx_mock.get_requests()[1]
         assert artefact_request.headers["authorization"] == "Bearer secret"
 
-    def test_a_link_that_requires_auth_off_the_platform_is_refused(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_link_that_requires_auth_off_the_platform_is_refused(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        mode: str,
     ) -> None:
         httpx_mock.add_response(
             url=f"{rule_url}/download",
@@ -2625,17 +2656,26 @@ class TestDownload:
         )
 
         with pytest.raises(RuntimeError, match="does not point at the platform"):
-            service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
+            await _call(
+                mode,
+                service,
+                "download",
+                RULE_KEY,
+                tmp_path / "rule.uirule",
+                folder_key=FOLDER_KEY,
+            )
 
         assert len(httpx_mock.get_requests()) == 1
 
+    @pytest.mark.parametrize("mode", MODES)
     @pytest.mark.parametrize("requires_auth", [False, True])
-    def test_a_failed_fetch_does_not_name_the_link(
+    async def test_a_failed_fetch_does_not_name_the_link(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        mode: str,
         base_url: str,
         requires_auth: bool,
     ) -> None:
@@ -2653,17 +2693,21 @@ class TestDownload:
         destination = tmp_path / "rule.uirule"
 
         with pytest.raises(RuntimeError, match="HTTP 403") as excinfo:
-            service.download(RULE_KEY, destination, folder_key=FOLDER_KEY)
+            await _call(
+                mode, service, "download", RULE_KEY, destination, folder_key=FOLDER_KEY
+            )
 
         assert "sig=grant" not in str(excinfo.value)
         assert not destination.exists()
 
-    def test_a_link_that_is_not_https_is_refused(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_link_that_is_not_https_is_refused(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        mode: str,
     ) -> None:
         httpx_mock.add_response(
             url=f"{rule_url}/download",
@@ -2672,16 +2716,25 @@ class TestDownload:
         )
 
         with pytest.raises(RuntimeError, match="must use https"):
-            service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
+            await _call(
+                mode,
+                service,
+                "download",
+                RULE_KEY,
+                tmp_path / "rule.uirule",
+                folder_key=FOLDER_KEY,
+            )
 
         assert len(httpx_mock.get_requests()) == 1
 
-    def test_a_redirect_is_not_followed(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_redirect_is_not_followed(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        mode: str,
     ) -> None:
         httpx_mock.add_response(
             url=f"{rule_url}/download", method="GET", json=_download_link()
@@ -2695,7 +2748,9 @@ class TestDownload:
         destination = tmp_path / "rule.uirule"
 
         with pytest.raises(RuntimeError, match="HTTP 302"):
-            service.download(RULE_KEY, destination, folder_key=FOLDER_KEY)
+            await _call(
+                mode, service, "download", RULE_KEY, destination, folder_key=FOLDER_KEY
+            )
 
         assert len(httpx_mock.get_requests()) == 2
         assert not destination.exists()
@@ -2890,6 +2945,20 @@ class TestListExecutions:
             service.list_executions(RULE_KEY, folder_key=FOLDER_KEY, **kwargs)
 
         assert httpx_mock.get_requests() == []
+
+    def test_a_single_result_is_one_filter(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/instances?ruleKey={RULE_KEY}&result=Error",
+            method="GET",
+            json={"instances": [], "nextPage": None, "hasMoreResults": False},
+        )
+
+        service.list_executions(RULE_KEY, results="Error", folder_key=FOLDER_KEY)
 
     async def test_the_last_page_has_no_token(
         self,
