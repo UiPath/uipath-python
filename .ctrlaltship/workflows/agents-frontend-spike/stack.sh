@@ -16,6 +16,7 @@ if [ "$mode" = evidence ]; then
     d=$(dirname "$cfg")
     echo "$d"
     "$d/bin/python" -c "import uipath.runtime as r; print('uipath.runtime.__file__ =', r.__file__)" 2>&1 | tail -1
+    "$d/bin/python" -c "import importlib.metadata as m; print(*(f'{p}={next((x.version for x in m.distributions(name=p)), \"missing\")}' for p in ('uipath', 'uipath-agents', 'uipath-runtime')))" 2>&1 | tail -1
     cat "$d"/lib/python*/site-packages/uipath_runtime-*.dist-info/direct_url.json 2>/dev/null
     echo
     cat "$d"/lib/python*/site-packages/uipath_agents-*.dist-info/direct_url.json 2>/dev/null
@@ -74,7 +75,6 @@ mkdir -p "$DEPS"
     mkdir -p "$DEPS/uipath-runtime-python"
     tar -C "$RUNTIME" --exclude=.git --exclude=.venv --exclude=node_modules -cf - . | tar -C "$DEPS/uipath-runtime-python" -xf -
     echo "uipath-runtime = { path = \"$DEPS/uipath-runtime-python\", editable = false }"
-    grep -m1 '^version' "$DEPS/uipath-runtime-python/pyproject.toml" | sed 's/^/stack: uipath-runtime checkout /' >&2
   fi
   if [ -n "$AGENTS" ]; then
     mkdir -p "$DEPS/uipath-agents-python"
@@ -82,6 +82,11 @@ mkdir -p "$DEPS"
     echo "uipath-agents = { path = \"$DEPS/uipath-agents-python\", editable = false }"
   fi
 } > "$ROBOT/uipath.robot.toml"
+[ -n "$RUNTIME" ] && log "uipath-runtime checkout $(grep -m1 '^version' "$DEPS/uipath-runtime-python/pyproject.toml")"
+if [ -n "$AGENTS" ]; then
+  log "uipath-agents checkout $(grep -m1 '^version' "$DEPS/uipath-agents-python/pyproject.toml")"
+  grep -E '^ *"uipath(-runtime)?(\[[a-z,]*\])?[<>=~!]' "$DEPS/uipath-agents-python/pyproject.toml" | sed 's/^ *//; s/,$//; s/^/stack: uipath-agents checkout needs /'
+fi
 log "robot toml: $(tr '\n' ' ' < "$ROBOT/uipath.robot.toml")"
 (cd "$ROBOT" && nohup uvx --from uipath-robot==0.0.20 uipath-robot --verbose > "$HERE/robot.log" 2>&1 &)
 log "robot started"
