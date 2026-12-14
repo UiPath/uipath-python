@@ -222,6 +222,38 @@ class BusinessRule(BaseModel):
     )
 
 
+class BusinessRuleValidationIssue(BaseModel):
+    """One problem the service found in a DMN."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    code: str = Field(default="", alias="code", description="E.g. ``DMN_ERROR``.")
+    message: str = Field(default="", alias="message")
+    element_id: Optional[str] = Field(
+        default=None,
+        alias="elementId",
+        description="The element the problem is about, when it is about one.",
+    )
+
+
+class BusinessRuleValidationResult(BaseModel):
+    """Whether a DMN would be accepted for evaluation, and if not, why."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+    )
+
+    is_valid: bool = Field(alias="isValid")
+    issues: List[BusinessRuleValidationIssue] = Field(
+        default_factory=list, alias="issues"
+    )
+
+
 class _WireRuleList(BaseModel):
     model_config = ConfigDict(
         validate_by_name=True, validate_by_alias=True, extra="ignore"
