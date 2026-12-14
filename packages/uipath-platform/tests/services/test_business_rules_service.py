@@ -2392,3 +2392,170 @@ class TestManagementFolder:
             service.delete(RULE_KEY, folder_key=FOLDER_KEY, folder_path="Finance")
 
         assert httpx_mock.get_requests() == []
+
+
+@pytest.fixture
+def validate_url(base_url: str, org: str, tenant: str) -> str:
+    return f"{base_url}{org}{tenant}/businessrules_/v1/business-rules/validate"
+
+
+DMN = '<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/"/>'
+
+
+class TestValidate:
+    def test_sends_dmn_xml_as_json(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url, method="POST", json={"isValid": True, "issues": []}
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.is_valid is True
+        assert result.issues == []
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert json.loads(request.content) == {"dmnXml": DMN}
+        assert HEADER_FOLDER_KEY not in request.headers
+
+    def test_an_invalid_dmn_is_a_result_with_issues(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={
+                "isValid": False,
+                "issues": [
+                    {
+                        "code": "DMN_ERROR",
+                        "message": "bad cell",
+                        "elementId": "cell_risk_2_age",
+                    },
+                    {"code": "XML_UNSAFE", "message": "doctype"},
+                ],
+            },
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.is_valid is False
+        assert [issue.code for issue in result.issues] == ["DMN_ERROR", "XML_UNSAFE"]
+        assert result.issues[0].element_id == "cell_risk_2_age"
+        assert result.issues[1].element_id is None
+
+    def test_uploads_a_file_path_as_a_file_part(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+        tmp_path: Any,
+    ) -> None:
+        dmn_file = tmp_path / "loan-pricing.dmn"
+        dmn_file.write_text(DMN)
+        httpx_mock.add_response(
+            url=validate_url, method="POST", json={"isValid": True, "issues": []}
+        )
+
+        service.validate(file=dmn_file)
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers["content-type"].startswith("multipart/form-data")
+        assert b'name="file"; filename="loan-pricing.dmn"' in request.content
+        assert DMN.encode() in request.content
+
+    def test_uploads_bytes_as_a_file_part(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url, method="POST", json={"isValid": True, "issues": []}
+        )
+
+        service.validate(file=DMN.encode())
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'name="file"; filename="rule.dmn"' in request.content
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({}, "One of file or dmn_xml"),
+            ({"file": b"x", "dmn_xml": DMN}, "Only one of"),
+            ({"dmn_xml": "  "}, "must not be blank"),
+        ],
+    )
+    def test_rejects_bad_arguments_before_sending(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        kwargs: dict[str, Any],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            service.validate(**kwargs)
+
+        assert httpx_mock.get_requests() == []
+
+    def test_nothing_to_examine_raises(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            status_code=400,
+            json=_error_body("NOT_A_DMN_FILE"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.validate(dmn_xml="<bpmn/>")
+
+        assert excinfo.value.status_code == 400
+        assert "NOT_A_DMN_FILE" in str(excinfo.value)
+
+    async def test_validates_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={"isValid": False, "issues": [{"code": "DMN_ERROR", "message": "m"}]},
+        )
+
+        result = await service.validate_async(file=DMN.encode())
+
+        assert result.is_valid is False
+        assert result.issues[0].code == "DMN_ERROR"
+
+    def test_keeps_fields_the_service_adds(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={"isValid": True, "issues": [], "warnings": ["w"]},
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.model_extra == {"warnings": ["w"]}

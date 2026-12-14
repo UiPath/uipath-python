@@ -30,6 +30,7 @@ from .business_rules import (
     BusinessRuleRunResult,
     BusinessRuleStatus,
     BusinessRuleTraceContext,
+    BusinessRuleValidationResult,
     _WireResponse,
     _WireRuleList,
 )
@@ -39,6 +40,7 @@ _DEBUG_EVALUATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/debug/eval
 _RULES_ENDPOINT = Endpoint("businessrules_/api/v1/rules")
 _RULES_FROM_DMN_ENDPOINT = Endpoint("businessrules_/api/v1/rules/from-dmn")
 _RULE_ENDPOINT = Endpoint("businessrules_/api/v1/rules/{rule_key}")
+_VALIDATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/validate")
 
 _MAX_BUSINESS_RULE_NAME_LENGTH = 256
 _MAX_LIST_PAGE_SIZE = 100
@@ -703,6 +705,66 @@ class BusinessRulesService(FolderContext, BaseService):
             scoped="tenant",
         )
 
+    def validate(
+        self,
+        *,
+        file: Optional[Union[str, Path, bytes]] = None,
+        dmn_xml: Optional[str] = None,
+    ) -> BusinessRuleValidationResult:
+        """Check a DMN without evaluating or storing it, and list every problem.
+
+        Send exactly one of ``file`` and ``dmn_xml``. The service runs the same
+        checks an upload runs, so a DMN reported valid here is one
+        ``create_or_upgrade()`` accepts. No folder is involved.
+
+        Args:
+            file: A ``.dmn`` document: a path to read, or its bytes.
+            dmn_xml: The DMN document inline, as text; an alternative to ``file``.
+
+        Returns:
+            BusinessRuleValidationResult: ``is_valid`` and the ``issues`` found;
+            an invalid DMN is a result, not an error.
+
+        Raises:
+            ValueError: If neither or both of ``file`` and ``dmn_xml`` are given,
+                or ``dmn_xml`` is blank.
+            EnrichedException: When there was nothing to examine: 400
+                ``INVALID_REQUEST`` or ``NOT_A_DMN_FILE``, 413
+                ``PAYLOAD_TOO_LARGE`` (over 5 MB), 503
+                ``EVALUATION_CAPACITY_EXHAUSTED`` (retryable) or 504
+                ``REQUEST_TIMEOUT``.
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+
+            client = UiPath()
+
+            result = client.business_rules.validate(file="rules/loan-pricing.dmn")
+            for issue in result.issues:
+                print(issue.code, issue.element_id, issue.message)
+            ```
+        """
+        body = _validation_body(file, dmn_xml)
+        response = self.request("POST", url=_VALIDATE_ENDPOINT, **body, scoped="tenant")
+        return BusinessRuleValidationResult.model_validate(response.json())
+
+    async def validate_async(
+        self,
+        *,
+        file: Optional[Union[str, Path, bytes]] = None,
+        dmn_xml: Optional[str] = None,
+    ) -> BusinessRuleValidationResult:
+        """Asynchronously check a DMN without evaluating or storing it.
+
+        See ``validate()`` for the arguments.
+        """
+        body = await asyncio.to_thread(_validation_body, file, dmn_xml)
+        response = await self.request_async(
+            "POST", url=_VALIDATE_ENDPOINT, **body, scoped="tenant"
+        )
+        return BusinessRuleValidationResult.model_validate(response.json())
+
     def _management_folder_key(
         self, folder_key: Optional[str], folder_path: Optional[str]
     ) -> str:
@@ -980,6 +1042,24 @@ def _prepare_upload(
         endpoint=endpoint,
         files={"file": (file_path.name, file_bytes)},
     )
+
+
+def _validation_body(
+    file: Optional[Union[str, Path, bytes]], dmn_xml: Optional[str]
+) -> Dict[str, Any]:
+    """Return the request() body arguments for a validation: JSON text or a file part."""
+    if file is not None and dmn_xml is not None:
+        raise ValueError("Only one of file or dmn_xml can be provided")
+    if dmn_xml is not None:
+        if not _has_value(dmn_xml):
+            raise ValueError("dmn_xml must not be blank")
+        return {"json": {"dmnXml": dmn_xml}}
+    if file is None:
+        raise ValueError("One of file or dmn_xml must be provided")
+    if isinstance(file, bytes):
+        return {"files": {"file": ("rule.dmn", file)}}
+    file_path = Path(file)
+    return {"files": {"file": (file_path.name, file_path.read_bytes())}}
 
 
 def _upload_fields(
