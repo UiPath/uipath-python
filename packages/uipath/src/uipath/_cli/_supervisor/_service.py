@@ -178,7 +178,7 @@ class SupervisorService(IPythonRuntimeServer):
             capabilities.append(Capability.JOB_SCOPE)
         return PythonServerInfo(
             protocolVersion=PROTOCOL_VERSION,
-            runtimeVersion=runtime_version(),
+            runtimeVersion=self._admission.runtime_version,
             workerModel=self._source.model,
             maxConcurrentJobs=self._max_jobs,
             runningJobs=running,
@@ -197,7 +197,10 @@ class SupervisorService(IPythonRuntimeServer):
         malformed = malformed_job(request)
         if malformed is not None:
             return malformed
-        refusal = self._admission.refusal(request)
+        refusal = self._admission.refusal(
+            request,
+            pending=(job.request for job in self._jobs.values() if job.call is None),
+        )
         if refusal is not None:
             logger.warning(
                 "Refused job %s: %s",
@@ -229,7 +232,6 @@ class SupervisorService(IPythonRuntimeServer):
                 f"The server is at capacity ({self._max_jobs} jobs)",
                 JobEndReason.BUSY,
             )
-        self._admission.admit(request)
         table_key = key if request.jobKey else (uuid.uuid4().hex, None)
         job = _Job(request, table_key)
         self._jobs[table_key] = job

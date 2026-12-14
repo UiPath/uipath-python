@@ -1091,6 +1091,48 @@ def typed_request(key: str, tenant: str, resume: int | None = None) -> Any:
     )
 
 
+async def test_supervisor_reports_the_runtime_version_used_by_admission(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "startup")
+    service = SupervisorService(source, max_jobs=2)
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "changed")
+    other = typed_request("a", "t1", resume=1)
+    other.job.runtimeVersion = "changed"
+
+    assert (await service.GetServerInfo()).runtimeVersion == "startup"
+    assert (await service.RunJob(other)).reason == "runtime_mismatch"
+    assert source.acquire_count == 0
+
+
+@pytest.mark.parametrize("reason", ["stopped", "failed"])
+async def test_pending_acquisition_reserves_the_tenant_only_until_it_ends(
+    source: FakeSource, reason: str
+) -> None:
+    service = SupervisorService(source, max_jobs=2)
+    source.acquire_gate = asyncio.Event()
+    first = asyncio.create_task(service.RunJob(typed_request("a", "t1")))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+    other = typed_request("b", "t2")
+    refused = await asyncio.wait_for(service.RunJob(other), WAIT)
+    assert refused.reason == "tenant_mismatch"
+    assert source.acquire_count == 1
+
+    if reason == "stopped":
+        assert await service.StopJob(stop("a"))
+    else:
+        source.acquire_error = WorkerUnavailable("no worker")
+    source.acquire_gate.set()
+    assert (await outcome(first)).reason == reason
+
+    source.acquire_error = None
+    retry = asyncio.create_task(service.RunJob(other))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    worker.proxy.finish()
+    assert (await outcome(retry)).reason == "completed"
+    assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
+
+
 async def test_a_refused_job_takes_no_worker_and_no_slot(
     source: FakeSource,
 ) -> None:

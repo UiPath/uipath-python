@@ -57,8 +57,8 @@ class PythonRuntimeService(IPythonRuntimeServer):
             admission: The check applied to every request; by default one for
                 the runtime version resolved here.
         """
-        self.runtime_version: str = runtime_version()
-        self._admission = admission or Admission(self.runtime_version)
+        self._admission = admission or Admission(runtime_version())
+        self.runtime_version = self._admission.runtime_version
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")

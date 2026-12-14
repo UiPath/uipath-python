@@ -1,5 +1,7 @@
 """Which typed jobs a server accepts: its own runtime on a resume, one tenant for its life."""
 
+from collections.abc import Iterable
+
 from ._server_contract import (
     EXIT_CODE_REFUSED,
     JobEndReason,
@@ -33,8 +35,16 @@ class Admission:
         self._tenant: str | None = None
         self._organization: str | None = None
 
+    @property
+    def runtime_version(self) -> str:
+        """Return the version the server checks on every resume."""
+        return self._runtime_version
+
     def refusal(
-        self, request: PythonServerRunRequest
+        self,
+        request: PythonServerRunRequest,
+        *,
+        pending: Iterable[PythonServerRunRequest] = (),
     ) -> PythonServerRunJobResult | None:
         """Decide whether to refuse a request; nothing is recorded.
 
@@ -45,6 +55,7 @@ class Admission:
 
         Args:
             request: The request to check.
+            pending: Jobs reserving their tenant while they wait for a worker.
 
         Returns:
             The result to send back when the request is refused, else None.
@@ -71,19 +82,30 @@ class Admission:
                 f"The job variable {conflict} conflicts with the declared job identity",
                 JobEndReason.TENANT_MISMATCH,
             )
-        if not job.tenantId or self._tenant is None:
+        if not job.tenantId:
             return None
-        tenant_differs = job.tenantId.casefold() != self._tenant.casefold()
+        tenant, organization = self._tenant, self._organization
+        if tenant is None or organization is None:
+            # A pending job reserves its identity only while it is in the job table.
+            for other in pending:
+                if other.job is not None and other.job.tenantId:
+                    tenant = tenant or other.job.tenantId
+                    organization = organization or other.job.organizationId
+                    if organization:
+                        break
+        if tenant is None:
+            return None
+        tenant_differs = job.tenantId.casefold() != tenant.casefold()
         organization_differs = bool(
-            self._organization
+            organization
             and job.organizationId
-            and self._organization.casefold() != job.organizationId.casefold()
+            and organization.casefold() != job.organizationId.casefold()
         )
         if tenant_differs or organization_differs:
             return PythonServerRunJobResult(
                 EXIT_CODE_REFUSED,
                 f"The job belongs to {_pair(job.organizationId, job.tenantId)}, but "
-                f"this server serves {_pair(self._organization, self._tenant)}",
+                f"this server serves {_pair(organization, tenant)}",
                 JobEndReason.TENANT_MISMATCH,
             )
         return None
