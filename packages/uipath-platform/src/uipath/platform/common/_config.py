@@ -228,15 +228,33 @@ class ConfigurationManager:
         that has them, which is how a job started by another job of the debug gets
         them, otherwise the entry of this project in ``debug.master``.
         """
+        return _resource_overwrites_of(self._debug_overwrites_executor_info)
+
+    @property
+    def debug_resource_overwrites_binding_keys(self) -> list[str] | None:
+        """The bindings the resource overwrites of a debug job answer, or None when it names none.
+
+        Studio Web names, as ``<resource>.<key>``, each binding of the project's
+        bindings file it resolved the overwrites for. One named here with no
+        entry among the overwrites has no overwrite. They are read from where
+        ``debug_resource_overwrites`` reads the overwrites, so the two always
+        belong together; a job can name bindings and carry no overwrites.
+        """
+        return _binding_keys_of(self._debug_overwrites_executor_info)
+
+    @property
+    def _debug_overwrites_executor_info(self) -> dict[str, Any] | None:
+        """The executor info of the debug job that says what its resource overwrites are."""
         fps_properties = self._config_data.get("fpsProperties")
         if not isinstance(fps_properties, dict):
             return None
 
-        carried = _resource_overwrites_of(
-            _json_object(fps_properties.get("debug.executor"))
-        )
-        if carried is not None:
-            return carried
+        own = _json_object(fps_properties.get("debug.executor"))
+        if (
+            _resource_overwrites_of(own) is not None
+            or _binding_keys_of(own) is not None
+        ):
+            return own
 
         project_id = self.project_id
         master = _json_object(fps_properties.get("debug.master"))
@@ -249,7 +267,7 @@ class ConfigurationManager:
                 continue
             executor_info = _json_object(process.get("executorInfo"))
             if executor_info and _same_id(executor_info.get("projectId"), project_id):
-                return _resource_overwrites_of(executor_info)
+                return executor_info
         return None
 
     @property
@@ -301,6 +319,13 @@ def _resource_overwrites_of(
 ) -> dict[str, Any] | None:
     overwrites = executor_info.get("resourceOverwrites") if executor_info else None
     return overwrites if isinstance(overwrites, dict) and overwrites else None
+
+
+def _binding_keys_of(executor_info: dict[str, Any] | None) -> list[str] | None:
+    keys = executor_info.get("resourceOverwritesBindingKeys") if executor_info else None
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        return None
+    return keys
 
 
 def _same_id(value: Any, project_id: str) -> bool:

@@ -818,14 +818,17 @@ class StudioClient:
         of a known kind still raises.
 
         A debug job that carries the overwrites of this project's bindings is not
-        asked of Studio at all: those are what Studio would answer with.
+        asked of Studio at all: those are what Studio would answer with. That
+        holds too for a job that names the bindings it answers and carries no
+        overwrite for some, or for any, of them.
 
         Returns:
             dict[str, ResourceOverwrite]: Dict of resource overwrites
         """
         carried = UiPathConfig.debug_resource_overwrites
-        if carried is not None:
-            of_bindings = self._carried_of_bindings(carried)
+        binding_keys = UiPathConfig.debug_resource_overwrites_binding_keys
+        if carried is not None or binding_keys is not None:
+            of_bindings = self._carried_of_bindings(carried or {}, binding_keys)
             if of_bindings is not None:
                 logger.info(
                     "Resource overwrites carried by the debug job (%d entries):\n%s",
@@ -889,7 +892,9 @@ class StudioClient:
         return self._parse_resource_overwrites(data, origin="Studio")
 
     @staticmethod
-    def _carried_of_bindings(carried: dict[str, Any]) -> dict[str, Any] | None:
+    def _carried_of_bindings(
+        carried: dict[str, Any], binding_keys: list[str] | None = None
+    ) -> dict[str, Any] | None:
         """The carried overwrites of the bindings Studio resolves for this project.
 
         That is what Studio would answer for the bindings file: entries for
@@ -897,6 +902,11 @@ class StudioClient:
         out, as Studio leaves them out. None when the file cannot be read as a
         bindings file, or when one of those bindings has no complete entry, so
         Studio is asked. A project with no bindings file binds nothing.
+
+        A binding with no entry at all is not asked for when ``binding_keys``,
+        the bindings the job says it answers, names it: Studio resolved it and
+        found no overwrite. One the job does not name, as when the project's
+        file is not the one Studio resolved, is still asked for.
         """
         if not os.path.exists(UiPathConfig.bindings_file_path):
             return {}
@@ -926,7 +936,10 @@ class StudioClient:
             and _is_complete_overwrite(resource_of[_in_one_type_case(key)], overwrite)
         }
         covered = {_in_one_type_case(key) for key in of_bindings}
-        return of_bindings if covered == set(resource_of) else None
+        without_overwrite = {_in_one_type_case(key) for key in binding_keys or []} - {
+            _in_one_type_case(key) for key in carried
+        }
+        return of_bindings if covered | without_overwrite >= set(resource_of) else None
 
     @staticmethod
     def _in_this_sdks_spelling(carried: dict[str, Any]) -> dict[str, Any]:

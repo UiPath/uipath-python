@@ -424,3 +424,188 @@ async def test_get_resource_overwrites_asks_studio_when_the_debug_job_carries_no
     overwrites = await studio_client.get_resource_overwrites()
 
     assert set(overwrites) == {"asset.A"}
+
+
+def _naming(
+    binding_keys: object, overwrites: dict[str, object] | None = None
+) -> dict[str, str]:
+    """A job started by the Agents frontend: its own executor info carries nothing."""
+    executor_info: dict[str, object] = {
+        "projectId": _PROJECT_ID,
+        "resourceOverwritesBindingKeys": binding_keys,
+    }
+    if overwrites:
+        executor_info["resourceOverwrites"] = overwrites
+    return {
+        "debug.executor": json.dumps({"projectId": _PROJECT_ID, "command": "debug"}),
+        "debug.master": json.dumps(
+            {"processes": [{"executorInfo": json.dumps(executor_info)}]}
+        ),
+    }
+
+
+def _process_binding(key: str) -> dict[str, object]:
+    """As the low-code agent builder writes the binding of a process tool."""
+    return {
+        "resource": "process",
+        "key": key,
+        "value": {"name": {"defaultValue": key, "isExpression": False}},
+        "metadata": {"bindingsVersion": "2.2", "solutionsSupport": "true"},
+    }
+
+
+@pytest.fixture
+def project_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The project whose entry of the debug master the config reads."""
+    monkeypatch.setenv("UIPATH_PROJECT_ID", _PROJECT_ID)
+
+
+@pytest.mark.parametrize(
+    "binding_keys",
+    [
+        ["asset.MyAsset", "process.Sibling Project"],
+        # The kind is matched whatever its case, as for the overwrites.
+        ["asset.MyAsset", "Process.Sibling Project"],
+    ],
+)
+async def test_get_resource_overwrites_does_not_ask_for_a_named_binding_with_no_overwrite(
+    studio_client: StudioClient,
+    project_id: None,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+    binding_keys: list[str],
+) -> None:
+    Path("bindings.json").write_text(
+        _bindings_file(_asset_binding("MyAsset"), _process_binding("Sibling Project"))
+    )
+    debug_job_config(
+        _naming(binding_keys, {"asset.MyAsset": {"name": "B", "folderPath": "F"}})
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.MyAsset"}
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.parametrize(
+    ("bindings", "binding_keys"),
+    [
+        (
+            _bindings_file(_process_binding("Sibling Project")),
+            ["process.Sibling Project"],
+        ),
+        (_bindings_file(), []),
+    ],
+)
+async def test_get_resource_overwrites_does_not_ask_when_the_job_names_bindings_and_carries_no_overwrites(
+    studio_client: StudioClient,
+    project_id: None,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+    bindings: str,
+    binding_keys: list[str],
+) -> None:
+    Path("bindings.json").write_text(bindings)
+    debug_job_config(_naming(binding_keys))
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert overwrites == {}
+    assert httpx_mock.get_requests() == []
+
+
+@pytest.mark.parametrize(
+    ("binding_keys", "carried"),
+    [
+        # The project binds something the job does not name: not the file Studio resolved.
+        (["asset.MyAsset"], {"asset.MyAsset": {"name": "B", "folderPath": "F"}}),
+        ([], None),
+        # The binding key keeps its case.
+        (
+            ["asset.MyAsset", "process.sibling project"],
+            {"asset.MyAsset": {"name": "B", "folderPath": "F"}},
+        ),
+        # Named, but its entry lacks what Studio always answers with.
+        (
+            ["asset.MyAsset", "process.Sibling Project"],
+            {
+                "asset.MyAsset": {"name": "B", "folderPath": "F"},
+                "process.Sibling Project": {"name": "Sibling Project"},
+            },
+        ),
+        # The incomplete entry is found whatever the case of its kind.
+        (
+            ["asset.MyAsset", "process.Sibling Project"],
+            {
+                "asset.MyAsset": {"name": "B", "folderPath": "F"},
+                "Process.Sibling Project": {"name": "Sibling Project"},
+            },
+        ),
+        # Not a list of keys: the job names none.
+        (
+            "process.Sibling Project",
+            {"asset.MyAsset": {"name": "B", "folderPath": "F"}},
+        ),
+    ],
+)
+async def test_get_resource_overwrites_asks_studio_for_a_binding_the_job_does_not_answer(
+    studio_client: StudioClient,
+    project_id: None,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+    binding_keys: object,
+    carried: dict[str, object] | None,
+) -> None:
+    Path("bindings.json").write_text(
+        _bindings_file(_asset_binding("MyAsset"), _process_binding("Sibling Project"))
+    )
+    debug_job_config(_naming(binding_keys, carried))
+    UiPathConfig.studio_solution_id = _SOLUTION_ID
+    httpx_mock.add_response(
+        method="POST",
+        url=_OVERWRITES_URL,
+        json={"asset.FromStudio": {"name": "B", "folderPath": "F"}},
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.FromStudio"}
+
+
+async def test_get_resource_overwrites_does_not_ask_when_the_job_also_names_bindings_studio_skips(
+    studio_client: StudioClient,
+    project_id: None,
+    debug_job_config,
+    httpx_mock: HTTPXMock,
+) -> None:
+    # Studio Web names every binding of the file, the ones it resolves nothing for too.
+    Path("bindings.json").write_text(
+        _bindings_file(
+            _asset_binding("MyAsset"),
+            _process_binding("Sibling Project"),
+            _asset_binding("P", resource="Property"),
+            {
+                "resource": "asset",
+                "key": "OnlyExpressions",
+                "value": {"name": {"defaultValue": "x", "isExpression": True}},
+                "metadata": {"SolutionsSupport": "true"},
+            },
+        )
+    )
+    debug_job_config(
+        _naming(
+            [
+                "asset.MyAsset",
+                "process.Sibling Project",
+                "Property.P",
+                "asset.OnlyExpressions",
+            ],
+            {"asset.MyAsset": {"name": "B", "folderPath": "F"}},
+        )
+    )
+
+    overwrites = await studio_client.get_resource_overwrites()
+
+    assert set(overwrites) == {"asset.MyAsset"}
+    assert httpx_mock.get_requests() == []
