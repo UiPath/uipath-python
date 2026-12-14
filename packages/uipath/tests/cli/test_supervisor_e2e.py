@@ -147,30 +147,25 @@ def started(client: RecordingClient, *keys: str) -> Callable[[], bool]:
     return lambda: all(key in client.logs for key in keys)
 
 
-async def eventually(condition: Any, timeout: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(0.05)
-    return True
-
-
 @pytest.mark.timeout(120)
 async def test_jobs_run_side_by_side(
-    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+    supervisor: SupervisorProcess,
+    client: RecordingClient,
+    folder: Folders,
+    barrier: Path,
 ) -> None:
-    started = time.monotonic()
+    keys = [job_key(n) for n in range(1, 5)]
     results = await asyncio.gather(
         *(
             client.proxy.RunJob(
-                run_request(folder(job_key(n)), job_key(n), "sleep", seconds=3)
+                run_request(
+                    folder(key), key, "barrier", directory=str(barrier), count=4
+                )
             )
-            for n in range(1, 5)
+            for key in keys
         )
     )
     assert [r.reason for r in results] == ["completed"] * 4
-    assert time.monotonic() - started < 9
 
 
 @pytest.mark.timeout(120)
@@ -234,21 +229,15 @@ async def test_a_job_that_ends_its_process_is_reported_crashed(
 async def test_a_job_beyond_capacity_is_refused(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
-    running = [
-        asyncio.ensure_future(
-            client.proxy.RunJob(
-                run_request(folder(job_key(n)), job_key(n), "sleep", seconds=3)
-            )
-        )
-        for n in range(41, 45)
-    ]
-    assert await eventually(
-        lambda: all(job_key(n) in client.logs for n in range(41, 45)), 30
-    )
+    keys = [job_key(n) for n in range(41, 45)]
+    running = [start_gated(client, folder, key) for key in keys]
+    await until(started(client, *keys), 30)
     fifth = await client.proxy.RunJob(
         run_request(folder(job_key(45)), job_key(45), "sleep", seconds=3)
     )
     assert (fifth.exitCode, fifth.reason) == (75, "busy")
+    for key in keys:
+        release_job(folder(key), key)
     assert [r.reason for r in await asyncio.gather(*running)] == ["completed"] * 4
 
 
@@ -600,19 +589,16 @@ async def test_server_info_reports_capacity_and_running_jobs(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
 ) -> None:
     keys = [job_key(131), job_key(132)]
-    running = [
-        asyncio.ensure_future(
-            client.proxy.RunJob(run_request(folder(key), key, "sleep", seconds=4))
-        )
-        for key in keys
-    ]
-    assert await eventually(lambda: all(k in client.logs for k in keys), 30)
+    running = [start_gated(client, folder, key) for key in keys]
+    await until(started(client, *keys), 30)
     info = await client.proxy.GetServerInfo()
     assert (info.workerModel, info.maxConcurrentJobs, info.runningJobs) == (
         "spawn",
         4,
         2,
     )
+    for key in keys:
+        release_job(folder(key), key)
     await asyncio.gather(*running)
 
 
