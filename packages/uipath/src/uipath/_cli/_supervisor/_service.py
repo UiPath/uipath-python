@@ -135,6 +135,8 @@ class SupervisorService(IPythonRuntimeServer):
             stop_timeout: Seconds a worker has to answer a graceful stop.
             kill_confirm: Seconds to wait for exit before reporting a failed stop
                 and pausing admission. The job still holds its slot until exit.
+            admission: The check applied to every request, by default an
+                ``Admission`` for this process's runtime version.
         """
         self._admission = (
             admission if admission is not None else Admission(runtime_version())
@@ -191,6 +193,17 @@ class SupervisorService(IPythonRuntimeServer):
         validation_error = attempt_error(request)
         if validation_error is not None:
             return _failed(validation_error)
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
+        refusal = self._admission.refusal(request)
+        if refusal is not None:
+            logger.warning(
+                "Refused job %s: %s",
+                run_id(request.jobKey, request.resumeVersion),
+                refusal.reason,
+            )
+            return refusal
         if self._closing:
             return _failed("The server is shutting down")
         if not self._healthy:

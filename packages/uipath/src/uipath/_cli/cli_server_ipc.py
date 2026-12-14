@@ -70,7 +70,16 @@ class PythonRuntimeService(IPythonRuntimeServer):
         error = attempt_error(request)
         if error is not None:
             return _job_result(1, error)
-
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
+        refusal = self._admission.refusal(request)
+        if refusal is not None:
+            console.warning(
+                f"Refused job {_run_id(request.jobKey, request.resumeVersion)}: "
+                f"{refusal.reason}"
+            )
+            return refusal
         command_name = request.command
         if not isinstance(command_name, str) or not command_name:
             return _job_result(1, "Missing or invalid field: 'command'")
