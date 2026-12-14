@@ -2662,19 +2662,42 @@ def _download_link(**extra: Any) -> dict[str, Any]:
     return link
 
 
-MODES = ["sync", "async"]
-
-
-async def _call(
-    mode: str, service: BusinessRulesService, method: str, *args: Any, **kwargs: Any
-) -> Any:
-    """Calls `method`, or its `_async` twin in async mode."""
-    if mode == "async":
-        return await getattr(service, f"{method}_async")(*args, **kwargs)
-    return getattr(service, method)(*args, **kwargs)
-
-
 class TestDownload:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_by_name_applies_the_binding(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        folders_service: Mock,
+        rules_url: str,
+        tmp_path: Any,
+        rule_override: None,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/download?name=Loan+Pricing+EU",
+            method="GET",
+            json=_download_link(name="Loan Pricing EU"),
+        )
+        httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
+
+        link = await _call(
+            mode,
+            service,
+            "download_by_name",
+            RULE,
+            tmp_path / "rule.uirule",
+            folder_path="Finance",
+        )
+
+        assert link.name == "Loan Pricing EU"
+        lookup = (
+            folders_service.retrieve_folder_key_async
+            if mode == "async"
+            else folders_service.retrieve_folder_key
+        )
+        lookup.assert_called_once_with("Finance/EU")
+
     @pytest.mark.parametrize("mode", MODES)
     async def test_fetches_the_signed_link_without_the_platform_token(
         self,
