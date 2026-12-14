@@ -11,6 +11,9 @@ import pytest
 
 from tests.cli.utils.supervisor import (  # noqa: F401
     FakeTree,
+    ScanClock,
+    end_group,
+    gone,
     no_default_event_loop,
     settle,
     until,
