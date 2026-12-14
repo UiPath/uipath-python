@@ -1469,9 +1469,23 @@ def _error_body(code: str, **details: Any) -> dict[str, Any]:
     return {"error": error}
 
 
+MODES = ["sync", "async"]
+
+
+async def _call(
+    mode: str, service: BusinessRulesService, method: str, *args: Any, **kwargs: Any
+) -> Any:
+    """Calls `method`, or its `_async` twin in async mode."""
+    if mode == "async":
+        return await getattr(service, f"{method}_async")(*args, **kwargs)
+    return getattr(service, method)(*args, **kwargs)
+
+
 class TestCreateOrUpgrade:
-    def test_creates_from_a_uirule_file(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_creates_from_a_uirule_file(
         self,
+        mode: str,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rules_url: str,
@@ -1486,7 +1500,14 @@ class TestCreateOrUpgrade:
             json=_rule_row(change="CREATED"),
         )
 
-        rule = service.create_or_upgrade(RULE, file=archive, folder_key=FOLDER_KEY)
+        rule = await _call(
+            mode,
+            service,
+            "create_or_upgrade",
+            RULE,
+            file=archive,
+            folder_key=FOLDER_KEY,
+        )
 
         assert rule.change is BusinessRuleChange.CREATED
         assert rule.key == RULE_KEY
@@ -1581,8 +1602,10 @@ class TestCreateOrUpgrade:
         assert b'Content-Disposition: form-data; name="dmnXml"\r\n' in request.content
         assert DMN_XML.encode("utf-8") in request.content
 
-    def test_a_dmn_file_goes_to_the_from_dmn_route(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_dmn_file_goes_to_the_from_dmn_route(
         self,
+        mode: str,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         from_dmn_url: str,
@@ -1594,7 +1617,14 @@ class TestCreateOrUpgrade:
             url=from_dmn_url, method="POST", status_code=201, json=_rule_row()
         )
 
-        service.create_or_upgrade(RULE, file=document, folder_key=FOLDER_KEY)
+        await _call(
+            mode,
+            service,
+            "create_or_upgrade",
+            RULE,
+            file=document,
+            folder_key=FOLDER_KEY,
+        )
 
         request = httpx_mock.get_request()
         assert request is not None
@@ -1792,12 +1822,22 @@ class TestCreateOrUpgrade:
 
         assert httpx_mock.get_requests() == []
 
-    def test_a_missing_file_fails_before_any_request(
-        self, httpx_mock: HTTPXMock, service: BusinessRulesService, tmp_path: Any
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_missing_file_fails_before_any_request(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        mode: str,
+        tmp_path: Any,
     ) -> None:
         with pytest.raises(FileNotFoundError):
-            service.create_or_upgrade(
-                RULE, file=tmp_path / "missing.uirule", folder_key=FOLDER_KEY
+            await _call(
+                mode,
+                service,
+                "create_or_upgrade",
+                RULE,
+                file=tmp_path / "missing.uirule",
+                folder_key=FOLDER_KEY,
             )
 
         assert httpx_mock.get_requests() == []
@@ -2005,6 +2045,34 @@ class TestRetrieveRule:
 
 
 class TestRetrieveRuleByName:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_override_applies_to_retrieve_by_name(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        folders_service: Mock,
+        rules_url: str,
+        rule_override: None,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=100&search=Loan%20Pricing%20EU",
+            method="GET",
+            json={"items": [_rule_row(name="Loan Pricing EU")], "totalCount": 1},
+        )
+
+        rule = await _call(
+            mode, service, "retrieve_by_name", RULE, folder_path="Finance"
+        )
+
+        assert rule.name == "Loan Pricing EU"
+        lookup = (
+            folders_service.retrieve_folder_key_async
+            if mode == "async"
+            else folders_service.retrieve_folder_key
+        )
+        lookup.assert_called_once_with("Finance/EU")
+
     def test_picks_the_exact_name_from_infix_matches(
         self,
         httpx_mock: HTTPXMock,
@@ -2026,8 +2094,10 @@ class TestRetrieveRuleByName:
         assert rule.key == RULE_KEY
         assert rule.name == "loan pricing"
 
-    def test_pages_until_the_name_is_found(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_pages_until_the_name_is_found(
         self,
+        mode: str,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rules_url: str,
@@ -2044,13 +2114,17 @@ class TestRetrieveRuleByName:
             json={"items": [_rule_row(name="LoanPricing")], "totalCount": 101},
         )
 
-        rule = service.retrieve_by_name("LoanPricing", folder_key=FOLDER_KEY)
+        rule = await _call(
+            mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+        )
 
         assert rule.name == "LoanPricing"
         assert len(httpx_mock.get_requests()) == 2
 
-    def test_no_exact_match_raises_lookup_error(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_no_exact_match_raises_lookup_error(
         self,
+        mode: str,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rules_url: str,
@@ -2062,7 +2136,9 @@ class TestRetrieveRuleByName:
         )
 
         with pytest.raises(LookupError, match="LoanPricing"):
-            service.retrieve_by_name("LoanPricing", folder_key=FOLDER_KEY)
+            await _call(
+                mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+            )
 
     async def test_retrieves_by_name_async(
         self,
@@ -2080,8 +2156,10 @@ class TestRetrieveRuleByName:
 
         assert rule.key == RULE_KEY
 
-    def test_rows_past_the_paging_limit_refuse_a_not_found_answer(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_rows_past_the_paging_limit_refuse_a_not_found_answer(
         self,
+        mode: str,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rules_url: str,
@@ -2099,12 +2177,16 @@ class TestRetrieveRuleByName:
             )
 
         with pytest.raises(ValueError, match="Cannot tell whether"):
-            service.retrieve_by_name("LoanPricing", folder_key=FOLDER_KEY)
+            await _call(
+                mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+            )
 
         assert len(httpx_mock.get_requests()) == 3
 
-    def test_a_search_that_ends_at_the_limit_still_answers_not_found(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_search_that_ends_at_the_limit_still_answers_not_found(
         self,
+        mode: str,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rules_url: str,
@@ -2122,7 +2204,9 @@ class TestRetrieveRuleByName:
             )
 
         with pytest.raises(LookupError, match="not found"):
-            service.retrieve_by_name("LoanPricing", folder_key=FOLDER_KEY)
+            await _call(
+                mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+            )
 
         assert len(httpx_mock.get_requests()) == 3
 
