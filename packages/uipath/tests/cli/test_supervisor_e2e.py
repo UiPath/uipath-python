@@ -18,6 +18,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     TOKEN_ENV,
     RecordingClient,
     SupervisorProcess,
+    confined_job,
     descendants_of,
     end_process,
     fake_distribution,
@@ -1424,7 +1425,7 @@ async def test_a_forked_job_whose_supervisor_is_killed_takes_its_processes_with_
 needs_landlock = pytest.mark.skipif(
     not on_linux or landlock_abi() < 1, reason="the kernel offers no Landlock"
 )
-CONFINED = PythonJobSettings(confineFileAccess=True)
+CONFINED = confined_job()
 
 
 @pytest.fixture(scope="module")
@@ -1578,8 +1579,8 @@ async def test_a_confined_job_reads_and_writes_the_paths_its_description_names(
 ) -> None:
     first, second = two_directories
     secret = str(second / "secret.txt")
-    readable = PythonJobSettings(confineFileAccess=True, readablePaths=[str(second)])
-    writable = PythonJobSettings(confineFileAccess=True, writablePaths=[str(second)])
+    readable = confined_job(readablePaths=[str(second)])
+    writable = confined_job(writablePaths=[str(second)])
 
     _, read_it = await run_in(confining, first, 340, "read", readable, path=secret)
     _, write_it = await run_in(
@@ -1618,7 +1619,7 @@ async def test_a_confined_job_that_lists_proc_reads_what_the_kernel_allows_there
     confining: RecordingClient, two_directories: tuple[Path, Path]
 ) -> None:
     first = two_directories[0]
-    listed = PythonJobSettings(confineFileAccess=True, readablePaths=["/proc"])
+    listed = confined_job(readablePaths=["/proc"])
 
     _, status = await run_in(
         confining, first, 360, "read", listed, path="/proc/self/status"
@@ -1639,7 +1640,7 @@ async def test_landlock_refuses_what_the_kernel_guards_even_when_proc_is_listed(
     confining: RecordingClient, two_directories: tuple[Path, Path]
 ) -> None:
     first_dir, second_dir = two_directories
-    listed = PythonJobSettings(confineFileAccess=True, readablePaths=["/proc"])
+    listed = confined_job(readablePaths=["/proc"])
     first_key = job_key(370)
     first = asyncio.ensure_future(
         run_in(confining, first_dir, 370, "announce", listed, seconds=60)

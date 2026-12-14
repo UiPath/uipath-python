@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from tests.cli.utils.supervisor import coverage_directories
 from uipath._cli import _server_confinement
 from uipath._cli._server_confinement import (
     ConfinementUnavailable,
@@ -69,7 +70,12 @@ def baseline_readable():
 
 def run_child(source: str, **arguments: object) -> dict[str, Any]:
     completed = subprocess.run(
-        [sys.executable, "-c", PRELUDE + source, json.dumps(arguments)],
+        [
+            sys.executable,
+            "-c",
+            PRELUDE + source,
+            json.dumps({**arguments, "coverage": coverage_directories()}),
+        ],
         capture_output=True,
         text=True,
         timeout=60,
@@ -104,7 +110,7 @@ def tree(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
 FILE_SCENARIO = """
 confine(
     baseline_readable() + [args["readable"], args["single"], args["missing"]],
-    [args["writable"], "/dev/null"],
+    [args["writable"], "/dev/null", *args["coverage"]],
 )
 inside = os.path.join(args["writable"], "file.txt")
 sibling = os.path.join(args["sibling"], "file.txt")
@@ -229,7 +235,7 @@ release = threading.Event()
 other = threading.Thread(target=release.wait)
 other.start()
 try:
-    confine(baseline_readable(), [args["writable"]])
+    confine(baseline_readable(), [args["writable"], *args["coverage"]])
     answer = "confined"
 except ConfinementUnavailable as error:
     answer = str(error)
@@ -250,7 +256,7 @@ def test_a_confined_process_cannot_signal_a_sibling_but_can_signal_its_child(
     sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         source = """
-confine(baseline_readable(), [args["writable"]])
+confine(baseline_readable(), [args["writable"], *args["coverage"]])
 own = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
 outcome = {
     "sibling": attempt(lambda: os.kill(args["sibling_pid"], 0)),

@@ -20,6 +20,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Awaitable, Callable, TypeVar
 
+import coverage
 import pytest
 from uipath_ipc import IpcClient, NamedPipeClientTransport
 
@@ -729,6 +730,20 @@ async def read_pids(project: Path, key: str, timeout: float = 30.0) -> dict[str,
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"no pids in {path}") from None
             await asyncio.sleep(0.05)
+
+
+def coverage_directories() -> list[str]:
+    measuring = coverage.Coverage.current()
+    if measuring is None:
+        return []
+    return [os.path.dirname(os.path.abspath(measuring.config.data_file))]
+
+
+def confined_job(**fields: Any) -> PythonJobSettings:
+    writable = [*fields.pop("writablePaths", []), *coverage_directories()]
+    return PythonJobSettings(
+        confineFileAccess=True, writablePaths=writable or None, **fields
+    )
 
 
 def run_request(
