@@ -40,7 +40,7 @@ def _kib_total(text: str, fields: tuple[str, ...]) -> int:
 
 
 def _read_proc(pid: int, name: str) -> str:
-    with open(f"/proc/{pid}/{name}") as handle:
+    with open(f"/proc/{pid}/{name}", encoding="latin-1") as handle:
         return handle.read()
 
 

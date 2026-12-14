@@ -31,6 +31,15 @@ linux_only = pytest.mark.skipif(
     sys.platform != "linux", reason="the scan of /proc is Linux only"
 )
 
+NOT_TEXT_NAME_CHILD = """
+import ctypes
+import time
+
+ctypes.CDLL(None).prctl(15, b"\\xff\\xfe\\xfdname", 0, 0, 0)
+print("renamed", flush=True)
+time.sleep(600)
+"""
+
 ALLOCATING_CHILD = """
 import os, sys, time
 
@@ -322,6 +331,36 @@ def test_a_process_without_smaps_rollup_is_measured_from_its_status(
     assert reads == ["smaps_rollup", "status"]
     assert measured is not None
     assert measured > 60 * 1024 * 1024
+
+
+@linux_only
+def test_a_process_whose_name_is_not_text_is_measured_from_its_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_read = _resources._read_proc
+
+    def without_smaps_rollup(pid: int, name: str) -> str:
+        if name == "smaps_rollup":
+            raise PermissionError(name)
+        return real_read(pid, name)
+
+    monkeypatch.setattr(_resources, "_read_proc", without_smaps_rollup)
+    child = subprocess.Popen(
+        [sys.executable, "-c", NOT_TEXT_NAME_CHILD], stdout=subprocess.PIPE
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == b"renamed"
+
+        measured = private_bytes([child.pid])
+
+        assert measured is not None
+        assert measured > 0
+    finally:
+        child.kill()
+        child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
 
 
 def test_private_bytes_is_none_where_memory_is_not_supported(
