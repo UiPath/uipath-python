@@ -4,6 +4,7 @@ import math
 from typing import Any, Tuple
 
 from .._helpers._edit_distance import levenshtein_distance
+from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -90,8 +91,8 @@ class JsonSimilarityEvaluator(
         return (
             max(0.0, min(1.0, sim)),
             {
-                "expected": str(expected),
-                "actual": str(actual),
+                "expected": to_json_value(expected),
+                "actual": to_json_value(actual),
                 "matched_leaves": matched_leaves,
                 "total_leaves": total_leaves,
             },

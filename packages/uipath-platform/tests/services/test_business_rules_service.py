@@ -1,11 +1,10 @@
 import json
+from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -16,6 +15,7 @@ from pytest_httpx import HTTPXMock
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.business_rules import (
     BusinessRuleCaller,
+    BusinessRuleChange,
     BusinessRulesService,
     BusinessRuleStatus,
     BusinessRuleTraceContext,
@@ -768,17 +768,6 @@ def ambient_span() -> Iterator[None]:
         yield
 
 
-@pytest.fixture
-def recorded_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    """Record every span, including any @traced would open, in memory."""
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
-    yield exporter
-    provider.shutdown()
-
-
 class TestTraceContext:
     def test_explicit_trace_context_wins_over_ambient_span(
         self,
@@ -1409,3 +1398,1699 @@ class TestDebug:
         request = httpx_mock.get_request()
         assert request is not None
         assert request.headers["x-uipath-jobkey"] == JOB_KEY
+
+
+RULE_KEY = "3f2c1a4b-6d7e-4f80-9a1b-2c3d4e5f6a7b"
+VERSION_KEY = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
+DMN_XML = '<?xml version="1.0" encoding="UTF-8"?><definitions name="Loan Pricing"/>'
+
+
+@pytest.fixture
+def rules_url(base_url: str, org: str, tenant: str) -> str:
+    return f"{base_url}{org}{tenant}/businessrules_/api/v1/rules"
+
+
+@pytest.fixture
+def from_dmn_url(rules_url: str) -> str:
+    return f"{rules_url}/from-dmn"
+
+
+@pytest.fixture
+def rule_url(rules_url: str) -> str:
+    return f"{rules_url}/{RULE_KEY}"
+
+
+def _rule_row(**extra: Any) -> dict[str, Any]:
+    """One rule as the grid reads it; overrides lay service answers on top."""
+    row: dict[str, Any] = {
+        "key": RULE_KEY,
+        "name": RULE,
+        "description": None,
+        "type": "UI_RULE",
+        "folderKey": FOLDER_KEY,
+        "solutionContext": None,
+        "defaultVersion": {
+            "key": VERSION_KEY,
+            "ruleKey": RULE_KEY,
+            "version": "1.0.0",
+            "isDefault": True,
+            "isActive": True,
+            "fileName": "loan-pricing.uirule",
+            "sizeBytes": 1234,
+            "creationTime": "2026-11-30T00:00:00Z",
+            "creatorUserKey": None,
+        },
+        "tags": [],
+        "creationTime": "2026-11-30T00:00:00Z",
+        "creatorUserKey": None,
+        "lastModificationTime": "2026-11-30T00:00:00Z",
+        "lastModifierUserKey": None,
+    }
+    row.update(extra)
+    return row
+
+
+def _error_body(code: str, **details: Any) -> dict[str, Any]:
+    error: dict[str, Any] = {"code": code, "message": code.replace("_", " ").lower()}
+    if details:
+        error["details"] = details
+    return {"error": error}
+
+
+MODES = ["sync", "async"]
+
+
+async def _call(
+    mode: str, service: BusinessRulesService, method: str, *args: Any, **kwargs: Any
+) -> Any:
+    """Calls `method`, or its `_async` twin in async mode."""
+    if mode == "async":
+        return await getattr(service, f"{method}_async")(*args, **kwargs)
+    return getattr(service, method)(*args, **kwargs)
+
+
+class TestCreateOrUpgrade:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_creates_from_a_uirule_file(
+        self,
+        mode: str,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+        tmp_path: Any,
+    ) -> None:
+        archive = tmp_path / "loan-pricing.uirule"
+        archive.write_bytes(b"PK-archive-bytes")
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=201,
+            json=_rule_row(change="CREATED"),
+        )
+
+        rule = await _call(
+            mode,
+            service,
+            "create_or_upgrade",
+            RULE,
+            file=archive,
+            folder_key=FOLDER_KEY,
+        )
+
+        assert rule.change is BusinessRuleChange.CREATED
+        assert rule.key == RULE_KEY
+        assert rule.default_version is not None
+        assert rule.default_version.version == "1.0.0"
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+        assert request.headers["content-type"].startswith("multipart/form-data")
+        assert b'name="file"; filename="loan-pricing.uirule"' in request.content
+        assert b"PK-archive-bytes" in request.content
+        assert b'name="name"' in request.content
+        assert RULE.encode() in request.content
+
+    def test_a_taken_name_upgrades_to_a_new_version(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=200,
+            json=_rule_row(
+                change="NEW_VERSION",
+                defaultVersion={"version": "1.0.4", "isDefault": True},
+            ),
+        )
+
+        rule = service.create_or_upgrade(
+            RULE, file=b"PK-newer-bytes", folder_key=FOLDER_KEY
+        )
+
+        assert rule.change is BusinessRuleChange.NEW_VERSION
+        assert rule.default_version is not None
+        assert rule.default_version.version == "1.0.4"
+
+    def test_resending_stored_bytes_changes_nothing(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=200,
+            json=_rule_row(change="EXISTING_VERSION"),
+        )
+
+        rule = service.create_or_upgrade(
+            RULE, file=b"PK-same-bytes", folder_key=FOLDER_KEY
+        )
+
+        assert rule.change is BusinessRuleChange.EXISTING_VERSION
+
+    def test_bytes_get_a_filename_from_the_rule_name(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url, method="POST", status_code=201, json=_rule_row()
+        )
+
+        service.create_or_upgrade(RULE, file=b"PK-bytes", folder_key=FOLDER_KEY)
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'filename="Loan Pricing.uirule"' in request.content
+
+    def test_inline_dmn_goes_to_the_from_dmn_route(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        from_dmn_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=from_dmn_url,
+            method="POST",
+            status_code=201,
+            json=_rule_row(change="CREATED"),
+        )
+
+        rule = service.create_or_upgrade(RULE, dmn_xml=DMN_XML, folder_key=FOLDER_KEY)
+
+        assert rule.change is BusinessRuleChange.CREATED
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'Content-Disposition: form-data; name="dmnXml"\r\n' in request.content
+        assert DMN_XML.encode("utf-8") in request.content
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_dmn_file_goes_to_the_from_dmn_route(
+        self,
+        mode: str,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        from_dmn_url: str,
+        tmp_path: Any,
+    ) -> None:
+        document = tmp_path / "loan-pricing.DMN"
+        document.write_text(DMN_XML, encoding="utf-8")
+        httpx_mock.add_response(
+            url=from_dmn_url, method="POST", status_code=201, json=_rule_row()
+        )
+
+        await _call(
+            mode,
+            service,
+            "create_or_upgrade",
+            RULE,
+            file=document,
+            folder_key=FOLDER_KEY,
+        )
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'name="file"; filename="loan-pricing.DMN"' in request.content
+
+    def test_omits_description_and_fail_if_exists_by_default(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url, method="POST", status_code=201, json=_rule_row()
+        )
+
+        service.create_or_upgrade(RULE, file=b"PK-bytes", folder_key=FOLDER_KEY)
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b"description" not in request.content
+        assert b"failIfExists" not in request.content
+
+    def test_sends_description_and_fail_if_exists_when_given(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url, method="POST", status_code=201, json=_rule_row()
+        )
+
+        service.create_or_upgrade(
+            RULE,
+            file=b"PK-bytes",
+            description="Prices loans",
+            fail_if_exists=True,
+            folder_key=FOLDER_KEY,
+        )
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'name="description"' in request.content
+        assert b"Prices loans" in request.content
+        assert b'name="failIfExists"' in request.content
+        assert b"true" in request.content
+
+    def test_fail_if_exists_surfaces_the_name_conflict(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=409,
+            json=_error_body("RULE_NAME_CONFLICT"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.create_or_upgrade(
+                RULE, file=b"PK-bytes", fail_if_exists=True, folder_key=FOLDER_KEY
+            )
+
+        assert excinfo.value.status_code == 409
+        assert "RULE_NAME_CONFLICT" in str(excinfo.value)
+
+    def test_a_solution_managed_rule_refuses_the_upload(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=409,
+            json=_error_body("RULE_SOLUTION_MANAGED"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.create_or_upgrade(RULE, file=b"PK-bytes", folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 409
+        assert "RULE_SOLUTION_MANAGED" in str(excinfo.value)
+
+    def test_an_unreadable_archive_answers_400(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=400,
+            json=_error_body("ARTEFACT_INVALID"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.create_or_upgrade(RULE, file=b"not-a-zip", folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 400
+        assert "ARTEFACT_INVALID" in str(excinfo.value)
+
+    def test_an_invalid_model_answers_400_with_issues(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        from_dmn_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=from_dmn_url,
+            method="POST",
+            status_code=400,
+            json=_error_body("DMN_INVALID", issues=["bad FEEL"]),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.create_or_upgrade(RULE, dmn_xml=DMN_XML, folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 400
+        assert "DMN_INVALID" in str(excinfo.value)
+
+    def test_validation_unavailable_answers_424_without_retrying(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        from_dmn_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=from_dmn_url,
+            method="POST",
+            status_code=424,
+            json=_error_body("VALIDATION_UNAVAILABLE"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.create_or_upgrade(RULE, dmn_xml=DMN_XML, folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 424
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_a_service_token_is_refused(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=403,
+            json=_error_body("USER_TOKEN_REQUIRED"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.create_or_upgrade(RULE, file=b"PK-bytes", folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 403
+        assert "USER_TOKEN_REQUIRED" in str(excinfo.value)
+
+    def test_rejects_both_file_and_dmn_xml(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="Only one of file or dmn_xml"):
+            service.create_or_upgrade(
+                RULE, file=b"PK-bytes", dmn_xml=DMN_XML, folder_key=FOLDER_KEY
+            )
+
+        assert httpx_mock.get_requests() == []
+
+    def test_rejects_neither_file_nor_dmn_xml(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="One of file or dmn_xml"):
+            service.create_or_upgrade(RULE, folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    def test_rejects_blank_dmn_xml(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="dmn_xml"):
+            service.create_or_upgrade(RULE, dmn_xml="   ", folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    def test_rejects_a_blank_name(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="name"):
+            service.create_or_upgrade("  ", file=b"PK-bytes", folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_missing_file_fails_before_any_request(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        mode: str,
+        tmp_path: Any,
+    ) -> None:
+        with pytest.raises(FileNotFoundError):
+            await _call(
+                mode,
+                service,
+                "create_or_upgrade",
+                RULE,
+                file=tmp_path / "missing.uirule",
+                folder_key=FOLDER_KEY,
+            )
+
+        assert httpx_mock.get_requests() == []
+
+    def test_resolves_folder_path_to_key(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        folders_service: Mock,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url, method="POST", status_code=201, json=_rule_row()
+        )
+
+        service.create_or_upgrade(RULE, file=b"PK-bytes", folder_path="Finance/Loans")
+
+        folders_service.retrieve_folder_key.assert_called_once_with("Finance/Loans")
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    def test_requires_a_folder(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="folder"):
+            service.create_or_upgrade(RULE, file=b"PK-bytes")
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_creates_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rules_url,
+            method="POST",
+            status_code=201,
+            json=_rule_row(change="CREATED"),
+        )
+
+        rule = await service.create_or_upgrade_async(
+            RULE, file=b"PK-bytes", folder_key=FOLDER_KEY
+        )
+
+        assert rule.change is BusinessRuleChange.CREATED
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+
+class TestListRules:
+    def test_lists_a_page(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=25",
+            method="GET",
+            json={"items": [_rule_row()], "totalCount": 1},
+        )
+
+        page = service.list(folder_key=FOLDER_KEY)
+
+        assert len(page.items) == 1
+        assert page.items[0].name == RULE
+        assert page.items[0].change is None
+        assert page.has_more is False
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    def test_reports_more_pages(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=1",
+            method="GET",
+            json={"items": [_rule_row()], "totalCount": 3},
+        )
+
+        page = service.list(top=1, folder_key=FOLDER_KEY)
+
+        assert page.has_more is True
+        assert page.skip == 0
+        assert page.top == 1
+
+    def test_passes_search_and_ordering(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=10&top=50&search=Pricing&orderBy=CREATION_TIME&order=DESC",
+            method="GET",
+            json={"items": [], "totalCount": 0},
+        )
+
+        page = service.list(
+            search="Pricing",
+            skip=10,
+            top=50,
+            order_by="CREATION_TIME",
+            order="DESC",
+            folder_key=FOLDER_KEY,
+        )
+
+        assert page.items == []
+        assert page.has_more is False
+
+    @pytest.mark.parametrize(("skip", "top"), [(-1, 25), (10001, 25), (0, 0), (0, 101)])
+    def test_rejects_paging_out_of_range(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        skip: int,
+        top: int,
+    ) -> None:
+        with pytest.raises(ValueError):
+            service.list(skip=skip, top=top, folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_lists_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=25",
+            method="GET",
+            json={"items": [_rule_row()], "totalCount": 1},
+        )
+
+        page = await service.list_async(folder_key=FOLDER_KEY)
+
+        assert len(page.items) == 1
+
+
+class TestRetrieveRule:
+    def test_retrieves_by_key(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(url=rule_url, method="GET", json=_rule_row())
+
+        rule = service.retrieve(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert rule.key == RULE_KEY
+        assert rule.name == RULE
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    def test_an_unknown_key_answers_404(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url,
+            method="GET",
+            status_code=404,
+            json=_error_body("RULE_NOT_FOUND"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.retrieve(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 404
+        assert "RULE_NOT_FOUND" in str(excinfo.value)
+
+    @pytest.mark.parametrize("rule_key", ["", "   ", "not-a-guid", "../rules"])
+    def test_rejects_a_key_that_is_not_a_guid(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService, rule_key: str
+    ) -> None:
+        with pytest.raises(ValueError, match="GUID"):
+            service.retrieve(rule_key, folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_retrieves_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(url=rule_url, method="GET", json=_rule_row())
+
+        rule = await service.retrieve_async(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert rule.key == RULE_KEY
+
+
+class TestRetrieveRuleByName:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_override_applies_to_retrieve_by_name(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        folders_service: Mock,
+        rules_url: str,
+        rule_override: None,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=100&search=Loan%20Pricing%20EU",
+            method="GET",
+            json={"items": [_rule_row(name="Loan Pricing EU")], "totalCount": 1},
+        )
+
+        rule = await _call(
+            mode, service, "retrieve_by_name", RULE, folder_path="Finance"
+        )
+
+        assert rule.name == "Loan Pricing EU"
+        lookup = (
+            folders_service.retrieve_folder_key_async
+            if mode == "async"
+            else folders_service.retrieve_folder_key
+        )
+        lookup.assert_called_once_with("Finance/EU")
+
+    def test_picks_the_exact_name_from_infix_matches(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        rows = [
+            _rule_row(key=VERSION_KEY, name="Loan Pricing Legacy"),
+            _rule_row(name="loan pricing"),
+        ]
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=100&search=Loan%20Pricing",
+            method="GET",
+            json={"items": rows, "totalCount": 2},
+        )
+
+        rule = service.retrieve_by_name(RULE, folder_key=FOLDER_KEY)
+
+        assert rule.key == RULE_KEY
+        assert rule.name == "loan pricing"
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_pages_until_the_name_is_found(
+        self,
+        mode: str,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        first_page = [_rule_row(name=f"LoanPricing {i}") for i in range(100)]
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=100&search=LoanPricing",
+            method="GET",
+            json={"items": first_page, "totalCount": 101},
+        )
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=100&top=100&search=LoanPricing",
+            method="GET",
+            json={"items": [_rule_row(name="LoanPricing")], "totalCount": 101},
+        )
+
+        rule = await _call(
+            mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+        )
+
+        assert rule.name == "LoanPricing"
+        assert len(httpx_mock.get_requests()) == 2
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_no_exact_match_raises_lookup_error(
+        self,
+        mode: str,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=100&search=LoanPricing",
+            method="GET",
+            json={"items": [_rule_row(name="LoanPricing Legacy")], "totalCount": 1},
+        )
+
+        with pytest.raises(LookupError, match="LoanPricing"):
+            await _call(
+                mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+            )
+
+    async def test_retrieves_by_name_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}?skip=0&top=100&search=Loan%20Pricing",
+            method="GET",
+            json={"items": [_rule_row()], "totalCount": 1},
+        )
+
+        rule = await service.retrieve_by_name_async(RULE, folder_key=FOLDER_KEY)
+
+        assert rule.key == RULE_KEY
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_rows_past_the_paging_limit_refuse_a_not_found_answer(
+        self,
+        mode: str,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from uipath.platform.business_rules import _business_rules_service
+
+        monkeypatch.setattr(_business_rules_service, "_MAX_LIST_SKIP", 200)
+        page = [_rule_row(name=f"LoanPricing {i}") for i in range(100)]
+        for skip in (0, 100, 200):
+            httpx_mock.add_response(
+                url=f"{rules_url}?skip={skip}&top=100&search=LoanPricing",
+                method="GET",
+                json={"items": page, "totalCount": 1000},
+            )
+
+        with pytest.raises(ValueError, match="Cannot tell whether"):
+            await _call(
+                mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+            )
+
+        assert len(httpx_mock.get_requests()) == 3
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_search_that_ends_at_the_limit_still_answers_not_found(
+        self,
+        mode: str,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from uipath.platform.business_rules import _business_rules_service
+
+        monkeypatch.setattr(_business_rules_service, "_MAX_LIST_SKIP", 200)
+        page = [_rule_row(name=f"LoanPricing {i}") for i in range(100)]
+        for skip in (0, 100, 200):
+            httpx_mock.add_response(
+                url=f"{rules_url}?skip={skip}&top=100&search=LoanPricing",
+                method="GET",
+                json={"items": page, "totalCount": 300},
+            )
+
+        with pytest.raises(LookupError, match="not found"):
+            await _call(
+                mode, service, "retrieve_by_name", "LoanPricing", folder_key=FOLDER_KEY
+            )
+
+        assert len(httpx_mock.get_requests()) == 3
+
+
+class TestUpdateRule:
+    def test_sends_a_full_replace(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url,
+            method="PUT",
+            json=_rule_row(name="Loan Pricing v2", description=None),
+        )
+
+        rule = service.update(RULE_KEY, name="Loan Pricing v2", folder_key=FOLDER_KEY)
+
+        assert rule.name == "Loan Pricing v2"
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert json.loads(request.content) == {
+            "name": "Loan Pricing v2",
+            "description": None,
+        }
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    def test_sends_the_description_when_given(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url,
+            method="PUT",
+            json=_rule_row(description="Prices loans"),
+        )
+
+        rule = service.update(
+            RULE_KEY, name=RULE, description="Prices loans", folder_key=FOLDER_KEY
+        )
+
+        assert rule.description == "Prices loans"
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert json.loads(request.content) == {
+            "name": RULE,
+            "description": "Prices loans",
+        }
+
+    def test_a_taken_name_answers_409(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url,
+            method="PUT",
+            status_code=409,
+            json=_error_body("RULE_NAME_CONFLICT"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.update(RULE_KEY, name="Taken Name", folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 409
+        assert "RULE_NAME_CONFLICT" in str(excinfo.value)
+
+    def test_an_unknown_key_answers_404(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url,
+            method="PUT",
+            status_code=404,
+            json=_error_body("RULE_NOT_FOUND"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.update(RULE_KEY, name=RULE, folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 404
+
+    def test_rejects_a_blank_name(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="name"):
+            service.update(RULE_KEY, name="  ", folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_updates_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url, method="PUT", json=_rule_row(name="Loan Pricing v2")
+        )
+
+        rule = await service.update_async(
+            RULE_KEY, name="Loan Pricing v2", folder_key=FOLDER_KEY
+        )
+
+        assert rule.name == "Loan Pricing v2"
+
+
+class TestDeleteRule:
+    def test_deletes_a_rule(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(url=rule_url, method="DELETE", status_code=204)
+
+        service.delete(RULE_KEY, folder_key=FOLDER_KEY)
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.method == "DELETE"
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    def test_deleting_again_answers_404(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=rule_url,
+            method="DELETE",
+            status_code=404,
+            json=_error_body("RULE_NOT_FOUND"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.delete(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert excinfo.value.status_code == 404
+        assert "RULE_NOT_FOUND" in str(excinfo.value)
+
+    def test_rejects_a_key_that_is_not_a_guid(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="GUID"):
+            service.delete("not-a-guid", folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_deletes_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(url=rule_url, method="DELETE", status_code=204)
+
+        await service.delete_async(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_request() is not None
+
+
+class TestManagementFolder:
+    def test_falls_back_to_env_folder_key(
+        self,
+        httpx_mock: HTTPXMock,
+        config: UiPathApiConfig,
+        execution_context: UiPathExecutionContext,
+        folders_service: Mock,
+        rule_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("UIPATH_FOLDER_KEY", "env-folder-key")
+        service = BusinessRulesService(config, execution_context, folders_service)
+        httpx_mock.add_response(url=rule_url, method="GET", json=_rule_row())
+
+        service.retrieve(RULE_KEY)
+
+        folders_service.retrieve_folder_key.assert_not_called()
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == "env-folder-key"
+
+    def test_rejects_both_folder_key_and_path(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="Only one of"):
+            service.delete(RULE_KEY, folder_key=FOLDER_KEY, folder_path="Finance")
+
+        assert httpx_mock.get_requests() == []
+
+
+@pytest.fixture
+def validate_url(base_url: str, org: str, tenant: str) -> str:
+    return f"{base_url}{org}{tenant}/businessrules_/v1/business-rules/validate"
+
+
+DMN = '<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/"/>'
+
+
+class TestValidate:
+    def test_sends_dmn_xml_as_json(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url, method="POST", json={"isValid": True, "issues": []}
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.is_valid is True
+        assert result.issues == []
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert json.loads(request.content) == {"dmnXml": DMN}
+        assert HEADER_FOLDER_KEY not in request.headers
+
+    def test_an_invalid_dmn_is_a_result_with_issues(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={
+                "isValid": False,
+                "issues": [
+                    {
+                        "code": "DMN_ERROR",
+                        "message": "bad cell",
+                        "elementId": "cell_risk_2_age",
+                    },
+                    {"code": "XML_UNSAFE", "message": "doctype"},
+                ],
+            },
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.is_valid is False
+        assert [issue.code for issue in result.issues] == ["DMN_ERROR", "XML_UNSAFE"]
+        assert result.issues[0].element_id == "cell_risk_2_age"
+        assert result.issues[1].element_id is None
+
+    def test_uploads_a_file_path_as_a_file_part(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+        tmp_path: Any,
+    ) -> None:
+        dmn_file = tmp_path / "loan-pricing.dmn"
+        dmn_file.write_text(DMN)
+        httpx_mock.add_response(
+            url=validate_url, method="POST", json={"isValid": True, "issues": []}
+        )
+
+        service.validate(file=dmn_file)
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers["content-type"].startswith("multipart/form-data")
+        assert b'name="file"; filename="loan-pricing.dmn"' in request.content
+        assert DMN.encode() in request.content
+
+    def test_uploads_bytes_as_a_file_part(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url, method="POST", json={"isValid": True, "issues": []}
+        )
+
+        service.validate(file=DMN.encode())
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'name="file"; filename="rule.dmn"' in request.content
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({}, "One of file or dmn_xml"),
+            ({"file": b"x", "dmn_xml": DMN}, "Only one of"),
+            ({"dmn_xml": "  "}, "must not be blank"),
+        ],
+    )
+    def test_rejects_bad_arguments_before_sending(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        kwargs: dict[str, Any],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            service.validate(**kwargs)
+
+        assert httpx_mock.get_requests() == []
+
+    def test_nothing_to_examine_raises(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            status_code=400,
+            json=_error_body("NOT_A_DMN_FILE"),
+        )
+
+        with pytest.raises(EnrichedException) as excinfo:
+            service.validate(dmn_xml="<bpmn/>")
+
+        assert excinfo.value.status_code == 400
+        assert "NOT_A_DMN_FILE" in str(excinfo.value)
+
+    async def test_validates_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={"isValid": False, "issues": [{"code": "DMN_ERROR", "message": "m"}]},
+        )
+
+        result = await service.validate_async(file=DMN.encode())
+
+        assert result.is_valid is False
+        assert result.issues[0].code == "DMN_ERROR"
+
+    def test_keeps_fields_the_service_adds(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={"isValid": True, "issues": [], "warnings": ["w"]},
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.model_extra == {"warnings": ["w"]}
+
+
+def _version_row(version: str, is_default: bool = False) -> dict[str, Any]:
+    return {
+        "key": VERSION_KEY,
+        "ruleKey": RULE_KEY,
+        "version": version,
+        "isDefault": is_default,
+        "isActive": True,
+        "fileName": "loan-pricing.uirule",
+        "sizeBytes": 1234,
+        "creationTime": "2026-11-30T00:00:00Z",
+        "creatorUserKey": None,
+    }
+
+
+class TestListVersions:
+    def test_lists_a_page_with_the_folder_header(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/versions?skip=0&top=2&isDefault=false&orderBy=CREATION_TIME&order=ASC",
+            method="GET",
+            json={
+                "items": [_version_row("1.0.0"), _version_row("1.0.1")],
+                "totalCount": 3,
+            },
+        )
+
+        page = service.list_versions(
+            RULE_KEY,
+            is_default=False,
+            top=2,
+            order_by="CREATION_TIME",
+            order="ASC",
+            folder_key=FOLDER_KEY,
+        )
+
+        assert [version.version for version in page.items] == ["1.0.0", "1.0.1"]
+        assert page.has_more is True
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    def test_a_key_that_is_not_a_guid_sends_nothing(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="GUID"):
+            service.list_versions("../rules", folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_lists_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/versions?skip=0&top=25",
+            method="GET",
+            json={"items": [_version_row("1.0.0", is_default=True)], "totalCount": 1},
+        )
+
+        page = await service.list_versions_async(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert page.items[0].is_default is True
+        assert page.has_more is False
+
+
+SIGNED_URI = "https://storage.example.com/rules/loan-pricing.uirule?sig=grant"
+
+
+def _download_link(**extra: Any) -> dict[str, Any]:
+    link: dict[str, Any] = {
+        "ruleKey": RULE_KEY,
+        "name": RULE,
+        "version": "1.0.1",
+        "downloadUri": SIGNED_URI,
+        "expiresAt": "2026-12-14T12:00:00Z",
+        "requiresAuth": False,
+    }
+    link.update(extra)
+    return link
+
+
+class TestDownload:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_by_name_applies_the_binding(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        folders_service: Mock,
+        rules_url: str,
+        tmp_path: Any,
+        rule_override: None,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/download?name=Loan+Pricing+EU",
+            method="GET",
+            json=_download_link(name="Loan Pricing EU"),
+        )
+        httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
+
+        link = await _call(
+            mode,
+            service,
+            "download_by_name",
+            RULE,
+            tmp_path / "rule.uirule",
+            folder_path="Finance",
+        )
+
+        assert link.name == "Loan Pricing EU"
+        lookup = (
+            folders_service.retrieve_folder_key_async
+            if mode == "async"
+            else folders_service.retrieve_folder_key
+        )
+        lookup.assert_called_once_with("Finance/EU")
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_fetches_the_signed_link_without_the_platform_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download?version=1.0.1",
+            method="GET",
+            json=_download_link(),
+        )
+        httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
+        destination = tmp_path / "rule.uirule"
+
+        link = await _call(
+            mode,
+            service,
+            "download",
+            RULE_KEY,
+            destination,
+            version="1.0.1",
+            folder_key=FOLDER_KEY,
+        )
+
+        assert destination.read_bytes() == b"PK-archive"
+        assert link.version == "1.0.1"
+        assert SIGNED_URI not in repr(link)
+        link_request, artefact_request = httpx_mock.get_requests()
+        assert link_request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+        assert link_request.headers["authorization"] == "Bearer secret"
+        assert "authorization" not in artefact_request.headers
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_link_that_requires_auth_is_fetched_with_the_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        mode: str,
+        base_url: str,
+    ) -> None:
+        platform_uri = f"{base_url}/artefacts/rule.uirule"
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=True, downloadUri=platform_uri),
+        )
+        httpx_mock.add_response(url=platform_uri, method="GET", content=b"PK-archive")
+
+        await _call(
+            mode,
+            service,
+            "download",
+            RULE_KEY,
+            tmp_path / "rule.uirule",
+            folder_key=FOLDER_KEY,
+        )
+
+        artefact_request = httpx_mock.get_requests()[1]
+        assert artefact_request.headers["authorization"] == "Bearer secret"
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_link_that_requires_auth_off_the_platform_is_refused(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=True),
+        )
+
+        with pytest.raises(RuntimeError, match="does not point at the platform"):
+            await _call(
+                mode,
+                service,
+                "download",
+                RULE_KEY,
+                tmp_path / "rule.uirule",
+                folder_key=FOLDER_KEY,
+            )
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize("requires_auth", [False, True])
+    async def test_a_failed_fetch_does_not_name_the_link(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        mode: str,
+        base_url: str,
+        requires_auth: bool,
+    ) -> None:
+        uri = (
+            f"{base_url}/artefacts/rule.uirule?sig=grant"
+            if requires_auth
+            else SIGNED_URI
+        )
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=requires_auth, downloadUri=uri),
+        )
+        httpx_mock.add_response(url=uri, method="GET", status_code=403)
+        destination = tmp_path / "rule.uirule"
+
+        with pytest.raises(RuntimeError, match="HTTP 403") as excinfo:
+            await _call(
+                mode, service, "download", RULE_KEY, destination, folder_key=FOLDER_KEY
+            )
+
+        assert "sig=grant" not in str(excinfo.value)
+        assert not destination.exists()
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_link_that_is_not_https_is_refused(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(downloadUri="http://169.254.169.254/latest"),
+        )
+
+        with pytest.raises(RuntimeError, match="must use https"):
+            await _call(
+                mode,
+                service,
+                "download",
+                RULE_KEY,
+                tmp_path / "rule.uirule",
+                folder_key=FOLDER_KEY,
+            )
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize("requires_auth", [False, True])
+    async def test_a_redirect_is_not_followed(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        mode: str,
+        requires_auth: bool,
+        base_url: str,
+    ) -> None:
+        # The token-bearing platform fetch must not follow a 3xx either, or it
+        # could carry the token past the origin check.
+        uri = f"{base_url}/artefacts/rule.uirule" if requires_auth else SIGNED_URI
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=requires_auth, downloadUri=uri),
+        )
+        httpx_mock.add_response(
+            url=uri,
+            method="GET",
+            status_code=302,
+            headers={"Location": "http://169.254.169.254/latest"},
+        )
+        destination = tmp_path / "rule.uirule"
+
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            await _call(
+                mode, service, "download", RULE_KEY, destination, folder_key=FOLDER_KEY
+            )
+
+        assert len(httpx_mock.get_requests()) == 2
+        assert not destination.exists()
+
+    def test_by_name_sends_the_name_and_version(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+        tmp_path: Any,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/download?name=Loan+Pricing&version=1.0.0",
+            method="GET",
+            json=_download_link(ruleKey=None, expiresAt=None, version="1.0.0"),
+        )
+        httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
+
+        link = service.download_by_name(
+            RULE, tmp_path / "rule.uirule", version="1.0.0", folder_key=FOLDER_KEY
+        )
+
+        assert link.rule_key is None
+        assert link.expires_at is None
+        assert (tmp_path / "rule.uirule").read_bytes() == b"PK-archive"
+
+    async def test_downloads_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        rules_url: str,
+        tmp_path: Any,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download", method="GET", json=_download_link()
+        )
+        httpx_mock.add_response(
+            url=f"{rules_url}/download?name=Loan+Pricing",
+            method="GET",
+            json=_download_link(),
+        )
+        httpx_mock.add_response(
+            url=SIGNED_URI, method="GET", content=b"PK-archive", is_reusable=True
+        )
+
+        await service.download_async(
+            RULE_KEY, tmp_path / "a.uirule", folder_key=FOLDER_KEY
+        )
+        await service.download_by_name_async(
+            RULE, tmp_path / "b.uirule", folder_key=FOLDER_KEY
+        )
+
+        assert (tmp_path / "a.uirule").read_bytes() == b"PK-archive"
+        assert (tmp_path / "b.uirule").read_bytes() == b"PK-archive"
+
+
+SUMMARY_ROW = {
+    "ruleKey": RULE_KEY,
+    "ruleName": RULE,
+    "folderKey": FOLDER_KEY,
+    "folderName": "Finance",
+    "successCount": 7,
+    "noMatchCount": 2,
+    "errorCount": 1,
+    "totalCount": 10,
+    "versionCount": 2,
+}
+
+
+class TestListExecutionSummary:
+    def test_sends_no_folder(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/summary?search=loan",
+            method="GET",
+            json={"rules": [SUMMARY_ROW]},
+        )
+
+        rows = service.list_execution_summary(search="loan")
+
+        assert rows[0].folder_name == "Finance"
+        assert (rows[0].success_count, rows[0].no_match_count) == (7, 2)
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert HEADER_FOLDER_KEY not in request.headers
+
+    async def test_lists_async(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/summary", method="GET", json={"rules": []}
+        )
+
+        assert await service.list_execution_summary_async() == []
+
+
+EXECUTION_ROW = {
+    "instanceId": "i-1",
+    "traceId": "a" * 32,
+    "rootSpanId": "b" * 16,
+    "ruleName": RULE,
+    "ruleVersion": "1.0.1",
+    "result": "Error",
+    "startedTimeUtc": "2026-12-01T10:00:00.000Z",
+    "durationMs": 12,
+    "identity": {"type": "Robot", "key": "r-1"},
+    "caller": {
+        "type": "Process",
+        "subType": "Agent",
+        "resourceKey": "p-1",
+        "runKey": JOB_KEY,
+        "folderKey": FOLDER_KEY,
+        "isDebugRun": False,
+    },
+    "inputCount": 1,
+    "failedCount": 1,
+    "errorCode": "INPUT_VALIDATION_FAILED",
+    "errorMessage": "bad input",
+}
+
+
+class TestListExecutions:
+    def test_maps_the_filters_and_the_cursor(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=(
+                f"{rules_url}/instances?ruleKey={RULE_KEY}&pageSize=50&nextPage=50"
+                "&ruleVersion=1.0.1&result=Error&result=NoMatch"
+                "&startedTimeUtcStart=2026-12-01T00%3A00%3A00%2B00%3A00"
+                "&startedTimeUtcEnd=2026-12-02T00%3A00%3A00Z"
+            ),
+            method="GET",
+            json={
+                "instances": [EXECUTION_ROW],
+                "nextPage": "100",
+                "hasMoreResults": True,
+            },
+        )
+
+        page = service.list_executions(
+            RULE_KEY,
+            page_size=50,
+            continuation_token="50",
+            rule_version="1.0.1",
+            results=["Error", "NoMatch"],
+            started_from=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            started_to="2026-12-02T00:00:00Z",
+            folder_key=FOLDER_KEY,
+        )
+
+        execution = page.items[0]
+        assert execution.error_code == "INPUT_VALIDATION_FAILED"
+        assert execution.identity is not None and execution.identity.type == "Robot"
+        assert execution.caller is not None and execution.caller.sub_type == "Agent"
+        assert page.continuation_token == "100"
+        assert page.has_more is True
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({"page_size": 0}, "page_size"),
+            ({"page_size": 501}, "page_size"),
+            (
+                {"started_from": datetime(2026, 12, 1)},
+                "timezone",
+            ),
+        ],
+    )
+    def test_rejects_bad_arguments_before_sending(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        kwargs: dict[str, Any],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            service.list_executions(RULE_KEY, folder_key=FOLDER_KEY, **kwargs)
+
+        assert httpx_mock.get_requests() == []
+
+    def test_a_single_result_is_one_filter(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/instances?ruleKey={RULE_KEY}&result=Error",
+            method="GET",
+            json={"instances": [], "nextPage": None, "hasMoreResults": False},
+        )
+
+        service.list_executions(RULE_KEY, results="Error", folder_key=FOLDER_KEY)
+
+    async def test_the_last_page_has_no_token(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rules_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rules_url}/instances?ruleKey={RULE_KEY}",
+            method="GET",
+            json={"instances": [], "nextPage": None, "hasMoreResults": False},
+        )
+
+        page = await service.list_executions_async(RULE_KEY, folder_key=FOLDER_KEY)
+
+        assert page.items == []
+        assert page.continuation_token is None

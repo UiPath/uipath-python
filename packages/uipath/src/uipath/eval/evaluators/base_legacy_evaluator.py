@@ -1,6 +1,7 @@
 """Base evaluator abstract class for agent evaluation."""
 
 import functools
+import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -27,6 +28,8 @@ from .base_evaluator import (
 )
 from .line_by_line_utils import split_into_lines
 
+logger = logging.getLogger(__name__)
+
 
 def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
     """Decorator to track evaluation metrics and handle errors gracefully."""
@@ -37,9 +40,9 @@ def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
         try:
             result = await func(*args, **kwargs)
         except Exception as e:
-            result = ErrorEvaluationResult(
-                details="Exception thrown by evaluator: {}".format(e),
-                evaluation_time=time.time() - start_time,
+            logger.warning("Evaluator raised an exception", exc_info=True)
+            result = ErrorEvaluationResult.from_exception(
+                e, evaluation_time=time.time() - start_time
             )
         end_time = time.time()
         execution_time = end_time - start_time

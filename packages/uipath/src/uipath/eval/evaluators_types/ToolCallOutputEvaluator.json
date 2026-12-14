@@ -20,7 +20,7 @@
         "type": "object"
       },
       "ToolOutput": {
-        "description": "Represents a tool output with its output.",
+        "description": "Represents a tool output with its output.\n\nSee `ToolCall.id` for the id semantics.",
         "properties": {
           "name": {
             "title": "Name",
@@ -29,6 +29,18 @@
           "output": {
             "title": "Output",
             "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
           }
         },
         "required": [
@@ -75,7 +87,7 @@
   "evaluationCriteriaSchema": {
     "$defs": {
       "ToolOutput": {
-        "description": "Represents a tool output with its output.",
+        "description": "Represents a tool output with its output.\n\nSee `ToolCall.id` for the id semantics.",
         "properties": {
           "name": {
             "title": "Name",
@@ -84,6 +96,18 @@
           "output": {
             "title": "Output",
             "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
           }
         },
         "required": [
@@ -111,8 +135,17 @@
     "type": "object"
   },
   "justificationSchema": {
+    "$defs": {
+      "JsonValue": {}
+    },
     "description": "Justification for the tool call output evaluator.",
     "properties": {
+      "expected": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "actual": {
+        "$ref": "#/$defs/JsonValue"
+      },
       "explained_tool_calls_outputs": {
         "additionalProperties": {
           "type": "string"
@@ -122,6 +155,8 @@
       }
     },
     "required": [
+      "expected",
+      "actual",
       "explained_tool_calls_outputs"
     ],
     "title": "ToolCallOutputEvaluatorJustification",

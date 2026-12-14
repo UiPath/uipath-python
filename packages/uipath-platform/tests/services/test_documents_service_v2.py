@@ -337,13 +337,8 @@ class TestDocumentsServiceV2FolderModels:
             match_headers=headers,
             json=body({"documentId": document_id}),
         )
-        for status in ["NotStarted", "Running", "Succeeded"]:
-            httpx_mock.add_response(
-                method="GET",
-                url=f"{models_url}/{model_route}/digitization/result/{document_id}?api-version=2.0",
-                match_headers=headers,
-                json=body({"status": status}),
-            )
+        # No digitization result is mocked: the extraction starts without
+        # waiting for it, and an unmocked request would fail the test.
         httpx_mock.add_response(
             method="POST",
             url=f"{models_url}/{model_route}/extraction/start?api-version=2.0",
@@ -515,38 +510,38 @@ class TestDocumentsServiceV2FolderModels:
             )
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
-    @pytest.mark.parametrize("method", ["start_model_extraction", "extract_with_model"])
     @pytest.mark.asyncio
-    async def test_model_digitization_failed(
+    async def test_extract_with_model_reports_a_digitization_failure(
         self,
         httpx_mock: HTTPXMock,
         make_service: Callable[..., DocumentsServiceV2],
         models_url: str,
         mode: str,
-        method: str,
     ):
         # ARRANGE
         service = make_service()
-        httpx_mock.add_response(
-            method="POST",
-            url=f"{models_url}/invoices/digitization/start?api-version=2.0",
-            json={"documentId": "doc"},
+        document_id, operation_id = str(uuid4()), str(uuid4())
+        self.mock_start(
+            httpx_mock, models_url, "invoices", FOLDER_KEY, document_id, operation_id
         )
+        # DU fails the extraction when the document can't be digitized.
         httpx_mock.add_response(
-            method="GET",
-            url=f"{models_url}/invoices/digitization/result/doc?api-version=2.0",
-            json={"status": "Failed", "error": "Password protected PDFs"},
+            url=f"{models_url}/invoices/extraction/result/{operation_id}?api-version=2.0",
+            json={
+                "status": "Failed",
+                "error": {"code": "[MalformedDocumentStructure]"},
+            },
         )
 
         # ACT & ASSERT
-        # Nothing else is mocked, so starting the extraction would fail differently.
         with pytest.raises(
-            OperationFailedException, match="Digitization 'doc' failed.*Password"
+            OperationFailedException,
+            match=f"'{operation_id}' failed.*MalformedDocumentStructure",
         ):
             await call(
                 mode,
                 service,
-                method,
+                "extract_with_model",
                 model_name="invoices",
                 file=b"x",
                 folder_key=FOLDER_KEY,

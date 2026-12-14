@@ -1,5 +1,6 @@
 """Contains evaluator for workload outputs."""
 
+from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -60,8 +61,10 @@ class ContainsEvaluator(
         Returns:
             EvaluationResult: Boolean result indicating if output contains expected value (True/False)
         """
-        actual_output = str(self._get_actual_output(workload_execution))
-        expected_output = str(self._get_expected_output(evaluation_criteria))
+        raw_actual_output = self._get_actual_output(workload_execution)
+        raw_expected_output = self._get_expected_output(evaluation_criteria)
+        actual_output = str(raw_actual_output)
+        expected_output = str(raw_expected_output)
 
         if not self.evaluator_config.case_sensitive:
             actual_output = actual_output.lower()
@@ -74,8 +77,8 @@ class ContainsEvaluator(
 
         validated_justification = self.validate_justification(
             {
-                "expected": expected_output,
-                "actual": actual_output,
+                "expected": to_json_value(raw_expected_output),
+                "actual": to_json_value(raw_actual_output),
             }
         )
         return NumericEvaluationResult(

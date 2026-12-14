@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from typing import AsyncIterator
 from urllib.parse import urlparse
 
@@ -28,10 +29,11 @@ from ._utils._project_files import (
     validate_config,
     validate_project_files,
 )
+from ._utils._studio_lock import ProjectLockUnavailableError
 from ._utils._studio_project import (
-    ProjectLockUnavailableError,
     Status,
     StudioClient,
+    StudioSolutionMissingError,
     VirtualResourceRequest,
 )
 from ._utils._uv_helpers import handle_uv_operations
@@ -49,15 +51,20 @@ def get_org_scoped_url(base_url: str) -> str:
     return org_scoped_url
 
 
-async def create_resources(studio_client: StudioClient) -> None:
+def _read_bindings(root: str) -> Bindings:
+    with open(Path(root) / UiPathConfig.bindings_file_path, "r") as f:
+        return Bindings.model_validate_json(f.read())
+
+
+async def create_resources(studio_client: StudioClient, root: str = ".") -> None:
+    """Imports the resources ``root``'s ``bindings.json`` names into the Studio Web project's solution."""
     console.info("\nImporting referenced resources to Studio Web project...")
 
     from uipath.platform import UiPath
 
     uipath = UiPath()
 
-    with open(UiPathConfig.bindings_file_path, "r") as f:
-        bindings = Bindings.model_validate_json(f.read())
+    bindings = await asyncio.to_thread(_read_bindings, root)
 
     supported_virtual_kinds = await fetch_supported_virtual_kinds(studio_client)
 
@@ -235,39 +242,56 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
     ensure_config_file(root)
     config = get_project_config(root)
     validate_config(config)
+
+    # The bindings pushed (and the resources imported) are derived from uipath_resources.py.
+    from .cli_resources import regenerate_bindings
+
+    regenerate_bindings(root)
     validate_project_files(root)
 
     project_id = UiPathConfig.project_id
     if not project_id:
         console.error("UIPATH_PROJECT_ID environment variable not found.")
 
-    studio_client = StudioClient(project_id=project_id)
-
-    asyncio.run(ensure_coded_project(studio_client))
-
-    if not overwrite:
-        may_override = asyncio.run(may_override_files(studio_client, "remote"))
-        if not may_override:
-            console.info("Operation aborted.")
-            return
+    try:
+        studio_client = StudioClient(project_id=project_id)
+    except ValueError as e:
+        console.error(str(e))
 
     async def push_with_updates():
-        """Wrapper to handle async iteration and display updates."""
-        async for update in upload_source_files_to_project(
-            project_id,
-            config.get("packOptions", {}),
-            root,
-            studio_client,
-            include_uv_lock=not nolock,
-        ):
-            match update.severity:
-                case Severity.WARNING:
-                    console.warning(update.message)
-                case _:
-                    console.info(update.message)
+        """Hold the project lock from the remote checks through the resource import.
 
-        if not ignore_resources:
-            await create_resources(studio_client)
+        The project type and the overwrite decision are read from the remote
+        tree under the lock, so no other push can change that tree between the
+        check and the migration built from it.
+        """
+        async with studio_client.lock_session() as lock_info:
+            if not lock_info.exclusive:
+                console.warning(
+                    "Studio Web locks this project per item, so the push holds only a "
+                    "shared project lock: files being edited in Studio Web while the "
+                    "push runs are not protected."
+                )
+            await ensure_coded_project(studio_client)
+            if not overwrite and not await may_override_files(studio_client, "remote"):
+                console.info("Operation aborted.")
+                return
+
+            async for update in upload_source_files_to_project(
+                project_id,
+                config.get("packOptions", {}),
+                root,
+                studio_client,
+                include_uv_lock=not nolock,
+            ):
+                match update.severity:
+                    case Severity.WARNING:
+                        console.warning(update.message)
+                    case _:
+                        console.info(update.message)
+
+            if not ignore_resources:
+                await create_resources(studio_client, root)
 
     console.log("Pushing UiPath project to Studio Web...")
     try:
@@ -276,10 +300,13 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
 
         asyncio.run(push_with_updates())
 
-    except ProjectLockUnavailableError:
-        console.error(
-            "The project is temporarily locked. This could be due to modifications or active processes. Please wait a moment and try again."
-        )
+    except (click.exceptions.Exit, click.Abort):
+        # A failed project check or a cancelled prompt already reported itself.
+        raise
+    except ProjectLockUnavailableError as e:
+        console.error(str(e))
+    except StudioSolutionMissingError as e:
+        console.error(f"{e} Push with --ignore-resources to skip the resource import.")
     except Exception as e:
         console.error(
             f"Failed to push UiPath project: {e}",
