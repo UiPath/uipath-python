@@ -12,6 +12,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     settle,
     until,
 )
+from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,
     PythonJobSettings,
