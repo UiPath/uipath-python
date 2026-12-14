@@ -1,7 +1,7 @@
 """UiPath Summarize.
 
 Summaries of documents, with every claim cited to the pages and passages it
-comes from, run through the Enterprise Context Service (ECS).
+comes from, run through the UiPath Documents API.
 """
 
 from ._summarization_service import SummarizationService
@@ -10,9 +10,11 @@ from .summarization import (
     SummarizationStatus,
     SummarizeArguments,
     Summary,
+    SummaryAttribution,
+    SummaryBox,
     SummaryCitation,
     SummaryFormat,
-    SummarySource,
+    UploadedDocument,
 )
 
 __all__ = [
@@ -21,7 +23,9 @@ __all__ = [
     "SummarizationStatus",
     "SummarizeArguments",
     "Summary",
+    "SummaryAttribution",
+    "SummaryBox",
     "SummaryCitation",
     "SummaryFormat",
-    "SummarySource",
+    "UploadedDocument",
 ]

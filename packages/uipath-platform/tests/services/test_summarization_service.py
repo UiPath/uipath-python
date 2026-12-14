@@ -9,12 +9,14 @@ from pytest_httpx import HTTPXMock
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_USER_AGENT
 from uipath.platform.errors import (
+    DocumentsProblem,
+    EnrichedException,
     OperationFailedException,
     OperationNotCompleteException,
     SummarizationNotEnabledError,
     SummarizationTimeoutError,
 )
-from uipath.platform.orchestrator import AttachmentsService, FolderService
+from uipath.platform.orchestrator import FolderService
 from uipath.platform.summarization import (
     SummarizationRun,
     SummarizationService,
@@ -25,56 +27,56 @@ from uipath.platform.summarization import (
 FOLDER_KEY = "61eb0159-86d3-48b7-96ca-3dc76724777f"
 RUN_ID = "5d7e1a90-3c4b-4f2e-8a61-0b9c2d4e6f13"
 ATTACHMENT_ID = "c2f4a6b8-1d3e-4f50-9a7b-8c6d4e2f0a1b"
-SIGNED_URI = "https://storage.example.net/runs/output.json?sig=read-only"
+DOCUMENT_ID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+VERSION = "api-version=1.0"
 
-MARKDOWN_OUTPUT = {
-    "output": "Invoice INV-2041 bills Northwind Traders [2] for 1,250.00 EUR [1].",
-    "mimeType": "text/markdown",
-    "attribution": {
-        "2": {
-            "sources": [
+MARKDOWN_RESULT = {
+    "MimeType": "text/markdown",
+    "Summary": "Invoice INV-2041 bills Northwind Traders [1] for 1,250.00 EUR [2].",
+    "Citations": [
+        {
+            "Marker": 1,
+            "Path": None,
+            "Attribution": [
                 {
-                    "attachmentId": ATTACHMENT_ID,
-                    "pageNumber": 2,
-                    "pageWidth": 612,
-                    "pageHeight": 792,
-                    "references": [{"kind": "text", "box": [1, 2, 3, 4]}],
+                    "Page": 2,
+                    "Box": {"X": 1, "Y": 2, "Width": 3, "Height": 4},
+                    "Text": "Northwind Traders",
+                    "TextOffset": 10,
+                    "TextLength": 17,
                 },
-                {"attachmentId": ATTACHMENT_ID, "pageNumber": 1},
-            ]
+                {
+                    "Page": 1,
+                    "Box": None,
+                    "Text": None,
+                    "TextOffset": None,
+                    "TextLength": None,
+                },
+            ],
         },
-        "1": {"sources": [{"attachmentId": ATTACHMENT_ID, "pageNumber": 1}]},
-        "not-a-citation": {"sources": []},
-    },
+        {"Marker": 2, "Path": None, "Attribution": [{"Page": 1}]},
+    ],
 }
 
-JSON_OUTPUT = {
-    "output": {"vendorName": "Northwind Traders", "invoiceTotal": 1250},
-    "mimeType": "application/json",
-    "attribution": {
-        "/vendorName": {"sources": [{"pageNumber": 1}]},
-        "/invoiceTotal": {"sources": [{"pageNumber": 3}]},
-    },
+JSON_RESULT = {
+    "MimeType": "application/json",
+    "Summary": {"vendorName": "Northwind Traders", "invoiceTotal": 1250},
+    "Citations": [
+        {"Marker": None, "Path": "/vendorName", "Attribution": [{"Page": 1}]},
+        {"Marker": None, "Path": "/invoiceTotal", "Attribution": [{"Page": 3}]},
+    ],
 }
 
 
 @pytest.fixture
-def ecs(base_url: str, org: str, tenant: str) -> str:
-    return f"{base_url}{org}{tenant}/ecs_/v2"
-
-
-@pytest.fixture
-def attachments_service(
-    config: UiPathApiConfig, execution_context: UiPathExecutionContext
-) -> AttachmentsService:
-    return AttachmentsService(config=config, execution_context=execution_context)
+def api(base_url: str, org: str, tenant: str) -> str:
+    return f"{base_url}{org}{tenant}/documents_"
 
 
 @pytest.fixture
 def service(
     config: UiPathApiConfig,
     execution_context: UiPathExecutionContext,
-    attachments_service: AttachmentsService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> SummarizationService:
     monkeypatch.delenv("UIPATH_FOLDER_KEY", raising=False)
@@ -85,35 +87,59 @@ def service(
         folders_service=FolderService(
             config=config, execution_context=execution_context
         ),
-        attachments_service=attachments_service,
         polling_interval=0,
     )
 
 
 def _run(status: str, **extra: object) -> dict[str, Any]:
-    return {"runId": RUN_ID, "status": status, **extra}
+    return {
+        "RunId": RUN_ID,
+        "Capability": "Summarize",
+        "Status": status,
+        "Engine": None,
+        "Result": None,
+        "Digitization": None,
+        "RunUrl": f"https://test.uipath.com/org/tenant/documents_/runs/{RUN_ID}?{VERSION}",
+        "Error": None,
+        "CreatedAt": "2026-12-14T10:00:00+00:00",
+        "CompletedAt": None,
+        **extra,
+    }
 
 
-def _add_finished_run(
-    httpx_mock: HTTPXMock, ecs: str, output: dict[str, Any], *, proxied: bool = False
-) -> None:
+def _problem(status: int, code: str, retry: str, **extra: object) -> dict[str, Any]:
+    return {
+        "Type": f"https://docs.uipath.com/documents/errors/{code}",
+        "Title": "Problem",
+        "Status": status,
+        "Code": code,
+        "Retry": retry,
+        **extra,
+    }
+
+
+def _summarize_url(api: str) -> str:
+    return f"{api}/summarize?{VERSION}"
+
+
+def _run_url(api: str) -> str:
+    return f"{api}/runs/{RUN_ID}?{VERSION}"
+
+
+def _add_finished_run(httpx_mock: HTTPXMock, api: str, result: dict[str, Any]) -> None:
     httpx_mock.add_response(
-        url=f"{ecs}/pipelineruns/{RUN_ID}",
-        json=_run("Successful", completedDate="2026-12-08T10:00:00Z"),
+        url=_run_url(api),
+        json=_run("Succeeded", Result=result, CompletedAt="2026-12-14T10:01:00+00:00"),
     )
-    read_uri = f"{ecs}/pipelineruns/{RUN_ID}/blob" if proxied else SIGNED_URI
-    httpx_mock.add_response(
-        url=f"{ecs}/pipelineruns/{RUN_ID}/getreaduri",
-        json={"uri": read_uri, "isProxied": proxied},
-    )
-    httpx_mock.add_response(url=read_uri, json=output)
 
 
 class TestStart:
-    def test_starts_a_run_once_on_an_attachment(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_starts_a_run_on_an_attachment(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
 
         run = service.start(
             prompt="Who billed whom, and the total due.",
@@ -124,7 +150,9 @@ class TestStart:
         assert isinstance(run, SummarizationRun)
         assert run.run_id == RUN_ID
         assert run.status == "Queued"
+        assert run.capability == "Summarize"
         assert run.attachment_id == ATTACHMENT_ID
+        assert run.document_id is None
         assert not run.is_finished
 
         request = httpx_mock.get_request()
@@ -132,89 +160,84 @@ class TestStart:
         assert request.method == "POST"
         assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
         assert request.headers[HEADER_USER_AGENT].startswith("UiPath.Python.Sdk/")
-        body = json.loads(request.content)
-        assert body == {
-            "processor": {
-                "@odata.type": "#UiPath.Vdbs.Domain.Api.V20Models.SummarizationProcessorCreateRequest",
-                "name": "uipath-python-sdk-summarize",
-                "prompt": "Who billed whom, and the total due.",
-                "strategy": "LayoutAwareSummarize",
-                "outputFormat": "Markdown",
+        assert json.loads(request.content) == {
+            "Document": {"AttachmentId": ATTACHMENT_ID},
+            "Config": {
+                "Prompt": "Who billed whom, and the total due.",
+                "Format": "Markdown",
             },
-            "attachmentReferences": [{"attachmentId": ATTACHMENT_ID}],
         }
 
-    def test_sends_json_schema_variables_model_and_pages(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_sends_a_document_id_json_schema_and_pages(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
         schema = {"type": "object", "properties": {"vendorName": {"type": "string"}}}
 
-        service.start(
-            prompt="Report the vendor for {{customer.name}}.",
-            attachment_id=ATTACHMENT_ID,
+        run = service.start(
+            prompt="Report the vendor.",
+            document_id=DOCUMENT_ID,
             output_format=SummaryFormat.JSON,
-            output_schema=schema,
-            variables={"customer.name": "Contoso"},
-            model="gpt-4.1",
+            output_schema=json.dumps(schema),
             page_range="1-3",
             folder_key=FOLDER_KEY,
         )
 
+        assert run.document_id == DOCUMENT_ID
         request = httpx_mock.get_request()
         assert request is not None
-        body = json.loads(request.content)
-        assert body["processor"]["outputFormat"] == "Json"
-        assert json.loads(body["processor"]["outputSchema"]) == schema
-        assert body["processor"]["modelOverride"] == "gpt-4.1"
-        assert body["attachmentReferences"] == [
-            {"attachmentId": ATTACHMENT_ID, "pageRange": "1-3"}
-        ]
-        assert body["variables"] == [{"name": "customer.name", "value": "Contoso"}]
+        assert json.loads(request.content) == {
+            "Document": {"DocumentId": DOCUMENT_ID, "PageRange": "1-3"},
+            "Config": {
+                "Prompt": "Report the vendor.",
+                "Format": "Json",
+                "OutputSchema": schema,
+            },
+        }
 
-    def test_uploads_a_local_file_as_an_attachment_first(
+    def test_uploads_a_local_file_first(
         self,
         httpx_mock: HTTPXMock,
         service: SummarizationService,
-        attachments_service: AttachmentsService,
-        ecs: str,
+        api: str,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         document = tmp_path / "invoice.pdf"
         document.write_bytes(b"%PDF-1.4")
-        uploads: list[dict[str, object]] = []
-
-        def fake_upload(**kwargs: object) -> uuid.UUID:
-            uploads.append(kwargs)
-            return uuid.UUID(ATTACHMENT_ID)
-
-        monkeypatch.setattr(attachments_service, "upload", fake_upload)
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
+        httpx_mock.add_response(
+            url=f"{api}/upload?{VERSION}",
+            status_code=201,
+            json={
+                "DocumentId": DOCUMENT_ID,
+                "Size": 8,
+                "CreatedAt": "2026-12-14T10:00:00+00:00",
+                "ExpiresAt": "2026-12-15T10:00:00+00:00",
+            },
+        )
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
 
         run = service.start(
             prompt="Summarize it.", source_path=str(document), folder_key=FOLDER_KEY
         )
 
-        assert uploads == [
-            {
-                "name": "invoice.pdf",
-                "source_path": str(document),
-                "folder_key": FOLDER_KEY,
-            }
-        ]
-        assert run.attachment_id == ATTACHMENT_ID
-        request = httpx_mock.get_request()
-        assert request is not None
-        assert json.loads(request.content)["attachmentReferences"] == [
-            {"attachmentId": ATTACHMENT_ID}
-        ]
+        assert run.document_id == DOCUMENT_ID
+        upload, start = httpx_mock.get_requests()
+        assert upload.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+        assert upload.headers["Content-Type"].startswith("multipart/form-data")
+        assert b'name="file"; filename="invoice.pdf"' in upload.content
+        assert b"Content-Type: application/pdf" in upload.content
+        assert b"%PDF-1.4" in upload.content
+        assert json.loads(start.content)["Document"] == {"DocumentId": DOCUMENT_ID}
 
     def test_resolves_a_folder_path_to_its_key(
         self,
         httpx_mock: HTTPXMock,
         service: SummarizationService,
-        ecs: str,
+        api: str,
         base_url: str,
         org: str,
         tenant: str,
@@ -223,30 +246,48 @@ class TestStart:
             url=f"{base_url}{org}{tenant}/orchestrator_/api/FoldersNavigation/GetFoldersForCurrentUser?searchText=Finance&skip=0&take=20",
             json={"PageItems": [{"Key": FOLDER_KEY, "FullyQualifiedName": "Finance"}]},
         )
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
 
         service.start(
             prompt="Summarize it.", attachment_id=ATTACHMENT_ID, folder_path="Finance"
         )
 
-        run_once = httpx_mock.get_requests()[-1]
-        assert run_once.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+        start = httpx_mock.get_requests()[-1]
+        assert start.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
 
     @pytest.mark.parametrize(
         "arguments, message",
         [
-            ({}, "exactly one of source_path or attachment_id"),
+            ({}, "exactly one of source_path, document_id, or attachment_id"),
             (
                 {"source_path": "a.pdf", "attachment_id": ATTACHMENT_ID},
-                "exactly one of source_path or attachment_id",
+                "exactly one of",
+            ),
+            (
+                {"document_id": DOCUMENT_ID, "attachment_id": ATTACHMENT_ID},
+                "exactly one of",
             ),
             (
                 {"attachment_id": ATTACHMENT_ID, "output_schema": "{}"},
                 "needs output_format=SummaryFormat.JSON",
             ),
             (
-                {"attachment_id": ATTACHMENT_ID, "variables": {"1st": "x"}},
-                "is not valid",
+                {
+                    "attachment_id": ATTACHMENT_ID,
+                    "output_format": SummaryFormat.JSON,
+                    "output_schema": "{not json",
+                },
+                "not valid JSON",
+            ),
+            (
+                {
+                    "attachment_id": ATTACHMENT_ID,
+                    "output_format": SummaryFormat.JSON,
+                    "output_schema": "[]",
+                },
+                "must be a JSON object",
             ),
         ],
     )
@@ -273,8 +314,7 @@ class TestStart:
         httpx_mock: HTTPXMock,
         config: UiPathApiConfig,
         execution_context: UiPathExecutionContext,
-        attachments_service: AttachmentsService,
-        ecs: str,
+        api: str,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setenv("UIPATH_FOLDER_KEY", FOLDER_KEY)
@@ -284,9 +324,10 @@ class TestStart:
             folders_service=FolderService(
                 config=config, execution_context=execution_context
             ),
-            attachments_service=attachments_service,
         )
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
 
         service.start(prompt="Summarize it.", attachment_id=ATTACHMENT_ID)
 
@@ -294,39 +335,36 @@ class TestStart:
         assert request is not None
         assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
 
-    @pytest.mark.parametrize(
-        "status_code, content",
-        [
-            (400, b'{"errorCode":"Summarization_NotEnabled","message":"Not enabled"}'),
-            (404, b""),
-        ],
-    )
     def test_reports_summarize_turned_off(
-        self,
-        httpx_mock: HTTPXMock,
-        service: SummarizationService,
-        ecs: str,
-        status_code: int,
-        content: bytes,
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
         httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce", status_code=status_code, content=content
+            url=_summarize_url(api),
+            status_code=403,
+            json=_problem(
+                403,
+                "capability-disabled-for-tenant",
+                "Never",
+                Detail="Summarization is not enabled.",
+            ),
         )
 
-        with pytest.raises(SummarizationNotEnabledError, match="not turned on"):
+        with pytest.raises(SummarizationNotEnabledError, match="turned off") as raised:
             service.start(
                 prompt="Summarize it.",
                 attachment_id=ATTACHMENT_ID,
                 folder_key=FOLDER_KEY,
             )
+        assert "Summarization is not enabled." in str(raised.value)
+        assert isinstance(raised.value.__cause__, EnrichedException)
 
     async def test_start_async_reports_summarize_turned_off(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
         httpx_mock.add_response(
-            url=f"{ecs}/processors/runonce",
-            status_code=400,
-            json={"errorCode": "Summarization_NotEnabled"},
+            url=_summarize_url(api),
+            status_code=403,
+            json=_problem(403, "capability-disabled-for-tenant", "Never"),
         )
 
         with pytest.raises(SummarizationNotEnabledError):
@@ -336,37 +374,94 @@ class TestStart:
                 folder_key=FOLDER_KEY,
             )
 
+    def test_other_refusals_carry_the_problem(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=_summarize_url(api),
+            status_code=400,
+            json=_problem(
+                400,
+                "settings-invalid",
+                "FixInput",
+                Detail="'items' must be an object.",
+                Pointer="/Config/OutputSchema/properties/lines/items",
+            ),
+        )
+
+        with pytest.raises(EnrichedException) as raised:
+            service.start(
+                prompt="Summarize it.",
+                attachment_id=ATTACHMENT_ID,
+                output_format=SummaryFormat.JSON,
+                output_schema={"type": "object"},
+                folder_key=FOLDER_KEY,
+            )
+
+        problem = DocumentsProblem.from_exception(raised.value)
+        assert problem is not None
+        assert problem.code == "settings-invalid"
+        assert problem.retry == "FixInput"
+        assert problem.pointer == "/Config/OutputSchema/properties/lines/items"
+        info = raised.value.error_info
+        assert info is not None
+        assert info.error_code == "settings-invalid"
+        assert info.message == "'items' must be an object."
+
+    def test_upload_returns_the_document(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        api: str,
+        tmp_path: Path,
+    ) -> None:
+        document = tmp_path / "scan.tiff"
+        document.write_bytes(b"II*\x00")
+        httpx_mock.add_response(
+            url=f"{api}/upload?{VERSION}",
+            status_code=201,
+            json={"DocumentId": DOCUMENT_ID, "Size": 4},
+        )
+
+        uploaded = service.upload(str(document), folder_key=FOLDER_KEY)
+
+        assert uploaded.document_id == DOCUMENT_ID
+        assert uploaded.size == 4
+
 
 class TestRetrieveResult:
     def test_reads_a_markdown_summary_with_its_citations(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_finished_run(httpx_mock, ecs, MARKDOWN_OUTPUT)
+        _add_finished_run(httpx_mock, api, MARKDOWN_RESULT)
 
         summary = service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
 
         assert isinstance(summary, Summary)
         assert summary.run_id == RUN_ID
-        assert summary.status == "Successful"
+        assert summary.status == "Succeeded"
         assert summary.mime_type == "text/markdown"
-        assert summary.summary == MARKDOWN_OUTPUT["output"]
+        assert summary.summary == MARKDOWN_RESULT["Summary"]
         assert [c.marker for c in summary.citations] == [1, 2]
-        second = summary.citations[1]
-        assert second.path is None
-        assert second.pages == [1, 2]
-        assert second.sources[0].attachment_id == ATTACHMENT_ID
-        assert second.sources[0].page == 2
-        assert second.sources[0].page_width == 612
-        assert second.sources[0].references == [{"kind": "text", "box": [1, 2, 3, 4]}]
+        first = summary.citations[0]
+        assert first.path is None
+        assert first.pages == [1, 2]
+        region = first.attribution[0]
+        assert region.page == 2
+        assert region.box is not None
+        assert (region.box.x, region.box.width) == (1, 3)
+        assert region.text == "Northwind Traders"
+        assert (region.text_offset, region.text_length) == (10, 17)
+        assert first.attribution[1].box is None
 
-        download = httpx_mock.get_requests()[-1]
-        assert str(download.url) == SIGNED_URI
-        assert "Authorization" not in download.headers
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
 
     def test_reads_a_json_summary_cited_by_pointer(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        _add_finished_run(httpx_mock, ecs, JSON_OUTPUT)
+        _add_finished_run(httpx_mock, api, JSON_RESULT)
 
         summary = service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
 
@@ -380,92 +475,90 @@ class TestRetrieveResult:
         ]
         assert all(c.marker is None for c in summary.citations)
 
-    def test_reads_a_proxied_output_with_the_callers_token(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
-    ) -> None:
-        _add_finished_run(httpx_mock, ecs, MARKDOWN_OUTPUT, proxied=True)
-
-        service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
-
-        download = httpx_mock.get_requests()[-1]
-        assert download.headers["Authorization"] == "Bearer secret"
-
-    def test_refuses_a_proxied_output_on_another_host(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
-    ) -> None:
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Successful")
-        )
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}/getreaduri",
-            json={"uri": "https://elsewhere.example.net/blob", "isProxied": True},
-        )
-
-        with pytest.raises(ValueError, match="another host"):
-            service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
-
-    def test_refuses_a_redirect_from_a_proxied_output(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
-    ) -> None:
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Successful")
-        )
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}/getreaduri",
-            json={"uri": f"{ecs}/pipelineruns/{RUN_ID}/blob", "isProxied": True},
-        )
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}/blob",
-            status_code=302,
-            headers={"Location": "https://elsewhere.example.net/blob"},
-        )
-
-        with pytest.raises(ValueError, match="redirected"):
-            service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
-
     def test_a_running_run_is_not_complete(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Running")
-        )
+        httpx_mock.add_response(url=_run_url(api), json=_run("Running"))
 
         with pytest.raises(OperationNotCompleteException, match="Running"):
             service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
 
-    def test_a_failed_run_raises_its_reason(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+    def test_a_failed_run_raises_its_error(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
         httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}",
-            json=_run("Failed", failureReason="The document has no pages."),
+            url=_run_url(api),
+            json=_run(
+                "Failed",
+                Error=_problem(
+                    422,
+                    "document-unreadable",
+                    "Never",
+                    Detail="The document has no pages.",
+                ),
+                CompletedAt="2026-12-14T10:01:00+00:00",
+            ),
         )
 
-        with pytest.raises(OperationFailedException, match="no pages"):
+        with pytest.raises(
+            OperationFailedException,
+            match="document-unreadable: The document has no pages.",
+        ):
             service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
+
+    def test_refuses_a_run_of_another_capability(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=_run_url(api),
+            json=_run("Succeeded", Capability="Digitize", Result={"PageCount": 1}),
+        )
+
+        with pytest.raises(ValueError, match="Digitize run"):
+            service.retrieve_result(RUN_ID, folder_key=FOLDER_KEY)
+
+    def test_refuses_a_run_id_that_is_not_a_guid(
+        self, httpx_mock: HTTPXMock, service: SummarizationService
+    ) -> None:
+        with pytest.raises(ValueError, match="Invalid run id"):
+            service.retrieve("../upload", folder_key=FOLDER_KEY)
+        assert httpx_mock.get_requests() == []
+
+    def test_a_missing_run_carries_the_problem(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=_run_url(api),
+            status_code=404,
+            json=_problem(404, "run-not-found", "Never"),
+        )
+
+        with pytest.raises(EnrichedException) as raised:
+            service.retrieve(RUN_ID, folder_key=FOLDER_KEY)
+
+        problem = DocumentsProblem.from_exception(raised.value)
+        assert problem is not None
+        assert problem.code == "run-not-found"
 
 
 class TestWaitAndSummarize:
     def test_wait_polls_until_the_run_finishes(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
         httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Running")
+            url=_run_url(api), json=_run("Running"), headers={"Retry-After": "5"}
         )
-        _add_finished_run(httpx_mock, ecs, MARKDOWN_OUTPUT)
+        _add_finished_run(httpx_mock, api, MARKDOWN_RESULT)
 
         summary = service.wait(RUN_ID, folder_key=FOLDER_KEY)
 
-        assert summary.status == "Successful"
-        polls = [r for r in httpx_mock.get_requests() if r.url.path.endswith(RUN_ID)]
-        assert len(polls) == 2
+        assert summary.status == "Succeeded"
+        assert len(httpx_mock.get_requests()) == 2
 
     def test_wait_gives_up_with_the_run_id_to_resume(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Running")
-        )
+        httpx_mock.add_response(url=_run_url(api), json=_run("Running"))
 
         with pytest.raises(SummarizationTimeoutError) as raised:
             service.wait(RUN_ID, timeout=0, folder_key=FOLDER_KEY)
@@ -475,10 +568,12 @@ class TestWaitAndSummarize:
         assert isinstance(raised.value, TimeoutError)
 
     def test_summarize_starts_one_run_and_reads_its_summary(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
-        _add_finished_run(httpx_mock, ecs, JSON_OUTPUT)
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
+        _add_finished_run(httpx_mock, api, JSON_RESULT)
 
         summary = service.summarize(
             prompt="Report the vendor.",
@@ -492,25 +587,25 @@ class TestWaitAndSummarize:
         assert len(starts) == 1
 
     async def test_summarize_async(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(url=f"{ecs}/processors/runonce", json=_run("Queued"))
         httpx_mock.add_response(
-            url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Running")
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
         )
-        _add_finished_run(httpx_mock, ecs, MARKDOWN_OUTPUT)
+        httpx_mock.add_response(url=_run_url(api), json=_run("Running"))
+        _add_finished_run(httpx_mock, api, MARKDOWN_RESULT)
 
         summary = await service.summarize_async(
-            prompt="Summarize it.", attachment_id=ATTACHMENT_ID, folder_key=FOLDER_KEY
+            prompt="Summarize it.", document_id=DOCUMENT_ID, folder_key=FOLDER_KEY
         )
 
-        assert summary.summary == MARKDOWN_OUTPUT["output"]
+        assert summary.summary == MARKDOWN_RESULT["Summary"]
         assert [c.marker for c in summary.citations] == [1, 2]
 
     async def test_wait_async_gives_up_with_the_run_id(
-        self, httpx_mock: HTTPXMock, service: SummarizationService, ecs: str
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        httpx_mock.add_response(url=f"{ecs}/pipelineruns/{RUN_ID}", json=_run("Queued"))
+        httpx_mock.add_response(url=_run_url(api), json=_run("Queued"))
 
         with pytest.raises(SummarizationTimeoutError) as raised:
             await service.wait_async(RUN_ID, timeout=0, folder_key=FOLDER_KEY)

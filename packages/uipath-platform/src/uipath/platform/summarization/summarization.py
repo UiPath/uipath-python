@@ -1,11 +1,13 @@
-"""Models for Summarize runs on the Enterprise Context Service (ECS)."""
+"""Models for Summarize runs on the UiPath Documents API."""
 
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, List, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import Required, TypedDict
+
+from ..errors import DocumentsProblem
 
 
 class SummaryFormat(str, Enum):
@@ -22,23 +24,39 @@ class SummaryFormat(str, Enum):
 
 
 class SummarizationStatus(str, Enum):
-    """The statuses a Summarize run reports that the SDK acts on.
+    """The statuses of a Documents API run, a closed set.
 
-    A run reports other statuses while it runs (for example `Queued` or
-    `Running`); the SDK treats every status not listed here as still running.
+    `Queued` and `Running` are in progress; `Succeeded` and `Failed` are final.
     """
 
-    SUCCESSFUL = "Successful"
+    QUEUED = "Queued"
+    RUNNING = "Running"
+    SUCCEEDED = "Succeeded"
     FAILED = "Failed"
-    CANCELLED = "Cancelled"
-    CANCELED = "Canceled"
 
 
-FINISHED_STATUSES = frozenset(status.value for status in SummarizationStatus)
+FINISHED_STATUSES = frozenset(
+    {SummarizationStatus.SUCCEEDED.value, SummarizationStatus.FAILED.value}
+)
+
+
+class UploadedDocument(BaseModel):
+    """A document uploaded to the Documents API, to summarize by its `document_id`.
+
+    An upload is read from the folder it was uploaded to only, and expires at
+    `expires_at`.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    document_id: str = Field(alias="DocumentId")
+    size: Optional[int] = Field(default=None, alias="Size")
+    created_at: Optional[str] = Field(default=None, alias="CreatedAt")
+    expires_at: Optional[str] = Field(default=None, alias="ExpiresAt")
 
 
 class SummarizationRun(BaseModel):
-    """A Summarize run, as ECS reports it while it runs or once it has finished.
+    """A Documents API run, as `GET /runs/{runId}` reports it.
 
     A run keeps going on the server after the SDK stops waiting for it, so a
     run that is still running is read again with its `run_id`, never started
@@ -47,58 +65,104 @@ class SummarizationRun(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
-    run_id: str = Field(alias="runId")
-    status: str = Field(default="Unknown")
-    failure_reason: Optional[str] = Field(default=None, alias="failureReason")
-    completed_date: Optional[str] = Field(default=None, alias="completedDate")
+    run_id: str = Field(alias="RunId")
+    capability: Optional[str] = Field(
+        default=None,
+        alias="Capability",
+        description="The route that started the run, such as `Summarize`; tells the shape of `result`.",
+    )
+    status: str = Field(default="Unknown", alias="Status")
+    error: Optional[DocumentsProblem] = Field(
+        default=None, alias="Error", description="Why a failed run failed."
+    )
+    result: Optional[Any] = Field(
+        default=None,
+        alias="Result",
+        description="The run's result as the API returns it; set once the run has succeeded.",
+    )
+    run_url: Optional[str] = Field(default=None, alias="RunUrl")
+    created_at: Optional[str] = Field(default=None, alias="CreatedAt")
+    completed_at: Optional[str] = Field(default=None, alias="CompletedAt")
+    document_id: Optional[str] = Field(
+        default=None,
+        description="The uploaded document the run summarizes, when `start` was given one or uploaded it.",
+    )
     attachment_id: Optional[str] = Field(
         default=None,
-        alias="attachmentId",
-        description="The Orchestrator attachment the run summarizes, when this SDK uploaded it.",
+        description="The Orchestrator attachment the run summarizes, when `start` was given one.",
     )
 
     @property
     def is_finished(self) -> bool:
-        """Whether ECS has finished the run, successfully or not."""
-        return self.completed_date is not None or self.status in FINISHED_STATUSES
+        """Whether the run has finished, successfully or not."""
+        return self.status in FINISHED_STATUSES
 
     @property
     def is_successful(self) -> bool:
-        """Whether the run finished with a summary to read."""
-        return self.status == SummarizationStatus.SUCCESSFUL.value
+        """Whether the run finished with a result to read."""
+        return self.status == SummarizationStatus.SUCCEEDED.value
+
+    @property
+    def failure_reason(self) -> Optional[str]:
+        """The failed run's error code and detail, if it gave one."""
+        return self.error.message if self.error is not None else None
 
 
-class SummarySource(BaseModel):
-    """A passage of the document that a cited claim comes from."""
+class SummaryBox(BaseModel):
+    """A rectangle on a page, origin top left, in the units of the page's DOM `Size`."""
 
     model_config = ConfigDict(populate_by_name=True)
 
-    attachment_id: Optional[str] = Field(default=None, alias="attachmentId")
-    page: Optional[int] = Field(
-        default=None, alias="pageNumber", description="The page, counted from 1."
+    x: float = Field(alias="X")
+    y: float = Field(alias="Y")
+    width: float = Field(alias="Width")
+    height: float = Field(alias="Height")
+
+
+class SummaryAttribution(BaseModel):
+    """A region of the document that a cited claim was drawn from."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    page: int = Field(
+        alias="Page", description="The page, counted from 1, in the uploaded file."
     )
-    page_width: Optional[float] = Field(default=None, alias="pageWidth")
-    page_height: Optional[float] = Field(default=None, alias="pageHeight")
-    references: List[Dict[str, Any]] = Field(
-        default_factory=list,
-        description="The passages on the page: their kind, bounding box and OCR confidence, as ECS returns them.",
+    box: Optional[SummaryBox] = Field(
+        default=None,
+        alias="Box",
+        description="Where on the page; None when the claim was located on the page only.",
     )
+    text: Optional[str] = Field(
+        default=None, alias="Text", description="The source text as OCR read it."
+    )
+    text_offset: Optional[int] = Field(
+        default=None,
+        alias="TextOffset",
+        description="Where `text` starts in the page's text, in characters.",
+    )
+    text_length: Optional[int] = Field(default=None, alias="TextLength")
 
 
 class SummaryCitation(BaseModel):
-    """One cited claim of a summary and the passages behind it.
+    """One cited claim of a summary and the regions behind it.
 
-    A Markdown, HTML or text summary cites a claim by its `[n]` marker, so
+    A Markdown, HTML, or text summary cites a claim by its `[n]` marker, so
     `marker` is set. A JSON summary cites each field by its JSON Pointer (for
     example `/line_items/0/amount`), so `path` is set.
     """
 
-    marker: Optional[int] = None
-    path: Optional[str] = None
-    pages: List[int] = Field(
-        default_factory=list, description="The pages its sources are on, in order."
+    model_config = ConfigDict(populate_by_name=True)
+
+    marker: Optional[int] = Field(default=None, alias="Marker")
+    path: Optional[str] = Field(default=None, alias="Path")
+    attribution: List[SummaryAttribution] = Field(
+        default_factory=list, alias="Attribution"
     )
-    sources: List[SummarySource] = Field(default_factory=list)
+
+    @property
+    def pages(self) -> List[int]:
+        """The pages its regions are on, in order."""
+        return sorted({region.page for region in self.attribution})
 
 
 class Summary(BaseModel):
@@ -108,7 +172,7 @@ class Summary(BaseModel):
     status: str
     mime_type: Optional[str] = Field(
         default=None,
-        description="`text/markdown` for Markdown, `application/json` for JSON.",
+        description="`text/markdown`, `text/html`, `text/plain`, or `application/json`.",
     )
     summary: Any = Field(
         default=None,
@@ -116,7 +180,7 @@ class Summary(BaseModel):
     )
     citations: List[SummaryCitation] = Field(
         default_factory=list,
-        description="Marker citations in marker order, then JSON Pointer citations in the order ECS gave them.",
+        description="Markers in number order, then JSON Pointer citations in the summary's order.",
     )
 
 
@@ -128,11 +192,10 @@ class SummarizeArguments(TypedDict, total=False):
 
     prompt: Required[str]
     source_path: Optional[str]
+    document_id: Optional[str]
     attachment_id: Optional[Union[str, uuid.UUID]]
     output_format: SummaryFormat
     output_schema: Union[str, Mapping[str, Any], None]
-    variables: Optional[Mapping[str, str]]
-    model: Optional[str]
     page_range: Optional[str]
     folder_key: Optional[str]
     folder_path: Optional[str]
