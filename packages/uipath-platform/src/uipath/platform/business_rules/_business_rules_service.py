@@ -947,15 +947,16 @@ class BusinessRulesService(FolderContext, BaseService):
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> BusinessRuleDownload:
-        """Download the ``.uirule`` archive of the rule a folder knows by name.
+        """Download the file of the rule a folder knows by name.
 
-        Works whether the tenant's rules are in the Business Rules store or
-        still served from Orchestrator; from Orchestrator, the result carries
-        no ``rule_key`` and no ``expires_at``.
+        Works whether the rule is in the Business Rules store or still served
+        from Orchestrator. A store rule's file is a ``.uirule`` archive; one
+        Orchestrator serves may be the DMN document itself, and its result may
+        carry no ``rule_key`` and no ``expires_at``.
 
         Args:
             name: The rule's name, compared ignoring case.
-            destination_path: The local file to write the archive to.
+            destination_path: The local file to write the rule's file to.
             version: The version to download; defaults to the rule's default
                 version.
             folder_key: The key of the folder the rule lives in.
@@ -992,7 +993,7 @@ class BusinessRulesService(FolderContext, BaseService):
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> BusinessRuleDownload:
-        """Asynchronously download the archive of the rule a folder knows by name.
+        """Asynchronously download the file of the rule a folder knows by name.
 
         See ``download_by_name()`` for the arguments.
         """
