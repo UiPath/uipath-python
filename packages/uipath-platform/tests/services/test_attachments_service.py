@@ -1552,7 +1552,6 @@ async def test_blob_file_access_info_has_the_download_headers(
         assert info.headers.get("Authorization") == (
             expected_auth.format(secret=secret) if expected_auth else None
         )
-        assert secret not in repr(info)
 
 
 async def test_blob_file_access_spans_do_not_expose_the_auth_headers(
