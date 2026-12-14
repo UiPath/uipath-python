@@ -18,6 +18,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     HANG_MODULE,
     THREAD_MODULE,
     FakeTree,
+    ScanClock,
     descendants_of,
     end_group,
     end_process,
