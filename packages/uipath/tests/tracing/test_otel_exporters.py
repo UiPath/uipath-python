@@ -1,8 +1,6 @@
 import json
 import os
 import unittest
-from collections.abc import Iterator
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -10,6 +8,14 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult
 
+from tests.conftest import (
+    HOST_TOKEN,
+    JOB_START,
+    START_TOKEN,
+    FakeClock,
+    FakeJobTokenHost,
+    jwt_token,
+)
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.platform.common._span_utils import SpanSource, SpanStatus
 from uipath.platform.constants import (
@@ -195,50 +201,59 @@ def test_send_keeps_the_starting_token_when_no_host_is_installed(
     assert exporter.auth_token == "test-token"
 
 
-def test_send_asks_the_host_before_each_upload_and_switches_to_its_token(
-    job_token_host: Any,
+def test_send_uses_the_starting_token_while_fresh_then_the_hosts_token(
+    job_token_host: FakeJobTokenHost, job_clock: FakeClock
 ) -> None:
-    answers = iter(["host-1", "host-2"])
-    job_token_host.answer = lambda scopes: next(answers)
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
 
     exporter._send_with_retries(_SPANS_URL, [])
+    job_clock.advance(3400)
+    exporter._send_with_retries(_SPANS_URL, [])
     exporter._send_with_retries(_SPANS_URL, [])
 
-    assert job_token_host.requests == [None, None]
-    assert seen == ["Bearer host-1", "Bearer host-2"]
-    assert exporter.auth_token == "host-2"
-    assert exporter.headers["Authorization"] == "Bearer host-2"
-    assert exporter.http_client.headers["Authorization"] == "Bearer host-2"
+    assert job_token_host.requests == [None]
+    assert seen == [
+        f"Bearer {START_TOKEN}",
+        f"Bearer {HOST_TOKEN}",
+        f"Bearer {HOST_TOKEN}",
+    ]
+    assert exporter.auth_token == HOST_TOKEN
+    assert exporter.headers["Authorization"] == f"Bearer {HOST_TOKEN}"
+    assert exporter.http_client.headers["Authorization"] == f"Bearer {HOST_TOKEN}"
 
 
-def test_send_keeps_the_token_it_holds_when_the_host_fails(
-    job_token_host: Any,
+def test_send_keeps_the_hosts_token_when_the_host_fails_near_its_expiry(
+    job_token_host: FakeJobTokenHost, job_clock: FakeClock
 ) -> None:
-    def host_token_then_failure() -> Iterator[str]:
-        yield "host-1"
+    host_token = jwt_token("host", JOB_START + 3600 + 600)
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+    job_clock.advance(3400)
+    job_token_host.answer = lambda scopes: host_token
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    def fail(scopes: str | None) -> str:
         raise RuntimeError("host unavailable")
 
-    answers = host_token_then_failure()
-    job_token_host.answer = lambda scopes: next(answers)
-    seen: list[str | None] = []
-    exporter = _exporter_seeing_auth(seen)
-
-    exporter._send_with_retries(_SPANS_URL, [])
+    job_token_host.answer = fail
+    job_clock.advance(600)
     exporter._send_with_retries(_SPANS_URL, [])
 
     assert job_token_host.requests == [None, None]
-    assert seen == ["Bearer host-1", "Bearer host-1"]
-    assert exporter.auth_token == "host-1"
+    assert seen == [f"Bearer {host_token}", f"Bearer {host_token}"]
+    assert exporter.auth_token == host_token
 
 
 def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
-    monkeypatch: pytest.MonkeyPatch, job_token_host: Any
+    monkeypatch: pytest.MonkeyPatch,
+    job_token_host: FakeJobTokenHost,
+    job_clock: FakeClock,
 ) -> None:
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "caller-token")
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
+    job_clock.advance(3400)
 
     exporter._send_with_retries(_SPANS_URL, [])
 

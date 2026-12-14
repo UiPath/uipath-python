@@ -135,6 +135,6 @@ from uipath.platform.common import get_access_token
 token = get_access_token()
 ```
 
-In a job connected to its host, each call asks the host for a current token. Pass `scopes` as one space-separated string to ask for those scopes; without it, the token carries the job's default scopes. Outside such a job, and on a host that does not issue tokens, `get_access_token()` returns the token in the environment. Async code calls `await get_access_token_async()`.
+In a job connected to its host, `get_access_token()` returns the job's token while it has more than 5 minutes left and asks the host for a new one near its expiry, so calling it before each call is cheap. Pass `scopes` as one space-separated string to ask the host for a token with those scopes; without it, the token carries the job's default scopes. Outside such a job, and on a host that does not issue tokens, `get_access_token()` returns the token in the environment. Async code calls `await get_access_token_async()`.
 
-`UiPath()` clients configured from the environment ask the same way on every request. A client created with an explicit `secret=` keeps that secret.
+`UiPath()` clients configured from the environment, and the trace exporter, get their token this way on every request. A token your code keeps, a client created with an explicit `secret=`, and a connection that is already open keep the token they started with.

@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 import sys
 import tempfile
@@ -52,15 +54,56 @@ def no_job_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_job_access_token, "_source", None)
 
 
+def jwt_token(name: str, exp: float | None) -> str:
+    """An unsigned JWT for ``name`` that expires at ``exp`` (epoch seconds), or never says."""
+    claims: dict[str, object] = {"sub": name}
+    if exp is not None:
+        claims["exp"] = exp
+    parts = ({"alg": "none"}, claims)
+    encoded = (
+        base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=").decode()
+        for part in parts
+    )
+    return ".".join([*encoded, "signature"])
+
+
 JOB_KEY = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
-START_TOKEN = "start-token"
+JOB_START = 1_800_000_000.0
+START_TOKEN = jwt_token("start", JOB_START + 3600)
+HOST_TOKEN = jwt_token("host", JOB_START + 7200)
+
+
+@dataclass
+class FakeClock:
+    """The wall and monotonic clocks the job's access token reads, moved by hand."""
+
+    wall: float = JOB_START
+    mono: float = 1000.0
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+
+@pytest.fixture
+def job_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """Stop the job's access token clocks at ``JOB_START``, until the test advances them."""
+    clock = FakeClock()
+    monkeypatch.setattr(_job_access_token, "time", clock)
+    return clock
 
 
 @dataclass
 class FakeJobTokenHost:
     """A job's host: answers each token request with ``answer(scopes)`` and records the scopes."""
 
-    answer: Callable[[str | None], str] = lambda scopes: "host-token"
+    answer: Callable[[str | None], str] = lambda scopes: HOST_TOKEN
     requests: list[str | None] = field(default_factory=list)
 
     def request(self, scopes: str | None) -> "Future[str]":
@@ -74,8 +117,10 @@ class FakeJobTokenHost:
 
 
 @pytest.fixture
-def job_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost]:
-    """Run as job ``JOB_KEY``, started with ``START_TOKEN`` in UIPATH_ACCESS_TOKEN, whose host answers token requests."""
+def job_token_host(
+    monkeypatch: pytest.MonkeyPatch, job_clock: FakeClock
+) -> Iterator[FakeJobTokenHost]:
+    """Run as job ``JOB_KEY`` at ``JOB_START``, started with ``START_TOKEN`` in UIPATH_ACCESS_TOKEN, whose host answers token requests."""
     monkeypatch.setenv("UIPATH_JOB_KEY", JOB_KEY)
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
     monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
