@@ -142,6 +142,14 @@ def test_server_info_defaults() -> None:
     assert info.capabilities == []
 
 
+def test_job_environment_is_sent_on_the_wire_but_omitted_from_repr() -> None:
+    environment = {"JOB_SETTING": "value-for-the-worker-only"}
+    request = PythonServerRunRequest(environmentVariables=environment)
+
+    assert environment["JOB_SETTING"] not in repr(request)
+    assert to_wire(request)["environmentVariables"] == environment
+
+
 def test_unknown_request_members_are_ignored() -> None:
     request = from_wire(
         {"jobKey": "k", "command": "run", "addedLater": 1}, PythonServerRunRequest

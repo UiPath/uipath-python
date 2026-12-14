@@ -3,7 +3,6 @@ import contextlib
 import json
 import os
 import shutil
-import socket
 import sys
 import tempfile
 from collections.abc import AsyncIterator, Iterator
@@ -113,25 +112,6 @@ async def wait_for_ack(
         task.result()
     assert received.done()
     return received.result()
-
-
-async def get_health_when_up(port: int) -> tuple[int, str]:
-    deadline = asyncio.get_running_loop().time() + WAIT_SECONDS
-    async with ClientSession() as session:
-        while True:
-            try:
-                async with session.get(f"http://127.0.0.1:{port}/health") as response:
-                    return response.status, await response.text()
-            except OSError:
-                if asyncio.get_running_loop().time() > deadline:
-                    raise
-                await asyncio.sleep(0.02)
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def test_generate_socket_path_is_a_sock_file_in_the_temp_directory() -> None:
@@ -353,12 +333,23 @@ async def test_cli_server_wrapper_starts_the_unix_server(socket_dir: Path) -> No
     assert (status, text) == (200, "OK")
 
 
-async def test_tcp_server_serves_health_and_stops_listening_when_cancelled() -> None:
-    port = free_port()
-    task = asyncio.create_task(_server_http.start_tcp_server("127.0.0.1", port))
-    async with running(task):
-        status, text = await get_health_when_up(port)
+async def test_tcp_server_serves_health_and_stops_listening_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listening: asyncio.Future[int] = asyncio.get_running_loop().create_future()
 
-    assert (status, text) == (200, "OK")
+    class ReportingSite(web.TCPSite):
+        async def start(self) -> None:
+            await super().start()
+            listening.set_result(self._runner.addresses[0][1])
+
+    monkeypatch.setattr(web, "TCPSite", ReportingSite)
+    task = asyncio.create_task(_server_http.start_tcp_server("127.0.0.1", 0))
+    async with running(task):
+        port = await asyncio.wait_for(listening, WAIT_SECONDS)
+        async with ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{port}/health") as response:
+                assert (response.status, await response.text()) == (200, "OK")
+
     with pytest.raises(OSError):
         await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), WAIT_SECONDS)
