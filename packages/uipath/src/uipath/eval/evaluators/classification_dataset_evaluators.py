@@ -136,8 +136,10 @@ def _build_confusion(
         if j is None:
             n_skipped += 1
             continue
-        exp = j.expected.lower()
-        act = j.actual.lower()
+        # str() keeps the labels of non-string outputs (e.g. True -> "true")
+        # as they were when justifications held str() copies.
+        exp = str(j.expected).lower()
+        act = str(j.actual).lower()
         if exp not in index_of:
             n_skipped += 1
             continue
