@@ -78,7 +78,7 @@ except ImportError:
     pass
 EOF
   log "robot shim: aiohttp trust_env"
-  (cd "$ROBOT" && PYTHONPATH=/tmp/robot-shim nohup uvx --from "$ROBOT_PACKAGE" uipath-robot --verbose > "$HERE/robot.log" 2>&1 &)
+  (cd "$ROBOT" && PYTHONPATH=/tmp/robot-shim PYTHONUNBUFFERED=1 nohup uvx --from "$ROBOT_PACKAGE" uipath-robot --verbose > "$HERE/robot.log" 2>&1 &)
   log "robot started"
   for i in $(seq 1 36); do
     strip < "$HERE/robot.log" | grep -qE "Listening for jobs|Initialization failed|Missing env vars" && break
