@@ -30,7 +30,11 @@ from uipath._cli._job_api import (
     PythonJobResultDto,
     PythonUserAccessTokenRequestDto,
 )
-from uipath._cli._server_contract import IPythonRuntimeServer, PythonServerRunRequest
+from uipath._cli._server_contract import (
+    IPythonRuntimeServer,
+    PythonJobSettings,
+    PythonServerRunRequest,
+)
 from uipath._cli._supervisor._linux_proc import (
     parse_start_ticks,
     read_stat,
