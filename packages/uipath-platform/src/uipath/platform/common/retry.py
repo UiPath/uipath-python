@@ -9,6 +9,7 @@ import random
 from httpx import (
     ConnectError,
     HTTPStatusError,
+    ReadError,
     ReadTimeout,
     Response,
     TimeoutException,
@@ -95,6 +96,20 @@ def is_retryable_unless_read_timeout(exception: BaseException) -> bool:
     """
     if isinstance(exception, ReadTimeout):
         return False
+    return is_retryable_platform_exception(exception)
+
+
+def is_retryable_including_read_error(exception: BaseException) -> bool:
+    """Like is_retryable_platform_exception, but also retries a broken read.
+
+    For requests that only read, such as a search. An ``httpx.ReadError`` means
+    the connection broke after the request was sent, for example while the
+    response body was read, so the service may already have answered. Sending a
+    request that only reads again is safe, so it is retried. Requests that change
+    something keep is_retryable_platform_exception, which does not retry it.
+    """
+    if isinstance(exception, ReadError):
+        return True
     return is_retryable_platform_exception(exception)
 
 
