@@ -20,6 +20,8 @@ from uipath._cli._server_contract import (
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
+    attempt_error,
+    canonical_job_key,
     reason_for_exit_code,
     run_id,
     runtime_version,
@@ -63,13 +65,7 @@ class WorkerSource(Protocol):
 
 
 def _table_key(request: PythonServerRunRequest | PythonServerStopJobRequest) -> _JobKey:
-    text = request.jobKey
-    if isinstance(text, str):
-        try:
-            text = str(uuid.UUID(text))
-        except ValueError:
-            pass
-    return (text, request.resumeVersion)
+    return (canonical_job_key(request.jobKey), request.resumeVersion)
 
 
 @dataclass
@@ -163,6 +159,9 @@ class SupervisorService(IPythonRuntimeServer):
         self, request: PythonServerRunRequest, *, message: Any = None
     ) -> PythonServerRunJobResult:
         """Run a job on a worker and report how it ended."""
+        validation_error = attempt_error(request)
+        if validation_error is not None:
+            return _failed(validation_error)
         if self._closing:
             return _failed("The server is shutting down")
         key = _table_key(request)
@@ -198,6 +197,10 @@ class SupervisorService(IPythonRuntimeServer):
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
         """Stop a job; True once it has ended or is known to be stopping."""
+        validation_error = attempt_error(request)
+        if validation_error is not None:
+            logger.warning("Rejected StopJob: %s", validation_error)
+            return False
         key = _table_key(request)
         logger.debug(
             "StopJob for %s (force=%s)",

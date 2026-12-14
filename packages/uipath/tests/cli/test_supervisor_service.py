@@ -386,6 +386,29 @@ GUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 GUID_IN_BRACES = "{3F2504E0-4F89-11D3-9A0C-0305E82C3301}"
 
 
+async def test_malformed_stop_cannot_kill_a_running_attempt(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source, GUID, resume=1)
+    assert not await service.StopJob(stop(GUID, force=True, resume=True))
+    assert not await service.StopJob(stop(GUID, force=cast(Any, "false"), resume=1))
+    assert not cast(FakeTree, worker.tree).killed
+    assert worker.proxy.stop_requests == []
+    worker.proxy.finish()
+    assert (await outcome(run)).reason == "completed"
+
+
+async def test_malformed_start_cannot_claim_a_pending_stop(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    assert await service.StopJob(stop(GUID_IN_BRACES, resume=1))
+    invalid = await service.RunJob(request(GUID, resume=True))
+    assert invalid.reason == "failed"
+    assert invalid.error is not None and "resumeVersion" in invalid.error
+    assert (await service.RunJob(request(GUID, resume=1))).reason == "stopped"
+    assert source.acquire_count == 0
+
+
 async def test_a_stop_finds_a_job_under_another_spelling_of_its_key(
     service: SupervisorService, source: FakeSource
 ) -> None:
