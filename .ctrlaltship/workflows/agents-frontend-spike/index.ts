@@ -95,8 +95,7 @@ export const agentsFrontendSpike = defineWorkflow({
     const chosen = PYTHON_SOURCES.filter((source) => input[source.input] !== "released");
     if (!input.localRobot && chosen.length) return failed("Python sources other than uipath-agents need the local robot.");
     if (!input.localRobot && !input.agentsPullRequest) return failed("Choose an Agents pull request, the local robot, or both.");
-    if (input.uipath === "released")
-      await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
+    await ctx.step("product", repository.checkout({ repository: TASK_REPOSITORY, revision: { branch: "ctrlaltship/review-experiment" }, access: "read-only" }), { hidden: true });
 
     const deps: string[] = [];
     const sources: string[] = [];
