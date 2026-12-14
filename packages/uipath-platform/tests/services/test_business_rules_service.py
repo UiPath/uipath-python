@@ -2658,6 +2658,48 @@ class TestDownload:
         assert "sig=grant" not in str(excinfo.value)
         assert not destination.exists()
 
+    def test_a_link_that_is_not_https_is_refused(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(downloadUri="http://169.254.169.254/latest"),
+        )
+
+        with pytest.raises(RuntimeError, match="must use https"):
+            service.download(RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY)
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_a_redirect_is_not_followed(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download", method="GET", json=_download_link()
+        )
+        httpx_mock.add_response(
+            url=SIGNED_URI,
+            method="GET",
+            status_code=302,
+            headers={"Location": "http://169.254.169.254/latest"},
+        )
+        destination = tmp_path / "rule.uirule"
+
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            service.download(RULE_KEY, destination, folder_key=FOLDER_KEY)
+
+        assert len(httpx_mock.get_requests()) == 2
+        assert not destination.exists()
+
     def test_by_name_sends_the_name_and_version(
         self,
         httpx_mock: HTTPXMock,

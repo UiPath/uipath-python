@@ -1186,7 +1186,7 @@ class BusinessRulesService(FolderContext, BaseService):
                 headers = self._platform_auth_headers(uri)
                 response = self._client.get(uri, headers=headers)
             else:
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                with httpx.Client(**_artefact_client_kwargs()) as client:
                     response = client.get(uri)
         _raise_for_artefact_status(response)
         return response.content
@@ -1199,7 +1199,7 @@ class BusinessRulesService(FolderContext, BaseService):
                 headers = self._platform_auth_headers(uri)
                 response = await self._client_async.get(uri, headers=headers)
             else:
-                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                async with httpx.AsyncClient(**_artefact_client_kwargs()) as client:
                     response = await client.get(uri)
         _raise_for_artefact_status(response)
         return response.content
@@ -1626,12 +1626,20 @@ def _search_param(search: Optional[str]) -> Dict[str, str]:
 def _download_uri(link: BusinessRuleDownload) -> str:
     if not link.download_uri:
         raise RuntimeError("The download response did not include a link")
+    if httpx.URL(link.download_uri).scheme != "https":
+        raise RuntimeError("The download link must use https")
     return link.download_uri
+
+
+def _artefact_client_kwargs() -> Dict[str, Any]:
+    # A signed link needs no redirect, and following one would reach any host.
+    return {**get_httpx_client_kwargs(), "follow_redirects": False}
 
 
 def _raise_for_artefact_status(response: httpx.Response) -> None:
     # The message leaves out the URL: its query string is the access grant.
-    if response.is_error:
+    # Not is_error: redirects are not followed, so a 3xx is a failure too.
+    if not response.is_success:
         raise RuntimeError(
             f"Fetching the business rule archive failed with HTTP {response.status_code}"
         )
