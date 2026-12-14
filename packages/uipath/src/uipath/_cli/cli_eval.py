@@ -302,6 +302,18 @@ def _discover_eval_sets() -> list[Path]:
     default=False,
     help="Include workload execution output (trace, result) in the output file",
 )
+@click.option(
+    "--score-request-file",
+    required=False,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Score the pre-computed outputs in this JSON request without running the agent",
+)
+@click.option(
+    "--score-request-attachment",
+    required=False,
+    type=click.UUID,
+    help="Like --score-request-file, read from an Orchestrator attachment; the results attachment id is the job output",
+)
 def eval(
     entrypoint: str | None,
     eval_set: str | None,
@@ -319,6 +331,8 @@ def eval(
     input_overrides: dict[str, Any],
     resume: bool,
     verbose: bool,
+    score_request_file: str | None,
+    score_request_attachment: uuid.UUID | None,
 ) -> None:
     """Run an evaluation set against the agent.
 
@@ -337,8 +351,29 @@ def eval(
         max_llm_concurrency: Maximum concurrent LLM requests
         input_overrides: Input field overrides mapping (direct field override with deep merge)
         resume: Resume execution from a previous suspended state
+        score_request_file: Score this request's outputs instead of running the agent
+        score_request_attachment: Score the request stored in this attachment instead of running the agent
     """
     set_llm_concurrency(max_llm_concurrency)
+
+    if score_request_file and score_request_attachment:
+        raise click.UsageError(
+            "Use either --score-request-file or --score-request-attachment, not both."
+        )
+    if score_request_file or score_request_attachment:
+        from ._evals._score_only import run_score_only
+
+        try:
+            run_execution_loop(
+                run_score_only(
+                    score_request_file,
+                    str(score_request_attachment) if score_request_attachment else None,
+                    output_file,
+                )
+            )
+        finally:
+            flush_events()
+        return
 
     should_register_progress_reporter = setup_reporting_prereq(no_report)
 
