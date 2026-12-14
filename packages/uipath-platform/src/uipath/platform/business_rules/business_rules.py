@@ -246,6 +246,7 @@ class BusinessRuleValidationResult(BaseModel):
     model_config = ConfigDict(
         validate_by_name=True,
         validate_by_alias=True,
+        extra="allow",
     )
 
     is_valid: bool = Field(alias="isValid")

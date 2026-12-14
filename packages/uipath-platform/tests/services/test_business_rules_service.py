@@ -2472,3 +2472,19 @@ class TestValidate:
 
         assert result.is_valid is False
         assert result.issues[0].code == "DMN_ERROR"
+
+    def test_keeps_fields_the_service_adds(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        validate_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=validate_url,
+            method="POST",
+            json={"isValid": True, "issues": [], "warnings": ["w"]},
+        )
+
+        result = service.validate(dmn_xml=DMN)
+
+        assert result.model_extra == {"warnings": ["w"]}
