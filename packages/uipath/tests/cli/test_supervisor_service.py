@@ -1993,6 +1993,7 @@ async def test_a_call_left_behind_by_an_unexpected_failure_is_cancelled(
 
     assert (result.exitCode, result.reason) == (1, "failed")
     assert len(calls) == 1
+    await settle()
     assert calls[0].cancelled() is True
     assert await running_jobs(service) == 0
 
