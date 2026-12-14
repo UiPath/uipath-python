@@ -141,22 +141,18 @@ async def test_a_completion_for_a_cancelled_send_is_ignored() -> None:
     assert await completion_handlers[0](CompletionMessage(invocation_id="1")) is None
 
 
-async def test_connect_sends_the_token_currently_in_the_environment(
-    monkeypatch: pytest.MonkeyPatch, token_renewal_running: None
-) -> None:
+async def _connect_headers(access_token: str) -> dict[str, str]:
     from unittest.mock import patch
 
-    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "renewed-token")
     bridge = SignalRDebugBridge(
         hub_url="https://hub.example/signalr/robotdebug",
-        access_token="startup-token",
+        access_token=access_token,
         headers={"X-Keep": "yes"},
     )
     seen: dict[str, Any] = {}
 
     class FakeSignalRClient:
         def __init__(self, url: str, headers: dict[str, str]) -> None:
-            seen["url"] = url
             seen["headers"] = headers
             self._on_open: Any = None
 
@@ -178,6 +174,24 @@ async def test_connect_sends_the_token_currently_in_the_environment(
     with patch("pysignalr.client.SignalRClient", FakeSignalRClient):
         await bridge.connect()
 
-    assert seen["headers"]["Authorization"] == "Bearer renewed-token"
-    assert seen["headers"]["X-Keep"] == "yes"
-    assert bridge.access_token == "startup-token"
+    assert bridge.access_token == access_token
+    return seen["headers"]
+
+
+async def test_connect_sends_the_hosts_token_for_the_jobs_starting_token(
+    job_token_host: Any,
+) -> None:
+    headers = await _connect_headers("start-token")
+
+    assert headers["Authorization"] == "Bearer host-token"
+    assert headers["X-Keep"] == "yes"
+    assert job_token_host.requests == [None]
+
+
+async def test_connect_sends_another_token_as_given_without_asking_the_host(
+    job_token_host: Any,
+) -> None:
+    headers = await _connect_headers("caller-token")
+
+    assert headers["Authorization"] == "Bearer caller-token"
+    assert job_token_host.requests == []

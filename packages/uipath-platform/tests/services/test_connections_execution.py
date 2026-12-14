@@ -1383,7 +1383,7 @@ class TestExecuteHttp:
 
 
 class TestRenewedToken:
-    """A token renewed during a job replaces the one the client was built with."""
+    """Each call sends the job's current token, not the one the client was built with."""
 
     @pytest.fixture
     def renewed(
@@ -1392,6 +1392,11 @@ class TestRenewedToken:
         tokens = ["first", "second", "third"]
         service._config.secret_from_environment = True
         monkeypatch.setattr(service, "_current_secret", lambda: tokens.pop(0))
+
+        async def current_secret_async() -> str:
+            return tokens.pop(0)
+
+        monkeypatch.setattr(service, "_current_secret_async", current_secret_async)
         return tokens
 
     def test_each_call_sends_the_current_token(

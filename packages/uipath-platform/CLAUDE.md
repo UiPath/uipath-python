@@ -59,7 +59,7 @@ Credentials can be provided via constructor parameters or environment variables 
 
 - **User authentication** — provide `base_url` and `secret` (access token), or set them via env vars
 - **S2S (service-to-service)** — provide `client_id` with either `client_secret` or `client_assertion` (an OIDC token for federated credentials), optionally with `scope`; uses `ExternalApplicationService` internally to exchange for an access token
-- **Token renewal** — a `UiPath()` whose secret came from the environment (`UiPathApiConfig.secret_from_environment`) re-reads `UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` on every request, but only while the job's token is renewed (`common/_token_renewal.py`). An explicit `secret=` is sent as is.
+- **Job access token** — `get_access_token()` / `get_access_token_async()` (`common/_job_access_token.py`) ask the job's host for a current token on each call, once the `uipath` CLI has connected the job to its host; elsewhere they return the environment's token. A `UiPath()` whose secret came from the environment (`UiPathApiConfig.secret_from_environment`) sends such a token on every request. An explicit `secret=` is sent as is. `common/_token_renewal.py` stays for `uipath` releases before 2.16.3, which renew the token into the environment.
 
 Configuration is validated with Pydantic; missing `base_url` raises `BaseUrlMissingError`, missing `secret` raises `SecretMissingError`.
 

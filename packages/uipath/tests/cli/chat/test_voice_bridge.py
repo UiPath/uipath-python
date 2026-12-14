@@ -235,14 +235,15 @@ class TestGetVoiceBridge:
         assert "X-UiPath-Internal-ConversationalUserId" not in bridge._headers
 
 
-async def test_run_connects_with_the_token_currently_in_the_environment(
-    monkeypatch: pytest.MonkeyPatch, token_renewal_running: None
+async def test_run_connects_with_the_hosts_token_and_asks_again_on_reconnect(
+    job_token_host: Any,
 ) -> None:
     from unittest.mock import patch
 
-    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "renewed-token")
+    answers = iter(["host-1", "host-2"])
+    job_token_host.answer = lambda scopes: next(answers)
     session = _make_session()
-    session._headers = {"Authorization": "Bearer startup-token", "X-Keep": "yes"}
+    session._headers = {"Authorization": "Bearer start-token", "X-Keep": "yes"}
     seen: dict[str, Any] = {}
 
     class FakeClient:
@@ -264,8 +265,6 @@ async def test_run_connects_with_the_token_currently_in_the_environment(
 
     assert reason == VoiceSessionEndReason.COMPLETED
     headers = seen["headers"]()
-    assert headers["Authorization"] == "Bearer renewed-token"
+    assert headers["Authorization"] == "Bearer host-1"
     assert headers["X-Keep"] == "yes"
-    # Asked again, as on a reconnect, it carries the token of that moment.
-    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "newer-token")
-    assert seen["headers"]()["Authorization"] == "Bearer newer-token"
+    assert seen["headers"]()["Authorization"] == "Bearer host-2"
