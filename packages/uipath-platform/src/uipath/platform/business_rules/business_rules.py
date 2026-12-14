@@ -504,3 +504,233 @@ class _WireResponse(BaseModel):
     file_name: Optional[str] = Field(default=None, alias="fileName")
     error: Optional[BusinessRuleError] = None
     result: Optional[_WireResult] = None
+
+
+class BusinessRuleJobInput(BaseModel):
+    """One evaluation of an inline job: the rule's inputs, and an optional id.
+
+    A plain dict passed to ``submit_inline_evaluation_job()`` is the rule's
+    inputs with no id.
+    """
+
+    model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
+
+    input: Dict[str, Any] = Field(description="The rule's inputs by name.")
+    id: Optional[str] = Field(
+        default=None,
+        description="1 to 200 characters, echoed on the result line.",
+    )
+
+
+class BusinessRuleJobStats(BaseModel):
+    """A job's, or one result file's, inputs by outcome."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    submitted: int = Field(default=0, alias="submitted")
+    succeeded: int = Field(default=0, alias="succeeded")
+    failed: int = Field(default=0, alias="failed")
+    not_evaluated: int = Field(
+        default=0,
+        alias="notEvaluated",
+        description="Skipped because of an error in the job; can be submitted again.",
+    )
+    matched: Optional[int] = Field(
+        default=None,
+        alias="matched",
+        description="Inputs where at least one rule matched; on the job's stats only.",
+    )
+
+
+class BusinessRuleJobProgress(BaseModel):
+    """How far a running job has got."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    phase: Optional[str] = Field(
+        default=None,
+        alias="phase",
+        description="``planning``, ``executing`` or ``finalizing``.",
+    )
+    percent: Optional[float] = Field(
+        default=None,
+        alias="percent",
+        description="Absent until planning has finished.",
+    )
+    inputs_done: int = Field(default=0, alias="inputsDone")
+
+
+class BusinessRuleJobFile(BaseModel):
+    """Where a bucket job reads its input or writes its results."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    bucket_key: Optional[str] = Field(default=None, alias="bucketKey")
+    path: Optional[str] = Field(default=None, alias="path")
+    layout: Optional[str] = Field(
+        default=None,
+        alias="layout",
+        description="Output only: ``perChunk`` or ``single``.",
+    )
+    compression: Optional[str] = Field(
+        default=None,
+        alias="compression",
+        description="Output only: present when the result files are compressed.",
+    )
+
+
+class BusinessRuleJobResultFile(BaseModel):
+    """One result file a bucket job wrote, one per chunk of the input."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    path: Optional[str] = Field(
+        default=None,
+        alias="path",
+        description="The file's full path in the results bucket; absent for a failed chunk.",
+    )
+    first_input: int = Field(default=0, alias="firstInput")
+    status: Optional[str] = Field(
+        default=None, alias="status", description="``completed`` or ``failed``."
+    )
+    stats: Optional[BusinessRuleJobStats] = Field(default=None, alias="stats")
+    sha256: Optional[str] = Field(default=None, alias="sha256")
+    reason: Optional[str] = Field(default=None, alias="reason")
+
+
+class BusinessRuleJobResultOutput(BaseModel):
+    """What the rule decided for one input of a job."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    decisions: List[BusinessRuleDecision] = Field(default_factory=list)
+
+
+class BusinessRuleJobResultLine(BaseModel):
+    """One input's result in an inline job."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    index: int = Field(
+        default=0, alias="index", description="The input's position, from 0."
+    )
+    id: Optional[str] = Field(default=None, alias="id")
+    status: Optional[str] = Field(default=None, alias="status")
+    output: Optional[BusinessRuleJobResultOutput] = Field(default=None, alias="output")
+    error: Optional[BusinessRuleError] = Field(default=None, alias="error")
+    errors: List[BusinessRuleError] = Field(default_factory=list, alias="errors")
+
+
+class BusinessRuleJobResults(BaseModel):
+    """What a finished job wrote, and how to read it."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    kind: Optional[str] = Field(
+        default=None, alias="kind", description="``bucket`` or ``inline``."
+    )
+    manifest_path: Optional[str] = Field(
+        default=None,
+        alias="manifestPath",
+        description="Bucket only: the job's manifest.json, written last.",
+    )
+    files: List[BusinessRuleJobResultFile] = Field(
+        default_factory=list,
+        alias="files",
+        description="Bucket only: one file per chunk, in input order.",
+    )
+    url: Optional[str] = Field(
+        default=None,
+        alias="url",
+        description="Inline only: the results page, relative to the jobs collection.",
+    )
+    items: Optional[List[BusinessRuleJobResultLine]] = Field(
+        default=None,
+        alias="items",
+        description=(
+            "Inline only: every result line, when few enough to carry here; "
+            "absent otherwise."
+        ),
+    )
+
+
+class BusinessRuleEvaluationJob(BaseModel):
+    """A bulk evaluation job.
+
+    A submit fills ``job_id``, ``status`` and ``created_at`` (and, for an
+    inline job, ``inputs_total``); ``retrieve_evaluation_job()`` fills the
+    rest as the job gets there.
+    """
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    job_id: str = Field(alias="jobId")
+    status: Optional[str] = Field(
+        default=None,
+        alias="status",
+        description=(
+            "``accepted``, ``running``, ``completed``, ``completedWithFailures``, "
+            "``failed`` or ``cancelled``."
+        ),
+    )
+    business_rule_name: Optional[str] = Field(default=None, alias="businessRuleName")
+    version: Optional[str] = Field(default=None, alias="version")
+    created_at: Optional[str] = Field(default=None, alias="createdAt")
+    started_at: Optional[str] = Field(default=None, alias="startedAt")
+    completed_at: Optional[str] = Field(
+        default=None,
+        alias="completedAt",
+        description="When it finished, whichever way; absent until then.",
+    )
+    duration_ms: Optional[int] = Field(default=None, alias="durationMs")
+    inputs_total: Optional[int] = Field(
+        default=None,
+        alias="inputsTotal",
+        description="Inline submit only: how many inputs the service read.",
+    )
+    progress: Optional[BusinessRuleJobProgress] = Field(default=None, alias="progress")
+    input: Optional[BusinessRuleJobFile] = Field(
+        default=None, alias="input", description="Bucket jobs only."
+    )
+    output: Optional[BusinessRuleJobFile] = Field(
+        default=None, alias="output", description="Bucket jobs only."
+    )
+    stats: Optional[BusinessRuleJobStats] = Field(default=None, alias="stats")
+    results: Optional[BusinessRuleJobResults] = Field(default=None, alias="results")
+    error: Optional[BusinessRuleError] = Field(
+        default=None,
+        alias="error",
+        description="Once failed: why the job could not run.",
+    )

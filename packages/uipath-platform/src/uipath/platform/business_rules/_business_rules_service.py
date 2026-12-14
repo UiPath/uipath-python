@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
-from uuid import UUID
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from uuid import UUID, uuid4
 
 import httpx
 from opentelemetry.instrumentation.utils import suppress_http_instrumentation
@@ -33,8 +33,10 @@ from .business_rules import (
     BusinessRuleDecision,
     BusinessRuleDownload,
     BusinessRuleError,
+    BusinessRuleEvaluationJob,
     BusinessRuleExecution,
     BusinessRuleExecutionSummary,
+    BusinessRuleJobInput,
     BusinessRuleRunResult,
     BusinessRuleStatus,
     BusinessRuleTraceContext,
@@ -56,6 +58,10 @@ _VALIDATE_ENDPOINT = Endpoint("businessrules_/v1/business-rules/validate")
 _DOWNLOAD_BY_NAME_ENDPOINT = Endpoint("businessrules_/api/v1/rules/download")
 _EXECUTION_SUMMARY_ENDPOINT = Endpoint("businessrules_/api/v1/rules/summary")
 _EXECUTIONS_ENDPOINT = Endpoint("businessrules_/api/v1/rules/instances")
+_EVALUATION_JOBS_ENDPOINT = Endpoint("businessrules_/v1/business-rules/evaluation/jobs")
+_INLINE_EVALUATION_JOBS_ENDPOINT = Endpoint(
+    "businessrules_/v1/business-rules/evaluation/jobs/inline"
+)
 
 _MAX_BUSINESS_RULE_NAME_LENGTH = 256
 _MAX_LIST_PAGE_SIZE = 100
@@ -1173,6 +1179,265 @@ class BusinessRulesService(FolderContext, BaseService):
         )
         return _to_execution_page(response.json())
 
+    def submit_evaluation_job(
+        self,
+        name: str,
+        *,
+        input_bucket_key: str,
+        input_path: str,
+        output_bucket_key: Optional[str] = None,
+        output_path: Optional[str] = None,
+        output_layout: Optional[str] = None,
+        version: Optional[str] = None,
+        decision_names: Optional[List[str]] = None,
+        caller: Optional[BusinessRuleCaller] = None,
+        idempotency_key: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleEvaluationJob:
+        """Start a bulk evaluation of a JSON Lines file in a storage bucket.
+
+        Each line of the file is one evaluation, carrying the rule's inputs by
+        name. The job runs asynchronously: poll ``retrieve_evaluation_job()``
+        until ``completed_at`` is set, then read the result files from the
+        output bucket.
+
+        Args:
+            name: The name of the deployed rule to run.
+            input_bucket_key: The input bucket's key (its GUID, not its id).
+            input_path: The file's path in the bucket, no leading slash.
+            output_bucket_key: Where the results go; defaults to the input's bucket.
+            output_path: The folder in the bucket for the results; the service
+                defaults to ``business-rules/jobs/``.
+            output_layout: ``perChunk`` (the default, one file per chunk) or
+                ``single``.
+            version: The rule version to run; defaults to the active version.
+            decision_names: The decisions to evaluate; defaults to the whole model.
+            caller: Who is submitting, for the execution audit. Fields left
+                unset default to the current job's values.
+            idempotency_key: Sending the same key with the same request returns
+                the existing job instead of starting another. Defaults to a new
+                key per call, so a retried request never starts two jobs.
+            folder_key: The key of the folder the job runs in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRuleEvaluationJob: The job's id, status and creation time.
+
+        Raises:
+            ValueError: If ``name`` is blank or a required folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: If the service refuses the job; notably 422
+                ``IDEMPOTENCY_KEY_REUSED`` for a key sent with a different request.
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+
+            client = UiPath()
+
+            job = client.business_rules.submit_evaluation_job(
+                "Loan Pricing",
+                input_bucket_key="8f14e45f-ceea-4e7a-9b1f-2c3d4e5f6a70",
+                input_path="loans/2026-12.jsonl",
+                folder_path="Finance",
+            )
+            ```
+        """
+        body = _bucket_job_body(
+            name,
+            input_bucket_key,
+            input_path,
+            output_bucket_key,
+            output_path,
+            output_layout,
+            version,
+            decision_names,
+            caller,
+        )
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "POST",
+            url=_EVALUATION_JOBS_ENDPOINT,
+            json=body,
+            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            scoped="tenant",
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    async def submit_evaluation_job_async(
+        self,
+        name: str,
+        *,
+        input_bucket_key: str,
+        input_path: str,
+        output_bucket_key: Optional[str] = None,
+        output_path: Optional[str] = None,
+        output_layout: Optional[str] = None,
+        version: Optional[str] = None,
+        decision_names: Optional[List[str]] = None,
+        caller: Optional[BusinessRuleCaller] = None,
+        idempotency_key: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleEvaluationJob:
+        """Asynchronously start a bulk evaluation of a file in a storage bucket.
+
+        See ``submit_evaluation_job()`` for the arguments.
+        """
+        body = _bucket_job_body(
+            name,
+            input_bucket_key,
+            input_path,
+            output_bucket_key,
+            output_path,
+            output_layout,
+            version,
+            decision_names,
+            caller,
+        )
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "POST",
+            url=_EVALUATION_JOBS_ENDPOINT,
+            json=body,
+            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            scoped="tenant",
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    def submit_inline_evaluation_job(
+        self,
+        name: str,
+        inputs: Sequence[Union[BusinessRuleJobInput, Dict[str, Any]]],
+        *,
+        version: Optional[str] = None,
+        decision_names: Optional[List[str]] = None,
+        caller: Optional[BusinessRuleCaller] = None,
+        idempotency_key: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleEvaluationJob:
+        """Start a bulk evaluation of inputs sent in the request.
+
+        No bucket is involved. The job runs asynchronously: poll
+        ``retrieve_evaluation_job()`` until ``completed_at`` is set; its
+        ``results.items`` then holds the result lines when they are few
+        enough to carry there.
+
+        Args:
+            name: The name of the deployed rule to run.
+            inputs: At least one input. A dict is the rule's inputs by name;
+                a ``BusinessRuleJobInput`` adds an id echoed on its result.
+                An invalid input fails alone when the job runs.
+            version: The rule version to run; defaults to the active version.
+            decision_names: The decisions to evaluate; defaults to the whole model.
+            caller: Who is submitting, for the execution audit. Fields left
+                unset default to the current job's values.
+            idempotency_key: Sending the same key with the same request returns
+                the existing job instead of starting another. Defaults to a new
+                key per call, so a retried request never starts two jobs.
+            folder_key: The key of the folder the rule is deployed in.
+            folder_path: The path of the folder, looked up and sent as its key.
+
+        Returns:
+            BusinessRuleEvaluationJob: The job's id, status, creation time and
+            ``inputs_total``.
+
+        Raises:
+            ValueError: If ``name`` is blank, ``inputs`` is empty, or a required
+                folder is missing.
+            FolderNotFoundException: If no folder matches ``folder_path``.
+            EnrichedException: If the service refuses the job.
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+            from uipath.platform.business_rules import BusinessRuleJobInput
+
+            client = UiPath()
+
+            job = client.business_rules.submit_inline_evaluation_job(
+                "Loan Pricing",
+                [{"amount": 500}, BusinessRuleJobInput(id="loan-2", input={"amount": 5000})],
+                folder_path="Finance",
+            )
+            ```
+        """
+        body = _inline_job_body(name, inputs, version, decision_names, caller)
+        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        response = self.request(
+            "POST",
+            url=_INLINE_EVALUATION_JOBS_ENDPOINT,
+            json=body,
+            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            scoped="tenant",
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    async def submit_inline_evaluation_job_async(
+        self,
+        name: str,
+        inputs: Sequence[Union[BusinessRuleJobInput, Dict[str, Any]]],
+        *,
+        version: Optional[str] = None,
+        decision_names: Optional[List[str]] = None,
+        caller: Optional[BusinessRuleCaller] = None,
+        idempotency_key: Optional[str] = None,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> BusinessRuleEvaluationJob:
+        """Asynchronously start a bulk evaluation of inputs sent in the request.
+
+        See ``submit_inline_evaluation_job()`` for the arguments.
+        """
+        body = _inline_job_body(name, inputs, version, decision_names, caller)
+        resolved_folder_key = await self._management_folder_key_async(
+            folder_key, folder_path
+        )
+        response = await self.request_async(
+            "POST",
+            url=_INLINE_EVALUATION_JOBS_ENDPOINT,
+            json=body,
+            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            scoped="tenant",
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    def retrieve_evaluation_job(self, job_id: str) -> BusinessRuleEvaluationJob:
+        """Retrieve a bulk evaluation job's status, and its results once finished.
+
+        No folder is sent: the job carries its own.
+
+        Args:
+            job_id: The job's id, as the submit returned it.
+
+        Returns:
+            BusinessRuleEvaluationJob: ``progress`` while it runs; ``stats``
+            and ``results`` once ``completed_at`` is set; ``error`` if it failed.
+
+        Raises:
+            ValueError: If ``job_id`` is not a GUID.
+            EnrichedException: 404 ``JOB_NOT_FOUND`` alike for an unknown job,
+                one past retention, and one the caller may not see.
+        """
+        response = self.request("GET", url=_job_endpoint(job_id), scoped="tenant")
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    async def retrieve_evaluation_job_async(
+        self, job_id: str
+    ) -> BusinessRuleEvaluationJob:
+        """Asynchronously retrieve a bulk evaluation job.
+
+        See ``retrieve_evaluation_job()`` for the arguments.
+        """
+        response = await self.request_async(
+            "GET", url=_job_endpoint(job_id), scoped="tenant"
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
     def _fetch_artefact(self, link: BusinessRuleDownload) -> bytes:
         """Fetch the archive a download link points at.
 
@@ -1690,6 +1955,95 @@ def _to_execution_page(response_body: Any) -> PagedResult[BusinessRuleExecution]
         continuation_token=execution_page.next_page,
         has_more=execution_page.has_more_results,
     )
+
+
+def _job_rule_fields(
+    name: str,
+    version: Optional[str],
+    decision_names: Optional[List[str]],
+    caller: Optional[BusinessRuleCaller],
+) -> Dict[str, Any]:
+    """Return what both job submits send about the rule and the caller."""
+    _validate_business_rule_name(name)
+    body: Dict[str, Any] = {"businessRuleName": name}
+    if _has_value(version):
+        body["version"] = version
+    if decision_names:
+        body["decisionNames"] = decision_names
+    # A job's caller has no isDebugRun: that is about a single evaluation.
+    job_caller = {
+        key: value
+        for key, value in _caller_payload(caller).items()
+        if key != "isDebugRun"
+    }
+    if job_caller:
+        body["caller"] = job_caller
+    return body
+
+
+def _bucket_job_body(
+    name: str,
+    input_bucket_key: str,
+    input_path: str,
+    output_bucket_key: Optional[str],
+    output_path: Optional[str],
+    output_layout: Optional[str],
+    version: Optional[str],
+    decision_names: Optional[List[str]],
+    caller: Optional[BusinessRuleCaller],
+) -> Dict[str, Any]:
+    if not _has_value(input_bucket_key) or not _has_value(input_path):
+        raise ValueError("input_bucket_key and input_path must be specified")
+    body = _job_rule_fields(name, version, decision_names, caller)
+    body["input"] = {"bucketKey": input_bucket_key, "path": input_path}
+    output = {
+        field: value
+        for field, value in (
+            ("bucketKey", output_bucket_key),
+            ("path", output_path),
+            ("layout", output_layout),
+        )
+        if value and _has_value(value)
+    }
+    if output:
+        body["output"] = output
+    return body
+
+
+def _inline_job_body(
+    name: str,
+    inputs: Sequence[Union[BusinessRuleJobInput, Dict[str, Any]]],
+    version: Optional[str],
+    decision_names: Optional[List[str]],
+    caller: Optional[BusinessRuleCaller],
+) -> Dict[str, Any]:
+    if not inputs:
+        raise ValueError("inputs must hold at least one input")
+    body = _job_rule_fields(name, version, decision_names, caller)
+    body["inputs"] = [
+        item.model_dump(exclude_none=True)
+        if isinstance(item, BusinessRuleJobInput)
+        else {"input": item}
+        for item in inputs
+    ]
+    return body
+
+
+def _job_submit_headers(
+    folder_key: str, idempotency_key: Optional[str]
+) -> Dict[str, str]:
+    return {
+        HEADER_FOLDER_KEY: folder_key,
+        "Idempotency-Key": idempotency_key or str(uuid4()),
+    }
+
+
+def _job_endpoint(job_id: str) -> Endpoint:
+    try:
+        parsed_id = UUID(str(job_id))
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("job_id must be a GUID") from None
+    return Endpoint(f"{_EVALUATION_JOBS_ENDPOINT}/{parsed_id}")
 
 
 def _search_limit_error(name: str, rows_seen: int) -> ValueError:
