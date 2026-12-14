@@ -11,12 +11,15 @@ from ._server_contract import (
     PythonServerRunRequest,
 )
 
-__all__ = ["conflicting_identity_variable", "job_environment", "malformed_job"]
+__all__ = ["identity_variable_error", "job_environment", "malformed_job"]
 
 _NAMES_IGNORE_CASE = sys.platform == "win32"
 
 _ORGANIZATION_ID = "UIPATH_ORGANIZATION_ID"
 _TENANT_ID = "UIPATH_TENANT_ID"
+_URL = "UIPATH_URL"
+_TOKENS = ("UIPATH_ACCESS_TOKEN", "UNATTENDED_USER_ACCESS_TOKEN")
+_IDENTITY_VARIABLES = (_TENANT_ID, _ORGANIZATION_ID, _URL, *_TOKENS)
 
 _EARLY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("organizationId", (_ORGANIZATION_ID,)),
@@ -24,12 +27,12 @@ _EARLY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("tenantName", ("UIPATH_TENANT_NAME",)),
     ("projectKey", ("PROJECT_KEY",)),
     ("folderKey", ("UIPATH_FOLDER_KEY",)),
-    ("url", ("UIPATH_URL",)),
+    ("url", (_URL,)),
     ("robotKey", ("UIPATH_ROBOT_KEY",)),
     ("traceId", ("UIPATH_TRACE_ID",)),
     ("parentSpanId", ("UIPATH_PARENT_SPAN_ID",)),
     ("rootSpanId", ("UIPATH_ROOT_SPAN_ID",)),
-    ("userAccessToken", ("UIPATH_ACCESS_TOKEN", "UNATTENDED_USER_ACCESS_TOKEN")),
+    ("userAccessToken", _TOKENS),
     ("packageId", ("UIPATH_PROCESS_KEY",)),
     ("packageVersion", ("UIPATH_PROCESS_VERSION",)),
     ("processKey", ("UIPATH_PROCESS_UUID",)),
@@ -134,25 +137,32 @@ def _merged(*layers: dict[str, str]) -> dict[str, str]:
     return merged
 
 
-def conflicting_identity_variable(request: PythonServerRunRequest) -> str | None:
-    """Name the winning user variable that contradicts a declared ID, if any.
+def identity_variable_error(request: PythonServerRunRequest) -> str | None:
+    """Check user overrides against the host's typed identity before admission.
 
-    Only user variables can overwrite a nonempty typed ID. On Windows the last
-    spelling of each variable wins, just as in the environment merge.
+    A job may override its URL or credentials, but cannot supply its own admission
+    identity. On Windows the last spelling wins, just as in the environment merge.
+    Error messages never include the values.
     """
     job = request.job
     overrides = request.userVariables
     if job is None or not overrides:
         return None
     if _NAMES_IGNORE_CASE:
-        overrides = {key.casefold(): value for key, value in overrides.items()}
+        overrides = {name.casefold(): value for name, value in overrides.items()}
+    if not (job.tenantId or "").strip() or not (job.organizationId or "").strip():
+        for name in _IDENTITY_VARIABLES:
+            key = name.casefold() if _NAMES_IGNORE_CASE else name
+            if key in overrides:
+                return f"The job variable {name} requires job.tenantId and job.organizationId"
+        return None
     for name, declared in (
         (_TENANT_ID, job.tenantId),
         (_ORGANIZATION_ID, job.organizationId),
     ):
         key = name.casefold() if _NAMES_IGNORE_CASE else name
         if declared and overrides.get(key, declared).casefold() != declared.casefold():
-            return name
+            return f"The job variable {name} conflicts with the declared job identity"
     return None
 
 

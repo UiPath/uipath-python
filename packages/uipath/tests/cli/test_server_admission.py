@@ -92,7 +92,7 @@ def test_admission_checks_the_winning_variable_using_platform_name_rules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     admission = Admission("1")
-    job = typed(tenantId="a")
+    job = typed(tenantId="a", organizationId="org")
     job.userVariables = {"UIPATH_TENANT_ID": "A", "uipath_tenant_id": "b"}
 
     monkeypatch.setattr(_server_job_settings, "_NAMES_IGNORE_CASE", False)
@@ -104,13 +104,66 @@ def test_admission_checks_the_winning_variable_using_platform_name_rules(
     assert admission.refusal(job) is None
 
 
-def test_a_job_variable_can_supply_an_omitted_id_without_pinning_it() -> None:
+@pytest.mark.parametrize(
+    "name",
+    [
+        "UIPATH_TENANT_ID",
+        "UIPATH_ORGANIZATION_ID",
+        "UIPATH_URL",
+        "UIPATH_ACCESS_TOKEN",
+        "UNATTENDED_USER_ACCESS_TOKEN",
+    ],
+)
+@pytest.mark.parametrize("declared", [{}, {"tenantId": "a"}, {"organizationId": "o"}])
+def test_identity_overrides_require_both_typed_ids(
+    name: str, declared: dict[str, str]
+) -> None:
     admission = Admission("1")
-    job = typed()
-    job.userVariables = {"UIPATH_TENANT_ID": "a"}
+    job = typed(
+        tenantId=declared.get("tenantId"), organizationId=declared.get("organizationId")
+    )
+    job.userVariables = {name: "private-value"}
+
+    for pinned in (False, True):
+        if pinned:
+            admission.admit(typed(tenantId="a", organizationId="o"))
+        refused = admission.refusal(job)
+        assert refused is not None
+        assert refused.reason == "tenant_mismatch"
+        assert refused.error and "tenantId" in refused.error
+        assert "private-value" not in refused.error
+
+
+def test_windows_identity_override_requires_ids_regardless_of_variable_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = typed(tenantId="a")
+    job.userVariables = {"uipath_access_token": "private-value"}
+    admission = Admission("1")
+    monkeypatch.setattr(_server_job_settings, "_NAMES_IGNORE_CASE", False)
     assert admission.refusal(job) is None
-    admission.admit(job)
-    assert admission.refusal(typed(tenantId="b")) is None
+    monkeypatch.setattr(_server_job_settings, "_NAMES_IGNORE_CASE", True)
+    assert admission.refusal(job) is not None
+
+
+def test_user_overrides_keep_their_precedence_with_trusted_identity() -> None:
+    job = typed(tenantId="a", organizationId="o", url="base", userAccessToken="base")
+    job.userVariables = {
+        "UIPATH_URL": "job-url",
+        "UIPATH_ACCESS_TOKEN": "job-token",
+        "UNATTENDED_USER_ACCESS_TOKEN": "job-token",
+    }
+
+    assert Admission("1").refusal(job) is None
+    effective = _server_job_settings.job_environment(job)
+    for name, value in job.userVariables.items():
+        assert effective[name] == value
+
+
+def test_ordinary_variables_do_not_require_typed_ids() -> None:
+    job = typed()
+    job.userVariables = {"X": "user"}
+    assert Admission("1").refusal(job) is None
 
 
 def test_the_first_tenant_is_pinned_and_another_is_refused() -> None:

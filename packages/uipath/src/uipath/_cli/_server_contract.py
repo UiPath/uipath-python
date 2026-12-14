@@ -143,6 +143,10 @@ class PythonServerRunRequest:
     ``environmentVariables`` alone. ``job.memoryLimitMb`` is enforced only by a server
     that also lists ``Capability.MEMORY_LIMIT``; a client that needs the limit enforced
     checks for that capability before it sends the job.
+
+    A typed request overriding a tenant ID, organization ID, UiPath URL or access
+    token through ``userVariables`` must include both ``job.tenantId`` and
+    ``job.organizationId``. The ID overrides must agree with the typed fields.
     """
 
     jobKey: str = ""
