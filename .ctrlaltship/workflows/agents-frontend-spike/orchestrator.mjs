@@ -61,7 +61,7 @@ async function jobs() {
   let found = await findJobs(false);
   while (found.some((job) => RUNNING.has(job.State)) && Date.now() < deadline) {
     console.log(`waiting: ${found.map((job) => `${job.Key.slice(0, 8)} ${job.State}`).join(", ")}`);
-    await new Promise((done) => setTimeout(done, 20_000));
+    await new Promise((done) => setTimeout(done, 5_000));
     found = await findJobs(true);
   }
   console.log(`jobs found: ${found.length}`);
