@@ -6,6 +6,7 @@ from uipath.platform.common.retry import (
     _MAX_RETRY_AFTER_DELAY,
     exponential_backoff_with_jitter,
     extract_retry_after_from_chain,
+    is_retryable_including_read_error,
     is_retryable_platform_exception,
     is_retryable_response,
     is_retryable_unless_read_timeout,
@@ -237,6 +238,40 @@ class TestIsRetryableUnlessReadTimeout:
     def test_enriched_400_not_retryable(self):
         err = EnrichedException(_make_http_status_error(400))
         assert is_retryable_unless_read_timeout(err) is False
+
+    def test_read_error_not_retryable(self):
+        err = httpx.ReadError("connection reset")
+        assert is_retryable_unless_read_timeout(err) is False
+
+
+class TestIsRetryableIncludingReadError:
+    def test_read_error(self):
+        """A reset while the body is read: a request that only reads is sent again."""
+        err = httpx.ReadError("")
+        assert is_retryable_including_read_error(err) is True
+
+    def test_connect_error(self):
+        err = httpx.ConnectError("[Errno 104] Connection reset by peer")
+        assert is_retryable_including_read_error(err) is True
+
+    def test_read_timeout(self):
+        err = httpx.ReadTimeout("The read operation timed out")
+        assert is_retryable_including_read_error(err) is True
+
+    def test_enriched_503(self):
+        err = EnrichedException(_make_http_status_error(503))
+        assert is_retryable_including_read_error(err) is True
+
+    def test_enriched_400_not_retryable(self):
+        err = EnrichedException(_make_http_status_error(400))
+        assert is_retryable_including_read_error(err) is False
+
+    def test_remote_protocol_error_not_retryable(self):
+        err = httpx.RemoteProtocolError("Server disconnected without a response")
+        assert is_retryable_including_read_error(err) is False
+
+    def test_unrelated_exception_not_retryable(self):
+        assert is_retryable_including_read_error(ValueError("nope")) is False
 
 
 class TestIsRetryableResponse:

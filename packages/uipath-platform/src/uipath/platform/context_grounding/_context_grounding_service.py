@@ -3,6 +3,7 @@ from typing import Annotated, Any, Dict, List, Optional, Tuple, Union
 
 import httpx
 from pydantic import Field, TypeAdapter
+from tenacity import retry_if_exception, retry_if_result
 from typing_extensions import deprecated
 from uipath.core.tracing import traced
 
@@ -18,6 +19,7 @@ from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
+from ..common.retry import is_retryable_including_read_error, is_retryable_response
 from ..errors import (
     BatchTransformFailedException,
     BatchTransformNotCompleteException,
@@ -59,6 +61,16 @@ from .context_grounding_payloads import (
     OneDriveSourceConfig,
     SourceConfig,
 )
+
+# The retries of ``BaseService.request``, which also retry when the connection
+# broke after the search was sent (httpx.ReadError), such as a reset while the
+# response body is read. A search only reads the index, so sending it again is
+# safe. Calls that create or change something keep BaseService's retries.
+_SEARCH_RETRY = retry_if_exception(is_retryable_including_read_error) | retry_if_result(
+    is_retryable_response
+)
+_request_search = BaseService.request.retry_with(retry=_SEARCH_RETRY)  # type: ignore[attr-defined]
+_request_search_async = BaseService.request_async.retry_with(retry=_SEARCH_RETRY)  # type: ignore[attr-defined]
 
 
 class ContextGroundingService(FolderContext, BaseService):
@@ -1707,7 +1719,8 @@ class ContextGroundingService(FolderContext, BaseService):
             folder_path=folder_path,
         )
 
-        response = self.request(
+        response = _request_search(
+            self,
             spec.method,
             spec.endpoint,
             json=spec.json,
@@ -1768,7 +1781,8 @@ class ContextGroundingService(FolderContext, BaseService):
             folder_path=folder_path,
         )
 
-        response = await self.request_async(
+        response = await _request_search_async(
+            self,
             spec.method,
             spec.endpoint,
             json=spec.json,
@@ -1845,7 +1859,8 @@ class ContextGroundingService(FolderContext, BaseService):
             folder_path=folder_path,
         )
 
-        response = self.request(
+        response = _request_search(
+            self,
             spec.method,
             spec.endpoint,
             json=spec.json,
@@ -1920,7 +1935,8 @@ class ContextGroundingService(FolderContext, BaseService):
             folder_path=folder_path,
         )
 
-        response = await self.request_async(
+        response = await _request_search_async(
+            self,
             spec.method,
             spec.endpoint,
             json=spec.json,

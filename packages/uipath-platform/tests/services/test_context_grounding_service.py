@@ -1,6 +1,7 @@
 import json
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from pydantic import ValidationError
 from pytest_httpx import HTTPXMock
@@ -1890,9 +1891,14 @@ class TestContextGroundingService:
                     call_args[1]["headers"]["x-uipath-folderkey"] == "test-folder-key"
                 )
 
-            # Test search method
-            with patch.object(service, "request") as mock_request:
-                # First call for retrieve
+            # Test search method: the index lookup goes through request, the
+            # search through its own retry of it
+            with (
+                patch.object(service, "request") as mock_request,
+                patch(
+                    "uipath.platform.context_grounding._context_grounding_service._request_search"
+                ) as mock_search_request,
+            ):
                 retrieve_response = MagicMock()
                 retrieve_response.json.return_value = {
                     "value": [
@@ -1903,18 +1909,21 @@ class TestContextGroundingService:
                         }
                     ]
                 }
-                # Second call for search
+                mock_request.return_value = retrieve_response
                 search_response = MagicMock()
                 search_response.json.return_value = []
-                mock_request.side_effect = [retrieve_response, search_response]
+                mock_search_request.return_value = search_response
 
                 service.search(
                     name="test-index", query="test query", number_of_results=10
                 )
 
-                # Check the search request (second call)
-                assert mock_request.call_count == 2
-                search_call = mock_request.call_args_list[1]
+                # Check the search request
+                assert mock_request.call_count == 1
+                assert mock_search_request.call_count == 1
+                search_call = mock_search_request.call_args
+                assert search_call[0][0] is service
+                search_call = (search_call[0][1:], search_call[1])
                 assert search_call[0][0] == "POST"  # method
                 assert str(search_call[0][1]) == "/ecs_/v1/search"  # endpoint
                 assert "json" in search_call[1]
@@ -4217,6 +4226,144 @@ class TestContextGroundingService:
             response.semantic_results.values[0].content == "Partially ingested content"
         )
 
+    _UNIFIED_SEARCH_RESULT = {
+        "semanticResults": {
+            "metadata": {"operation_id": "test-op", "strategy": "test-strategy"},
+            "values": [
+                {
+                    "id": "result-1",
+                    "source": "test-source",
+                    "page_number": 1,
+                    "content": "Found after the reset",
+                    "score": 0.95,
+                }
+            ],
+        },
+    }
+
+    def test_unified_search_resends_a_search_whose_connection_broke(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ContextGroundingService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A reset while the 200 body is read raises ReadError: a search only reads, so it is sent again."""
+        monkeypatch.setattr(
+            "uipath.platform.common.retry.exponential_backoff_with_jitter",
+            lambda _attempt, _initial: 0.0,
+        )
+        self._mock_index_lookup(httpx_mock, base_url, org, tenant, "Completed")
+        search_url = f"{base_url}{org}{tenant}/ecs_/v1.2/search/test-index-id"
+        httpx_mock.add_exception(httpx.ReadError(""), url=search_url)
+        httpx_mock.add_response(
+            url=search_url, status_code=200, json=self._UNIFIED_SEARCH_RESULT
+        )
+
+        response = service.unified_search(name="test-index", query="test query")
+
+        assert response.semantic_results is not None
+        assert response.semantic_results.values[0].content == "Found after the reset"
+        assert len(httpx_mock.get_requests(url=search_url)) == 2
+
+    @pytest.mark.anyio
+    async def test_unified_search_async_resends_a_search_whose_connection_broke(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ContextGroundingService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The agent context tool's path: unified_search_async retries a ReadError."""
+        monkeypatch.setattr(
+            "uipath.platform.common.retry.exponential_backoff_with_jitter",
+            lambda _attempt, _initial: 0.0,
+        )
+        self._mock_index_lookup(httpx_mock, base_url, org, tenant, "Completed")
+        search_url = f"{base_url}{org}{tenant}/ecs_/v1.2/search/test-index-id"
+        httpx_mock.add_exception(httpx.ReadError(""), url=search_url)
+        httpx_mock.add_response(
+            url=search_url, status_code=200, json=self._UNIFIED_SEARCH_RESULT
+        )
+
+        response = await service.unified_search_async(
+            name="test-index", query="test query"
+        )
+
+        assert response.semantic_results is not None
+        assert response.semantic_results.values[0].content == "Found after the reset"
+        assert len(httpx_mock.get_requests(url=search_url)) == 2
+
+    @pytest.mark.anyio
+    async def test_unified_search_async_stops_after_five_broken_searches(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ContextGroundingService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The retry keeps BaseService's budget of five attempts, then raises the ReadError."""
+        monkeypatch.setattr(
+            "uipath.platform.common.retry.exponential_backoff_with_jitter",
+            lambda _attempt, _initial: 0.0,
+        )
+        self._mock_index_lookup(httpx_mock, base_url, org, tenant, "Completed")
+        search_url = f"{base_url}{org}{tenant}/ecs_/v1.2/search/test-index-id"
+        httpx_mock.add_exception(httpx.ReadError(""), url=search_url, is_reusable=True)
+
+        with pytest.raises(httpx.ReadError):
+            await service.unified_search_async(name="test-index", query="test query")
+
+        assert len(httpx_mock.get_requests(url=search_url)) == 5
+
+    def test_search_resends_a_search_whose_connection_broke(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ContextGroundingService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The deprecated v1 search, used by the vector store retrievers, retries it too."""
+        monkeypatch.setattr(
+            "uipath.platform.common.retry.exponential_backoff_with_jitter",
+            lambda _attempt, _initial: 0.0,
+        )
+        self._mock_index_lookup(httpx_mock, base_url, org, tenant, "Completed")
+        search_url = f"{base_url}{org}{tenant}/ecs_/v1/search"
+        httpx_mock.add_exception(httpx.ReadError(""), url=search_url)
+        httpx_mock.add_response(url=search_url, status_code=200, json=[])
+
+        assert service.search(name="test-index", query="test query") == []
+        assert len(httpx_mock.get_requests(url=search_url)) == 2
+
+    def test_start_deep_rag_does_not_resend_after_a_read_error(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ContextGroundingService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        """Calls that create something keep BaseService's policy: the service may have the request."""
+        self._mock_index_lookup(httpx_mock, base_url, org, tenant, "Completed")
+        create_url = f"{base_url}{org}{tenant}/ecs_/v2/indexes/test-index-id/createDeepRag?$select=id,lastDeepRagStatus,createdDate"
+        httpx_mock.add_exception(httpx.ReadError(""), url=create_url)
+
+        with pytest.raises(httpx.ReadError):
+            service.start_deep_rag(
+                index_name="test-index", name="my-deep-rag-task", prompt="Summarize"
+            )
+
+        assert len(httpx_mock.get_requests(url=create_url)) == 1
+
     def test_unified_search_with_scope(
         self,
         httpx_mock: HTTPXMock,
@@ -4337,7 +4484,9 @@ class TestJobKeyHeader:
     ) -> None:
         monkeypatch.setenv(ENV_JOB_KEY, "job-key-search")
 
-        with patch.object(service, "request") as mock_request:
+        with patch(
+            "uipath.platform.context_grounding._context_grounding_service._request_search"
+        ) as mock_request:
             mock_response = MagicMock()
             mock_response.json.return_value = {
                 "semanticResults": {"values": []},
