@@ -480,13 +480,29 @@ class ForkFactory:
             asyncio.get_running_loop().create_future()
         )
         control.pending[worker_id] = _Pending(tree, answer, pipe_name)
-        self._output.expect(worker)
+        connected = self._output.expect(worker, forked=answer)
+        deadline = asyncio.get_running_loop().time() + FORK_TIMEOUT_SECONDS
         try:
             await self._ask(
                 {"op": "fork", "workerId": worker_id, "pipe": pipe_name},
                 answer,
                 control,
             )
+            # The child connects its output before serving. Keep verification
+            # within the fork deadline, even if a rejected socket stalls startup.
+            if not connected.done():
+                waiting: set[asyncio.Future[Any]] = {
+                    connected,
+                    tree._exited,
+                    control.closed,
+                }
+                await asyncio.wait(
+                    waiting,
+                    timeout=deadline - asyncio.get_running_loop().time(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            if not connected.done() or connected.cancelled():
+                raise WorkerUnavailable("could not verify the forked worker's output")
             await attach(worker)
         except BaseException:
             answer.cancel()

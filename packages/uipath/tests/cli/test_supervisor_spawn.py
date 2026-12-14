@@ -77,14 +77,15 @@ async def test_the_hub_follows_a_label_change(
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="the output socket is a Unix socket"
+    sys.platform != "linux",
+    reason="the fork output socket needs Linux peer credentials",
 )
 async def test_a_forgotten_worker_is_not_expected_any_more(
     hub: OutputHub, emitted: list[str]
 ) -> None:
     path = await hub.listen()
-    forgotten = Worker("x1", "pipe-x1", FakeTree(), label="job x")
-    kept = Worker("x2", "pipe-x2", FakeTree(), label="job y")
+    forgotten = Worker("x1", "pipe-x1", FakeTree(os.getpid()), label="job x")
+    kept = Worker("x2", "pipe-x2", FakeTree(os.getpid()), label="job y")
     hub.expect(forgotten)
     hub.expect(kept)
 
@@ -95,10 +96,10 @@ async def test_a_forgotten_worker_is_not_expected_any_more(
         writer.write(f"{worker_id}\nhello\n".encode())
         await writer.drain()
         writer.close()
-    await until(lambda: len(emitted) == 2)
+    await until(lambda: len(emitted) == 1)
     await hub.aclose()
 
-    assert sorted(emitted) == ["[job y] hello", "[worker x1] hello"]
+    assert emitted == ["[job y] hello"]
 
 
 async def test_the_hub_keeps_undecodable_bytes(

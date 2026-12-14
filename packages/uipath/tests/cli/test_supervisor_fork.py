@@ -35,7 +35,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     worker_pids_of,
     write_module,
 )
-from uipath._cli._supervisor import _app, _fork
+from uipath._cli._supervisor import _app, _fork, _output
 from uipath._cli._supervisor._config import SupervisorConfig
 from uipath._cli._supervisor._fork import (
     ForkedTree,
@@ -615,6 +615,29 @@ async def test_a_ready_template_is_logged_with_its_pid(
         message.startswith(f"fork template ready: pid={factory.template_pid}")
         for message in messages
     ), messages
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_unverified_output_fails_within_the_fork_deadline_and_leaves_no_worker(
+    factory: ForkFactory,
+    hub: RecordingHub,
+    workers: list[Worker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await factory.start()
+    template = factory.template_pid
+    with monkeypatch.context() as patch:
+        patch.setattr(_output, "peer_pid", lambda writer: None)
+        patch.setattr(_fork, "FORK_TIMEOUT_SECONDS", 1.0)
+        with pytest.raises(WorkerUnavailable, match="verify"):
+            await asyncio.wait_for(factory.create(), 5)
+
+    assert hub.expected_ids == []
+    await until(lambda: children_of(template) == [], 10)
+    worker = await new_worker(factory, workers)
+    assert factory.template_pid == template
+    assert await worker.proxy.Register() is True
 
 
 @linux_only

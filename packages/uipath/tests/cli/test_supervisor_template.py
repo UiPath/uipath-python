@@ -13,6 +13,7 @@ import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -49,6 +50,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 from uipath._cli import cli_server
 from uipath._cli._supervisor import _output
 from uipath._cli._supervisor._output import OutputHub
+from uipath._cli._supervisor._peer_credentials import peer_pid
 from uipath._cli._supervisor._pool import Worker
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
 from uipath._cli._supervisor._template import (
@@ -683,9 +685,9 @@ async def test_a_forked_workers_output_reaches_the_hub_through_the_template(
     project = make_project(tmp_path / "project")
     key = job_key(1)
     path = await hub.listen()
-    hub.expect(make_worker("w1", "job x"))
     started = start_template(None, "--output-socket", path)
-    started.fork("w1", pipe)
+    forked = started.fork("w1", pipe)
+    hub.expect(make_worker("w1", "job x", forked["pid"]))
 
     async with RecordingClient(pipe) as client:
         result = await client.proxy.RunJob(
@@ -730,16 +732,19 @@ async def lines_emitted(emitted: list[str], count: int) -> None:
     await until(lambda: len(emitted) >= count, 10, str(emitted))
 
 
-def make_worker(worker_id: str, label: str) -> Worker:
-    return Worker(worker_id, f"pipe-{worker_id}", FakeTree(), label=label)
+def make_worker(worker_id: str, label: str, pid: int | None = None) -> Worker:
+    tree = FakeTree(os.getpid() if pid is None else pid)
+    return Worker(worker_id, f"pipe-{worker_id}", tree, label=label)
 
 
 @pytest.mark.timeout(120)
-async def test_a_forked_workers_output_reaches_the_hub(
+async def test_output_arriving_before_the_template_confirms_the_pid_is_preserved(
     hub: OutputHub, emitted: list[str]
 ) -> None:
     path = await hub.listen()
-    hub.expect(make_worker("x1", "job x"))
+    worker = make_worker("x1", "job x", 0)
+    forked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    hub.expect(worker, forked=forked)
     code = (
         "import sys\n"
         "from uipath._cli._supervisor._output import connect_output\n"
@@ -748,9 +753,11 @@ async def test_a_forked_workers_output_reaches_the_hub(
         "print('oops', file=sys.stderr, flush=True)\n"
     )
 
-    child = await asyncio.to_thread(
-        subprocess.run, [sys.executable, "-c", code], timeout=60
-    )
+    child = await asyncio.create_subprocess_exec(sys.executable, "-c", code)
+    await asyncio.wait_for(child.wait(), 60)
+    assert emitted == []
+    worker.tree.pid = child.pid
+    forked.set_result(None)
     await lines_emitted(emitted, 2)
 
     assert child.returncode == 0
@@ -778,6 +785,7 @@ async def test_the_hub_falls_back_to_tmp_when_the_temporary_directory_is_too_lon
 
     path = await hub.listen()
     try:
+        hub.expect(make_worker("a1", "worker a1"))
         _, writer = await connect(path)
         writer.write(b"a1\nhi\n")
         await writer.drain()
@@ -813,7 +821,18 @@ async def send(path: str, data: bytes, *, close: bool = True) -> asyncio.StreamW
     return writer
 
 
-async def test_lines_arrive_under_the_expected_workers_current_label(
+async def assert_rejected(path: str, data: bytes) -> None:
+    reader, writer = await connect(path)
+    try:
+        writer.write(data)
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(), 5) == b""
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def test_a_duplicate_cannot_change_the_connected_workers_label(
     hub: OutputHub, emitted: list[str]
 ) -> None:
     path = await hub.listen()
@@ -822,6 +841,7 @@ async def test_lines_arrive_under_the_expected_workers_current_label(
 
     writer = await send(path, b"a1\nfirst\n", close=False)
     await lines_emitted(emitted, 1)
+    await assert_rejected(path, b"a1\nduplicate\n")
     worker.label = "job abc"
     writer.write(b"second\n")
     await writer.drain()
@@ -832,15 +852,83 @@ async def test_lines_arrive_under_the_expected_workers_current_label(
     assert emitted == ["[worker a1] first", "[job abc] second"]
 
 
-async def test_lines_from_an_id_nobody_expects_carry_a_default_label(
+async def test_an_unknown_worker_cannot_send_output(
     hub: OutputHub, emitted: list[str]
 ) -> None:
     path = await hub.listen()
 
-    await send(path, b"zz\nlost\n")
-    await lines_emitted(emitted, 1)
+    await assert_rejected(path, b"zz\nlost\n")
+    await hub.aclose()
 
-    assert emitted == ["[worker zz] lost"]
+    assert emitted == []
+
+
+@pytest.mark.parametrize("pid", [None, os.getpid() + 1])
+async def test_an_unverified_peer_cannot_take_the_expected_workers_place(
+    hub: OutputHub, emitted: list[str], monkeypatch: pytest.MonkeyPatch, pid: int | None
+) -> None:
+    path = await hub.listen()
+    hub.expect(make_worker("a1", "job abc"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_output, "peer_pid", lambda writer: pid)
+        await assert_rejected(path, b"a1\nwrong peer\n")
+
+    await send(path, b"a1\nright peer\n")
+    await lines_emitted(emitted, 1)
+    await hub.aclose()
+    assert emitted == ["[job abc] right peer"]
+
+
+@pytest.mark.parametrize("credentials", [b"", bytes(12), OSError()])
+def test_invalid_peer_credentials_do_not_identify_a_worker(
+    credentials: bytes | OSError,
+) -> None:
+    writer = Mock(spec=asyncio.StreamWriter)
+    sock = writer.get_extra_info.return_value
+    sock.family = socket.AddressFamily["AF_UNIX"]
+    if isinstance(credentials, OSError):
+        sock.getsockopt.side_effect = credentials
+    else:
+        sock.getsockopt.return_value = credentials
+    assert peer_pid(writer) is None
+
+
+async def test_only_one_reader_can_claim_a_worker_after_pid_confirmation(
+    hub: OutputHub,
+) -> None:
+    worker = make_worker("a1", "job abc", 0)
+    forked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    hub.expect(worker, forked=forked)
+    readers = [asyncio.create_task(hub._claim("a1", 42)) for _ in range(3)]
+    await asyncio.sleep(0)
+    readers[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await readers[0]
+    assert not forked.done()
+
+    worker.tree.pid = 42
+    forked.set_result(None)
+    results = await asyncio.gather(*readers[1:])
+    assert results.count(worker) == 1
+    assert results.count(None) == 1
+
+
+async def test_a_cancelled_fork_cannot_claim_a_replacement_worker(
+    hub: OutputHub,
+) -> None:
+    worker = make_worker("a1", "old")
+    forked: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    hub.expect(worker, forked=forked)
+    reader = asyncio.create_task(hub._claim("a1", os.getpid()))
+    await asyncio.sleep(0)
+    forked.cancel()
+    hub.forget(worker)
+    replacement = make_worker("a1", "new")
+    hub.expect(replacement)
+
+    assert await reader is None
+    assert await hub._claim("a1", os.getpid()) is replacement
 
 
 async def test_an_expectation_is_dropped_when_its_connection_ends(
@@ -851,11 +939,10 @@ async def test_an_expectation_is_dropped_when_its_connection_ends(
 
     await send(path, b"a1\nfirst\n")
     await lines_emitted(emitted, 1)
-    await settle()
-    await send(path, b"a1\nsecond\n")
-    await lines_emitted(emitted, 2)
+    await assert_rejected(path, b"a1\nsecond\n")
+    await hub.aclose()
 
-    assert emitted == ["[job abc] first", "[worker a1] second"]
+    assert emitted == ["[job abc] first"]
 
 
 async def test_a_connection_that_closes_before_its_first_line_emits_nothing(
@@ -890,6 +977,7 @@ async def test_a_first_line_of_exactly_the_limit_is_accepted(
 ) -> None:
     path = await hub.listen()
     worker_id = "w" * 256
+    hub.expect(make_worker(worker_id, f"worker {worker_id}"))
 
     await send(path, worker_id.encode() + b"\nok\n")
     await lines_emitted(emitted, 1)
@@ -917,6 +1005,7 @@ async def test_closing_the_hub_does_not_wait_for_a_connection_that_never_ends(
     monkeypatch.setattr(_output, "_CLOSE_WAIT_SECONDS", 0.05)
     hub = OutputHub(emitted.append)
     path = await hub.listen()
+    hub.expect(make_worker("a1", "worker a1"))
     writer = await send(path, b"a1\nhello\n", close=False)
     await lines_emitted(emitted, 1)
 

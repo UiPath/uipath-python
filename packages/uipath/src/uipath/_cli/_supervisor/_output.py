@@ -12,8 +12,9 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
+from ._peer_credentials import peer_pid
 from ._pool import Worker
 from ._process_tree import WORKER_OUTPUT_ENCODING
 
@@ -31,6 +32,12 @@ _MAX_SOCKET_PATH_BYTES = 100
 
 def _print_flushed(line: str) -> None:
     print(line, flush=True)
+
+
+class _ExpectedOutput(NamedTuple):
+    worker: Worker
+    forked: asyncio.Future[Any] | None
+    connected: asyncio.Future[None]
 
 
 class OutputHub:
@@ -59,7 +66,7 @@ class OutputHub:
         self._chars_lock = threading.Lock()
         self._closed = False
         self._tasks: set[asyncio.Task[Any]] = set()
-        self._expected: dict[str, Worker] = {}
+        self._expected: dict[str, _ExpectedOutput] = {}
         self._server: asyncio.AbstractServer | None = None
         self._directory: str | None = None
         self._path: str | None = None
@@ -74,15 +81,21 @@ class OutputHub:
         task = asyncio.create_task(self._pump(lambda: worker.label, output))
         self._track(task)
 
-    def expect(self, worker: Worker) -> None:
-        """Label the output that arrives over the socket under this worker's id.
-
-        The expectation lasts until that connection ends.
+    def expect(
+        self, worker: Worker, *, forked: asyncio.Future[Any] | None = None
+    ) -> asyncio.Future[None]:
+        """Accept one output connection from the worker's process.
 
         Args:
             worker: The worker whose `worker_id` the connection names first.
+            forked: The template reply that binds the PID, if still pending.
+
+        Returns:
+            A future that completes when the worker claims its output connection.
         """
-        self._expected[worker.worker_id] = worker
+        connected: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._expected[worker.worker_id] = _ExpectedOutput(worker, forked, connected)
+        return connected
 
     def forget(self, worker: Worker) -> None:
         """Drop the expectation `expect` registered for this worker, if any.
@@ -90,8 +103,31 @@ class OutputHub:
         Args:
             worker: The worker that will not connect its output.
         """
-        if self._expected.get(worker.worker_id) is worker:
+        expected = self._expected.get(worker.worker_id)
+        if expected is not None and expected.worker is worker:
             del self._expected[worker.worker_id]
+            expected.connected.cancel()
+
+    async def _claim(self, worker_id: str, pid: int) -> Worker | None:
+        expected = self._expected.get(worker_id)
+        if expected is None:
+            return None
+        # A child can connect before the template reports its PID. Cancelling
+        # this reader must leave the factory's fork request alone.
+        if expected.forked is not None:
+            if not expected.forked.done():
+                await asyncio.wait({expected.forked})
+            if expected.forked.cancelled():
+                return None
+        # Another reader may have claimed the worker, or creation may have failed.
+        if (
+            self._expected.get(worker_id) is not expected
+            or expected.worker.tree.pid != pid
+        ):
+            return None
+        del self._expected[worker_id]
+        expected.connected.set_result(None)
+        return expected.worker
 
     async def listen(self) -> str:
         """Accept connections whose first line is a worker id and the rest its output.
@@ -133,6 +169,9 @@ class OutputHub:
             for task in pending:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        for expected in self._expected.values():
+            expected.connected.cancel()
+        self._expected.clear()
         await self._stop_writer()
         if self._directory is not None:
             shutil.rmtree(self._directory, ignore_errors=True)
@@ -191,21 +230,18 @@ class OutputHub:
         task = asyncio.current_task()
         if task is not None:
             self._track(task)
-        worker_id: str | None = None
         try:
             first = await self._read_first_line(reader)
             if first is None:
                 return
+            pid = peer_pid(writer)
+            if pid is None:
+                return
             worker_id, rest = first
-
-            def label() -> str:
-                worker = self._expected.get(worker_id) if worker_id else None
-                return worker.label if worker else f"worker {worker_id}"
-
-            await self._pump(label, reader, rest)
+            worker = await self._claim(worker_id, pid)
+            if worker is not None:
+                await self._pump(lambda: worker.label, reader, rest)
         finally:
-            if worker_id is not None:
-                self._expected.pop(worker_id, None)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
