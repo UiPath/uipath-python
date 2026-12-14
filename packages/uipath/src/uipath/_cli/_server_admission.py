@@ -6,6 +6,7 @@ from ._server_contract import (
     PythonServerRunJobResult,
     PythonServerRunRequest,
 )
+from ._server_job_settings import conflicting_identity_variable
 
 __all__ = ["Admission"]
 
@@ -39,7 +40,8 @@ class Admission:
 
         A typed job with a tenant is refused when a tenant is pinned and the job's tenant
         differs, or when both the pin and the job name an organization and the two
-        differ. Comparisons ignore case.
+        differ. A user variable that contradicts a declared tenant or organization
+        ID is refused even on the first request. ID comparisons ignore case.
 
         Args:
             request: The request to check.
@@ -61,6 +63,13 @@ class Admission:
                 f"The job resumes on runtime {required}, but this server runs "
                 f"{self._runtime_version}",
                 JobEndReason.RUNTIME_MISMATCH,
+            )
+        conflict = conflicting_identity_variable(request)
+        if conflict is not None:
+            return PythonServerRunJobResult(
+                EXIT_CODE_REFUSED,
+                f"The job variable {conflict} conflicts with the declared job identity",
+                JobEndReason.TENANT_MISMATCH,
             )
         if not job.tenantId or self._tenant is None:
             return None

@@ -1,5 +1,8 @@
 from typing import Any
 
+import pytest
+
+from uipath._cli import _server_job_settings
 from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     PythonJobSettings,
@@ -59,6 +62,55 @@ def test_a_server_of_unknown_version_refuses_a_resume_that_names_one() -> None:
 
     assert result is not None
     assert result.reason == "runtime_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("UIPATH_TENANT_ID", "different"),
+        ("UIPATH_TENANT_ID", ""),
+        ("UIPATH_ORGANIZATION_ID", "different"),
+    ],
+)
+def test_a_conflicting_job_variable_is_refused_without_exposing_its_value(
+    name: str, value: str
+) -> None:
+    job = typed(tenantId="tenant", organizationId="org")
+    job.userVariables = {name: value}
+    admission = Admission("1")
+
+    refused = admission.refusal(job)
+
+    assert refused is not None
+    assert (refused.exitCode, refused.reason) == (78, "tenant_mismatch")
+    assert refused.error and name in refused.error
+    assert "different" not in refused.error
+    assert admission.refusal(typed(tenantId="other")) is None
+
+
+def test_admission_checks_the_winning_variable_using_platform_name_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admission = Admission("1")
+    job = typed(tenantId="a")
+    job.userVariables = {"UIPATH_TENANT_ID": "A", "uipath_tenant_id": "b"}
+
+    monkeypatch.setattr(_server_job_settings, "_NAMES_IGNORE_CASE", False)
+    assert admission.refusal(job) is None
+    monkeypatch.setattr(_server_job_settings, "_NAMES_IGNORE_CASE", True)
+    refused = admission.refusal(job)
+    assert refused and refused.reason == "tenant_mismatch"
+    job.userVariables = {"uipath_tenant_id": "b", "UIPATH_TENANT_ID": "A"}
+    assert admission.refusal(job) is None
+
+
+def test_a_job_variable_can_supply_an_omitted_id_without_pinning_it() -> None:
+    admission = Admission("1")
+    job = typed()
+    job.userVariables = {"UIPATH_TENANT_ID": "a"}
+    assert admission.refusal(job) is None
+    admission.admit(job)
+    assert admission.refusal(typed(tenantId="b")) is None
 
 
 def test_the_first_tenant_is_pinned_and_another_is_refused() -> None:

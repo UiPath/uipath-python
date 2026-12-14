@@ -270,6 +270,26 @@ class TestIpcServer:
         assert other.reason == "completed"
         assert retry.reason == "tenant_mismatch"
 
+    def test_conflicting_organization_variable_does_not_pin_a_tenant(
+        self, pipe, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            refused = await proxy.RunJob(
+                {
+                    "command": quick_command,
+                    "job": {"tenantId": "a", "organizationId": "org"},
+                    "userVariables": {"UIPATH_ORGANIZATION_ID": "other"},
+                }
+            )
+            accepted = await proxy.RunJob(
+                {"command": quick_command, "job": {"tenantId": "b"}}
+            )
+            return refused, accepted
+
+        refused, accepted = asyncio.run(_with_proxy(pipe, drive))
+        assert refused.reason == "tenant_mismatch"
+        assert accepted.reason == "completed"
+
     def test_bad_start_cannot_consume_a_pending_stop(self, pipe):
         async def drive(proxy: Any) -> Any:
             attempt = {"jobKey": JOB_ID, "resumeVersion": 1}

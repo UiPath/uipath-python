@@ -1178,6 +1178,20 @@ async def test_an_invalid_command_neither_takes_a_worker_nor_pins_a_tenant(
     assert admission.refusal(typed_request("b", "t2")) is None
 
 
+async def test_conflicting_tenant_variable_is_refused_before_acquiring_a_worker(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    job = typed_request("a", "t1")
+    job.userVariables = {"UIPATH_TENANT_ID": "t2"}
+    source.acquire_error = AssertionError("a refused request must not take a worker")
+
+    result = await service.RunJob(job)
+
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
 async def test_a_memory_limit_of_the_wrong_type_is_answered_without_a_worker(
     service: SupervisorService, source: FakeSource
 ) -> None:

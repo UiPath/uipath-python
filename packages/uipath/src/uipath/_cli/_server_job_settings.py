@@ -11,13 +11,16 @@ from ._server_contract import (
     PythonServerRunRequest,
 )
 
-__all__ = ["job_environment", "malformed_job"]
+__all__ = ["conflicting_identity_variable", "job_environment", "malformed_job"]
 
 _NAMES_IGNORE_CASE = sys.platform == "win32"
 
+_ORGANIZATION_ID = "UIPATH_ORGANIZATION_ID"
+_TENANT_ID = "UIPATH_TENANT_ID"
+
 _EARLY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("organizationId", ("UIPATH_ORGANIZATION_ID",)),
-    ("tenantId", ("UIPATH_TENANT_ID",)),
+    ("organizationId", (_ORGANIZATION_ID,)),
+    ("tenantId", (_TENANT_ID,)),
     ("tenantName", ("UIPATH_TENANT_NAME",)),
     ("projectKey", ("PROJECT_KEY",)),
     ("folderKey", ("UIPATH_FOLDER_KEY",)),
@@ -129,6 +132,28 @@ def _merged(*layers: dict[str, str]) -> dict[str, str]:
                 del merged[existing]
             merged[name] = value
     return merged
+
+
+def conflicting_identity_variable(request: PythonServerRunRequest) -> str | None:
+    """Name the winning user variable that contradicts a declared ID, if any.
+
+    Only user variables can overwrite a nonempty typed ID. On Windows the last
+    spelling of each variable wins, just as in the environment merge.
+    """
+    job = request.job
+    overrides = request.userVariables
+    if job is None or not overrides:
+        return None
+    if _NAMES_IGNORE_CASE:
+        overrides = {key.casefold(): value for key, value in overrides.items()}
+    for name, declared in (
+        (_TENANT_ID, job.tenantId),
+        (_ORGANIZATION_ID, job.organizationId),
+    ):
+        key = name.casefold() if _NAMES_IGNORE_CASE else name
+        if declared and overrides.get(key, declared).casefold() != declared.casefold():
+            return name
+    return None
 
 
 def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
