@@ -1,12 +1,9 @@
 import json
 import logging
-from typing import Iterator
 
 import httpx
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -1909,17 +1906,6 @@ class TestGuardrailInspectedAttachments:
 
         assert result.inspected_attachment_ids is None
         assert result.not_evaluated_reason is None
-
-
-@pytest.fixture
-def recorded_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    """Record every span, including any @traced would open, in memory."""
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
-    yield exporter
-    provider.shutdown()
 
 
 class TestEvaluateGuardrailSpan:

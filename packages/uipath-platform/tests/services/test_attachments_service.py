@@ -5,13 +5,10 @@ import os
 import shutil
 import threading
 import uuid
-from typing import TYPE_CHECKING, Any, Generator, Iterator, Tuple
+from typing import TYPE_CHECKING, Any, Generator, Tuple
 
 import httpx
 import pytest
-from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
@@ -25,16 +22,6 @@ from uipath.platform.orchestrator._attachments_service import AttachmentsService
 
 if TYPE_CHECKING:
     from _pytest.monkeypatch import MonkeyPatch
-
-
-@pytest.fixture
-def recorded_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
-    yield exporter
-    provider.shutdown()
 
 
 @pytest.fixture
