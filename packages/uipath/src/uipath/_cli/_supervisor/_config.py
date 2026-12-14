@@ -20,7 +20,8 @@ WORKER_ENV_PREFIX = "UIPATH_SERVER_WORKER_ENV_"
 
 DEFAULT_MAX_JOBS = 8
 DEFAULT_SPARES = 1
-DEFAULT_WORKER_REUSE_LIMIT = 50
+# Spawned workers retain imported modules and their globals across jobs.
+DEFAULT_WORKER_REUSE_LIMIT = 1
 
 WORKER_MODELS = ("auto", "fork", "spawn")
 
@@ -74,7 +75,7 @@ class SupervisorConfig:
         max_jobs: How many jobs may run at once.
         spares: How many idle workers to keep ready.
         worker_model: "auto", "fork" or "spawn".
-        reuse_limit: Jobs after which a reusable worker is retired.
+        reuse_limit: Maximum jobs per reusable worker, including its first job.
         stop_timeout: Seconds a graceful stop may take before the worker is ended.
         worker_environment: Environment variables set in every worker process.
     """

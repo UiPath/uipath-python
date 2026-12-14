@@ -35,7 +35,7 @@ _real_run_supervisor = _app.run_supervisor
 
 def test_resolve_reads_defaults_arguments_and_environment() -> None:
     assert SupervisorConfig.resolve("p", None, None, {}) == SupervisorConfig(
-        "p", 8, 1, "auto", 50
+        "p", 8, 1, "auto", 1
     )
     assert (
         SupervisorConfig.resolve(
@@ -135,7 +135,7 @@ def test_resolve_treats_blank_environment_values_as_unset(
 ) -> None:
     config = SupervisorConfig.resolve("p", None, None, {variable: blank})
 
-    assert config == SupervisorConfig("p", 8, 1, "auto", 50)
+    assert config == SupervisorConfig("p", 8, 1, "auto", 1)
 
 
 def test_resolve_ignores_whitespace_and_case() -> None:
@@ -278,7 +278,7 @@ def test_the_environment_switch_starts_the_supervisor_with_a_pipe(
     result = invoke(["--ipc-pipe", "p"], env={SUPERVISOR_ENV: "1"})
 
     assert result.exit_code == 0, result.output
-    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+    assert calls.supervisor == [SupervisorConfig("p")]
     assert calls.classic == []
 
 
@@ -308,7 +308,7 @@ def test_the_supervisor_mode_does_not_preload(calls: _Calls) -> None:
     result = invoke(["--supervisor", "--ipc-pipe", "p"])
 
     assert result.exit_code == 0, result.output
-    assert calls.supervisor == [SupervisorConfig("p", 8, 1, "auto", 50)]
+    assert calls.supervisor == [SupervisorConfig("p")]
     assert calls.preload == 0
     assert calls.runtime_initialised == 0
     assert calls.classic == []
@@ -320,7 +320,7 @@ def test_the_supervisor_gets_the_limits_from_the_command_line(calls: _Calls) -> 
     )
 
     assert result.exit_code == 0, result.output
-    assert calls.supervisor == [SupervisorConfig("p", 3, 2, "auto", 50)]
+    assert calls.supervisor == [SupervisorConfig("p", max_jobs=3, spares=2)]
 
 
 @pytest.mark.parametrize(

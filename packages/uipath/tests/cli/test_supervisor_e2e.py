@@ -420,13 +420,19 @@ async def test_evaluation_jobs_run_side_by_side_in_their_own_folders(
 
 
 @pytest.mark.timeout(120)
-async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
+@pytest.mark.parametrize(("reuse_limit", "expect_reuse"), [(None, False), ("2", True)])
+async def test_spawn_reuse_is_opt_in_and_each_job_gets_a_clean_environment(
     project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reuse_limit: str | None,
+    expect_reuse: bool,
 ) -> None:
     first_key, second_key = job_key(91), job_key(92)
-    with running_supervisor(
-        max_jobs=1, spares=0, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
-    ) as own:
+    env = {"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    monkeypatch.delenv("UIPATH_SERVER_WORKER_REUSE_LIMIT", raising=False)
+    if reuse_limit is not None:
+        env["UIPATH_SERVER_WORKER_REUSE_LIMIT"] = reuse_limit
+    with running_supervisor(max_jobs=1, spares=0, env=env) as own:
         async with RecordingClient(own.pipe_name) as client:
             one = await client.proxy.RunJob(
                 run_request(
@@ -442,7 +448,7 @@ async def test_a_reused_worker_starts_each_job_from_a_clean_environment(
     assert first["variable"] == "x"
     assert second["variable"] is None
     assert second["cwd"] == str(project)
-    assert second["pid"] == first["pid"]
+    assert (second["pid"] == first["pid"]) is expect_reuse
 
 
 @pytest.mark.timeout(120)
