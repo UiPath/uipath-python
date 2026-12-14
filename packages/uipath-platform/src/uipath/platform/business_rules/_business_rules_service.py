@@ -514,6 +514,9 @@ class BusinessRulesService(FolderContext, BaseService):
         The rules list is searched for the name and the row matching it
         exactly, ignoring case, is returned.
 
+        A ``businessRule`` binding remaps ``name`` and the folder, as it does
+        for ``run()``, so both find the same rule.
+
         Args:
             name: The rule's name.
             folder_key: The key of the folder the rule lives in.
@@ -530,6 +533,9 @@ class BusinessRulesService(FolderContext, BaseService):
             FolderNotFoundException: If no folder matches ``folder_path``.
             EnrichedException: If the service rejects the request.
         """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
         _validate_business_rule_name(name)
         resolved_folder_key = self._management_folder_key(folder_key, folder_path)
         skip = 0
@@ -565,6 +571,9 @@ class BusinessRulesService(FolderContext, BaseService):
 
         See ``retrieve_by_name()`` for the arguments.
         """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
         _validate_business_rule_name(name)
         resolved_folder_key = await self._management_folder_key_async(
             folder_key, folder_path
@@ -960,6 +969,9 @@ class BusinessRulesService(FolderContext, BaseService):
         Orchestrator serves may be the DMN document itself, and its result may
         carry no ``rule_key`` and no ``expires_at``.
 
+        A ``businessRule`` binding remaps ``name`` and the folder, as it does
+        for ``run()``.
+
         Args:
             name: The rule's name, compared ignoring case.
             destination_path: The local file to write the rule's file to.
@@ -977,6 +989,9 @@ class BusinessRulesService(FolderContext, BaseService):
             EnrichedException: 404 ``RULE_NOT_FOUND`` or ``RULE_VERSION_NOT_FOUND``.
             RuntimeError: If fetching the archive from the signed link fails.
         """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
         _validate_business_rule_name(name)
         resolved_folder_key = self._management_folder_key(folder_key, folder_path)
         response = self.request(
@@ -1003,6 +1018,9 @@ class BusinessRulesService(FolderContext, BaseService):
 
         See ``download_by_name()`` for the arguments.
         """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
         _validate_business_rule_name(name)
         resolved_folder_key = await self._management_folder_key_async(
             folder_key, folder_path
