@@ -511,6 +511,14 @@ class TestDebugResourceOverwrites:
         "executor_info",
         [
             {"resourceOverwrites": {"asset.A": {"name": "B"}}},
+            {
+                "resourceOverwrites": ["asset.A"],
+                "resourceOverwritesBindingKeys": ["asset.A"],
+            },
+            {
+                "resourceOverwrites": "asset.A",
+                "resourceOverwritesBindingKeys": ["asset.A"],
+            },
             {"resourceOverwritesBindingKeys": "asset.A"},
             {"resourceOverwritesBindingKeys": {"asset.A": True}},
             {"resourceOverwritesBindingKeys": ["asset.A", 7]},
@@ -524,6 +532,23 @@ class TestDebugResourceOverwrites:
             tmp_path, {"debug.executor": json.dumps(executor_info)}
         )
         assert UiPathConfig.debug_resource_overwrites_binding_keys is None
+
+    @pytest.mark.parametrize("overwrites", [{}, None])
+    def test_reads_the_binding_keys_from_beside_an_empty_list_of_overwrites(
+        self, tmp_path, overwrites
+    ):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.executor": json.dumps(
+                    {
+                        "resourceOverwrites": overwrites,
+                        "resourceOverwritesBindingKeys": ["asset.A"],
+                    }
+                )
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites_binding_keys == ["asset.A"]
 
     def test_returns_no_binding_keys_without_config_file(self):
         assert UiPathConfig.debug_resource_overwrites_binding_keys is None

@@ -322,7 +322,13 @@ def _resource_overwrites_of(
 
 
 def _binding_keys_of(executor_info: dict[str, Any] | None) -> list[str] | None:
-    keys = executor_info.get("resourceOverwritesBindingKeys") if executor_info else None
+    if not executor_info:
+        return None
+    # Beside overwrites that are not an object, which binding has an overwrite is unknown.
+    overwrites = executor_info.get("resourceOverwrites")
+    if overwrites is not None and not isinstance(overwrites, dict):
+        return None
+    keys = executor_info.get("resourceOverwritesBindingKeys")
     if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
         return None
     return keys
