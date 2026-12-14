@@ -398,11 +398,11 @@ class LlmOpsHttpExporter(SpanExporter):
         return f"{self.base_url}/api/Traces/v3/spans?traceId={trace_id}&source={source}"
 
     def _refresh_auth_token(self) -> None:
-        """Ask the job's host for a current token when the exporter started with the job's token."""
+        """Follow the job's token when the exporter started with it."""
         if not self._start_token:
             return
         token = follow_job_access_token(self._start_token)
-        # The starting token back means the host gave no current one: keep the one held.
+        # The starting token back means there is no newer one: keep the one held.
         if token in (self._start_token, self.auth_token):
             return
 

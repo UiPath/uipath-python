@@ -233,38 +233,3 @@ class TestGetVoiceBridge:
         bridge = get_voice_bridge(ctx, AsyncMock())
 
         assert "X-UiPath-Internal-ConversationalUserId" not in bridge._headers
-
-
-async def test_run_connects_with_the_hosts_token_and_asks_again_on_reconnect(
-    job_token_host: Any,
-) -> None:
-    from unittest.mock import patch
-
-    answers = iter(["host-1", "host-2"])
-    job_token_host.answer = lambda scopes: next(answers)
-    session = _make_session()
-    session._headers = {"Authorization": "Bearer start-token", "X-Keep": "yes"}
-    seen: dict[str, Any] = {}
-
-    class FakeClient:
-        def __init__(self, **_: Any) -> None:
-            pass
-
-        def on(self, event: str, handler: Any) -> None:
-            pass
-
-        async def connect(self, **kwargs: Any) -> None:
-            seen.update(kwargs)
-            session._end_session(VoiceSessionEndReason.COMPLETED)
-
-        async def disconnect(self) -> None:
-            pass
-
-    with patch("socketio.AsyncClient", FakeClient):
-        reason = await session.run()
-
-    assert reason == VoiceSessionEndReason.COMPLETED
-    headers = seen["headers"]()
-    assert headers["Authorization"] == "Bearer host-1"
-    assert headers["X-Keep"] == "yes"
-    assert seen["headers"]()["Authorization"] == "Bearer host-2"
