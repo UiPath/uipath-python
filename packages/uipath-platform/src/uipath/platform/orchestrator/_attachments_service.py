@@ -57,6 +57,17 @@ def _raise_for_blob_status(response: Response) -> None:
     )
 
 
+def _blob_headers(access: dict[str, Any]) -> dict[str, str]:
+    orchestrator_headers = access.get("Headers") or {}
+    return dict(
+        zip(
+            orchestrator_headers.get("Keys") or [],
+            orchestrator_headers.get("Values") or [],
+            strict=False,
+        )
+    )
+
+
 class AttachmentsService(FolderContext, BaseService):
     """Service for managing UiPath attachments.
 
@@ -124,14 +135,7 @@ class AttachmentsService(FolderContext, BaseService):
             resource.id = uuid.UUID(result["Id"])
 
             resource_uri = result["BlobFileAccess"]["Uri"]
-            headers = {
-                key: value
-                for key, value in zip(
-                    result["BlobFileAccess"]["Headers"]["Keys"],
-                    result["BlobFileAccess"]["Headers"]["Values"],
-                    strict=False,
-                )
-            }
+            headers = _blob_headers(result["BlobFileAccess"])
 
             if result["BlobFileAccess"]["RequiresAuth"]:
                 raise Exception(
@@ -205,14 +209,7 @@ class AttachmentsService(FolderContext, BaseService):
             resource.id = uuid.UUID(result["Id"])
 
             resource_uri = result["BlobFileAccess"]["Uri"]
-            headers = {
-                key: value
-                for key, value in zip(
-                    result["BlobFileAccess"]["Headers"]["Keys"],
-                    result["BlobFileAccess"]["Headers"]["Values"],
-                    strict=False,
-                )
-            }
+            headers = _blob_headers(result["BlobFileAccess"])
 
             if result["BlobFileAccess"]["RequiresAuth"]:
                 raise Exception(
@@ -294,14 +291,7 @@ class AttachmentsService(FolderContext, BaseService):
             attachment_name = result["Name"]
 
             download_uri = result["BlobFileAccess"]["Uri"]
-            headers = {
-                key: value
-                for key, value in zip(
-                    result["BlobFileAccess"]["Headers"]["Keys"],
-                    result["BlobFileAccess"]["Headers"]["Values"],
-                    strict=False,
-                )
-            }
+            headers = _blob_headers(result["BlobFileAccess"])
 
             if result["BlobFileAccess"]["RequiresAuth"]:
                 response = self.request("GET", download_uri, headers=headers)
@@ -412,14 +402,7 @@ class AttachmentsService(FolderContext, BaseService):
             attachment_name = result["Name"]
 
             download_uri = result["BlobFileAccess"]["Uri"]
-            headers = {
-                key: value
-                for key, value in zip(
-                    result["BlobFileAccess"]["Headers"]["Keys"],
-                    result["BlobFileAccess"]["Headers"]["Values"],
-                    strict=False,
-                )
-            }
+            headers = _blob_headers(result["BlobFileAccess"])
 
             if result["BlobFileAccess"]["RequiresAuth"]:
                 response = await self.request_async(
@@ -566,14 +549,7 @@ class AttachmentsService(FolderContext, BaseService):
         attachment_key = uuid.UUID(result["Id"])
 
         upload_uri = result["BlobFileAccess"]["Uri"]
-        headers = {
-            key: value
-            for key, value in zip(
-                result["BlobFileAccess"]["Headers"]["Keys"],
-                result["BlobFileAccess"]["Headers"]["Values"],
-                strict=False,
-            )
-        }
+        headers = _blob_headers(result["BlobFileAccess"])
 
         if source_path:
             # Upload from file
@@ -708,14 +684,7 @@ class AttachmentsService(FolderContext, BaseService):
         attachment_key = uuid.UUID(result["Id"])
 
         upload_uri = result["BlobFileAccess"]["Uri"]
-        headers = {
-            key: value
-            for key, value in zip(
-                result["BlobFileAccess"]["Headers"]["Keys"],
-                result["BlobFileAccess"]["Headers"]["Values"],
-                strict=False,
-            )
-        }
+        headers = _blob_headers(result["BlobFileAccess"])
 
         if source_path:
             # Upload from file
@@ -753,14 +722,7 @@ class AttachmentsService(FolderContext, BaseService):
         self, key: uuid.UUID, result: dict[str, Any]
     ) -> BlobFileAccessInfo:
         access = result["BlobFileAccess"]
-        orchestrator_headers = access.get("Headers") or {}
-        headers = dict(
-            zip(
-                orchestrator_headers.get("Keys") or [],
-                orchestrator_headers.get("Values") or [],
-                strict=False,
-            )
-        )
+        headers = _blob_headers(access)
         if access.get("RequiresAuth"):
             headers.update(self.auth_headers)
         return BlobFileAccessInfo(

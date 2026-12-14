@@ -1336,6 +1336,37 @@ class TestBlobTransfers:
         assert not sync_destination.exists()
         assert not async_destination.exists()
 
+    async def test_upload_and_download_accept_null_blob_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        key = uuid.UUID(blob_uri_response["Id"])
+        blob_uri = blob_uri_response["BlobFileAccess"]["Uri"]
+        blob_uri_response["BlobFileAccess"]["Headers"] = {"Keys": None, "Values": None}
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=attachment_api, method="POST", json=blob_uri_response
+            )
+            httpx_mock.add_response(url=blob_uri, method="PUT", status_code=201)
+            httpx_mock.add_response(
+                url=f"{attachment_api}({key})", method="GET", json=blob_uri_response
+            )
+            httpx_mock.add_response(url=blob_uri, method="GET", content=b"body")
+
+        assert service.upload(name="a.txt", content="body") == key
+        assert await service.upload_async(name="a.txt", content="body") == key
+        service.download(key=key, destination_path=str(tmp_path / "sync.txt"))
+        await service.download_async(
+            key=key, destination_path=str(tmp_path / "async.txt")
+        )
+
+        assert (tmp_path / "sync.txt").read_bytes() == b"body"
+        assert (tmp_path / "async.txt").read_bytes() == b"body"
+
     async def test_a_failed_upload_does_not_reveal_the_blob_signature(
         self,
         httpx_mock: HTTPXMock,
