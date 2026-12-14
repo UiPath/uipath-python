@@ -1578,7 +1578,7 @@ class TestCreateOrUpgrade:
         assert rule.change is BusinessRuleChange.CREATED
         request = httpx_mock.get_request()
         assert request is not None
-        assert b'name="dmnXml"' in request.content
+        assert b'Content-Disposition: form-data; name="dmnXml"\r\n' in request.content
         assert DMN_XML.encode("utf-8") in request.content
 
     def test_a_dmn_file_goes_to_the_from_dmn_route(

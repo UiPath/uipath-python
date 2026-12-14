@@ -4,6 +4,7 @@ Runs business rules: a rule deployed to Orchestrator, or, inside a debug
 session, the undeployed rule from the Studio project being debugged.
 """
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -330,7 +331,7 @@ class BusinessRulesService(FolderContext, BaseService):
 
         See ``create_or_upgrade()`` for the arguments and the outcomes.
         """
-        upload = _prepare_upload(name, file, dmn_xml)
+        upload = await asyncio.to_thread(_prepare_upload, name, file, dmn_xml)
         resolved_folder_key = await self._management_folder_key_async(
             folder_key, folder_path
         )
@@ -510,7 +511,7 @@ class BusinessRulesService(FolderContext, BaseService):
         skip = 0
         while True:
             spec = _list_spec(
-                name, skip, _MAX_LIST_PAGE_SIZE, None, None, resolved_folder_key
+                name.strip(), skip, _MAX_LIST_PAGE_SIZE, None, None, resolved_folder_key
             )
             response = self.request(
                 spec.method,
@@ -547,7 +548,7 @@ class BusinessRulesService(FolderContext, BaseService):
         skip = 0
         while True:
             spec = _list_spec(
-                name, skip, _MAX_LIST_PAGE_SIZE, None, None, resolved_folder_key
+                name.strip(), skip, _MAX_LIST_PAGE_SIZE, None, None, resolved_folder_key
             )
             response = await self.request_async(
                 spec.method,
@@ -949,7 +950,8 @@ def _prepare_upload(
             raise ValueError("dmn_xml must not be blank")
         return _RuleUpload(
             endpoint=_RULES_FROM_DMN_ENDPOINT,
-            files={"dmnXml": (f"{name}.dmn", dmn_xml.encode("utf-8"))},
+            # No filename: the service binds dmnXml as a text field, not a file part.
+            files={"dmnXml": (None, dmn_xml.encode("utf-8"))},
         )
     if file is None:
         raise ValueError("One of file or dmn_xml must be provided")
