@@ -154,6 +154,14 @@ def test_server_info_defaults() -> None:
     assert info.runningJobs == 0
     assert info.readyWorkers == 0
     assert info.capabilities == []
+    assert info.healthy is True
+
+
+def test_server_health_is_additive_on_the_wire() -> None:
+    assert from_wire({"workerModel": "spawn"}, PythonServerInfo).healthy is True
+    wire = to_wire(PythonServerInfo(healthy=False))
+    assert wire["healthy"] is False
+    assert from_wire(wire, PythonServerInfo).healthy is False
 
 
 def test_job_environment_is_sent_on_the_wire_but_omitted_from_repr() -> None:

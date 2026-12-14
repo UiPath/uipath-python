@@ -130,7 +130,8 @@ class FakeSource:
 
 
 @pytest.fixture
-async def source() -> AsyncIterator[FakeSource]:
+async def source(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeSource]:
+    monkeypatch.setattr(_service, "_EXIT_RETRY_SECONDS", 0.02)
     fake = FakeSource()
     yield fake
     released = [worker for worker, _ in fake.released]
@@ -609,18 +610,130 @@ async def test_a_call_cancelled_while_acquiring_leaves_the_giving_back_to_the_po
     assert await running_jobs(service) == 0
 
 
-async def test_a_kill_that_is_not_confirmed_frees_the_key_after_the_confirm_time(
+async def test_unconfirmed_exit_holds_the_attempt_and_pauses_admission(
     source: FakeSource,
 ) -> None:
     source.survives_kill = True
-    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
+    source.ready_count = 3
+    service = SupervisorService(source, max_jobs=3, kill_confirm=0.05)
+    run, worker = await start_job(service, source, GUID, 1, client_message(object()))
+    neighbour, other = await start_job(service, source, "b")
+    tree = cast(FakeTree, worker.tree)
+    try:
+        assert not await service.StopJob(stop(GUID, force=True, resume=1))
+        info = await service.GetServerInfo()
+        assert (info.healthy, info.runningJobs, info.readyWorkers) == (False, 2, 0)
+        assert tree.killed and tree.alive()
+        assert not run.done()
+        assert worker.relay.target is None
+        assert source.released == []
+        assert not await service.StopJob(stop(GUID_IN_BRACES, resume=1))
+        for retry in (request(GUID_IN_BRACES, 1), request(GUID, 2), request("c")):
+            result = await asyncio.wait_for(service.RunJob(retry), WAIT)
+            assert (result.exitCode, result.reason) == (75, "busy")
+        assert source.acquire_count == 2
+        other.proxy.finish()
+        assert (await outcome(neighbour)).reason == "completed"
+        assert not (await service.GetServerInfo()).healthy
+    finally:
+        if not neighbour.done():
+            other.proxy.finish()
+        tree.exit(137)
+        await asyncio.wait_for(asyncio.gather(run, neighbour), WAIT)
+
+    assert (await outcome(run)).reason == "killed"
+    assert source.released == [(other, True), (worker, False)]
+    info = await service.GetServerInfo()
+    assert (info.healthy, info.runningJobs, info.readyWorkers) == (True, 0, 3)
+    retry_run, retry_worker = await start_job(service, source, GUID, 1)
+    retry_worker.proxy.finish()
+    assert (await outcome(retry_run)).reason == "completed"
+
+
+async def test_recovery_requires_all_unconfirmed_workers_to_exit(
+    source: FakeSource,
+) -> None:
+    source.survives_kill = True
+    service = SupervisorService(source, max_jobs=3, kill_confirm=0.05)
+    first, a = await start_job(service, source, "a")
+    second, b = await start_job(service, source, "b")
+    assert await asyncio.gather(
+        service.StopJob(stop("a", force=True)), service.StopJob(stop("b", force=True))
+    ) == [False, False]
+    cast(FakeTree, a.tree).exit(137)
+    assert (await outcome(first)).reason == "killed"
+    info = await service.GetServerInfo()
+    assert not info.healthy and info.runningJobs == 1
+    cast(FakeTree, b.tree).exit(137)
+    assert (await outcome(second)).reason == "killed"
+    assert (await service.GetServerInfo()).healthy
+
+
+async def test_shutdown_retires_an_unconfirmed_worker_without_claiming_a_kill(
+    source: FakeSource,
+) -> None:
+    source.survives_kill = True
+    service = SupervisorService(source, max_jobs=1, kill_confirm=0.05)
     run, worker = await start_job(service, source)
-    assert await service.StopJob(stop("a", force=True)) is False
+    assert not await service.StopJob(stop("a", force=True))
+    await asyncio.wait_for(service.aclose(), WAIT)
     result = await outcome(run)
-    assert (result.exitCode, result.reason) == (143, "killed")
-    assert cast(FakeTree, worker.tree).killed is True
+    assert result.reason == "failed"
+    assert result.error and "confirm" in result.error
+    assert not (await service.GetServerInfo()).healthy
     assert source.released == [(worker, False)]
     assert await running_jobs(service) == 0
+
+
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_cleanup_without_a_stop_request_waits_for_confirmed_exit(
+    source: FakeSource, disconnect: bool
+) -> None:
+    source.survives_kill = True
+    service = SupervisorService(source, max_jobs=2, kill_confirm=0.05)
+    run, worker = await start_job(service, source)
+    if disconnect:
+        run.cancel()
+    else:
+        worker.proxy.run_error = ValueError("worker failed")
+        worker.proxy.run_gate.set()
+
+    async def unhealthy() -> bool:
+        return not (await service.GetServerInfo()).healthy
+
+    await until(unhealthy, WAIT)
+    assert source.released == []
+    assert await running_jobs(service) == 1
+    assert (await service.RunJob(request("b"))).reason == "busy"
+    cast(FakeTree, worker.tree).exit(137)
+    if disconnect:
+        with pytest.raises(asyncio.CancelledError):
+            await outcome(run)
+    else:
+        assert (await outcome(run)).reason == "failed"
+    assert (await service.GetServerInfo()).healthy
+    assert source.released == [(worker, False)]
+
+
+@pytest.mark.parametrize("operation", ["kill", "wait"])
+async def test_a_transient_process_error_pauses_admission_until_recovery(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    service = SupervisorService(source, max_jobs=2, kill_confirm=0.05)
+    run, worker = await start_job(service, source)
+    tree = cast(FakeTree, worker.tree)
+
+    def fail(*args: Any) -> None:
+        raise OSError("transient process error")
+
+    with monkeypatch.context() as errors:
+        errors.setattr(tree, operation, fail)
+        assert not await service.StopJob(stop("a", force=True))
+        assert not (await service.GetServerInfo()).healthy
+    assert (await outcome(run)).reason == "killed"
+    assert not tree.alive()
+    assert (await service.GetServerInfo()).healthy
+    assert source.released == [(worker, False)]
 
 
 async def test_after_a_kill_the_key_stays_until_the_exit_is_confirmed(

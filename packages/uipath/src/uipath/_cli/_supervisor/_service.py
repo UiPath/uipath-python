@@ -33,6 +33,7 @@ from ._pool import Worker
 logger = logging.getLogger(__name__)
 
 CRASH_EXIT_WAIT_SECONDS = 5.0
+_EXIT_RETRY_SECONDS = 1.0
 
 _JobKey = tuple[str, int | None]
 
@@ -77,6 +78,7 @@ class _Job:
     call: "asyncio.Future[PythonServerRunJobResult] | None" = None
     stop_requested: bool = False
     killed: bool = False
+    exit_unconfirmed: bool = False
     released: bool = False
     ending: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
@@ -120,7 +122,8 @@ class SupervisorService(IPythonRuntimeServer):
             source: Where workers come from.
             max_jobs: How many jobs may run at once.
             stop_timeout: Seconds a worker has to answer a graceful stop.
-            kill_confirm: Seconds a killed worker has to be seen exiting.
+            kill_confirm: Seconds to wait for exit before reporting a failed stop
+                and pausing admission. The job still holds its slot until exit.
         """
         self._source = source
         self._max_jobs = max_jobs
@@ -135,9 +138,19 @@ class SupervisorService(IPythonRuntimeServer):
         """Prove the connection is up."""
         return True
 
+    @property
+    def _healthy(self) -> bool:
+        return not self._closing and not any(
+            job.exit_unconfirmed for job in self._jobs.values()
+        )
+
     async def GetServerInfo(self) -> PythonServerInfo:
         """Describe the server, its capacity and what it runs now."""
+        healthy = self._healthy
         running = len(self._jobs)
+        ready = (
+            min(self._source.ready_count, self._max_jobs - running) if healthy else 0
+        )
         capabilities = [
             Capability.COMPLETION_REASON,
             Capability.CONCURRENT_JOBS,
@@ -151,8 +164,9 @@ class SupervisorService(IPythonRuntimeServer):
             workerModel=self._source.model,
             maxConcurrentJobs=self._max_jobs,
             runningJobs=running,
-            readyWorkers=min(self._source.ready_count, self._max_jobs - running),
+            readyWorkers=ready,
             capabilities=capabilities,
+            healthy=healthy,
         )
 
     async def RunJob(
@@ -164,6 +178,12 @@ class SupervisorService(IPythonRuntimeServer):
             return _failed(validation_error)
         if self._closing:
             return _failed("The server is shutting down")
+        if not self._healthy:
+            return PythonServerRunJobResult(
+                EXIT_CODE_BUSY,
+                "The server is waiting for a worker to exit",
+                JobEndReason.BUSY,
+            )
         key = _table_key(request)
         name = run_id(request.jobKey, request.resumeVersion)
         if request.jobKey and self._take_early_stop(key):
@@ -196,7 +216,7 @@ class SupervisorService(IPythonRuntimeServer):
             raise
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
-        """Stop a job; True once it has ended or is known to be stopping."""
+        """Acknowledge a stop. A forced stop needs a confirmed worker exit."""
         validation_error = attempt_error(request)
         if validation_error is not None:
             logger.warning("Rejected StopJob: %s", validation_error)
@@ -215,6 +235,8 @@ class SupervisorService(IPythonRuntimeServer):
             }
             self._early_stops[key] = now + EARLY_STOP_TTL_SECONDS
             return True
+        if job.exit_unconfirmed:
+            return False
         job.stop_requested = True
         worker = job.worker
         if worker is None:
@@ -224,11 +246,11 @@ class SupervisorService(IPythonRuntimeServer):
         if not request.forceStop and await self._stop_gracefully(job, worker):
             return True
         if job.finished.is_set():
-            return True
+            return not job.exit_unconfirmed
         return await self._kill(job, worker)
 
     async def aclose(self) -> None:
-        """Refuse new jobs, kill every job at once and wait until all have ended."""
+        """Close admission permanently and hand all workers back for retirement."""
         self._closing = True
         jobs = list(self._jobs.values())
         for job in jobs:
@@ -285,7 +307,11 @@ class SupervisorService(IPythonRuntimeServer):
         await asyncio.wait({call})
         result, clean = await self._outcome(job, worker, call, name)
         if job.killed:
-            await self._confirm_exit(worker, name)
+            await self._confirm_exit(job, worker, name)
+            if job.exit_unconfirmed:
+                result = _failed(
+                    f"Shutdown could not confirm worker exit for job {name}"
+                )
         self._finish(job, clean=clean and not job.killed)
         return result
 
@@ -309,7 +335,7 @@ class SupervisorService(IPythonRuntimeServer):
         if isinstance(error, (OSError, EOFError)):
             code = await worker.tree.wait(CRASH_EXIT_WAIT_SECONDS)
             if code is None:
-                await self._end_worker(worker, name)
+                self._kill_now(job, worker)
             return (
                 PythonServerRunJobResult(
                     code or 1,
@@ -320,7 +346,7 @@ class SupervisorService(IPythonRuntimeServer):
                 False,
             )
         logger.warning("Job %s failed on its worker: %r", name, error)
-        await self._end_worker(worker, name)
+        self._kill_now(job, worker)
         return (
             _failed(
                 f"Job {name} failed on its worker: {type(error).__name__}: {error}"
@@ -328,32 +354,56 @@ class SupervisorService(IPythonRuntimeServer):
             False,
         )
 
-    async def _end_worker(self, worker: Worker, name: str) -> None:
-        if worker.tree.alive():
-            worker.tree.kill()
-        await self._confirm_exit(worker, name)
-
     async def _fail_unexpectedly(
         self, job: _Job, name: str, error: Exception
     ) -> PythonServerRunJobResult:
         logger.exception("Job %s failed in the supervisor", name)
-        try:
-            if job.worker is not None and not job.released:
-                await self._end_worker(job.worker, name)
-        except Exception:
-            logger.exception("Ending the worker of job %s failed", name)
-        finally:
-            self._finish(job, clean=False)
+        if job.worker is not None and not job.released:
+            self._kill_now(job, job.worker)
+            await self._confirm_exit(job, job.worker, name)
+        self._finish(job, clean=False)
         return _failed(f"Job {name} failed: {type(error).__name__}: {error}")
 
-    async def _confirm_exit(self, worker: Worker, name: str) -> None:
-        if await worker.tree.wait(self._kill_confirm) is None:
-            logger.warning(
-                "Worker %s of job %s did not exit within %gs of being killed",
-                worker.worker_id,
-                name,
-                self._kill_confirm,
-            )
+    def _mark_unconfirmed(self, job: _Job, worker: Worker) -> None:
+        if job.exit_unconfirmed or job.finished.is_set():
+            return
+        job.exit_unconfirmed = True
+        logger.error(
+            "Cannot confirm exit of worker %s for job %s. Pausing admission.",
+            worker.worker_id,
+            run_id(job.request.jobKey, job.request.resumeVersion),
+        )
+
+    async def _confirm_exit(self, job: _Job, worker: Worker, name: str) -> None:
+        """Hold the attempt and worker until exit, even after StopJob times out.
+
+        Only shutdown can hand an unconfirmed worker to the pool for final
+        retirement. Admission is permanently closed by then.
+        """
+        timeout = self._kill_confirm
+        while True:
+            retry_at = time.monotonic() + _EXIT_RETRY_SECONDS
+            try:
+                code = await worker.tree.wait(timeout)
+            except Exception:
+                if not job.exit_unconfirmed:
+                    logger.exception("Waiting for the worker of job %s failed", name)
+                code = None
+            if code is not None:
+                if job.exit_unconfirmed:
+                    logger.info(
+                        "Confirmed exit of worker %s for job %s", worker.worker_id, name
+                    )
+                    job.exit_unconfirmed = False
+                return
+
+            self._mark_unconfirmed(job, worker)
+            if self._closing:
+                return
+            # Rate-limit repeated signals even if waiting failed immediately.
+            await asyncio.sleep(max(0, retry_at - time.monotonic()))
+            self._kill_now(job, worker)
+            timeout = _EXIT_RETRY_SECONDS
 
     def _finish(self, job: _Job, clean: bool) -> None:
         if self._jobs.get(job.table_key) is job:
@@ -398,7 +448,16 @@ class SupervisorService(IPythonRuntimeServer):
             return
         job.killed = True
         job.ending.set()
-        worker.tree.kill()
+        worker.relay.target = None
+        try:
+            worker.tree.kill()
+        except Exception:
+            if not job.exit_unconfirmed:
+                logger.exception(
+                    "Killing the worker of job %s failed",
+                    run_id(job.request.jobKey, job.request.resumeVersion),
+                )
+            self._mark_unconfirmed(job, worker)
         if job.call is not None:
             job.call.cancel()
 
@@ -407,8 +466,9 @@ class SupervisorService(IPythonRuntimeServer):
         try:
             await asyncio.wait_for(job.finished.wait(), self._kill_confirm)
         except asyncio.TimeoutError:
+            self._mark_unconfirmed(job, worker)
             return False
-        return True
+        return not job.exit_unconfirmed
 
     async def _hand_off(self, job: _Job) -> None:
         worker = job.worker
@@ -425,10 +485,10 @@ class SupervisorService(IPythonRuntimeServer):
         name = run_id(job.request.jobKey, job.request.resumeVersion)
         try:
             job.stop_requested = True
-            await self._stop_gracefully(job, worker)
-            self._kill_now(job, worker)
-            await self._confirm_exit(worker, name)
+            if not job.killed:
+                await self._stop_gracefully(job, worker)
         except Exception:
             logger.exception("Ending job %s after its client left failed", name)
-        finally:
-            self._finish(job, clean=False)
+        self._kill_now(job, worker)
+        await self._confirm_exit(job, worker, name)
+        self._finish(job, clean=False)
