@@ -2609,15 +2609,19 @@ class TestDownload:
         artefact_request = httpx_mock.get_requests()[1]
         assert artefact_request.headers["authorization"] == "Bearer secret"
 
+    @pytest.mark.parametrize("requires_auth", [False, True])
     def test_a_failed_fetch_does_not_name_the_link(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
         rule_url: str,
         tmp_path: Any,
+        requires_auth: bool,
     ) -> None:
         httpx_mock.add_response(
-            url=f"{rule_url}/download", method="GET", json=_download_link()
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=requires_auth),
         )
         httpx_mock.add_response(url=SIGNED_URI, method="GET", status_code=403)
         destination = tmp_path / "rule.uirule"

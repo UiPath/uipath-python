@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from uuid import UUID
 
 import httpx
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 
 from ..common._base_service import BaseService
 from ..common._bindings import resource_override
@@ -1178,20 +1179,30 @@ class BusinessRulesService(FolderContext, BaseService):
         platform token, which must not reach a storage origin.
         """
         uri = _download_uri(link)
-        if link.requires_auth:
-            return self.request("GET", uri).content
-        with httpx.Client(**get_httpx_client_kwargs()) as client:
-            response = client.get(uri)
+        # Not request(): its errors and HTTP instrumentation spans name the URL,
+        # whose query string is the access grant.
+        with suppress_http_instrumentation():
+            if link.requires_auth:
+                headers: Dict[str, str] = {}
+                self._add_authorization(headers)
+                response = self._client.get(uri, headers=headers)
+            else:
+                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                    response = client.get(uri)
         _raise_for_artefact_status(response)
         return response.content
 
     async def _fetch_artefact_async(self, link: BusinessRuleDownload) -> bytes:
         """Asynchronously fetch the archive a download link points at."""
         uri = _download_uri(link)
-        if link.requires_auth:
-            return (await self.request_async("GET", uri)).content
-        async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-            response = await client.get(uri)
+        with suppress_http_instrumentation():
+            if link.requires_auth:
+                headers: Dict[str, str] = {}
+                self._add_authorization(headers)
+                response = await self._client_async.get(uri, headers=headers)
+            else:
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    response = await client.get(uri)
         _raise_for_artefact_status(response)
         return response.content
 
