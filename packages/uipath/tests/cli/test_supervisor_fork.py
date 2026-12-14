@@ -18,6 +18,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     HANG_MODULE,
     THREAD_MODULE,
     FakeTree,
+    descendants_of,
     end_group,
     end_process,
     fake_distribution,
@@ -31,6 +32,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     start_ticks_of,
     until,
     wait_without_yielding,
+    worker_pids_of,
     write_module,
 )
 from uipath._cli._supervisor import _app, _fork
@@ -1527,11 +1529,17 @@ print("renamed", flush=True)
 time.sleep(600)
 """
 
+INVALID_NAME_SCRIPT = RENAME_SCRIPT.replace(
+    '("ab" + "\\u20ac" * 5).encode()', 'b"\\xff\\xfe\\xfdname"'
+)
+
 
 @contextlib.contextmanager
-def renamed_process() -> Iterator["subprocess.Popen[bytes]"]:
+def renamed_process(
+    script: str = RENAME_SCRIPT,
+) -> Iterator["subprocess.Popen[bytes]"]:
     process = subprocess.Popen(
-        [sys.executable, "-c", RENAME_SCRIPT],
+        [sys.executable, "-c", script],
         stdout=subprocess.PIPE,
         start_new_session=True,
     )
@@ -1580,3 +1588,24 @@ async def test_a_worker_whose_name_is_cut_inside_a_character_is_alive_and_killed
         tree.kill()
 
         assert process.wait(10) == -9
+
+
+@linux_only
+@pytest.mark.timeout(120)
+def test_a_process_whose_name_is_not_text_is_a_descendant_with_start_ticks() -> None:
+    with renamed_process(INVALID_NAME_SCRIPT) as process:
+        assert process.pid in descendants_of(os.getpid())
+        assert start_ticks_of(process.pid) > 0
+
+
+@linux_only
+@pytest.mark.timeout(120)
+def test_workers_are_listed_despite_a_command_line_that_is_not_text() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)", b"\xff\xfe\xfd"]
+    )
+    try:
+        assert worker_pids_of(process.pid) == []
+    finally:
+        process.kill()
+        process.wait()

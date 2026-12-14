@@ -31,6 +31,11 @@ from uipath._cli._job_api import (
     PythonUserAccessTokenRequestDto,
 )
 from uipath._cli._server_contract import IPythonRuntimeServer, PythonServerRunRequest
+from uipath._cli._supervisor._linux_proc import (
+    parse_start_ticks,
+    read_stat,
+    stat_fields,
+)
 from uipath._cli._supervisor._process_tree import server_command
 
 T = TypeVar("T")
@@ -217,8 +222,7 @@ def names_returning(*names: str) -> str:
 
 
 def start_ticks_of(pid: int) -> int:
-    text = Path(f"/proc/{pid}/stat").read_text()
-    return int(text[text.rindex(")") + 2 :].split()[19])
+    return parse_start_ticks(read_stat(pid))
 
 
 class TemplateProcess:
@@ -841,7 +845,12 @@ def worker_pids_of(supervisor_pid: int) -> list[int]:
         if not entry.name.isdigit():
             continue
         try:
-            command = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode()
+            command = (
+                (entry / "cmdline")
+                .read_bytes()
+                .replace(b"\x00", b" ")
+                .decode(errors="replace")
+            )
         except OSError:
             continue
         if needle in command:
@@ -864,10 +873,10 @@ def descendants_of(pid: int) -> list[int]:
         if not entry.name.isdigit():
             continue
         try:
-            text = (entry / "stat").read_text()
+            fields = stat_fields(read_stat(int(entry.name)))
         except OSError:
             continue
-        parents[int(entry.name)] = int(text[text.rindex(")") + 2 :].split()[1])
+        parents[int(entry.name)] = int(fields[1])
     found: list[int] = []
     frontier = [pid]
     while frontier:
