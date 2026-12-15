@@ -734,3 +734,12 @@ class BusinessRuleEvaluationJob(BaseModel):
         alias="error",
         description="Once failed: why the job could not run.",
     )
+
+
+class _WireResultsPage(BaseModel):
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="ignore"
+    )
+
+    items: List[BusinessRuleJobResultLine] = Field(default_factory=list)
+    next: Optional[str] = None
