@@ -3,6 +3,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,8 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 )
 from uipath._cli._supervisor import _app, _peers, _process_tree, _worker
 from uipath._cli._supervisor._linux_proc import read_state_and_start
-from uipath._cli._supervisor._peers import PeerCheckedTransport, peer_pid
+from uipath._cli._supervisor._peer_credentials import peer_pid
+from uipath._cli._supervisor._peers import PeerCheckedTransport
 
 on_linux = sys.platform == "linux"
 linux_only = pytest.mark.skipif(not on_linux, reason="peer processes are read on Linux")
@@ -215,14 +217,13 @@ async def test_an_allowed_peer_reaches_the_connection_handler(
         reached.append((reader, writer))
         return "served"
 
-    def allowed(pid: int | None) -> bool:
+    def refusal(pid: int | None) -> str | None:
         asked.append(pid)
-        return True
+        return None
 
     transport = PeerCheckedTransport(
         inner,  # type: ignore[arg-type]
-        allowed,
-        "not for you",
+        refusal,
     )
     handle = await transport.serve(on_connection)
     writer = _FakeWriter()
@@ -248,8 +249,7 @@ async def test_a_refused_peer_is_closed_and_logged_once(
 
     transport = PeerCheckedTransport(
         inner,  # type: ignore[arg-type]
-        lambda peer: False,
-        "it runs inside this server",
+        lambda peer: "it runs inside this server",
     )
     await transport.serve(on_connection)
     writer = _FakeWriter()
@@ -262,6 +262,19 @@ async def test_a_refused_peer_is_closed_and_logged_once(
     assert [record.getMessage() for record in caplog.records] == [
         f"Refused a connection from process {pid}: it runs inside this server"
     ]
+
+
+async def test_an_unexpected_peer_check_error_closes_the_connection() -> None:
+    def broken_check(pid: int | None) -> str | None:
+        raise RuntimeError("cannot decide")
+
+    inner = _FakeInner()
+    transport = PeerCheckedTransport(inner, broken_check)  # type: ignore[arg-type]
+    await transport.serve(lambda reader, writer: pytest.fail("unexpected dispatch"))
+    writer = _FakeWriter()
+    with pytest.raises(RuntimeError, match="cannot decide"):
+        inner.handler("reader", writer)
+    assert writer.closed
 
 
 class _Clock:
@@ -279,7 +292,6 @@ async def _refusing_transport(
     inner = _FakeInner()
     transport = PeerCheckedTransport(
         inner,  # type: ignore[arg-type]
-        lambda peer: False,
         describe,
         clock=clock,
     )
@@ -291,7 +303,9 @@ async def test_refusals_are_logged_at_most_once_a_second_and_the_next_line_count
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     clock = _Clock()
-    handler = await _refusing_transport(monkeypatch, clock, "it runs inside")
+    handler = await _refusing_transport(
+        monkeypatch, clock, lambda peer: "it runs inside"
+    )
     writers = [_FakeWriter() for _ in range(5)]
 
     with caplog.at_level(logging.WARNING, logger=_peers.__name__):
@@ -338,7 +352,6 @@ async def test_a_refusal_is_logged_with_the_reason_the_function_gives(
     inner = _FakeInner()
     transport = PeerCheckedTransport(
         inner,  # type: ignore[arg-type]
-        lambda peer: False,
         lambda peer: f"nobody like {peer}",
     )
     await transport.serve(lambda reader, writer: None)
@@ -361,7 +374,7 @@ async def test_an_ended_child_the_process_did_not_register_is_reaped(
         return seen is not None and seen[0] == "Z"
 
     await until(ended)
-    reaped = _peers.reap_adopted(lambda pid: pid != child.pid)
+    reaped = await _peers.reap_adopted(lambda pid: pid != child.pid)
 
     assert reaped == 1
     assert read_state_and_start(child.pid) is None
@@ -378,11 +391,12 @@ async def test_an_ended_child_registered_as_own_is_left_to_its_owner(
         return seen is not None and seen[0] == "Z"
 
     await until(ended)
-    reaped = _peers.reap_adopted(lambda pid: True)
+    reaped = await _peers.reap_adopted(lambda pid: True)
 
     assert reaped == 0
     state = read_state_and_start(child.pid)
-    assert state is not None and state[0] == "Z"
+    assert state is not None
+    assert state[0] == "Z"
     assert child.wait(10) == 0
 
 
@@ -400,9 +414,9 @@ def test_a_process_can_become_a_subreaper() -> None:
 
 
 @pytest.mark.skipif(on_linux, reason="a subreaper is a Linux matter")
-def test_a_process_outside_linux_cannot_become_a_subreaper() -> None:
+async def test_a_process_outside_linux_cannot_become_a_subreaper() -> None:
     assert _peers.become_subreaper() is False
-    assert _peers.reap_adopted(lambda pid: False) == 0
+    assert await _peers.reap_adopted(lambda pid: False) == 0
 
 
 _SERVICE: Any = object()
@@ -434,55 +448,70 @@ def test_the_supervisors_pipe_is_not_wrapped_outside_linux(
 
 
 @linux_only
-def test_the_supervisors_pipe_is_wrapped_once_the_supervisor_adopts_orphans(
-    monkeypatch: pytest.MonkeyPatch, ipc_servers: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(_app, "become_subreaper", lambda: True)
-
-    _app._new_pipe_server("pipe-name", _SERVICE)
-
-    assert type(ipc_servers[0]["transport"]) is PeerCheckedTransport
-
-
-@linux_only
-def test_the_supervisors_pipe_is_wrapped_when_orphans_cannot_be_adopted(
-    monkeypatch: pytest.MonkeyPatch,
+def test_the_supervisors_pipe_checks_every_connection(
     ipc_servers: list[dict[str, Any]],
     children: list[subprocess.Popen[bytes]],
 ) -> None:
-    monkeypatch.setattr(_app, "become_subreaper", lambda: False)
     child = _start(children, "import sys; sys.stdin.read()")
-
     _app._new_pipe_server("pipe-name", _SERVICE)
 
     transport = ipc_servers[0]["transport"]
     assert type(transport) is PeerCheckedTransport
-    assert transport._allowed(child.pid) is False
-    assert transport._allowed(os.getpid()) is True
+    assert transport._refusal(child.pid) is not None
+    assert transport._refusal(os.getpid()) is None
 
 
 @linux_only
-async def test_the_reaper_is_not_started_and_the_loss_is_logged_when_orphans_cannot_be_adopted(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_subreaper_failure_prevents_worker_and_pipe_startup(
+    monkeypatch: pytest.MonkeyPatch, ipc_servers: list[dict[str, Any]]
 ) -> None:
-    started: list[str] = []
+    from uipath._cli._supervisor._config import SupervisorConfig
 
-    async def reap() -> None:
-        started.append("reaper")
+    async def unexpected_pool(*args: Any) -> None:
+        pytest.fail("worker pool started without child subreaper mode")
 
     monkeypatch.setattr(_app, "become_subreaper", lambda: False)
-    monkeypatch.setattr(_app, "_reap_orphans", reap)
+    monkeypatch.setattr(_app, "create_source", unexpected_pool)
+    with pytest.raises(_app.PipeUnavailable, match="child subreaper mode is required"):
+        await _app.start_supervisor(SupervisorConfig("no-subreaper"))
 
-    with caplog.at_level(logging.WARNING, logger=_app.__name__):
-        reaper = _app._adopt_orphans()
-    await asyncio.sleep(0)
+    assert ipc_servers == []
 
-    assert reaper is None
-    assert started == []
-    assert [record.getMessage() for record in caplog.records] == [
-        "The server cannot adopt orphaned processes: a process whose parents inside "
-        "the server have ended is adopted elsewhere and is served as one outside it"
-    ]
+
+@linux_only
+async def test_process_scan_runs_off_loop_and_ownership_is_checked_on_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    calls: list[int] = []
+
+    def scan() -> list[int]:
+        assert threading.get_ident() != loop_thread
+        return [123]
+
+    def owned(pid: int) -> bool:
+        assert threading.get_ident() == loop_thread
+        calls.append(pid)
+        return True
+
+    monkeypatch.setattr(_peers, "_ended_children", scan)
+
+    assert await _peers.reap_adopted(owned) == 0
+    assert calls == [123]
+
+
+@linux_only
+async def test_a_child_reaped_during_the_scan_does_not_interrupt_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def wait(pid: int, flags: int) -> tuple[int, int]:
+        if pid == 101:
+            raise ChildProcessError
+        return pid, 0
+
+    monkeypatch.setattr(_peers, "_ended_children", lambda: [101, 102])
+    monkeypatch.setattr(os, "waitpid", wait)
+    assert await _peers.reap_adopted(lambda pid: False) == 1
 
 
 @linux_only
@@ -509,13 +538,12 @@ def test_the_supervisors_pipe_serves_its_own_process_and_processes_outside_the_s
     children: list[subprocess.Popen[bytes]],
 ) -> None:
     child = _start(children, "import sys; sys.stdin.read()")
-    rule = _app._SupervisorPipeRule()
+    rule = _app._supervisor_pipe_refusal
 
-    assert rule(os.getpid()) is True
-    assert rule(os.getppid()) is True
-    assert rule(1) is True
-    assert rule(child.pid) is False
-    assert rule.describe(child.pid) == "it runs inside this server"
+    assert rule(os.getpid()) is None
+    assert rule(os.getppid()) is None
+    assert rule(1) is None
+    assert rule(child.pid) == "it runs inside this server"
 
 
 @linux_only
@@ -524,10 +552,9 @@ def test_the_supervisors_pipe_refuses_a_peer_that_cannot_be_traced(
 ) -> None:
     ended = _start(children, "pass")
     ended.wait(30)
-    rule = _app._SupervisorPipeRule()
+    rule = _app._supervisor_pipe_refusal
 
-    assert rule(ended.pid) is False
-    assert rule.describe(ended.pid) == "its process could not be traced"
+    assert rule(ended.pid) == "its process could not be traced"
 
 
 def _recording_trace(monkeypatch: pytest.MonkeyPatch) -> list[int]:
@@ -546,10 +573,9 @@ def test_the_supervisors_pipe_refuses_a_peer_the_kernel_cannot_name(
     monkeypatch: pytest.MonkeyPatch, pid: int | None
 ) -> None:
     traced = _recording_trace(monkeypatch)
-    rule = _app._SupervisorPipeRule()
+    rule = _app._supervisor_pipe_refusal
 
-    assert rule(pid) is False
-    assert rule.describe(pid) == "its process could not be identified"
+    assert rule(pid) == "its process could not be identified"
     assert traced == []
 
 
@@ -558,7 +584,7 @@ def test_the_supervisors_pipe_serves_pid_one_without_reading_a_process(
 ) -> None:
     traced = _recording_trace(monkeypatch)
 
-    assert _app._SupervisorPipeRule()(1) is True
+    assert _app._supervisor_pipe_refusal(1) is None
     assert traced == []
 
 
@@ -566,11 +592,11 @@ def test_the_supervisors_pipe_serves_pid_one_without_reading_a_process(
 def test_a_worker_without_a_usable_supervisor_pid_serves_no_peer(
     supervisor_pid: int,
 ) -> None:
-    allowed = _worker._only_the_supervisor(supervisor_pid)
+    refusal = _worker._worker_pipe_rule(supervisor_pid)
 
-    assert allowed(0) is False
-    assert allowed(supervisor_pid) is False
-    assert allowed(None) is False
+    assert refusal(0) is not None
+    assert refusal(supervisor_pid) is not None
+    assert refusal(None) is not None
 
 
 async def test_a_pass_of_the_reaper_that_fails_is_logged_and_the_next_one_runs(
@@ -579,7 +605,7 @@ async def test_a_pass_of_the_reaper_that_fails_is_logged_and_the_next_one_runs(
     calls: list[int] = []
     monkeypatch.setattr(_app, "_REAP_INTERVAL_SECONDS", 0.01)
 
-    def reap(own: Any) -> int:
+    async def reap(own: Any) -> int:
         calls.append(len(calls))
         if len(calls) == 1:
             raise OSError("no /proc")
@@ -605,7 +631,7 @@ async def test_orphans_are_reaped_every_interval_but_never_the_supervisors_own_p
     calls: list[Any] = []
     monkeypatch.setattr(_app, "_REAP_INTERVAL_SECONDS", 0.01)
 
-    def reap(own: Any) -> int:
+    async def reap(own: Any) -> int:
         calls.append(own)
         return 0
 

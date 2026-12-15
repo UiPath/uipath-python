@@ -3,8 +3,6 @@
 import asyncio
 import logging
 import os
-import socket
-import struct
 import sys
 import time
 from collections.abc import Callable
@@ -13,41 +11,17 @@ from typing import Literal
 from uipath_ipc.transport.base import ConnectionHandler, ServerHandle, ServerTransport
 
 from ._linux_proc import read_stat, stat_fields
+from ._peer_credentials import peer_pid
 
 logger = logging.getLogger(__name__)
 
 Ancestry = Literal["inside", "outside", "unknown"]
 
 _PR_SET_CHILD_SUBREAPER = 36
-_PEER_CREDENTIALS_BYTES = 12
 _MAX_PARENT_STEPS = 64
 _MAX_WALKS = 3
 _PARENT_FIELD = 1
 _LOG_INTERVAL_SECONDS = 1.0
-
-
-def peer_pid(writer: asyncio.StreamWriter) -> int | None:
-    """The pid of the process at the other end of a unix socket.
-
-    Args:
-        writer: The writer of an accepted connection.
-
-    Returns:
-        The pid the kernel recorded when the peer connected; None where it cannot be
-        read: another platform, another kind of socket, or an error.
-    """
-    if sys.platform != "linux":
-        return None
-    sock = writer.get_extra_info("socket")
-    if sock is None or sock.family != socket.AF_UNIX:
-        return None
-    try:
-        credentials = sock.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER_CREDENTIALS_BYTES
-        )
-        return int(struct.unpack("3i", credentials)[0])
-    except (OSError, struct.error):
-        return None
 
 
 def _parent_of(pid: int) -> int:
@@ -115,30 +89,44 @@ def become_subreaper() -> bool:
         return False
 
 
-def reap_adopted(own: Callable[[int], bool]) -> int:
-    """Reap ended child processes this process did not start itself.
-
-    Args:
-        own: Tells whether a pid belongs to a process this process starts and waits
-            for itself; such a process is left alone.
-
-    Returns:
-        How many processes were reaped.
-    """
-    if sys.platform != "linux":
-        return 0
+def _ended_children() -> list[int]:
+    """Collect zombie children without reading the supervisor's worker registry."""
     me = os.getpid()
-    reaped = 0
+    children: list[int] = []
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
         pid = int(name)
         try:
             fields = stat_fields(read_stat(pid))
-            if fields[0] != "Z" or int(fields[_PARENT_FIELD]) != me or own(pid):
-                continue
-            done, _ = os.waitpid(pid, os.WNOHANG)
+            if fields[0] == "Z" and int(fields[_PARENT_FIELD]) == me:
+                children.append(pid)
         except (OSError, ValueError, IndexError):
+            continue
+    return children
+
+
+async def reap_adopted(own: Callable[[int], bool]) -> int:
+    """Collect exited orphans while leaving worker exit status to asyncio.
+
+    Args:
+        own: Whether the supervisor starts and waits for this process itself.
+
+    Returns:
+        The number of adopted processes reaped.
+    """
+    if sys.platform != "linux":
+        return 0
+    # Reading every process can be slow. Once back on the event loop, check
+    # ownership and wait without yielding between those two operations.
+    candidates = await asyncio.to_thread(_ended_children)
+    reaped = 0
+    for pid in candidates:
+        if own(pid):
+            continue
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except OSError:
             continue
         if done == pid:
             reaped += 1
@@ -151,25 +139,21 @@ class PeerCheckedTransport(ServerTransport):
     def __init__(
         self,
         inner: ServerTransport,
-        allowed: Callable[[int | None], bool],
-        describe: str | Callable[[int | None], str],
+        refusal: Callable[[int | None], str | None],
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Wrap a transport.
 
         Args:
             inner: The transport that listens.
-            allowed: Tells whether the process with this pid, or None when it cannot
-                be read, may use the connection.
-            describe: Why a connection is refused, for the log; a function receives
-                the peer's pid and is called right after `allowed` refused it.
+            refusal: Return a reason to close this connection or None to accept it.
+                The argument is the connecting PID, or None when unavailable.
             clock: Seconds, for the limit on how often a refusal is logged. A refusal
                 is logged at most once a second per reason; the next line logged for
                 that reason says how many were left out.
         """
         self._inner = inner
-        self._allowed = allowed
-        self._describe = describe
+        self._refusal = refusal
         self._clock = clock
         self._logged_at: dict[str, float] = {}
         self._left_out: dict[str, int] = {}
@@ -202,12 +186,16 @@ class PeerCheckedTransport(ServerTransport):
         def checked(
             reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         ) -> object:
-            pid = peer_pid(writer)
-            if self._allowed(pid):
+            try:
+                pid = peer_pid(writer)
+                reason = self._refusal(pid)
+            except Exception:
+                writer.close()
+                raise
+            if reason is None:
                 return on_connection(reader, writer)
-            reason = self._describe(pid) if callable(self._describe) else self._describe
-            self._log_refusal(pid, reason)
             writer.close()
+            self._log_refusal(pid, reason)
             return None
 
         return await self._inner.serve(checked)

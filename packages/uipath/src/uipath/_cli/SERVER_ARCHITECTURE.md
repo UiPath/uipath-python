@@ -387,50 +387,40 @@ and abstract Unix socket connections outside the worker's Landlock domain.
 
 ### Who may connect
 
-The supervisor's pipe and each worker's pipe are unix sockets of the one Unix user that also runs
-every job, and file confinement does not restrict connecting to them. The server therefore checks
-who is at the other end of each connection, on Linux, by the process id the kernel records for the
-peer of a unix socket.
+**Linux supervisor startup requires child subreaper mode.** The supervisor asks the
+kernel to [adopt orphaned descendants](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
+before it creates a worker pool or opens the client pipe. If the kernel refuses, the
+command reports an error and exits. The executor should treat this as a startup failure.
+Inline operation and other platforms do not require this setting.
 
-The supervisor's pipe serves the supervisor itself and every process it can show to be outside the
-server. It shows that by walking the parent pids from the peer, read from `/proc`: the peer is
-outside when the walk reads every process on the way and reaches pid 1 without meeting the
-supervisor, and inside when it meets the supervisor. A walk that cannot read a process on the way is
-repeated, three walks at most; a chain longer than 64 steps counts as unread. A peer whose pid
-cannot be read, one the kernel cannot name to the server (a process of another pid namespace, which
-it reports as pid 0), and one whose process cannot be traced, are refused like one inside the
-server, and the log says which case it was. Refusing what is unknown is safe because the supervisor
-is a child subreaper: a process a job detaches (a fork, `setsid`, another fork, the intermediate
-processes ending) is adopted by it, so every process a job creates stays a descendant of the
-supervisor for as long as it lives, and a pid that is free again is taken only by another such
-process or by one that really is outside. The check names the peer by the process id the kernel
-recorded when it connected: a connection whose connecting process has ended and whose id has since
-gone to a process outside the server is served as that process. The supervisor reaps the ended
-processes it adopts every 5 seconds, and never one it started and waits for itself: the fork
-template and the spawned workers are kept in a registry until their exit has been seen. A supervisor
-that cannot become a subreaper logs a warning and starts no reaper, and the pipe is still checked:
-the walk refuses every process that is a descendant of the server at the moment it connects. What
-is lost is the guarantee that a detached process stays a descendant: one whose parents inside the
-server have ended is adopted elsewhere and looks like a process outside it, so it is served.
+Start the supervisor as a child of the executor. Run the executor and the server in a
+PID namespace where the supervisor can identify and trace the executor. A supervisor
+running as PID 1 is the ancestor of other processes it starts in that namespace.
+File confinement alone does not determine who may connect to a Unix socket.
 
-A refusal is logged at most once a second per reason, and the next line logged for that reason says
-how many refusals were left out since the last one; the count is written with the next refusal of
-that reason, so a burst that nothing follows shows as one line and its count is not written. A job
-that connects in a loop cannot flood the log. The same holds for a worker's pipe.
+- **Client pipe.** Linux records the [peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
+  when a connection is established. The supervisor accepts itself and clients it can
+  trace outside its process tree. It follows parent PIDs in `/proc`, retrying an
+  incomplete walk up to three times in total. The limit is 64 steps per walk. It closes
+  connections from descendants, peers without a usable PID and peers whose ancestry
+  cannot be determined. The client receives no RPC result on such a connection.
+- **Worker pipe.** Each supervised worker accepts only its supervisor's PID. A spawned
+  worker receives that PID through `--parent-pid`. A forked worker receives it from
+  the template. The check needs no `/proc` access in a confined worker.
+- **Output socket.** The output hub checks the forked worker's PID against the expected
+  worker ID before attaching its output (section 7). The three channels use the same
+  Linux peer credential reader.
 
-A supervisor that is itself process 1 of its container is the ancestor of every process there, so
-it serves only itself and a process that entered the container from outside. The server is meant to
-be started by the job executor as its child, not as the container's first process.
+The supervisor scans for exited children every five seconds off the event loop. On the
+event loop it checks ownership immediately before collecting each exit status. It leaves
+the fork template and spawned workers to their normal asyncio waiters. The log limits
+refusals to one entry per reason per second and reports the suppressed count on the next
+entry for that reason.
 
-A worker's pipe serves its supervisor only: the worker compares the peer's pid with the
-supervisor's, which a spawned worker takes from `--parent-pid` and a forked worker from the
-template (the template's parent). It never reads `/proc`, which a confined worker cannot.
-
-Both checks are Linux only. On Windows and macOS every process of the user can connect to the
-supervisor's pipe and to a worker's pipe.
-
-The output channel of forked workers, the unix socket the output hub listens on, is not gated: a
-process of the same user that finds it can write lines under a worker's label.
+These checks distinguish processes by their relationship to the supervisor. They do
+not authenticate a particular external executor or replace OS permissions. A numeric PID
+can be reused between connection and lookup. Keep unrelated processes outside the
+server's OS account and namespace. Windows and macOS continue to use OS permissions.
 
 ## 5. A job from start to end in the supervised server
 
@@ -887,10 +877,10 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_supervisor/_worker.py` | Worker IPC service, attachment and shutdown. | |
 | `_supervisor/_preload_check.py` | Fork check, per-module measurements and report. | Imported only by `--check-preload`. |
 | `_supervisor/_process_tree.py` | Starting a process and ending its tree (process group, job object). | |
-| `_supervisor/_peers.py` | The pid of a unix socket's peer, descent from a process, the subreaper and its reaper, `PeerCheckedTransport`. | Job-running code. |
+| `_supervisor/_peers.py` | Ancestry, child adoption, reaping and checked transports. | Job-running code. |
 | `_supervisor/_linux_proc.py` | Reading a process's state and start time from `/proc` (Linux). | Anything from this package. |
 | `_supervisor/_resources.py` | Reading private memory. | |
-| `_supervisor/_peer_credentials.py` | Linux peer PID for the forked worker output socket. | |
+| `_supervisor/_peer_credentials.py` | Linux peer PID for the supervisor, workers and output socket. | |
 | `_supervisor/_output.py` | `OutputHub` labels console output and verifies output connections. | |
 
 Startup tests guard against importing `aiohttp`, `_server_core`, `cli_server_ipc`, `_telemetry`,

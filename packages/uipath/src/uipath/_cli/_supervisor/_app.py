@@ -131,48 +131,27 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
     return WorkerPool(factory, config.spares, config.reuse_limit)
 
 
-class _SupervisorPipeRule:
-    """Serves the supervisor and the processes it can show to be outside the server."""
-
-    def __init__(self) -> None:
-        self._refusal = _UNTRACED
-
-    def __call__(self, pid: int | None) -> bool:
-        me = os.getpid()
-        if pid == me:
-            return True
-        # The kernel reports pid 0 for a peer in a pid namespace this process cannot see.
-        if pid is None or pid <= 0:
-            self._refusal = _UNIDENTIFIED
-            return False
-        # pid 1 roots the process tree, so it is inside the server only as the server itself.
-        if pid == 1:
-            return True
-        verdict = trace_ancestry(pid, me)
-        if verdict == "outside":
-            return True
-        self._refusal = _INSIDE if verdict == "inside" else _UNTRACED
-        return False
-
-    def describe(self, pid: int | None) -> str:
-        return self._refusal
-
-
-def _guard_pipe(transport: ServerTransport) -> ServerTransport:
-    rule = _SupervisorPipeRule()
-    return PeerCheckedTransport(transport, rule, rule.describe)
+def _supervisor_pipe_refusal(pid: int | None) -> str | None:
+    """Accept the supervisor itself and clients outside its process tree."""
+    me = os.getpid()
+    if pid is None or pid <= 0:
+        return _UNIDENTIFIED
+    if pid == me or pid == 1:
+        return None
+    verdict = trace_ancestry(pid, me)
+    if verdict == "outside":
+        return None
+    return _INSIDE if verdict == "inside" else _UNTRACED
 
 
 def _adopt_orphans() -> "asyncio.Task[None] | None":
     if sys.platform != "linux":
         return None
     if not become_subreaper():
-        logger.warning(
-            "The server cannot adopt orphaned processes: a process whose parents "
-            "inside the server have ended is adopted elsewhere and is served as one "
-            "outside it"
+        raise PipeUnavailable(
+            "Cannot start the Linux supervisor: child subreaper mode is required "
+            "to track orphaned job processes"
         )
-        return None
     return asyncio.create_task(_reap_orphans())
 
 
@@ -181,7 +160,7 @@ def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
 
     transport: ServerTransport = NamedPipeServerTransport(pipe_name)
     if sys.platform == "linux":
-        transport = _guard_pipe(transport)
+        transport = PeerCheckedTransport(transport, _supervisor_pipe_refusal)
     return IpcServer(
         transport=transport,
         services={IPythonRuntimeServer: service},
@@ -194,7 +173,7 @@ async def _reap_orphans() -> None:
     while True:
         await asyncio.sleep(_REAP_INTERVAL_SECONDS)
         try:
-            reap_adopted(is_own_process)
+            await reap_adopted(is_own_process)
         except Exception:
             logger.warning("Reaping adopted processes failed", exc_info=True)
 

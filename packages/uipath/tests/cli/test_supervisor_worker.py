@@ -231,11 +231,11 @@ async def test_a_worker_serves_any_process_where_peers_are_not_checked(
 
 
 def test_only_the_supervisor_is_let_into_a_workers_pipe() -> None:
-    allowed = _worker._only_the_supervisor(4242)
+    refusal = _worker._worker_pipe_rule(4242)
 
-    assert allowed(4242) is True
-    assert allowed(4243) is False
-    assert allowed(None) is False
+    assert refusal(4242) is None
+    assert refusal(4243) is not None
+    assert refusal(None) is not None
 
 
 @pytest.mark.timeout(120)

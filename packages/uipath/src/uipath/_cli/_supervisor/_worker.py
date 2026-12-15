@@ -93,8 +93,13 @@ async def _wait_for_attach(
     return True
 
 
-def _only_the_supervisor(supervisor_pid: int) -> Callable[[int | None], bool]:
-    return lambda pid: pid is not None and pid > 0 and pid == supervisor_pid
+def _worker_pipe_rule(supervisor_pid: int) -> Callable[[int | None], str | None]:
+    def refusal(pid: int | None) -> str | None:
+        if pid is not None and pid > 0 and pid == supervisor_pid:
+            return None
+        return "only the supervisor may use a worker's pipe"
+
+    return refusal
 
 
 async def serve_worker(
@@ -150,11 +155,7 @@ async def serve_worker(
     if supervisor_pid is not None and sys.platform == "linux":
         from ._peers import PeerCheckedTransport
 
-        transport = PeerCheckedTransport(
-            transport,
-            _only_the_supervisor(supervisor_pid),
-            "only the supervisor may use a worker's pipe",
-        )
+        transport = PeerCheckedTransport(transport, _worker_pipe_rule(supervisor_pid))
     server = IpcServer(
         transport=transport,
         services={
