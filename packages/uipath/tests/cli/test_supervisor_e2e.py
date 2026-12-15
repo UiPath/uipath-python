@@ -42,7 +42,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     worker_pids_of,
     write_module,
 )
-from uipath._cli._server_confinement import landlock_abi
+from uipath._cli._server_confinement import MIN_LANDLOCK_ABI, landlock_abi
 from uipath._cli._server_contract import (
     PythonJobSettings,
     PythonServerRunRequest,
@@ -1423,7 +1423,7 @@ async def test_a_forked_job_whose_supervisor_is_killed_takes_its_processes_with_
 
 
 needs_landlock = pytest.mark.skipif(
-    not on_linux or landlock_abi() < 1, reason="the kernel offers no Landlock"
+    not on_linux or landlock_abi() < MIN_LANDLOCK_ABI, reason="requires Landlock ABI 3"
 )
 CONFINED = confined_job()
 
@@ -1731,17 +1731,25 @@ def worker_exit_codes(output: str) -> list[str]:
 
 @needs_landlock
 @pytest.mark.timeout(120)
-async def test_a_confined_worker_shuts_down_cleanly(folder: Folders) -> None:
-    with running_supervisor(max_jobs=2, spares=1, env=FORK_ENV) as own:
+async def test_a_confined_worker_retires_cleanly_even_with_reuse_enabled(
+    folder: Folders,
+) -> None:
+    env = {**FORK_ENV, "UIPATH_SERVER_WORKER_REUSE_LIMIT": "5"}
+    with running_supervisor(max_jobs=1, spares=0, env=env) as own:
         async with RecordingClient(own.pipe_name) as client:
             info = await client.proxy.GetServerInfo()
             if info.workerModel != "fork":
                 pytest.skip("the fork template is not safe to use here")
-            result, _ = await run_in(client, folder("job"), 395, "env")
-        await until(lambda: len(worker_exit_codes(own.output())) >= 1, 30)
+            result, first = await run_in(client, folder("job"), 395, "env")
+            assert result.reason == "completed"
+            await until(lambda: bool(worker_exit_codes(own.output())), 30)
+            assert worker_exit_codes(own.output()) == ["0"]
+            next_result, second = await run_in(
+                client, folder("next"), 397, "env", job=None
+            )
         output = own.output()
-    assert result.reason == "completed"
-    assert worker_exit_codes(output) == ["0"]
+    assert next_result.reason == "completed"
+    assert first["pid"] != second["pid"]
     assert "Traceback" not in output
     assert "Unable to clean up" not in output
 

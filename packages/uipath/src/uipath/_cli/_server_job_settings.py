@@ -207,37 +207,48 @@ def _spellings(path: str) -> tuple[str, str]:
     return _normalized(path), _normalized(os.path.realpath(path))
 
 
-def _below_proc(path: str) -> bool:
-    return any(spelling.startswith("/proc/") for spelling in _spellings(path))
-
-
-def _is_proc(path: str) -> bool:
-    return any(spelling == "/proc" for spelling in _spellings(path))
+def _grant_problem(name: str, path: str) -> str | None:
+    listed = name in ("job.readablePaths", "job.writablePaths")
+    label = f"The entry {path!r} of '{name}'" if listed else f"The '{name}' field"
+    if "\x00" in path:
+        return f"{label} contains a NUL character"
+    if not _is_absolute(path):
+        # Relative settings such as configPath do not grant any access.
+        return f"Every entry of '{name}' must be an absolute path" if listed else None
+    spellings = _spellings(path)
+    if any(p.startswith("/proc/") for p in spellings):
+        return f"{label} is below /proc; only /proc itself can be listed"
+    if "/proc" in spellings and name != "job.readablePaths":
+        return f"{label} is /proc, which is allowed only in 'job.readablePaths'"
+    return None
 
 
 def _confinement_problem(
     request: PythonServerRunRequest, job: PythonJobSettings
 ) -> str | None:
-    if job.confineFileAccess and not _is_absolute(request.workingDirectory):
-        return (
-            "The 'job.confineFileAccess' field needs a 'workingDirectory' that is "
-            "an absolute path"
-        )
+    if job.confineFileAccess:
+        directory = request.workingDirectory
+        if not isinstance(directory, str) or not _is_absolute(directory):
+            return (
+                "The 'job.confineFileAccess' field needs a 'workingDirectory' that is "
+                "an absolute path"
+            )
+        # The typed directories and files also become Landlock rules.
+        for field, value in (
+            ("workingDirectory", directory),
+            ("job.jobWorkingDirectory", job.jobWorkingDirectory),
+            ("job.packageDirectory", job.packageDirectory),
+            ("job.governanceDirectory", job.governanceDirectory),
+            ("job.sslCertFile", job.sslCertFile),
+            ("job.sslCertDir", job.sslCertDir),
+            ("job.configPath", job.configPath),
+        ):
+            if value and (problem := _grant_problem(field, value)):
+                return problem
     for name in ("readablePaths", "writablePaths"):
-        paths = getattr(job, name) or []
-        for path in paths:
-            if "\x00" in path:
-                return f"The entry {path!r} of 'job.{name}' contains a NUL character"
-        if not all(_is_absolute(path) for path in paths):
-            return f"Every entry of 'job.{name}' must be an absolute path"
-        for path in paths:
-            if _below_proc(path):
-                return (
-                    f"The entry {path!r} of 'job.{name}' is below /proc; "
-                    "only /proc itself can be listed"
-                )
-            if name == "writablePaths" and _is_proc(path):
-                return f"The entry {path!r} of 'job.{name}' is /proc, which is not writable"
+        for path in getattr(job, name) or []:
+            if problem := _grant_problem(f"job.{name}", path):
+                return problem
     return None
 
 
@@ -247,10 +258,10 @@ def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult |
     A job is unusable when it is not a job description, when a field of the description
     is not of its declared type, or when ``environmentVariables`` or ``userVariables``
     is not a map of strings to strings. It is also unusable when ``confineFileAccess`` is
-    set without a ``workingDirectory`` on the request, or when an entry of
-    ``readablePaths`` or ``writablePaths`` contains a NUL character, is not an absolute
-    path or lies below ``/proc`` (only ``/proc`` itself can be listed, and only in
-    ``readablePaths``), by its own spelling or once symbolic links are resolved. Nothing
+    set without an absolute working directory, or when a typed path used for
+    confinement contains NUL or points at or below ``/proc``. Entries in the path
+    lists must be absolute and free of NUL characters. Only ``readablePaths`` may
+    list ``/proc`` itself. These checks cover paths and their symlink targets. Nothing
     is checked when ``job`` is absent. The text names fields and type names only, never a
     value; the exceptions are the answers for a path below ``/proc``, for ``/proc`` in
     ``writablePaths`` and for a path with a NUL character, which name that path in a form

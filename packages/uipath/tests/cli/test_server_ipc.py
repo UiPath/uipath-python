@@ -1319,6 +1319,7 @@ class _RunRecorder:
         self.calls: list[tuple[Any, ...]] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["on_admit"]()
         self.calls.append(args)
         return {"ExitCode": 0, "Error": None}
 
@@ -1381,7 +1382,14 @@ async def test_a_classic_service_does_not_list_file_confinement(
 
 @pytest.mark.parametrize(
     ("abi", "threads", "listed"),
-    [(7, 1, True), (1, 1, True), (0, 1, False), (7, 2, False)],
+    [
+        (7, 1, True),
+        (3, 1, True),
+        (2, 1, False),
+        (1, 1, False),
+        (0, 1, False),
+        (7, 2, False),
+    ],
 )
 async def test_a_single_use_service_lists_file_confinement_where_it_can_confine(
     monkeypatch: pytest.MonkeyPatch, abi: int, threads: int, listed: bool
@@ -1394,6 +1402,21 @@ async def test_a_single_use_service_lists_file_confinement_where_it_can_confine(
     info = await PythonRuntimeService(single_use=True).GetServerInfo()
 
     assert ("file-confinement" in info.capabilities) is listed
+
+
+async def test_an_unreadable_thread_count_disables_only_confinement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    def unavailable() -> int:
+        raise PermissionError("cannot count threads")
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 3)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", unavailable)
+    info = await PythonRuntimeService(single_use=True).GetServerInfo()
+    assert "file-confinement" not in info.capabilities
+    assert "typed-job" in info.capabilities
 
 
 async def test_a_single_use_service_refuses_a_job_it_cannot_confine(
@@ -1523,13 +1546,40 @@ async def test_a_confined_job_keeps_the_temp_directory_of_its_user_variables(
     assert recorder.calls[0][2]["TMPDIR"] == own
 
 
+@pytest.mark.usefixtures("fresh_server_state")
+async def test_early_stop_precedes_irreversible_worker_setup(
+    tmp_path: Any, confined: list[tuple[Any, Any]]
+) -> None:
+    _server_core._state.init()
+    steps: list[str] = []
+    service = PythonRuntimeService(
+        single_use=True, before_confine=lambda: steps.append("prepare")
+    )
+    await _server_core.stop_execution("job-1", resume_version=2)
+    result = await service.RunJob(_confined_request(tmp_path, resumeVersion=2))
+
+    assert result.reason == "stopped"
+    assert steps == []
+    assert confined == []
+    assert not (tmp_path / "__uipath").exists()
+
+
+@pytest.mark.parametrize("confine_second", [True, False])
 async def test_a_single_use_service_confines_one_job_only(
-    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+    confine_second: bool,
 ) -> None:
     service = PythonRuntimeService(single_use=True)
 
     first = await service.RunJob(_confined_request(tmp_path))
-    second = await service.RunJob(_confined_request(tmp_path, jobKey="job-2"))
+    next_request = (
+        _confined_request(tmp_path, jobKey="job-2")
+        if confine_second
+        else _server_core_request(jobKey="job-2")
+    )
+    second = await service.RunJob(next_request)
 
     assert first.reason == "completed"
     assert (second.exitCode, second.reason) == (78, "confinement_unavailable")

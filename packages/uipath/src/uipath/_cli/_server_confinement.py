@@ -1,7 +1,8 @@
-"""Confines a process to a set of paths with Landlock (Linux 5.13 and later)."""
+"""Confines a process to a set of paths with Linux Landlock ABI 3 or later."""
 
 import os
 import posixpath
+import stat
 import sys
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -9,12 +10,16 @@ from typing import Any
 from ._server_contract import PythonServerRunRequest
 
 __all__ = [
+    "MIN_LANDLOCK_ABI",
     "ConfinementUnavailable",
     "confine",
     "confinement_paths",
     "landlock_abi",
     "thread_count",
 ]
+
+# ABI 3 is the first version that can restrict file truncation.
+MIN_LANDLOCK_ABI = 3
 
 _SYSCALL_CREATE_RULESET = 444
 _SYSCALL_ADD_RULE = 445
@@ -30,6 +35,7 @@ _READ_DIR = 1 << 3
 _REFER = 1 << 13
 _TRUNCATE = 1 << 14
 _ABI_1_RIGHTS = (1 << 13) - 1
+_HANDLED_RIGHTS = _ABI_1_RIGHTS | _REFER | _TRUNCATE
 _READ_RIGHTS = _EXECUTE | _READ_FILE | _READ_DIR
 _FILE_RIGHTS = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE
 
@@ -170,15 +176,6 @@ def confinement_paths(request: PythonServerRunRequest) -> tuple[list[str], list[
     return _existing(readable), _existing(writable)
 
 
-def _handled_rights(abi: int) -> int:
-    handled = _ABI_1_RIGHTS
-    if abi >= 2:
-        handled |= _REFER
-    if abi >= 3:
-        handled |= _TRUNCATE
-    return handled
-
-
 def confine(readable: Sequence[str], writable: Sequence[str]) -> None:
     """Restrict this process to the given paths.
 
@@ -195,12 +192,15 @@ def confine(readable: Sequence[str], writable: Sequence[str]) -> None:
         writable: Paths the process may also write.
 
     Raises:
-        ConfinementUnavailable: When the kernel offers no Landlock, when the process
+        ConfinementUnavailable: When the kernel lacks Landlock ABI 3, when the process
             has more than one thread, or when a system call fails.
     """
     abi = landlock_abi()
-    if abi < 1:
-        raise ConfinementUnavailable("The kernel offers no Landlock")
+    if abi < MIN_LANDLOCK_ABI:
+        raise ConfinementUnavailable(
+            f"File confinement requires Landlock ABI {MIN_LANDLOCK_ABI} or later "
+            f"(detected {abi})"
+        )
     threads = thread_count()
     if threads != 1:
         raise ConfinementUnavailable(
@@ -215,22 +215,21 @@ def _restrict(abi: int, readable: Sequence[str], writable: Sequence[str]) -> Non
     import ctypes
 
     libc = _libc()
-    handled = _handled_rights(abi)
     if abi >= _SCOPE_ABI:
         attribute: Any = (ctypes.c_uint64 * 3)(
-            handled, 0, _SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL
+            _HANDLED_RIGHTS, 0, _SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL
         )
         size = _SCOPE_ATTRIBUTE_BYTES
     else:
-        attribute = ctypes.c_uint64(handled)
+        attribute = ctypes.c_uint64(_HANDLED_RIGHTS)
         size = _FILE_SYSTEM_ATTRIBUTE_BYTES
     ruleset = libc.syscall(_SYSCALL_CREATE_RULESET, ctypes.byref(attribute), size, 0)
     if ruleset < 0:
         raise ConfinementUnavailable(f"landlock_create_ruleset failed: {_error_text()}")
     try:
-        for paths, rights in ((readable, _READ_RIGHTS), (writable, handled)):
+        for paths, rights in ((readable, _READ_RIGHTS), (writable, _HANDLED_RIGHTS)):
             for path in paths:
-                _allow(libc, ruleset, path, rights & handled, handled)
+                _allow(libc, ruleset, path, rights)
         if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0:
             raise ConfinementUnavailable(f"prctl(no_new_privs) failed: {_error_text()}")
         if libc.syscall(_SYSCALL_RESTRICT_SELF, ruleset, 0) < 0:
@@ -241,7 +240,7 @@ def _restrict(abi: int, readable: Sequence[str], writable: Sequence[str]) -> Non
         os.close(ruleset)
 
 
-def _allow(libc: Any, ruleset: int, path: str, rights: int, handled: int) -> None:
+def _allow(libc: Any, ruleset: int, path: str, rights: int) -> None:
     if sys.platform != "linux":
         raise ConfinementUnavailable("Landlock is available on Linux only")
     import ctypes
@@ -255,7 +254,11 @@ def _allow(libc: Any, ruleset: int, path: str, rights: int, handled: int) -> Non
     except OSError:
         return
     try:
-        allowed = rights if os.path.isdir(path) else rights & _FILE_RIGHTS & handled
+        allowed = (
+            rights
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode)
+            else rights & _FILE_RIGHTS
+        )
         rule = PathBeneath(allowed, descriptor)
         if (
             libc.syscall(

@@ -11,6 +11,7 @@ import pytest
 from tests.cli.utils.supervisor import coverage_directories
 from uipath._cli import _server_confinement
 from uipath._cli._server_confinement import (
+    MIN_LANDLOCK_ABI,
     ConfinementUnavailable,
     confine,
     confinement_paths,
@@ -21,7 +22,7 @@ from uipath._cli._server_contract import PythonJobSettings, PythonServerRunReque
 
 on_linux = sys.platform == "linux"
 needs_landlock = pytest.mark.skipif(
-    not on_linux or landlock_abi() < 1, reason="the kernel offers no Landlock"
+    not on_linux or landlock_abi() < MIN_LANDLOCK_ABI, reason="requires Landlock ABI 3"
 )
 needs_signal_scope = pytest.mark.skipif(
     not on_linux or landlock_abi() < 6, reason="signals are scoped from Landlock ABI 6"
@@ -147,6 +148,7 @@ print(json.dumps({
     "list_parent": attempt(lambda: os.listdir(args["parent"])),
     "read_readable": attempt(lambda: read(readable)),
     "write_readable": attempt(lambda: write(readable)),
+    "truncate_readable": attempt(lambda: os.truncate(readable, 0)),
     "create_readable": attempt(lambda: write(os.path.join(args["readable"], "new.txt"))),
     "read_single": attempt(lambda: read(args["single"])),
     "write_single": attempt(lambda: write(args["single"])),
@@ -160,8 +162,8 @@ print(json.dumps({
 
 @pytest.fixture(scope="module")
 def outcome(tree: dict[str, str]) -> dict[str, Any]:
-    if not on_linux or landlock_abi() < 1:
-        pytest.skip("the kernel offers no Landlock")
+    if not on_linux or landlock_abi() < MIN_LANDLOCK_ABI:
+        pytest.skip("requires Landlock ABI 3")
     return run_child(FILE_SCENARIO, **tree)
 
 
@@ -191,6 +193,7 @@ def test_a_readable_directory_can_be_read_but_not_written(
 ) -> None:
     assert outcome["read_readable"] == "ok"
     assert outcome["write_readable"] == "PermissionError"
+    assert outcome["truncate_readable"] == "PermissionError"
     assert outcome["create_readable"] == "PermissionError"
 
 
@@ -274,10 +277,13 @@ print(json.dumps(outcome))
     assert outcome == {"sibling": "PermissionError", "own": "ok"}
 
 
-def test_confine_without_landlock_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_server_confinement, "landlock_abi", lambda: 0)
+@pytest.mark.parametrize("abi", [0, 1, 2])
+def test_confine_requires_truncation_support(
+    monkeypatch: pytest.MonkeyPatch, abi: int
+) -> None:
+    monkeypatch.setattr(_server_confinement, "landlock_abi", lambda: abi)
 
-    with pytest.raises(ConfinementUnavailable, match="Landlock"):
+    with pytest.raises(ConfinementUnavailable, match="requires Landlock ABI 3"):
         confine([], [])
 
 

@@ -533,6 +533,37 @@ def test_a_link_to_proc_itself_is_reported_in_the_writable_list(
     assert "job.writablePaths" in refusal.error
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "workingDirectory",
+        "jobWorkingDirectory",
+        "packageDirectory",
+        "governanceDirectory",
+        "sslCertFile",
+        "sslCertDir",
+        "configPath",
+    ],
+)
+@pytest.mark.parametrize("value", ["/proc", "/proc/self", "/work\x00dir"])
+def test_typed_confinement_grants_are_checked_before_dispatch(
+    field: str, value: str
+) -> None:
+    job = PythonJobSettings(confineFileAccess=True)
+    request = PythonServerRunRequest(workingDirectory="/work", job=job)
+    setattr(request if field == "workingDirectory" else job, field, value)
+    result = malformed_job(request)
+    assert result is not None
+    assert result.reason == "failed"
+    assert field in (result.error or "")
+    assert value not in (result.error or "") or value == "/proc"
+
+
+def test_typed_paths_on_an_ordinary_job_do_not_create_grants() -> None:
+    job = PythonJobSettings(configPath="/proc/self/status")
+    assert malformed_job(PythonServerRunRequest(job=job)) is None
+
+
 def test_confinement_without_a_working_directory_is_reported() -> None:
     job = PythonJobSettings(confineFileAccess=True)
 

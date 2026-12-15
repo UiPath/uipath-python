@@ -2494,6 +2494,7 @@ class Infos(logging.Handler):
 def confined_request(key: str = "a") -> PythonServerRunRequest:
     return PythonServerRunRequest(
         jobKey=key,
+        command="run",
         workingDirectory="/work",
         job=PythonJobSettings(confineFileAccess=True),
     )
@@ -2542,7 +2543,7 @@ async def test_a_job_that_is_not_confined_runs_where_no_worker_can_confine(
     source: FakeSource, service: SupervisorService
 ) -> None:
     unconfined = PythonServerRunRequest(
-        jobKey="a", job=PythonJobSettings(confineFileAccess=False)
+        jobKey="a", command="run", job=PythonJobSettings(confineFileAccess=False)
     )
     run = asyncio.ensure_future(service.RunJob(unconfined))
     worker = await asyncio.wait_for(source.handed_out.get(), WAIT)

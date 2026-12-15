@@ -194,6 +194,7 @@ this `RunJob` payload with a 512 MiB limit.
   "command": "run",
   "args": ["--resume"],
   "job": {
+    "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
     "runtimeVersion": "2.16.10",
@@ -280,8 +281,8 @@ registered. A supervisor always advertises `completion-reason`, `concurrent-jobs
 
 The supervisor learns worker capabilities through `GetServerInfo` at attachment. It advertises
 `job-scope` or `file-confinement` when the newest worker and every live ready worker report
-the corresponding capability. Before the first
-worker attaches, the pool reports no worker capabilities.
+the corresponding capability. Before the first worker attaches, the pool reports no worker
+capabilities.
 
 ### Reasons and exit codes
 
@@ -300,7 +301,8 @@ worker attaches, the pool reports no worker capabilities.
 
 Use `reason` when available. A job that exits with 143 on its own reports `failed`. The same
 code can accompany `stopped` or `killed`, and a crash can share code 137 with `memory_limit`.
-Inline returns `completed`, `failed`, `stopped` and the two mismatch reasons. If a worker omits
+Inline returns `completed`, `failed`, `stopped`, the two mismatch reasons and
+`confinement_unavailable` for a request that needs confinement. If a worker omits
 `reason`, `reason_for_exit_code` maps 0 to `completed`, 143 to `stopped` and other codes to `failed`.
 
 ### Compatibility rules
@@ -316,64 +318,50 @@ silently. If a caller requires a capability, use a server that advertises it.
 
 ### File confinement
 
-Workers run as one Unix user, so without confinement the code of a job can read and write the files
-of every other job in the container. A job that sets `job.confineFileAccess` runs with its file
-access restricted by Landlock (Linux 5.13 and later), which a process applies to itself and which
-cannot be undone. A client sends `confineFileAccess` with a `workingDirectory`, optionally with
-`readablePaths` and `writablePaths` (absolute paths), and only to a server that lists
-`file-confinement`. The capability means that a job with `confineFileAccess` runs confined or is
-refused; it never runs unconfined. The request must carry a `workingDirectory` that is an absolute
-path, and the path lists must hold absolute paths, or it is answered `failed` like any other
-malformed job. The server does not create a missing working directory: a confined job whose working
-directory does not exist fails as an unconfined one does.
+For shared execution, the executor should give each attempt its own directory. Keep other
+attempts' directories outside every path the worker can read, including the server's import
+search path. The executor supplies the trusted paths. A grant on a directory includes its
+subdirectories.
 
-A confined job, and every thread and process it starts, can write only the request's
-`workingDirectory`, `job.jobWorkingDirectory`, the entries of `writablePaths` and `/dev/null`. It
-can read, and run programs from, the system directories (`/usr`, `/lib`, `/bin`, `/etc` and
-similar), the interpreter's directories and `sys.path`, the certificate store, `job.packageDirectory`,
-`job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`, an absolute `job.configPath`, the
-entries of `readablePaths`, and everything it may write. Paths that do not exist are left out, and
-so is any value that is not an absolute path.
-Nothing is taken from the job's variables: a job's own variables are merged into its environment,
-so a path read from there would let a job widen its own access. The interpreter's search path and
-the certificate locations are those of the server process.
+1. Check for `file-confinement` in `GetServerInfo` before sending a job that needs it. Older
+   runtimes can ignore unknown fields. If the capability is missing, choose a suitable server
+   or a dedicated execution environment.
+2. Set `job.confineFileAccess` to true and supply an absolute `workingDirectory`, as in the
+   resumed attempt above. Use `job.readablePaths` and `job.writablePaths` for any additional
+   absolute paths. Grant only what this attempt needs.
+3. Handle `confinement_unavailable` (exit code 78) even after a successful capability check.
+   Worker availability can change between calls. The supervisor refuses before acquiring a
+   worker if the pool lacks the capability. A worker can also refuse during setup. In either
+   case the job code has not run. Keep the confinement requirement on any retry.
 
-A job that does not set `TMPDIR` gets `<workingDirectory>/__uipath/tmp`, which the server creates,
-so that its temporary files fall inside the directory it may write. `uipath_ipc` builds the socket
-path of a named pipe from `TMPDIR` when it connects, so a process the job starts that connects to a
-named pipe by name looks for it under the job's temporary directory.
+The worker probes the host kernel at runtime. It needs Linux [Landlock ABI 3 or later](https://docs.kernel.org/userspace-api/landlock.html#truncating-files)
+to restrict both writes and file truncation. An older or unavailable ABI leaves ordinary jobs
+available. Only a single-threaded, single-use forked worker can advertise this capability.
+Spawned workers, including the fallback in section 7, cannot offer it even with a reuse limit of one.
 
-A confined job has no access to `/proc`, its own entries included, and neither have the processes
-it starts. Listing `/proc` itself in `readablePaths` gives it back: the job then sees the command
-line, `status`, `stat` and the number of open descriptors of other processes in the container. It
-still cannot read their environment, memory, maps, working directory or descriptor targets, which
-the kernel guards. Only `/proc` itself can be listed, and only in `readablePaths`: an entry below
-it, by its own spelling or once symbolic links are resolved, and `/proc` in `writablePaths` are
-answered `failed`.
+Landlock applies to the worker and the threads and child processes it creates. It cannot be
+undone. The worker consumes an early stop before it changes the process. Before applying the
+rules, it removes its own listening socket file while retaining the supervisor's open connection.
+A confined worker cannot take another assignment. The supervisor retires it even on failure.
 
-Only a forked worker confines a job. A thread that exists when the restriction is made is not
-restricted, so the worker must have exactly one thread; the restriction stays in force for the life
-of the process, so the worker must run one job. A forked worker is both; a spawned worker
-is neither, so a server on spawned workers (the model chosen with `UIPATH_SERVER_WORKER_MODEL`, or
-the fallback of section 7) does not list `file-confinement`. A worker that has confined a job is
-never reused. A confined worker removes its own pipe's socket file just before it applies the rule
-set, because closing the listener unlinks that file and the rule set grants no removal there. The
-supervisor's open connection keeps working, and nothing connects to the pipe of a worker after it
-is attached, so the worker shuts down without an error and exits with code 0.
+- **Writable paths** include `workingDirectory`, `job.jobWorkingDirectory`, `job.writablePaths`
+  and `/dev/null`. The job can also read these paths.
+- **Readable paths** include the interpreter directories, executable and absolute `sys.path`
+  entries, the certificate store, system paths such as `/usr`, `/lib`, `/bin` and `/etc`,
+  `job.packageDirectory`, `job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`,
+  an absolute `job.configPath` and `job.readablePaths`. The runtime builds these rules before
+  applying job variables. A variable cannot add a grant.
+- **Temporary files** default to `<workingDirectory>/__uipath/tmp` if the working directory
+  exists and the request has no `TMPDIR`. A supplied `TMPDIR` still needs write access.
+  Clients opening named IPC pipes by name use their own temporary directory to locate them.
+- **Path validation** rejects malformed grants with `failed`. Only `job.readablePaths` may
+  explicitly grant `/proc` itself. Omit it unless the job needs process information. Entries
+  below it are rejected, including resolved symlink targets. Missing paths get no rule.
+  The server does not create a missing working directory.
 
-Where the kernel offers Landlock version 6 or later, the confinement also stops the job from
-sending signals to processes outside its own rule set and from connecting to abstract unix sockets
-outside it. A job that has no such protection from the kernel is confined for files only.
-
-Confinement does not cover the network, connections to unix sockets that have a path in the file
-system (at current kernels), and any platform other than Linux: on Windows and macOS the capability
-is never listed.
-
-A client that asks a server without `file-confinement` gets exit code 78, reason
-`confinement_unavailable` and an `error` text, and the job does not run. The supervisor answers
-this before it takes a worker and without using capacity; a worker that cannot confine (a classic
-inline server, a worker that confined a job already, or a kernel without Landlock) answers it
-itself.
+This capability limits filesystem access. Network access, filesystem socket connections
+and already open descriptors need separate controls. ABI 6 and later also restrict signals
+and abstract Unix socket connections outside the worker's Landlock domain.
 
 ## 5. A job from start to end in the supervised server
 

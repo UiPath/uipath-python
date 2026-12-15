@@ -6,6 +6,7 @@ from typing import Any
 
 from ._server_admission import WORKER_START_FAILED, Admission
 from ._server_confinement import (
+    MIN_LANDLOCK_ABI,
     ConfinementUnavailable,
     confine,
     confinement_paths,
@@ -99,13 +100,11 @@ class PythonRuntimeService(IPythonRuntimeServer):
 
     def _confine(
         self, request: PythonServerRunRequest, environment: dict[str, str]
-    ) -> PythonServerRunJobResult | None:
+    ) -> None:
         if not self._single_use:
-            return _confinement_refused(
+            raise ConfinementUnavailable(
                 "File confinement needs a worker that runs one job only"
             )
-        if self._confined:
-            return _confinement_refused("This worker has confined a job already")
         try:
             if "TMPDIR" not in environment and os.path.isdir(
                 str(request.workingDirectory)
@@ -120,10 +119,9 @@ class PythonRuntimeService(IPythonRuntimeServer):
             if self._before_confine is not None:
                 self._before_confine()
             confine(readable, writable)
-        except (ConfinementUnavailable, OSError) as error:
-            return _confinement_refused(str(error))
+        except OSError as error:
+            raise ConfinementUnavailable(str(error)) from error
         self._confined = True
-        return None
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")
@@ -263,12 +261,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         capabilities = [Capability.COMPLETION_REASON, Capability.TYPED_JOB]
         if _state.job_scope_provider is not None:
             capabilities.append(Capability.JOB_SCOPE)
-        if (
-            self._single_use
-            and not self._confined
-            and landlock_abi() >= 1
-            and thread_count() == 1
-        ):
+        if self._can_confine():
             capabilities.append(Capability.FILE_CONFINEMENT)
         running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(
@@ -279,6 +272,15 @@ class PythonRuntimeService(IPythonRuntimeServer):
             readyWorkers=1 - running,
             capabilities=capabilities,
         )
+
+    def _can_confine(self) -> bool:
+        if not self._single_use or self._confined or landlock_abi() < MIN_LANDLOCK_ABI:
+            return False
+        try:
+            return thread_count() == 1
+        except OSError:
+            # A restricted /proc must not prevent ordinary workers from attaching.
+            return False
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
         error = attempt_error(request)
