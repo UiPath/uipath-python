@@ -10,7 +10,7 @@ from click.testing import CliRunner
 from pytest_httpx import HTTPXMock
 
 from tests.cli.utils.project_details import ProjectDetails
-from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._cli import cli
 from uipath._cli.middlewares import MiddlewareResult
 
@@ -180,7 +180,6 @@ class TestInvoke:
         httpx_mock: HTTPXMock,
         project_details: ProjectDetails,
         job_token_host: FakeJobTokenHost,
-        job_clock: FakeClock,
     ):
         base_url = "https://cloud.uipath.com/organization/tenant"
         monkeypatch.setenv("UIPATH_URL", base_url)
@@ -188,7 +187,6 @@ class TestInvoke:
 
         def current_user(request: httpx.Request) -> httpx.Response:
             bearers.append(request.headers["Authorization"])
-            job_clock.advance(3400)
             workspace = {
                 "PersonalWorskpaceFeedId": "042e669a-c95f-46a3-87b0-9e5a98d7cf8a",
                 "PersonalWorkspace": {"Id": "123"},
@@ -227,8 +225,4 @@ class TestInvoke:
             result = runner.invoke(cli, ["invoke", entrypoint, "{}"])
 
         assert result.exit_code == 0, result.output
-        assert bearers == [
-            f"Bearer {START_TOKEN}",
-            f"Bearer {HOST_TOKEN}",
-            f"Bearer {HOST_TOKEN}",
-        ]
+        assert bearers == [f"Bearer {host_token(n)}" for n in (1, 2, 3)]

@@ -9,7 +9,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from aiohttp.test_utils import TestServer
 from pysignalr.client import SignalRClient
 
-from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
+from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
 from uipath._cli._debug import _bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
 from uipath.runtime import UiPathRuntimeResult, UiPathRuntimeStatus
@@ -329,7 +329,6 @@ async def _eventually(condition: Callable[[], bool]) -> None:
 async def test_a_reconnect_sends_the_jobs_current_token(
     token_hub_url: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
 ) -> None:
     state = _TokenHub()
     bridge = SignalRDebugBridge(
@@ -337,7 +336,6 @@ async def test_a_reconnect_sends_the_jobs_current_token(
     )
     await bridge.connect()
     try:
-        job_clock.advance(3400)
         await state.drop_connection()
         await _eventually(
             lambda: len(state.upgrade_bearers) == 2 and bridge._connected_event.is_set()
@@ -345,38 +343,16 @@ async def test_a_reconnect_sends_the_jobs_current_token(
     finally:
         await bridge.disconnect()
 
-    assert state.negotiate_bearers == [f"Bearer {START_TOKEN}"]
-    assert state.upgrade_bearers == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
-    assert job_token_host.requests == [None]
-
-
-async def test_a_late_connect_sends_the_jobs_current_token(
-    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
-    job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
-) -> None:
-    state = _TokenHub()
-    bridge = SignalRDebugBridge(
-        hub_url=await token_hub_url(state), access_token=START_TOKEN
-    )
-    job_clock.advance(3400)
-    await bridge.connect()
-    try:
-        await _eventually(
-            lambda: len(state.upgrade_bearers) == 1 and bridge._connected_event.is_set()
-        )
-    finally:
-        await bridge.disconnect()
-
-    assert state.negotiate_bearers == [f"Bearer {HOST_TOKEN}"]
-    assert state.upgrade_bearers == [f"Bearer {HOST_TOKEN}"]
-    assert job_token_host.requests == [None]
+    assert state.negotiate_bearers == [f"Bearer {host_token(1)}"]
+    assert state.upgrade_bearers == [
+        f"Bearer {host_token(1)}",
+        f"Bearer {host_token(2)}",
+    ]
 
 
 async def test_each_command_carries_the_jobs_current_token(
     token_hub_url: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
 ) -> None:
     state = _TokenHub()
     bridge = SignalRDebugBridge(
@@ -385,18 +361,19 @@ async def test_each_command_carries_the_jobs_current_token(
     await bridge.connect()
     try:
         await bridge.emit_execution_started()
-        job_clock.advance(3400)
         await bridge.emit_execution_completed(_completed())
     finally:
         await bridge.disconnect()
 
-    assert state.command_bearers == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
+    assert state.command_bearers == [
+        f"Bearer {host_token(2)}",
+        f"Bearer {host_token(3)}",
+    ]
 
 
 async def test_a_reconnect_keeps_the_token_the_hub_issued(
     token_hub_url: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
 ) -> None:
     state = _TokenHub(own_token="hub-token")
     bridge = SignalRDebugBridge(
@@ -404,7 +381,6 @@ async def test_a_reconnect_keeps_the_token_the_hub_issued(
     )
     await bridge.connect()
     try:
-        job_clock.advance(3400)
         await state.drop_connection()
         await _eventually(
             lambda: len(state.upgrade_bearers) == 2 and bridge._connected_event.is_set()
@@ -413,7 +389,7 @@ async def test_a_reconnect_keeps_the_token_the_hub_issued(
     finally:
         await bridge.disconnect()
 
-    assert state.negotiate_bearers == [f"Bearer {START_TOKEN}"]
+    assert state.negotiate_bearers == [f"Bearer {host_token(1)}"]
     assert state.upgrade_bearers == ["Bearer hub-token", "Bearer hub-token"]
     assert state.command_bearers == ["Bearer hub-token"]
-    assert job_token_host.requests == []
+    assert job_token_host.requests == [None]

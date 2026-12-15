@@ -8,14 +8,7 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult
 
-from tests.conftest import (
-    HOST_TOKEN,
-    JOB_START,
-    START_TOKEN,
-    FakeClock,
-    FakeJobTokenHost,
-    jwt_token,
-)
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.platform.common._span_utils import SpanSource, SpanStatus
 from uipath.platform.constants import (
@@ -201,76 +194,60 @@ def test_send_keeps_the_starting_token_when_no_host_is_installed(
     assert exporter.auth_token == "test-token"
 
 
-def test_send_uses_the_starting_token_while_fresh_then_the_hosts_token(
-    job_token_host: FakeJobTokenHost, job_clock: FakeClock
+def test_each_send_uses_the_hosts_answer(
+    job_token_host: FakeJobTokenHost,
 ) -> None:
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
 
     exporter._send_with_retries(_SPANS_URL, [])
-    job_clock.advance(3400)
-    exporter._send_with_retries(_SPANS_URL, [])
     exporter._send_with_retries(_SPANS_URL, [])
 
-    assert job_token_host.requests == [None]
-    assert seen == [
-        f"Bearer {START_TOKEN}",
-        f"Bearer {HOST_TOKEN}",
-        f"Bearer {HOST_TOKEN}",
-    ]
-    assert exporter.auth_token == HOST_TOKEN
-    assert exporter.headers["Authorization"] == f"Bearer {HOST_TOKEN}"
-    assert exporter.http_client.headers["Authorization"] == f"Bearer {HOST_TOKEN}"
+    assert job_token_host.requests == [None, None]
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
+    assert exporter.auth_token == host_token(2)
+    assert exporter.headers["Authorization"] == f"Bearer {host_token(2)}"
+    assert exporter.http_client.headers["Authorization"] == f"Bearer {host_token(2)}"
 
 
-def test_send_keeps_the_hosts_token_when_the_host_fails_near_its_expiry(
-    job_token_host: FakeJobTokenHost, job_clock: FakeClock
+def test_send_keeps_the_last_token_when_the_host_fails(
+    job_token_host: FakeJobTokenHost,
 ) -> None:
-    host_token = jwt_token("host", JOB_START + 3600 + 600)
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    job_clock.advance(3400)
-    job_token_host.answer = lambda scopes: host_token
     exporter._send_with_retries(_SPANS_URL, [])
 
     def fail(scopes: str | None) -> str:
         raise RuntimeError("host unavailable")
 
     job_token_host.answer = fail
-    job_clock.advance(600)
     exporter._send_with_retries(_SPANS_URL, [])
 
-    assert job_token_host.requests == [None, None]
-    assert seen == [f"Bearer {host_token}", f"Bearer {host_token}"]
-    assert exporter.auth_token == host_token
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(1)}"]
+    assert exporter.auth_token == host_token(1)
 
 
-def test_send_keeps_the_hosts_token_once_the_getter_gives_back_the_starting_token(
-    job_token_host: FakeJobTokenHost, job_clock: FakeClock
+def test_send_keeps_the_last_token_once_the_getter_gives_back_the_starting_token(
+    job_token_host: FakeJobTokenHost,
 ) -> None:
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    job_clock.advance(3400)
     exporter._send_with_retries(_SPANS_URL, [])
 
-    # The starting token has expired; the host's token is valid for another hour.
-    job_clock.advance(300)
     job_token_host.uninstall()
     exporter._send_with_retries(_SPANS_URL, [])
 
-    assert seen == [f"Bearer {HOST_TOKEN}", f"Bearer {HOST_TOKEN}"]
-    assert exporter.auth_token == HOST_TOKEN
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(1)}"]
+    assert exporter.auth_token == host_token(1)
 
 
 def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
     monkeypatch: pytest.MonkeyPatch,
     job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
 ) -> None:
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "caller-token")
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    job_clock.advance(3400)
 
     exporter._send_with_retries(_SPANS_URL, [])
 
@@ -278,15 +255,14 @@ def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
     assert seen == ["Bearer caller-token"]
 
 
-def test_a_retry_sends_the_jobs_token_of_that_moment(
-    job_token_host: FakeJobTokenHost, job_clock: FakeClock
+def test_a_retry_sends_the_hosts_answer_of_that_moment(
+    job_token_host: FakeJobTokenHost,
 ) -> None:
     seen: list[str | None] = []
 
     def fail_once(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers.get("Authorization"))
         if len(seen) == 1:
-            job_clock.advance(3400)
             return httpx.Response(503)
         return httpx.Response(200)
 
@@ -301,7 +277,7 @@ def test_a_retry_sends_the_jobs_token_of_that_moment(
         result = exporter._send_with_retries(_SPANS_URL, [])
 
     assert result == SpanExportResult.SUCCESS
-    assert seen == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
 
 
 def test_shutdown_closes_http_client(mock_env_vars):

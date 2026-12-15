@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tests.cli.chat.conftest import SocketIOEndpoint
-from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._cli._chat._bridge import SocketIOChatBridge, get_chat_bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
 from uipath.core.chat import UiPathConversationMessageEvent
@@ -1211,7 +1211,6 @@ class TestConnectFollowsTheJobsToken:
         self,
         monkeypatch: pytest.MonkeyPatch,
         job_token_host: FakeJobTokenHost,
-        job_clock: FakeClock,
         socketio_endpoint: SocketIOEndpoint,
     ) -> None:
         monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
@@ -1225,7 +1224,6 @@ class TestConnectFollowsTheJobsToken:
         client.reconnection_delay = 0
         client.randomization_factor = 0
         try:
-            job_clock.advance(3400)
             await socketio_endpoint.drop()
             await socketio_endpoint.wait_for_connects(2)
         finally:
@@ -1234,7 +1232,7 @@ class TestConnectFollowsTheJobsToken:
             await client.disconnect()
 
         first, reconnect = socketio_endpoint.handshakes
-        assert first["Authorization"] == f"Bearer {START_TOKEN}"
-        assert reconnect["Authorization"] == f"Bearer {HOST_TOKEN}"
+        assert first["Authorization"] == f"Bearer {host_token(1)}"
+        assert reconnect["Authorization"] == f"Bearer {host_token(2)}"
         assert reconnect["X-UiPath-ConversationId"] == "test-conversation-id"
-        assert job_token_host.requests == [None]
+        assert job_token_host.requests == [None, None]

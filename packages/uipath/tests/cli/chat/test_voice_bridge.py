@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tests.cli.chat.conftest import SocketIOEndpoint
-from tests.conftest import HOST_TOKEN, FakeClock, FakeJobTokenHost
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._cli._chat._voice_bridge import (
     VoiceEvent,
     VoiceSessionEndReason,
@@ -242,7 +242,6 @@ class TestGetVoiceBridge:
 async def test_a_session_connects_with_the_jobs_current_token(
     monkeypatch: pytest.MonkeyPatch,
     job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
     socketio_endpoint: SocketIOEndpoint,
 ) -> None:
     monkeypatch.setenv("CAS_WEBSOCKET_HOST", socketio_endpoint.host)
@@ -253,7 +252,6 @@ async def test_a_session_connects_with_the_jobs_current_token(
         conversational_user_id=None,
     )
     session = get_voice_bridge(ctx, AsyncMock())
-    job_clock.advance(3400)
 
     run = asyncio.create_task(session.run())
     await socketio_endpoint.wait_for_connects(1)
@@ -261,6 +259,6 @@ async def test_a_session_connects_with_the_jobs_current_token(
 
     assert await asyncio.wait_for(run, 5) == VoiceSessionEndReason.COMPLETED
     [handshake] = socketio_endpoint.handshakes
-    assert handshake["Authorization"] == f"Bearer {HOST_TOKEN}"
+    assert handshake["Authorization"] == f"Bearer {host_token(1)}"
     assert handshake["X-UiPath-ConversationId"] == "conv-1"
     assert job_token_host.requests == [None]

@@ -3,7 +3,7 @@ import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._cli._utils._context import CliContext
 from uipath._cli._utils._service_base import ServiceCommandBase
 
@@ -16,7 +16,6 @@ def test_service_commands_send_the_jobs_current_token(
     monkeypatch: pytest.MonkeyPatch,
     httpx_mock: HTTPXMock,
     job_token_host: FakeJobTokenHost,
-    job_clock: FakeClock,
 ) -> None:
     monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
     bearers: list[str] = []
@@ -29,10 +28,9 @@ def test_service_commands_send_the_jobs_current_token(
     client = ServiceCommandBase.get_client(_context())
 
     client.api_client.request("GET", "/orchestrator_/odata/Assets")
-    job_clock.advance(3400)
     client.api_client.request("GET", "/orchestrator_/odata/Assets")
 
-    assert bearers == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
+    assert bearers == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
 
 
 def test_outside_a_job_service_commands_send_uipath_access_token_first(

@@ -135,22 +135,15 @@ from uipath.platform.common import get_access_token
 token = get_access_token()
 ```
 
-Async code calls `await get_access_token_async()`. Pass `scopes` as one space-separated string to get a token with those scopes; without it, the token carries the job's default scopes. Calling it before each call is cheap: most calls return the token the job already holds.
+Async code calls `await get_access_token_async()`. Pass `scopes` as one space-separated string to get a token with those scopes; without it, the token carries the job's default scopes.
 
-Everything in the SDK that sends the job's token gets it this way right before it sends: `UiPath()` clients configured from the environment, the trace exporter, the CLI commands, and the conversational, voice and debugging connections each time they connect or reconnect. A token your code reads from the environment and keeps, and a client created with an explicit `secret=`, keep the token they started with until it expires.
+Everything in the SDK that sends the job's token gets it this way right before it sends: `UiPath()` clients configured from the environment, the trace exporter, the CLI commands, and the conversational, voice and debugging connections each time they connect or reconnect. When the call fails, they send the token they had and log a warning. A token your code reads from the environment and keeps, and a client created with an explicit `secret=`, keep the token they started with until it expires.
 
 #### How `get_access_token()` decides
-In a job connected to its host, a call without `scopes` works from the token the job holds, which starts as the token in the environment:
-
-- **The 5-minute rule.** While the held token has more than 5 minutes left, the call returns it without asking the host. In its last 5 minutes, the call asks the host for a new token. Callers at the same moment share one request, and the host's answer becomes the held token.
-- While the held token is still valid, a caller waits for the answer until 2 seconds after the request went out, then gets the held token. The request keeps running, and its answer is held when it arrives. Once the held token has expired, a caller waits up to 30 seconds.
-- The job keeps the held token when the request fails or when the host answers with a token that expires before it, and holds the answer when it has 5 minutes or less left. In each case the next request goes out 30 seconds later. Until then, calls get the held token without asking, even when this machine's clock says it has expired; after a failed request, an expired held token raises instead (see below).
-- A token whose expiry cannot be read counts as valid with 5 minutes or less left: calls keep asking the host for a new one, and get that token while the host fails.
-
-A call with `scopes` asks the host every time, waits up to 30 seconds, and returns the host's token to that caller alone. Outside a job connected to its host, and on a host that does not issue tokens, `get_access_token()` returns the token in the environment and ignores `scopes`.
+In a job connected to its host, each call asks the host for a token with `scopes`, or with the job's default scopes, and returns the host's answer. Outside a job connected to its host, and on a host that does not issue tokens, it returns the token in the environment and ignores `scopes`.
 
 `get_access_token()` raises:
 
 - `SecretMissingError` when there is no host to ask and no token in the environment.
 - `TypeError` when `scopes` is not a string.
-- `TimeoutError` when the host did not answer within 30 seconds, `RuntimeError` when it answered with no token, or the error the host reported. A call without `scopes` raises these only once the held token has expired and the host has failed to issue a new one; for the next 30 seconds, such a call raises `RuntimeError` without asking the host again.
+- `TimeoutError` when the host did not answer within 30 seconds, `RuntimeError` when it answered with no token, or the error the host reported.

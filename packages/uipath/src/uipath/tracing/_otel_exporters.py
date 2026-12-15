@@ -402,7 +402,7 @@ class LlmOpsHttpExporter(SpanExporter):
         if not self._start_token:
             return
         token = follow_job_access_token(self._start_token)
-        # The starting token back means there is no newer one: keep the one held.
+        # The starting token back means the host gave none: keep the last token.
         if token in (self._start_token, self.auth_token):
             return
 
