@@ -155,6 +155,11 @@ class PythonServerRunRequest:
     ``job.organizationId``. The ID overrides must agree with the typed fields.
     Per-service routes (``UIPATH_SERVICE_URL_*``) are host settings. The server
     ignores them in ``userVariables``, even when both IDs are present.
+
+    A request with ``job.confineFileAccess`` requires ``Capability.FILE_CONFINEMENT``.
+    A server that understands this request but cannot confine it refuses with
+    ``EXIT_CODE_REFUSED`` and reason ``confinement_unavailable``. Check the capability
+    before sending a request to an older server.
     """
 
     jobKey: str = ""

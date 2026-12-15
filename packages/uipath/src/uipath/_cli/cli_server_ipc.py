@@ -93,6 +93,37 @@ class PythonRuntimeService(IPythonRuntimeServer):
         self._report_start_failure = report_start_failure
         self._pending: dict[object, PythonServerRunRequest] = {}
         self.runtime_version = self._admission.runtime_version
+        self._single_use = single_use
+        self._before_confine = before_confine
+        self._confined = False
+
+    def _confine(
+        self, request: PythonServerRunRequest, environment: dict[str, str]
+    ) -> PythonServerRunJobResult | None:
+        if not self._single_use:
+            return _confinement_refused(
+                "File confinement needs a worker that runs one job only"
+            )
+        if self._confined:
+            return _confinement_refused("This worker has confined a job already")
+        try:
+            if "TMPDIR" not in environment and os.path.isdir(
+                str(request.workingDirectory)
+            ):
+                temporary = os.path.join(
+                    str(request.workingDirectory), "__uipath", "tmp"
+                )
+                os.makedirs(temporary, exist_ok=True)
+                environment["TMPDIR"] = temporary
+            tempfile.tempdir = None
+            readable, writable = confinement_paths(request)
+            if self._before_confine is not None:
+                self._before_confine()
+            confine(readable, writable)
+        except (ConfinementUnavailable, OSError) as error:
+            return _confinement_refused(str(error))
+        self._confined = True
+        return None
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")

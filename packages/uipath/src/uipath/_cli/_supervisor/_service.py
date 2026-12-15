@@ -250,6 +250,15 @@ class SupervisorService(IPythonRuntimeServer):
             return _failed("streamOutputOverIpc needs a valid jobKey (Guid)")
         if self._closing:
             return _failed("The server is shutting down")
+        if (
+            _confines(request)
+            and Capability.FILE_CONFINEMENT not in self._source.worker_capabilities
+        ):
+            return PythonServerRunJobResult(
+                EXIT_CODE_REFUSED,
+                "File confinement is not available on this server",
+                JobEndReason.CONFINEMENT_UNAVAILABLE,
+            )
         if not self._healthy:
             return PythonServerRunJobResult(
                 EXIT_CODE_BUSY,
@@ -395,7 +404,7 @@ class SupervisorService(IPythonRuntimeServer):
                 result = _failed(
                     f"Shutdown could not confirm worker exit for job {name}"
                 )
-        self._finish(job, clean=clean and not job.killed)
+        self._finish(job, clean=clean and not job.killed and not _confines(job.request))
         return self._with_usage(job, result)
 
     async def _dispatch(

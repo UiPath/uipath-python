@@ -256,6 +256,7 @@ except for `memoryLimitMb` and `runtimeVersion`, which the server consumes direc
 | `governanceCondensedTraces` | `UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces` |
 | `memoryLimitMb` | Positive integer limit in MiB for a supervised job (section 8). |
 | `runtimeVersion` | Runtime label to check on resume (section 5). |
+| `confineFileAccess`, `readablePaths`, `writablePaths` | File confinement and additional path grants (section 4). |
 
 With a typed job, the request's `jobKey` also sets `UIPATH_JOB_KEY`. Missing and empty strings
 set nothing. Governance booleans are written as `true` or `false`.
@@ -271,13 +272,15 @@ set nothing. Governance booleans are written as `true` or `false`.
 | `memory-limit` | The supervisor can apply a sampled private-memory limit (section 8). |
 | `usage` | Worker results include duration and a nullable peak memory measurement. |
 | `job-scope` | Workers report a registered job scope provider. Entry can still fail (section 2). |
+| `file-confinement` | Workers can confine a job to the requested file access rules. |
 
 Inline advertises `completion-reason` and `typed-job`, plus `job-scope` when a provider is
 registered. A supervisor always advertises `completion-reason`, `concurrent-jobs`, `force-stop`,
 `typed-job` and `usage`. It adds `memory-limit` when the memory probe is available.
 
 The supervisor learns worker capabilities through `GetServerInfo` at attachment. It advertises
-`job-scope` when the newest worker and every live ready worker report it. Before the first
+`job-scope` or `file-confinement` when the newest worker and every live ready worker report
+the corresponding capability. Before the first
 worker attaches, the pool reports no worker capabilities.
 
 ### Reasons and exit codes
@@ -293,6 +296,7 @@ worker attaches, the pool reports no worker capabilities.
 | `runtime_mismatch` | 78 (`EXIT_CODE_REFUSED`) | The runtime label requested on resume differs from the server’s label. |
 | `tenant_mismatch` | 78 | Tenant, organization or identity-variable checks failed. |
 | `memory_limit` | 137 (`EXIT_CODE_MEMORY_LIMIT`) | A live job exceeded its sampled memory limit. |
+| `confinement_unavailable` | 78 | The supervisor or worker could not provide the requested file confinement. |
 
 Use `reason` when available. A job that exits with 143 on its own reports `failed`. The same
 code can accompany `stopped` or `killed`, and a crash can share code 137 with `memory_limit`.
@@ -750,6 +754,7 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_server_http.py` | HTTP listener, acknowledgement and request checks. | |
 | `_server_admission.py` | Runtime and tenant checks (`Admission`). | |
 | `_server_job_settings.py` | `job_environment`, `malformed_job` and `identity_variable_error`. | |
+| `_server_confinement.py` | Landlock confinement: `confine`, `confinement_paths`, `landlock_abi`, `thread_count`. | Anything from the job-running code. |
 | `_supervisor/_config.py` | `SupervisorConfig`, defaults, environment variable names. | |
 | `_supervisor/_app.py` | Supervisor entry point, SIGTERM handling, worker factory selection and fallback. | Job-running code. |
 | `_supervisor/_service.py` | `SupervisorService` manages attempts, stopping, results and sampling. | Job-running code. |
