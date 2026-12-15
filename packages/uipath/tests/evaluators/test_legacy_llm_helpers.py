@@ -37,7 +37,7 @@ class TestExtractToolCallResponse:
             {"score": 989898, "justification": "matches perfectly"}
         )
 
-        with pytest.raises(ValueError, match="Invalid score 989898"):
+        with pytest.raises(ValueError, match="Invalid score: expected a finite number"):
             extract_tool_call_response(response, "gemini-2.5-flash")
 
     def test_out_of_range_950_is_rejected(self) -> None:
@@ -45,13 +45,13 @@ class TestExtractToolCallResponse:
         # (the model most likely intended 95).
         response = _make_response({"score": 950, "justification": "equivalent"})
 
-        with pytest.raises(ValueError, match="Invalid score 950"):
+        with pytest.raises(ValueError, match="Invalid score: expected a finite number"):
             extract_tool_call_response(response, "gemini-2.5-flash")
 
     def test_negative_score_is_rejected(self) -> None:
         response = _make_response({"score": -5, "justification": "bad"})
 
-        with pytest.raises(ValueError, match="Invalid score -5"):
+        with pytest.raises(ValueError, match="Invalid score: expected a finite number"):
             extract_tool_call_response(response, "gpt-4o")
 
     @pytest.mark.parametrize("boundary", [0, 100])
