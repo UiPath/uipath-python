@@ -9,6 +9,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from aiohttp.test_utils import TestServer
 from pysignalr.client import SignalRClient
 
+from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
 from uipath._cli._debug import _bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
 from uipath.runtime import UiPathRuntimeResult, UiPathRuntimeStatus
@@ -254,3 +255,165 @@ async def test_a_command_the_hub_rejects_does_not_hold_up_disconnect(
     await bridge.disconnect()
 
     assert loop.time() - started < 5
+
+
+class _TokenHub:
+    """Records the bearer of each request and command, and drops the open connection on demand."""
+
+    def __init__(self, *, own_token: str | None = None) -> None:
+        # With its own token, negotiate redirects the client to connect with that token.
+        self.own_token = own_token
+        self.negotiate_bearers: list[str | None] = []
+        self.upgrade_bearers: list[str | None] = []
+        self.command_bearers: list[str | None] = []
+        self._sockets: list[web.WebSocketResponse] = []
+
+    async def negotiate(self, request: web.Request) -> web.Response:
+        self.negotiate_bearers.append(request.headers.get("Authorization"))
+        if self.own_token:
+            hub_url = request.url.with_path("/hub").with_query(None)
+            return web.json_response(
+                {"url": str(hub_url), "accessToken": self.own_token}
+            )
+        return web.json_response({"connectionId": "conn-1", "negotiateVersion": 0})
+
+    async def websocket(self, request: web.Request) -> web.WebSocketResponse:
+        self.upgrade_bearers.append(request.headers.get("Authorization"))
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self._sockets.append(ws)
+        async for message in ws:
+            if message.type != WSMsgType.TEXT:
+                continue
+            for record in filter(None, message.data.split(RECORD_SEPARATOR)):
+                frame = json.loads(record)
+                if "protocol" in frame:
+                    await ws.send_str("{}" + RECORD_SEPARATOR)
+                elif frame.get("type") == 1:
+                    headers = frame.get("headers") or {}
+                    self.command_bearers.append(headers.get("Authorization"))
+                    completion = {"type": 3, "invocationId": frame["invocationId"]}
+                    await ws.send_str(json.dumps(completion) + RECORD_SEPARATOR)
+        return ws
+
+    async def drop_connection(self) -> None:
+        await self._sockets[-1].close()
+
+
+@pytest.fixture
+async def token_hub_url() -> AsyncIterator[Callable[[_TokenHub], Awaitable[str]]]:
+    servers: list[TestServer] = []
+
+    async def start(state: _TokenHub) -> str:
+        app = web.Application()
+        app.router.add_post("/hub/negotiate", state.negotiate)
+        app.router.add_get("/hub", state.websocket)
+        server = TestServer(app)
+        await server.start_server()
+        servers.append(server)
+        return str(server.make_url("/hub"))
+
+    yield start
+    for server in servers:
+        await server.close()
+
+
+async def _eventually(condition: Callable[[], bool]) -> None:
+    for _ in range(250):
+        if condition():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the condition did not hold within 5 seconds")
+
+
+async def test_a_reconnect_sends_the_jobs_current_token(
+    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    job_token_host: FakeJobTokenHost,
+    job_clock: FakeClock,
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(
+        hub_url=await token_hub_url(state), access_token=START_TOKEN
+    )
+    await bridge.connect()
+    try:
+        job_clock.advance(3400)
+        await state.drop_connection()
+        await _eventually(
+            lambda: len(state.upgrade_bearers) == 2 and bridge._connected_event.is_set()
+        )
+    finally:
+        await bridge.disconnect()
+
+    assert state.negotiate_bearers == [f"Bearer {START_TOKEN}"]
+    assert state.upgrade_bearers == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
+    assert job_token_host.requests == [None]
+
+
+async def test_a_late_connect_sends_the_jobs_current_token(
+    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    job_token_host: FakeJobTokenHost,
+    job_clock: FakeClock,
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(
+        hub_url=await token_hub_url(state), access_token=START_TOKEN
+    )
+    job_clock.advance(3400)
+    await bridge.connect()
+    try:
+        await _eventually(
+            lambda: len(state.upgrade_bearers) == 1 and bridge._connected_event.is_set()
+        )
+    finally:
+        await bridge.disconnect()
+
+    assert state.negotiate_bearers == [f"Bearer {HOST_TOKEN}"]
+    assert state.upgrade_bearers == [f"Bearer {HOST_TOKEN}"]
+    assert job_token_host.requests == [None]
+
+
+async def test_each_command_carries_the_jobs_current_token(
+    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    job_token_host: FakeJobTokenHost,
+    job_clock: FakeClock,
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(
+        hub_url=await token_hub_url(state), access_token=START_TOKEN
+    )
+    await bridge.connect()
+    try:
+        await bridge.emit_execution_started()
+        job_clock.advance(3400)
+        await bridge.emit_execution_completed(_completed())
+    finally:
+        await bridge.disconnect()
+
+    assert state.command_bearers == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
+
+
+async def test_a_reconnect_keeps_the_token_the_hub_issued(
+    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    job_token_host: FakeJobTokenHost,
+    job_clock: FakeClock,
+) -> None:
+    state = _TokenHub(own_token="hub-token")
+    bridge = SignalRDebugBridge(
+        hub_url=await token_hub_url(state), access_token=START_TOKEN
+    )
+    await bridge.connect()
+    try:
+        job_clock.advance(3400)
+        await state.drop_connection()
+        await _eventually(
+            lambda: len(state.upgrade_bearers) == 2 and bridge._connected_event.is_set()
+        )
+        await bridge.emit_execution_started()
+    finally:
+        await bridge.disconnect()
+
+    assert state.negotiate_bearers == [f"Bearer {START_TOKEN}"]
+    assert state.upgrade_bearers == ["Bearer hub-token", "Bearer hub-token"]
+    assert state.command_bearers == ["Bearer hub-token"]
+    assert job_token_host.requests == []

@@ -15,6 +15,7 @@ from rich.tree import Tree
 
 from uipath.core.serialization import serialize_object
 from uipath.core.triggers import UiPathResumeTriggerType
+from uipath.platform.common._job_access_token import follow_job_access_token_async
 from uipath.platform.constants import (
     ENV_BASE_URL,
     ENV_UIPATH_ACCESS_TOKEN,
@@ -505,6 +506,8 @@ class SignalRDebugBridge:
         self.hub_url = hub_url
         self.access_token = access_token
         self.headers = headers or {}
+        self._connection_headers: dict[str, str] = {}
+        self._bearer: str | None = None
         self.state = DebuggerState()
         self._connected_event = asyncio.Event()
         self._resume_event: asyncio.Event | None = None
@@ -513,14 +516,16 @@ class SignalRDebugBridge:
 
     async def connect(self) -> None:
         """Establish SignalR connection."""
-        all_headers = {**self.headers}
-        if self.access_token:
-            all_headers["Authorization"] = f"Bearer {self.access_token}"
+        self._connection_headers = {**self.headers}
+        self._bearer = self._connection_headers.get("Authorization")
+        await self._follow_access_token()
 
         # Lazy import to avoid dependency if not used, improve startup time
         from pysignalr.client import SignalRClient
 
-        self._client = SignalRClient(self.hub_url, headers=all_headers)
+        # pysignalr sends this dict, by reference, with the negotiate request, every
+        # reconnect and every message; its negotiate may put the hub's own bearer in it.
+        self._client = SignalRClient(self.hub_url, headers=self._connection_headers)
 
         # Register event handlers
         self._client.on("Start", self._handle_start)
@@ -778,6 +783,7 @@ class SignalRDebugBridge:
             serialized_data = serialize_object(data)
             data_json = json.dumps(serialized_data)
             arguments: list[Any] = [event_name, data_json]
+            await self._follow_access_token()
             await self._client.send(
                 method="SendCommand",
                 arguments=arguments,
@@ -934,6 +940,17 @@ class SignalRDebugBridge:
         logger.info("SignalR connection closed")
         self._connected_event.clear()
         self._cancel_pending_acknowledgements()
+        # pysignalr awaits this before it reconnects.
+        await self._follow_access_token()
+
+    async def _follow_access_token(self) -> None:
+        """Put the job's current token in the connection's bearer, unless the hub replaced it."""
+        headers = self._connection_headers
+        if not self.access_token or headers.get("Authorization") != self._bearer:
+            return
+        token = await follow_job_access_token_async(self.access_token)
+        self._bearer = f"Bearer {token}"
+        headers["Authorization"] = self._bearer
 
     async def _handle_error(self, error: Any) -> None:
         """Handle SignalR error."""

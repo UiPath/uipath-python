@@ -19,8 +19,6 @@ from typing import Any, Callable
 import click
 from httpx import HTTPError
 
-from uipath.platform.constants import ENV_BASE_URL, ENV_UIPATH_ACCESS_TOKEN
-
 from ...platform.errors import (
     BaseUrlMissingError,
     EnrichedException,
@@ -314,17 +312,15 @@ class ServiceCommandBase:
         Raises:
             click.ClickException: If required environment variables are not set
         """
-        import os
-
         import click
 
         cli_ctx = get_cli_context(ctx)
 
         if cli_ctx._client is None:
             from ...platform._uipath import UiPath
+            from ...platform.common.auth import resolve_config_from_env
 
-            base_url = os.environ.get(ENV_BASE_URL)
-            secret = os.environ.get(ENV_UIPATH_ACCESS_TOKEN)
+            base_url, secret = resolve_config_from_env(None, None)
 
             if not base_url:
                 raise click.ClickException(
@@ -336,10 +332,6 @@ class ServiceCommandBase:
                     "Authentication required. Set the UIPATH_ACCESS_TOKEN environment variable or run 'uipath auth'."
                 )
 
-            cli_ctx._client = UiPath(
-                base_url=base_url,
-                secret=secret,
-                debug=cli_ctx.debug,
-            )
+            cli_ctx._client = UiPath(base_url=base_url, debug=cli_ctx.debug)
 
         return cli_ctx._client

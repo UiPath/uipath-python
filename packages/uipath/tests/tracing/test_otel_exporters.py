@@ -261,6 +261,32 @@ def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
     assert seen == ["Bearer caller-token"]
 
 
+def test_a_retry_sends_the_jobs_token_of_that_moment(
+    job_token_host: FakeJobTokenHost, job_clock: FakeClock
+) -> None:
+    seen: list[str | None] = []
+
+    def fail_once(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("Authorization"))
+        if len(seen) == 1:
+            job_clock.advance(3400)
+            return httpx.Response(503)
+        return httpx.Response(200)
+
+    exporter = LlmOpsHttpExporter()
+    exporter.http_client.close()
+    exporter.http_client = httpx.Client(
+        **get_httpx_client_kwargs(headers=exporter.headers),
+        transport=httpx.MockTransport(fail_once),
+    )
+
+    with patch("uipath.tracing._otel_exporters.time.sleep"):
+        result = exporter._send_with_retries(_SPANS_URL, [])
+
+    assert result == SpanExportResult.SUCCESS
+    assert seen == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
+
+
 def test_shutdown_closes_http_client(mock_env_vars):
     with patch("uipath.tracing._otel_exporters.httpx.Client") as mock_client_class:
         mock_client = MagicMock()

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
 from uipath._cli._chat._voice_bridge import (
     VoiceSessionEndReason,
     VoiceToolCallSession,
@@ -233,3 +234,46 @@ class TestGetVoiceBridge:
         bridge = get_voice_bridge(ctx, AsyncMock())
 
         assert "X-UiPath-Internal-ConversationalUserId" not in bridge._headers
+
+
+async def test_a_reconnect_sends_the_jobs_current_token(
+    monkeypatch: pytest.MonkeyPatch,
+    job_token_host: FakeJobTokenHost,
+    job_clock: FakeClock,
+) -> None:
+    from unittest.mock import patch
+
+    from socketio import AsyncClient  # type: ignore[import-untyped]
+
+    monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com")
+    monkeypatch.delenv("CAS_WEBSOCKET_HOST", raising=False)
+    ctx = MagicMock(conversation_id="conv-1", tenant_id="t", org_id="o")
+    session = get_voice_bridge(ctx, AsyncMock())
+    seen: dict[str, Any] = {}
+
+    class FakeClient:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def on(self, event: str, handler: Any) -> None:
+            pass
+
+        async def connect(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+            session._end_session(VoiceSessionEndReason.COMPLETED)
+
+        async def disconnect(self) -> None:
+            pass
+
+    with patch("socketio.AsyncClient", FakeClient):
+        assert await session.run() == VoiceSessionEndReason.COMPLETED
+
+    # The headers python-socketio sends on a connect, then on a later reconnect.
+    first = await AsyncClient()._get_real_value(seen["headers"])
+    job_clock.advance(3400)
+    reconnect = await AsyncClient()._get_real_value(seen["headers"])
+
+    assert first["Authorization"] == f"Bearer {START_TOKEN}"
+    assert reconnect["Authorization"] == f"Bearer {HOST_TOKEN}"
+    assert reconnect["X-UiPath-ConversationId"] == "conv-1"
+    assert job_token_host.requests == [None]
