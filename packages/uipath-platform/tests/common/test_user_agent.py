@@ -19,11 +19,24 @@ def fresh_cache() -> Iterator[None]:
 
 
 def site_packages(root: Path, *folders: str) -> str:
-    """Make a folder holding the given dist-info folders, and return its path."""
+    """Make a folder holding the given dist-info folders, and return its path.
+
+    Each dist-info folder whose name splits into a name and a version gets a
+    METADATA file that says so, as an installer writes it.
+    """
     root.mkdir(parents=True, exist_ok=True)
     for folder in folders:
         (root / folder).mkdir()
+        name, _, version = folder.removesuffix(".dist-info").partition("-")
+        if version:
+            (root / folder / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+            )
     return str(root)
+
+
+def not_called(name: str) -> str:
+    raise AssertionError(f"read the metadata of {name}")
 
 
 def test_reads_the_versions_from_the_dist_info_names(
@@ -40,6 +53,7 @@ def test_reads_the_versions_from_the_dist_info_names(
         "uipath_platform",
     )
     monkeypatch.setattr(sys, "path", [path])
+    monkeypatch.setattr(importlib.metadata, "version", not_called)
 
     assert user_agent_value("DocumentsService.extract") == (
         f"{PREFIX}/2.15.17 uipath-core/0.5.6 uipath-langchain/0.9.1 uipath-platform/0.3.41"
@@ -61,19 +75,48 @@ def test_the_first_path_with_a_package_wins(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("folders", "expected"),
+    "versions",
     [
-        (["uipath-2.15.9.dist-info", "uipath-2.15.17.dist-info"], "2.15.17"),
-        (["uipath-2.16.0rc1.dist-info", "uipath-2.16.0.dist-info"], "2.16.0"),
-        (["uipath-2.16.0.dist-info", "uipath-2.16.0rc1.dist-info"], "2.16.0"),
+        ("2.15.9", "2.15.17"),
+        ("2.16.0", "2.16.0.post1"),
+        ("2.16.0rc1", "2.16.0rc2"),
+        ("2.16.0rc1", "2.16.0"),
     ],
 )
-def test_the_highest_version_wins_within_one_path(
-    tmp_path: Path, folders: list[str], expected: str
+def test_two_folders_of_a_package_take_the_version_python_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, versions: tuple[str, str]
 ) -> None:
-    path = site_packages(tmp_path, *folders)
+    path = site_packages(
+        tmp_path,
+        *(f"uipath_platform-{version}.dist-info" for version in versions),
+        "uipath_core-0.5.6.dist-info",
+    )
+    monkeypatch.setattr(sys, "path", [path])
 
-    assert _user_agent._uipath_dist_infos([path]) == {"uipath": expected}
+    found = _user_agent._uipath_dist_infos([path])
+
+    assert found == {
+        "uipath-platform": importlib.metadata.version("uipath-platform"),
+        "uipath-core": "0.5.6",
+    }
+    assert found["uipath-platform"] in versions
+
+
+def test_leaves_out_a_package_with_two_folders_and_no_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def not_installed(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    path = site_packages(
+        tmp_path,
+        "uipath_platform-0.3.40.dist-info",
+        "uipath_platform-0.3.41.dist-info",
+        "uipath_core-0.5.6.dist-info",
+    )
+    monkeypatch.setattr(importlib.metadata, "version", not_installed)
+
+    assert _user_agent._uipath_dist_infos([path]) == {"uipath-core": "0.5.6"}
 
 
 def test_skips_paths_it_cannot_list(tmp_path: Path) -> None:
