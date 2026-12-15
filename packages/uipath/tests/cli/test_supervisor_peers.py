@@ -500,16 +500,23 @@ async def test_process_scan_runs_off_loop_and_ownership_is_checked_on_loop(
     assert calls == [123]
 
 
-@linux_only
 async def test_a_child_reaped_during_the_scan_does_not_interrupt_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if sys.platform != "linux":
+        pytest.skip("nonblocking waitpid is used only on Linux")
+    loop_thread = threading.get_ident()
+
     def wait(pid: int, flags: int) -> tuple[int, int]:
+        assert threading.get_ident() == loop_thread
+        assert flags == os.WNOHANG
         if pid == 101:
             raise ChildProcessError
+        if pid == 102:
+            return 0, 0
         return pid, 0
 
-    monkeypatch.setattr(_peers, "_ended_children", lambda: [101, 102])
+    monkeypatch.setattr(_peers, "_ended_children", lambda: [101, 102, 103])
     monkeypatch.setattr(os, "waitpid", wait)
     assert await _peers.reap_adopted(lambda pid: False) == 1
 

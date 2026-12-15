@@ -115,22 +115,32 @@ async def reap_adopted(own: Callable[[int], bool]) -> int:
     Returns:
         The number of adopted processes reaped.
     """
-    if sys.platform != "linux":
-        return 0
-    # Reading every process can be slow. Once back on the event loop, check
-    # ownership and wait without yielding between those two operations.
-    candidates = await asyncio.to_thread(_ended_children)
-    reaped = 0
-    for pid in candidates:
-        if own(pid):
-            continue
-        try:
-            done, _ = os.waitpid(pid, os.WNOHANG)
-        except OSError:
-            continue
-        if done == pid:
-            reaped += 1
-    return reaped
+    if sys.platform == "linux":
+        candidates = await asyncio.to_thread(_ended_children)
+        return _reap_exited_orphans(candidates, own)
+    return 0
+
+
+if sys.platform == "linux":
+
+    def _reap_exited_orphans(candidates: list[int], own: Callable[[int], bool]) -> int:
+        """Check ownership and collect exit statuses in one event-loop turn.
+
+        The supervisor can register workers while the process scan runs. Keep the
+        registry check next to waitpid and use WNOHANG so neither step can suspend
+        this task or block on a child that is still running.
+        """
+        reaped = 0
+        for pid in candidates:
+            if own(pid):
+                continue
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except OSError:
+                continue
+            if done == pid:
+                reaped += 1
+        return reaped
 
 
 class PeerCheckedTransport(ServerTransport):
