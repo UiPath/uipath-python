@@ -3,9 +3,12 @@
 import asyncio
 import base64
 import json
+import logging
+import os
+import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,7 +21,6 @@ from pytest_httpx import HTTPXMock
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.common import (
     _job_access_token,
-    _token_renewal,
     get_access_token,
     get_access_token_async,
 )
@@ -75,6 +77,9 @@ class HostError(Exception):
         self.type_name = type_name
 
 
+_hosts: list["FakeHost"] = []
+
+
 @dataclass
 class FakeHost:
     """A job's host: answers each token request with ``answer(scopes)``, or leaves it pending when ``silent``."""
@@ -83,6 +88,9 @@ class FakeHost:
     silent: bool = False
     requests: list[str | None] = field(default_factory=list)
     pending: list["Future[Any]"] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        _hosts.append(self)
 
     def request(self, scopes: str | None) -> "Future[Any]":
         self.requests.append(scopes)
@@ -124,18 +132,42 @@ def _carries(raised: object, error: Exception) -> bool:
     )
 
 
-def _hold_until_all_wait(monkeypatch: pytest.MonkeyPatch, callers: int) -> list[Any]:
-    """Hold each caller that waits on a host request until ``callers`` of them wait; returns them."""
-    waiting: list[Any] = []
-    outcome = _job_access_token._outcome
+def _count_joins(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Record each default-scope caller that joins a request to the host."""
+    joined: list[Any] = []
+    join = _job_access_token._join_default
 
-    def after_all_wait(pending: Any) -> Any:
-        waiting.append(pending)
-        _wait_until(lambda: len(waiting) >= callers)
-        return outcome(pending)
+    def counted(source: Any) -> Any:
+        place = join(source)
+        if isinstance(place, _job_access_token._Joined):
+            joined.append(place)
+        return place
 
-    monkeypatch.setattr(_job_access_token, "_outcome", after_all_wait)
-    return waiting
+    monkeypatch.setattr(_job_access_token, "_join_default", counted)
+    return joined
+
+
+def _in_thread(call: Callable[[], Any]) -> Callable[[], Any]:
+    """Run ``call`` in a thread; the returned function joins it and returns or raises its outcome."""
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as e:
+            outcome.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+
+    def result() -> Any:
+        thread.join(timeout=5)
+        assert outcome, "the call did not return"
+        if isinstance(outcome[0], BaseException):
+            raise outcome[0]
+        return outcome[0]
+
+    return result
 
 
 @dataclass
@@ -155,25 +187,40 @@ class FakeClock:
         self.wall += seconds
         self.mono += seconds
 
+    def wait_settled(self, pending: Any, until: float) -> bool:
+        """A caller's wait for a request, ended by its answer or by this clock reaching ``until``."""
+        deadline = time.monotonic() + 5
+        while not pending.settled.is_set():
+            if self.mono >= until:
+                return False
+            assert time.monotonic() < deadline, "still waiting on the fake clock"
+            time.sleep(0.001)
+        return True
+
 
 @pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     clock = FakeClock()
     monkeypatch.setattr(_job_access_token, "time", clock)
+    monkeypatch.setattr(_job_access_token, "_wait_settled", clock.wait_settled)
     return clock
 
 
 @pytest.fixture(autouse=True)
-def no_job(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start with no host, no renewal and no token; undo any host a test installs."""
+def no_job(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Start with no host and no token; undo any host a test installs."""
     monkeypatch.setattr(_job_access_token, "_source", None)
-    monkeypatch.setattr(_token_renewal, "_running", 0)
     for name in (
         ENV_JOB_KEY,
         ENV_UIPATH_ACCESS_TOKEN,
         ENV_UNATTENDED_USER_ACCESS_TOKEN,
     ):
         monkeypatch.delenv(name, raising=False)
+    yield
+    for host in _hosts:
+        for future in host.pending:
+            future.cancel()
+    _hosts.clear()
 
 
 StartJob = Callable[..., FakeHost]
@@ -376,38 +423,54 @@ class TestTheHeldToken:
         assert raised.value.__cause__ is error
         assert host.requests == [None]
 
-    def test_an_answer_that_expires_in_its_own_quiet_period_raises_with_no_cause(
+    def test_an_answer_that_expires_before_the_held_token_leaves_it_held_for_30_seconds(
+        self, ask: Ask, start_job: StartJob, clock: FakeClock
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(lambda scopes: _jwt("host", NOW + 20)))
+
+        assert ask() == START_TOKEN
+        clock.advance(29)
+        assert ask() == START_TOKEN
+        assert host.requests == [None]
+        clock.advance(1)
+        assert ask() == START_TOKEN
+        assert host.requests == [None, None]
+
+    def test_an_answer_that_expires_with_the_held_token_replaces_it(
+        self, ask: Ask, start_job: StartJob
+    ) -> None:
+        same_expiry = _jwt("host", NOW + 200)
+        start_job(START_TOKEN, FakeHost(lambda scopes: same_expiry))
+
+        assert ask() == same_expiry
+
+    def test_an_answer_is_returned_through_its_quiet_period_even_once_it_expired(
         self, ask: Ask, start_job: StartJob, clock: FakeClock
     ) -> None:
         short = _jwt("host", NOW + 20)
-        host = start_job(START_TOKEN, FakeHost(lambda scopes: short))
+        host = start_job(EXPIRED_START_TOKEN, FakeHost(lambda scopes: short))
 
         assert ask() == short
         clock.advance(25)
-        with pytest.raises(RuntimeError) as raised:
-            ask()
-
-        assert str(raised.value) == EXPIRED
-        assert raised.value.__cause__ is None
+        assert ask() == short
         assert host.requests == [None]
+        clock.advance(5)
+        assert ask() == short
+        assert host.requests == [None, None]
 
-    def test_a_failure_is_forgotten_once_the_host_answers_so_a_later_expired_error_has_no_cause(
+    def test_once_the_host_answers_after_a_failure_its_quiet_period_returns_the_held_token(
         self, ask: Ask, start_job: StartJob, clock: FakeClock
     ) -> None:
         error = HostError("System.UnauthorizedAccessException")
         host = start_job(START_TOKEN, FakeHost(_raise(error)))
         assert ask() == START_TOKEN
         clock.advance(30)
-        short = _jwt("host", clock.wall + 20)
-        host.answer = lambda scopes: short
-        assert ask() == short
+        answer = _jwt("host", NOW + 250)
+        host.answer = lambda scopes: answer
+        assert ask() == answer
 
-        clock.advance(25)
-        with pytest.raises(RuntimeError) as raised:
-            ask()
-
-        assert str(raised.value) == EXPIRED
-        assert raised.value.__cause__ is None
+        clock.wall += 300
+        assert ask() == answer
         assert host.requests == [None, None]
 
     def test_an_expired_token_with_the_host_down_raises_the_hosts_error_until_the_host_is_back(
@@ -437,16 +500,18 @@ class TestTheHeldToken:
         assert [ask(), ask()] == [HOST_TOKEN, HOST_TOKEN]
         assert host.requests == [None]
 
-    def test_a_starting_token_without_exp_is_not_returned_when_the_host_fails(
-        self, ask: Ask, start_job: StartJob
+    def test_a_starting_token_without_exp_is_returned_while_the_host_fails(
+        self, ask: Ask, start_job: StartJob, clock: FakeClock
     ) -> None:
-        error = ConnectionError("gone")
-        start_job("opaque-start-token", FakeHost(_raise(error)))
+        host = start_job(
+            "opaque-start-token", FakeHost(_raise(ConnectionError("gone")))
+        )
 
-        with pytest.raises(ConnectionError) as raised:
-            ask()
-
-        assert _carries(raised.value, error)
+        assert [ask(), ask()] == ["opaque-start-token"] * 2
+        assert host.requests == [None]
+        clock.advance(30)
+        assert ask() == "opaque-start-token"
+        assert host.requests == [None, None]
 
     def test_an_answer_without_exp_is_returned_and_the_next_call_asks_again(
         self, ask: Ask, start_job: StartJob
@@ -490,6 +555,221 @@ class TestTheHeldToken:
         monkeypatch.setattr(to_thread, "run_sync", no_thread)
 
         assert asyncio.run(get_access_token_async()) == FRESH_START_TOKEN
+
+    def test_the_async_twin_asks_the_host_under_trio(self, host: FakeHost) -> None:
+        assert anyio.run(get_access_token_async, backend="trio") == HOST_TOKEN
+        assert host.requests == [None]
+
+
+class TestTheTwoClocks:
+    """The token's ``exp`` is read against the wall clock; the waits and the quiet period run on the monotonic one."""
+
+    def test_moving_only_the_wall_clock_into_the_last_5_minutes_asks_the_host(
+        self, ask: Ask, start_job: StartJob, clock: FakeClock
+    ) -> None:
+        host = start_job(FRESH_START_TOKEN)
+
+        clock.wall += 3300
+        assert ask() == HOST_TOKEN
+        assert host.requests == [None]
+
+    def test_moving_only_the_monotonic_clock_keeps_a_fresh_token_fresh(
+        self, ask: Ask, start_job: StartJob, clock: FakeClock
+    ) -> None:
+        host = start_job(FRESH_START_TOKEN)
+
+        clock.mono += 10_000
+        assert ask() == FRESH_START_TOKEN
+        assert host.requests == []
+
+    def test_the_quiet_period_after_a_failure_ends_only_on_the_monotonic_clock(
+        self, ask: Ask, start_job: StartJob, clock: FakeClock
+    ) -> None:
+        error = HostError("System.UnauthorizedAccessException")
+        host = start_job(START_TOKEN, FakeHost(_raise(error)))
+        assert ask() == START_TOKEN
+
+        clock.wall += 3600
+        with pytest.raises(RuntimeError) as raised:
+            ask()
+        assert str(raised.value) == EXPIRED
+        assert raised.value.__cause__ is error
+        assert host.requests == [None]
+        clock.mono += 30
+        with pytest.raises(HostError):
+            ask()
+        assert host.requests == [None, None]
+
+
+class TestASlowHost:
+    """While the held token has not expired, callers wait for the host at most 2 seconds after the request was sent."""
+
+    def test_an_answer_just_before_2_seconds_is_returned(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(1.999)
+        host.pending[0].set_result(HOST_TOKEN)
+
+        assert result() == HOST_TOKEN
+
+    def test_at_2_seconds_the_held_token_is_returned_and_a_later_answer_is_held(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(2)
+        assert result() == START_TOKEN
+        assert not host.pending[0].done()
+
+        host.pending[0].set_result(HOST_TOKEN)
+        assert ask() == HOST_TOKEN
+        assert host.requests == [None]
+
+    def test_a_caller_that_joins_after_2_seconds_gets_the_held_token_at_once(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+        first = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(2)
+        assert first() == START_TOKEN
+
+        assert ask() == START_TOKEN
+        assert host.requests == [None]
+        assert not host.pending[0].done()
+
+    def test_the_2_seconds_count_from_when_the_request_was_sent(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+        first = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(1.5)
+        second = _in_thread(ask)
+        _wait_until(lambda: len(joined) == 2)
+
+        clock.advance(0.5)
+
+        assert [first(), second()] == [START_TOKEN] * 2
+        assert host.requests == [None]
+
+    def test_a_held_token_without_exp_is_returned_at_2_seconds(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        start_job("opaque-start-token", FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(2)
+
+        assert result() == "opaque-start-token"
+
+    def test_with_the_held_token_expired_the_caller_waits_past_2_seconds(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        host = start_job(EXPIRED_START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(29)
+        host.pending[0].set_result(HOST_TOKEN)
+
+        assert result() == HOST_TOKEN
+
+    def test_a_failure_after_the_callers_left_starts_the_quiet_period(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(2)
+        assert result() == START_TOKEN
+
+        host.pending[0].set_exception(HostError("System.UnauthorizedAccessException"))
+        clock.advance(29)
+        assert ask() == START_TOKEN
+        assert host.requests == [None]
+        host.silent = False
+        clock.advance(1)
+        assert ask() == HOST_TOKEN
+        assert host.requests == [None, None]
+
+    def test_a_request_nobody_waits_on_is_cancelled_at_its_deadline(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(_job_access_token, "_REQUEST_TIMEOUT_S", 0.3)
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+        clock.advance(2)
+        assert result() == START_TOKEN
+
+        _wait_until(lambda: host.pending[0].cancelled())
+        assert ask() == START_TOKEN
+        assert host.requests == [None]
+
+    def test_waiting_async_callers_leave_the_shared_thread_pool_free(
+        self, start_job: StartJob, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+
+        async def scenario() -> list[str]:
+            tasks = [asyncio.create_task(get_access_token_async()) for _ in range(50)]
+            await asyncio.to_thread(_wait_until, lambda: len(joined) == 50)
+            assert to_thread.current_default_thread_limiter().total_tokens < 50
+            free = await asyncio.wait_for(to_thread.run_sync(lambda: "free"), 5)
+            host.pending[0].set_result(HOST_TOKEN)
+            return [free, *await asyncio.gather(*tasks)]
+
+        assert asyncio.run(scenario()) == ["free", *[HOST_TOKEN] * 50]
+        assert host.requests == [None]
 
 
 class TestScopedCalls:
@@ -620,7 +900,7 @@ class TestAHostThatDoesNotAnswerInTime:
         with pytest.raises(TimeoutError):
             ask()
 
-        assert host.pending[0].cancelled()
+        _wait_until(lambda: host.pending[0].cancelled())
 
     def test_the_held_token_is_returned_and_the_host_asked_again_after_30_seconds(
         self, ask: Ask, start_job: StartJob, clock: FakeClock
@@ -631,7 +911,7 @@ class TestAHostThatDoesNotAnswerInTime:
         clock.advance(29)
         assert ask() == START_TOKEN
         assert host.requests == [None]
-        assert host.pending[0].cancelled()
+        _wait_until(lambda: host.pending[0].cancelled())
         clock.advance(1)
         assert ask() == START_TOKEN
         assert host.requests == [None, None]
@@ -650,9 +930,9 @@ def _three_threads_and_three_tasks(
 ) -> list[str | BaseException]:
     """What a default call returns or raises in three threads and three tasks.
 
-    ``settle`` runs once all six wait on the host.
+    ``settle`` runs once all six joined the request to the host.
     """
-    waiting = _hold_until_all_wait(monkeypatch, 6)
+    joined = _count_joins(monkeypatch)
     from_threads: list[str | BaseException] = []
 
     def caller() -> None:
@@ -667,7 +947,7 @@ def _three_threads_and_three_tasks(
         tasks = [asyncio.create_task(get_access_token_async()) for _ in range(3)]
         for thread in threads:
             thread.start()
-        await asyncio.to_thread(_wait_until, lambda: len(waiting) == 6)
+        await asyncio.to_thread(_wait_until, lambda: len(joined) == 6)
         settle()
         return list(await asyncio.gather(*tasks, return_exceptions=True))
 
@@ -682,9 +962,9 @@ def _a_default_call_and_one_made_while_its_request_is_out(
 ) -> list[str | None]:
     """What a default call returns, then a call with ``scopes`` made while its request is out.
 
-    The host answers once both wait on a request.
+    The host answers once the later call sent its own request or joined the default one.
     """
-    waiting = _hold_until_all_wait(monkeypatch, 2)
+    joined = _count_joins(monkeypatch)
     answers: list[str | None] = [None, None]
 
     def call(index: int, *args: str) -> None:
@@ -693,9 +973,9 @@ def _a_default_call_and_one_made_while_its_request_is_out(
     default = threading.Thread(target=call, args=(0,))
     later = threading.Thread(target=call, args=(1, scopes))
     default.start()
-    _wait_until(lambda: host.pending)
+    _wait_until(lambda: joined)
     later.start()
-    _wait_until(lambda: len(waiting) == 2)
+    _wait_until(lambda: len(host.pending) == 2 or len(joined) == 2)
     host.answer_pending()
     for thread in (default, later):
         thread.join(timeout=5)
@@ -742,15 +1022,29 @@ class TestConcurrentCallers:
         assert error.__traceback__ is None, "each caller raised its own copy"
         assert host.requests == [None]
 
-    def test_callers_that_share_a_request_share_its_timeout(
-        self, start_job: StartJob, monkeypatch: pytest.MonkeyPatch
+    def test_callers_that_join_a_request_late_share_its_30_second_deadline(
+        self, start_job: StartJob, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(_job_access_token, "_REQUEST_TIMEOUT_S", 0.05)
-        host = start_job(EXPIRED_START_TOKEN, FakeHost(silent=True))
+        host = start_job(START_TOKEN, FakeHost(silent=True))
+        joined = _count_joins(monkeypatch)
+        first = _in_thread(get_access_token)
+        _wait_until(lambda: joined)
+        clock.advance(2)
+        assert first() == START_TOKEN
+        clock.wall += 300
+        clock.mono += 18
 
-        outcomes = _three_threads_and_three_tasks(monkeypatch, lambda: None)
+        late = [
+            _in_thread(get_access_token),
+            _in_thread(get_access_token),
+            _in_thread(lambda: asyncio.run(get_access_token_async())),
+        ]
+        _wait_until(lambda: len(joined) == 4)
+        clock.mono += 10
 
-        assert [type(outcome) for outcome in outcomes] == [TimeoutError] * 6
+        for result in late:
+            with pytest.raises(TimeoutError):
+                result()
         assert host.requests == [None]
         assert host.pending[0].cancelled()
 
@@ -788,16 +1082,16 @@ class TestConcurrentCallers:
         self, start_job: StartJob, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         host = start_job(START_TOKEN, FakeHost(silent=True))
-        waiting = _hold_until_all_wait(monkeypatch, 2)
+        joined = _count_joins(monkeypatch)
 
         async def scenario() -> str:
             first = asyncio.create_task(get_access_token_async())
-            await asyncio.to_thread(_wait_until, lambda: waiting)
+            await asyncio.to_thread(_wait_until, lambda: joined)
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await first
             second = asyncio.create_task(get_access_token_async())
-            await asyncio.to_thread(_wait_until, lambda: len(waiting) == 2)
+            await asyncio.to_thread(_wait_until, lambda: len(joined) == 2)
             host.pending[0].set_result(HOST_TOKEN)
             return await second
 
@@ -869,6 +1163,128 @@ class TestWhichHostIsAsked:
         assert old.requests == []
 
 
+def _logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == _job_access_token.__name__
+    ]
+
+
+class TestWhatTheJobLogs:
+    @pytest.fixture(autouse=True)
+    def capture(self, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level(logging.DEBUG, logger=_job_access_token.__name__)
+
+    def test_each_streak_of_failures_logs_one_warning_and_the_answer_ending_it_logs_info(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        clock: FakeClock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        failing = _raise(HostError("System.UnauthorizedAccessException"))
+        host = start_job(START_TOKEN, FakeHost(failing))
+        for _ in range(3):
+            assert ask() == START_TOKEN
+            clock.advance(30)
+        host.answer = lambda scopes: HOST_TOKEN
+        assert ask() == HOST_TOKEN
+        clock.advance(3300)
+        host.answer = _raise(TimeoutError("slow"))
+        assert ask() == HOST_TOKEN
+
+        assert _logged(caplog) == [
+            (
+                logging.WARNING,
+                "The job's host did not issue an access token (HostError: "
+                "System.UnauthorizedAccessException). Asking again in 30 seconds; "
+                "further failures are not logged until it issues one.",
+            ),
+            (logging.INFO, "The job's host issues access tokens again."),
+            (
+                logging.WARNING,
+                "The job's host did not issue an access token (TimeoutError: slow). "
+                "Asking again in 30 seconds; further failures are not logged until it "
+                "issues one.",
+            ),
+        ]
+        assert host.requests == [None] * 5
+        assert not any(token in caplog.text for token in (START_TOKEN, HOST_TOKEN))
+
+    @pytest.mark.parametrize("scopes", [None, "OR.Jobs"])
+    def test_a_host_that_cannot_issue_tokens_is_logged_once_at_info(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        caplog: pytest.LogCaptureFixture,
+        scopes: str | None,
+    ) -> None:
+        start_job(
+            START_TOKEN, FakeHost(_raise(HostError("System.NotSupportedException")))
+        )
+
+        assert [ask(scopes), ask(), ask("OR.Assets")] == [START_TOKEN] * 3
+
+        assert _logged(caplog) == [
+            (
+                logging.INFO,
+                "The job's host cannot issue access tokens "
+                "(System.NotSupportedException); the job uses the token in its "
+                "environment.",
+            )
+        ]
+
+    def test_a_failure_after_the_job_uninstalled_its_host_is_not_logged(
+        self, job_env: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        old = FakeHost(silent=True)
+        uninstall = install_job_access_token(JOB_KEY, old.request)
+        result = _in_thread(get_access_token)
+        _wait_until(lambda: old.pending)
+
+        uninstall()
+        old.pending[0].set_exception(ConnectionError("gone"))
+
+        assert result() == START_TOKEN
+        assert _logged(caplog) == []
+
+
+class TestAForkedChild:
+    def test_forgets_the_host_and_answers_from_its_environment(
+        self, ask: Ask, host: FakeHost, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        held_by_another_thread = _job_access_token._source_lock
+        monkeypatch.setattr(_job_access_token, "_source_lock", held_by_another_thread)
+        held_by_another_thread.acquire()
+        try:
+            _job_access_token._forget_in_forked_child()
+
+            assert ask() == START_TOKEN
+            assert not _job_access_token._source_lock.locked()
+        finally:
+            held_by_another_thread.release()
+        assert host.requests == []
+
+    def test_a_real_fork_answers_from_its_environment(self, host: FakeHost) -> None:
+        if sys.platform == "win32":
+            pytest.skip("Windows has no fork")
+        read, write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.write(write, get_access_token().encode())
+            finally:
+                os._exit(0)
+        os.close(write)
+        with os.fdopen(read, "rb") as from_child:
+            answer = from_child.read().decode()
+        os.waitpid(pid, 0)
+
+        assert answer == START_TOKEN
+        assert host.requests == []
+
+
 class TestFollowJobAccessToken:
     def test_a_fresh_starting_token_is_kept_without_asking(
         self, follow: Follow, start_job: StartJob
@@ -932,7 +1348,7 @@ class TestFollowJobAccessToken:
         host = start_job(EXPIRED_START_TOKEN, FakeHost(silent=True))
 
         assert follow(EXPIRED_START_TOKEN) == EXPIRED_START_TOKEN
-        assert host.pending[0].cancelled()
+        _wait_until(lambda: host.pending[0].cancelled())
 
     def test_in_the_quiet_period_after_a_failure_the_hosts_held_token_replaces_the_starting_token(
         self, follow: Follow, host: FakeHost, clock: FakeClock
@@ -1007,7 +1423,6 @@ class TestClientFromTheJobsEnvironment:
 
         assert _sent_auth(httpx_mock) == [f"Bearer {HOST_TOKEN}"] * 2
         assert host.requests == [None]
-        assert job_config.secret == START_TOKEN
 
     @pytest.mark.anyio
     async def test_a_failed_request_sends_the_starting_token(
@@ -1096,39 +1511,6 @@ class TestClientFromTheJobsEnvironment:
         assert _sent_auth(httpx_mock) == [f"Bearer {START_TOKEN}"] * 2
         assert host.requests == []
 
-    @pytest.mark.anyio
-    async def test_while_an_older_release_renews_the_environment_it_is_reread_and_the_host_is_not_asked(
-        self,
-        httpx_mock: HTTPXMock,
-        host: FakeHost,
-        job_config: UiPathApiConfig,
-        execution_context: UiPathExecutionContext,
-        url: str,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from uipath.platform.common._token_renewal import (
-            set_token_renewal_running,
-            token_renewal_running,
-        )
-
-        httpx_mock.add_response(url=url, json={})
-        httpx_mock.add_response(url=url, json={})
-        set_token_renewal_running(True)
-        try:
-            service = BaseService(
-                config=job_config, execution_context=execution_context
-            )
-            monkeypatch.setenv(ENV_UIPATH_ACCESS_TOKEN, "renewed")
-
-            service.request("GET", "/endpoint")
-            await service.request_async("GET", "/endpoint")
-        finally:
-            set_token_renewal_running(False)
-
-        assert _sent_auth(httpx_mock) == ["Bearer renewed"] * 2
-        assert host.requests == []
-        assert token_renewal_running() is False
-
 
 class TestUiPathFactory:
     def test_a_client_built_from_the_jobs_environment_sends_the_jobs_token(
@@ -1136,12 +1518,13 @@ class TestUiPathFactory:
     ) -> None:
         monkeypatch.setenv(ENV_BASE_URL, URL)
         httpx_mock.add_response(url=f"{URL}/endpoint", json={})
-        sdk = UiPath()
+        api_client = UiPath().api_client
+        assert host.requests == [], "building the client asks the host nothing"
 
-        sdk.api_client.request("GET", "/endpoint")
+        api_client.request("GET", "/endpoint")
 
         assert _sent_auth(httpx_mock) == [f"Bearer {HOST_TOKEN}"]
-        assert host.requests == [None], "building the client asks the host nothing"
+        assert host.requests == [None]
 
     def test_a_client_given_an_explicit_secret_never_asks(
         self, httpx_mock: HTTPXMock, host: FakeHost, monkeypatch: pytest.MonkeyPatch

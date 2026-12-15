@@ -1388,23 +1388,21 @@ class TestRenewedToken:
     @pytest.fixture
     def renewed(
         self, service: ConnectionsService, monkeypatch: pytest.MonkeyPatch
-    ) -> list[str]:
-        tokens = ["first", "second", "third"]
+    ) -> None:
+        """Sync calls get tokens from the blocking getter, async calls from the non-blocking one."""
+        blocking = iter(["sync-1", "sync-2"])
+        non_blocking = iter(["async-1", "async-2"])
         service._config.secret_from_environment = True
-        monkeypatch.setattr(service, "_current_secret", lambda: tokens.pop(0))
+        monkeypatch.setattr(service, "_current_secret", lambda: next(blocking))
 
         async def current_secret_async() -> str:
-            return tokens.pop(0)
+            return next(non_blocking)
 
         monkeypatch.setattr(service, "_current_secret_async", current_secret_async)
-        return tokens
 
+    @pytest.mark.usefixtures("renewed")
     def test_each_call_sends_the_current_token(
-        self,
-        httpx_mock: HTTPXMock,
-        service: ConnectionsService,
-        instance_url: str,
-        renewed: list[str],
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
     ) -> None:
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
         httpx_mock.add_response(url=f"{instance_url}/http-request", json={"code": 200})
@@ -1413,16 +1411,16 @@ class TestRenewedToken:
         service.execute_http(CONNECTION_ID, "/x")
 
         assert [r.headers["authorization"] for r in httpx_mock.get_requests()] == [
-            "Bearer first",
-            "Bearer second",
+            "Bearer sync-1",
+            "Bearer sync-2",
         ]
 
+    @pytest.mark.usefixtures("renewed")
     def test_a_retry_sends_the_current_token(
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
         instance_url: str,
-        renewed: list[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr("time.sleep", lambda _: None)
@@ -1432,22 +1430,49 @@ class TestRenewedToken:
         assert service.execute_activity(CONNECTION_ID, "tickets", max_retries=1).ok
 
         assert [r.headers["authorization"] for r in httpx_mock.get_requests()] == [
-            "Bearer first",
-            "Bearer second",
+            "Bearer sync-1",
+            "Bearer sync-2",
         ]
 
-    async def test_async_call_sends_the_current_token(
+    @pytest.mark.usefixtures("renewed")
+    async def test_async_calls_send_the_token_of_the_non_blocking_getter(
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+        httpx_mock.add_response(url=f"{instance_url}/http-request", json={"code": 200})
+
+        await service.execute_activity_async(CONNECTION_ID, "tickets")
+        await service.execute_http_async(CONNECTION_ID, "/x")
+
+        assert [r.headers["authorization"] for r in httpx_mock.get_requests()] == [
+            "Bearer async-1",
+            "Bearer async-2",
+        ]
+
+    @pytest.mark.usefixtures("renewed")
+    async def test_an_async_retry_sends_the_token_of_the_non_blocking_getter(
         self,
         httpx_mock: HTTPXMock,
         service: ConnectionsService,
         instance_url: str,
-        renewed: list[str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        async def no_wait(delay: float) -> None:
+            pass
+
+        monkeypatch.setattr("anyio.sleep", no_wait)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=503)
         httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
 
-        await service.execute_activity_async(CONNECTION_ID, "tickets")
+        result = await service.execute_activity_async(
+            CONNECTION_ID, "tickets", max_retries=1
+        )
 
-        assert sent(httpx_mock).headers["authorization"] == "Bearer first"
+        assert result.ok
+        assert [r.headers["authorization"] for r in httpx_mock.get_requests()] == [
+            "Bearer async-1",
+            "Bearer async-2",
+        ]
 
     def test_an_explicit_secret_is_sent_as_is(
         self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str

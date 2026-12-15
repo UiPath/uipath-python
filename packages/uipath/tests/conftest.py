@@ -13,7 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 from uipath.platform import UiPathExecutionContext
-from uipath.platform.common import _job_access_token, _token_renewal
+from uipath.platform.common import _job_access_token
 
 # Ensure local source package (src/uipath) is importable before tests collect
 _PROJECT_ROOT: Path = Path(__file__).resolve().parents[1]
@@ -40,12 +40,6 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clean environment variables before each test."""
     monkeypatch.delenv("UIPATH_URL", raising=False)
     monkeypatch.delenv("UIPATH_ACCESS_TOKEN", raising=False)
-
-
-@pytest.fixture(autouse=True)
-def no_token_renewal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start each test with no token renewal running, and undo any a test starts."""
-    monkeypatch.setattr(_token_renewal, "_running", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -105,6 +99,7 @@ class FakeJobTokenHost:
 
     answer: Callable[[str | None], str] = lambda scopes: HOST_TOKEN
     requests: list[str | None] = field(default_factory=list)
+    uninstall: Callable[[], None] = lambda: None
 
     def request(self, scopes: str | None) -> "Future[str]":
         self.requests.append(scopes)
@@ -125,9 +120,9 @@ def job_token_host(
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
     monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
     host = FakeJobTokenHost()
-    uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
+    host.uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
     yield host
-    uninstall()
+    host.uninstall()
 
 
 @pytest.fixture

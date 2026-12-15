@@ -25,8 +25,6 @@ from tenacity import (
 
 from uipath.platform.constants import (
     ENV_JOB_KEY,
-    ENV_UIPATH_ACCESS_TOKEN,
-    ENV_UNATTENDED_USER_ACCESS_TOKEN,
     HEADER_TRACEPARENT_ID,
     HEADER_USER_AGENT,
 )
@@ -37,7 +35,6 @@ from ._execution_context import UiPathExecutionContext
 from ._http_config import get_httpx_client_kwargs
 from ._job_access_token import follow_job_access_token, follow_job_access_token_async
 from ._service_url_overrides import inject_routing_headers, resolve_service_url
-from ._token_renewal import token_renewal_running
 from ._url import UiPathUrl
 from ._user_agent import user_agent_value
 from .retry import (
@@ -54,6 +51,13 @@ _MAX_CALLER_FRAMES = 5
 
 def _has_authorization_header(headers: Mapping[str, Any]) -> bool:
     return any(str(name).lower() == "authorization" for name in headers)
+
+
+def _loggable_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        name: "<redacted>" if str(name).lower() == "authorization" else value
+        for name, value in headers.items()
+    }
 
 
 def _get_caller_component() -> str:
@@ -179,7 +183,7 @@ class BaseService:
         # Requests set a current token themselves; building a client asks no host.
         default_headers = {
             "Accept": "application/json",
-            "Authorization": f"Bearer {self._held_secret()}",
+            "Authorization": f"Bearer {self._config.secret}",
             **self.custom_headers,
         }
         client_kwargs = get_httpx_client_kwargs(headers=default_headers)
@@ -189,7 +193,7 @@ class BaseService:
         self._client = Client(**client_kwargs)
         self._client_async = AsyncClient(**client_kwargs)
 
-        self._logger.debug(f"HEADERS: {default_headers}")
+        self._logger.debug(f"HEADERS: {_loggable_headers(default_headers)}")
 
         super().__init__()
 
@@ -223,7 +227,9 @@ class BaseService:
         **kwargs: Any,
     ) -> Response:
         self._logger.debug(f"Request: {method} {url}")
-        self._logger.debug(f"HEADERS: {kwargs.get('headers', self._client.headers)}")
+        self._logger.debug(
+            f"HEADERS: {_loggable_headers(kwargs.get('headers') or self._client.headers)}"
+        )
 
         specific_component = _get_caller_component()
 
@@ -269,7 +275,7 @@ class BaseService:
     ) -> Response:
         self._logger.debug(f"Request: {method} {url}")
         self._logger.debug(
-            f"HEADERS: {kwargs.get('headers', self._client_async.headers)}"
+            f"HEADERS: {_loggable_headers(kwargs.get('headers') or self._client_async.headers)}"
         )
 
         # Copy: never write into the caller's dict.
@@ -310,25 +316,23 @@ class BaseService:
         return {"Authorization": header}
 
     def _current_secret(self) -> str:
-        """The bearer token to send now; one from the environment follows the job's token."""
-        if not self._follows_job_token():
-            return self._config.secret
-        return self._renewed_in_environment() or follow_job_access_token(
-            self._config.secret, from_job_environment=True
-        )
+        """The bearer token to send now; one from the environment follows the job's token.
+
+        It is kept as the config's secret: code outside this package reads
+        ``_config.secret`` right after a request.
+        """
+        if self._follows_job_token():
+            self._config.secret = follow_job_access_token(
+                self._config.secret, from_job_environment=True
+            )
+        return self._config.secret
 
     async def _current_secret_async(self) -> str:
         """The bearer token to send now; one from the environment follows the job's token."""
-        if not self._follows_job_token():
-            return self._config.secret
-        return self._renewed_in_environment() or await follow_job_access_token_async(
-            self._config.secret, from_job_environment=True
-        )
-
-    def _held_secret(self) -> str:
-        """The token to send without asking the job's host."""
         if self._follows_job_token():
-            return self._renewed_in_environment() or self._config.secret
+            self._config.secret = await follow_job_access_token_async(
+                self._config.secret, from_job_environment=True
+            )
         return self._config.secret
 
     def _follows_job_token(self) -> bool:
@@ -336,17 +340,6 @@ class BaseService:
         config = self._config
         same_job = os.environ.get(ENV_JOB_KEY) == config.environment_job_key
         return config.secret_from_environment and same_job
-
-    def _renewed_in_environment(self) -> str | None:
-        """The environment's token while a uipath release before 2.16.3 renews it there."""
-        if not token_renewal_running():
-            return None
-        renewed = os.environ.get(ENV_UNATTENDED_USER_ACCESS_TOKEN) or os.environ.get(
-            ENV_UIPATH_ACCESS_TOKEN
-        )
-        if renewed:
-            self._config.secret = renewed
-        return renewed or None
 
     def _add_authorization(self, headers: MutableMapping[str, Any]) -> None:
         """Send the current token, unless the caller set a header."""
