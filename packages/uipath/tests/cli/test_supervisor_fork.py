@@ -41,7 +41,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     worker_pids_of,
     write_module,
 )
-from uipath._cli._supervisor import _app, _fork, _output
+from uipath._cli._supervisor import _app, _fork, _output, _process_tree
 from uipath._cli._supervisor._config import SupervisorConfig
 from uipath._cli._supervisor._fork import (
     ForkedTree,

@@ -361,12 +361,43 @@ class SupervisorService(IPythonRuntimeServer):
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)
+        before = None if worker.single_use else await self._read_tree(worker, name)
+        if job.killed:
+            await self._confirm_exit(job, worker, name)
+            self._finish(job, clean=False)
+            if job.exit_unconfirmed:
+                return _failed(f"Shutdown could not confirm worker exit for job {name}")
+            return _killed()
+        if job.stop_requested:
+            self._finish(job, clean=False)
+            return _stopped()
+        job.started_at = time.perf_counter()
         call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
         job.call = call
         # A detached client can leave a late exception on the worker RPC.
         call.add_done_callback(_read_outcome)
-        await asyncio.wait({call})
+        sampling = asyncio.Event()
+        sampler = (
+            asyncio.ensure_future(self._sample(job, worker, name, call, sampling))
+            if self._memory is not None
+            else None
+        )
+        try:
+            await asyncio.wait({call})
+        finally:
+            sampling.set()
+            if sampler is not None:
+                (ended,) = await asyncio.gather(sampler, return_exceptions=True)
+                if isinstance(ended, Exception):
+                    logger.warning(
+                        "Memory sampling of job %s ended with an error",
+                        name,
+                        exc_info=ended,
+                    )
         result, clean = await self._outcome(job, worker, call, name)
+        result = self._with_usage(job, result)
+        if clean and not worker.single_use and not job.killed:
+            clean = not await self._left_processes(worker, before, name)
         if job.killed:
             await self._confirm_exit(job, worker, name)
             if job.exit_unconfirmed:
@@ -648,8 +679,14 @@ class SupervisorService(IPythonRuntimeServer):
                     _display_name(job.request),
                 )
             self._mark_unconfirmed(job, worker)
-        if job.call is not None:
-            job.call.cancel()
+        self._discard_call(job)
+
+    def _discard_call(self, job: _Job) -> None:
+        call = job.call
+        if call is None:
+            return
+        call.cancel()
+        call.add_done_callback(_read_outcome)
 
     async def _kill(self, job: _Job, worker: Worker) -> bool:
         self._kill_now(job, worker)
