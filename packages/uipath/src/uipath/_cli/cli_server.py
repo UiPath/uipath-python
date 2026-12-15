@@ -373,46 +373,68 @@ def _validate_check_options(options: _ServerOptions) -> None:
             f"--check-preload cannot be combined with {http_options[0]}"
         )
 
-        run_template(control_fd, output_socket, parent_pid)
-        return
-    if worker:
-        if switched_on_by_flag:
-            raise click.UsageError("--worker cannot be combined with --supervisor")
-        if not ipc_pipe:
-            raise click.UsageError("--worker needs --ipc-pipe")
-        if http_option_given:
-            raise click.UsageError(
-                "--worker serves only the pipe: drop --client-socket, "
-                "--server-socket, --port and --tcp"
-            )
-        from ._supervisor._worker import run_worker, watch_parent_during_preload
 
-        with watch_parent_during_preload(parent_pid):
-            _ensure_runtime_initialized()
-            preload_modules()
-        run_worker(ipc_pipe, parent_pid=parent_pid)
-        return
-    if supervisor:
-        reason = None
-        if not ipc_pipe:
-            reason = "--supervisor needs --ipc-pipe"
-        elif http_option_given:
-            reason = "--supervisor serves the IPC channel only"
-        if reason is not None and switched_on_by_flag:
-            if http_option_given:
-                reason = f"{reason}; drop {', '.join(http_options_given)}"
-            raise click.UsageError(reason)
-        if reason is not None:
-            console.warning(
-                f"{SUPERVISOR_ENV} is set but {reason[len('--supervisor ') :]}; "
-                "running the server without the supervisor"
-            )
-            supervisor = False
-    if supervisor:
-        assert ipc_pipe is not None
-        _run_supervisor(ipc_pipe, max_jobs, spares)
-        return
-    if max_jobs is not None or spares is not None:
+def _start_template(options: _ServerOptions) -> None:
+    if options.control_fd is None:
+        raise click.UsageError("--fork-template needs --control-fd")
+    if options.worker:
+        raise click.UsageError("--fork-template cannot be combined with --worker")
+    if options.explicit_supervisor:
+        raise click.UsageError("--fork-template cannot be combined with --supervisor")
+    if options.http_options:
+        raise click.UsageError(
+            "--fork-template serves no HTTP: drop --client-socket, "
+            "--server-socket, --port and --tcp"
+        )
+    if not _fork_template_supported():
+        raise click.UsageError("--fork-template is supported on Linux only")
+    from ._supervisor._template import run_template
+
+    run_template(options.control_fd, options.output_socket, options.parent_pid)
+
+
+def _start_worker(options: _ServerOptions) -> None:
+    if options.explicit_supervisor:
+        raise click.UsageError("--worker cannot be combined with --supervisor")
+    if not options.ipc_pipe:
+        raise click.UsageError("--worker needs --ipc-pipe")
+    if options.http_options:
+        raise click.UsageError(
+            "--worker serves only the pipe: drop --client-socket, "
+            "--server-socket, --port and --tcp"
+        )
+    from . import _ensure_runtime_initialized
+    from ._supervisor._worker import run_worker, watch_parent_during_preload
+
+    with watch_parent_during_preload(options.parent_pid):
+        _ensure_runtime_initialized()
+        preload_modules()
+    run_worker(options.ipc_pipe, parent_pid=options.parent_pid)
+
+
+def _use_supervisor(options: _ServerOptions) -> bool:
+    if not options.supervisor:
+        return False
+    http_options = options.http_options
+    if not options.ipc_pipe:
+        reason = "needs --ipc-pipe"
+    elif http_options:
+        reason = "serves the IPC channel only"
+    else:
+        return True
+    if options.explicit_supervisor:
+        if http_options:
+            reason = f"{reason}; drop {', '.join(http_options)}"
+        raise click.UsageError(f"--supervisor {reason}")
+    console.warning(
+        f"{SUPERVISOR_ENV} is set but {reason}; "
+        "running the server without the supervisor"
+    )
+    return False
+
+
+def _start_server(options: _ServerOptions) -> None:
+    if options.max_jobs is not None or options.spares is not None:
         console.warning(
             "--max-jobs and --spares are ignored without --supervisor; "
             "running the server without the supervisor"

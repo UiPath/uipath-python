@@ -478,11 +478,12 @@ class ForkFactory:
             )
             if ready is None:
                 raise TemplateGone("the fork template exited before it was ready")
-            if ready.get("canReap") is False:
-                raise TemplateNotForkSafe("the preload changed the SIGCHLD handler")
             threads, sockets = ready.get("threads"), ready.get("sockets")
             blockers = fork_blockers(
-                threads, sockets, ready.get("excludedLoaded") or []
+                threads,
+                sockets,
+                ready.get("excludedLoaded") or [],
+                can_reap=ready.get("canReap") is not False,
             )
             if blockers:
                 raise TemplateNotForkSafe(blockers[0].message)

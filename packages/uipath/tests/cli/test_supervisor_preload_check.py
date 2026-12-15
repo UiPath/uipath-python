@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import json
 import os
 import signal
@@ -218,6 +219,22 @@ def test_events_during_discovery_name_the_stage_and_source(
     finding = finding_of(report, stage)
     assert finding[f"{added}_added"] == 1
     assert any("pc_startup.py:" in location for location in finding["sources"])
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_preload_that_changes_sigchld_blocks_the_trial_fork(tmp_path: Path) -> None:
+    directory = module_directory(
+        tmp_path,
+        pc_sigchld="import signal\nsignal.signal(signal.SIGCHLD, signal.SIG_IGN)\n",
+    )
+    preload(directory, "pc_sigchld")
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    assert code == 1
+    assert report["fork_safe"] is False
+    assert report["fork_ok"] is None
+    assert any("SIGCHLD" in problem for problem in report["problems"])
 
 
 @linux_only
@@ -633,8 +650,80 @@ def test_the_command_exits_with_2_and_the_reason_when_there_is_no_report(
     assert "the child failed" in result.output
 
 
-@pytest.mark.parametrize("payload", [b"null", b"[]", b'"text"', b"false", b"1"])
-def test_non_object_report_exits_with_no_verdict(
+@pytest.mark.parametrize("target", ["tempfile.TemporaryFile", "subprocess.run"])
+def test_parent_setup_failure_exits_with_no_verdict(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    monkeypatch.setattr(_preload_check, "_supported", lambda: True)
+    with patch(target, side_effect=OSError("cannot start probe")):
+        result = CliRunner().invoke(cli_server.server, ["--check-preload", "--json"])
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "cannot start probe" in result.stderr
+
+
+def test_diagnostics_only_forward_the_initial_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "output"
+    path.write_bytes(b"first")
+    seen = []
+
+    def append_after_read(chunk: str) -> int:
+        seen.append(chunk)
+        if len(seen) == 1:
+            with path.open("ab") as writer:
+                writer.write(b"more")
+        return len(chunk)
+
+    with patch.object(sys, "stderr") as stream:
+        stream.write.side_effect = append_after_read
+        _preload_check._forward(str(path))
+    assert seen == ["first"]
+
+
+def test_diagnostic_limit_includes_a_truncation_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "output"
+    path.write_bytes(b"1234567")
+    monkeypatch.setattr(_preload_check, "_MAX_DIAGNOSTIC_BYTES", 4)
+    _preload_check._forward(str(path))
+    assert capsys.readouterr().err == "1234\n[preload diagnostics truncated]\n"
+
+
+def test_probe_inherits_the_template_interpreter_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_preload_check, "_supported", lambda: True)
+    monkeypatch.setattr(_preload_check, "interpreter_options", lambda: ["-W", "error"])
+    with patch("subprocess.run", side_effect=OSError("mock launch")) as run:
+        with pytest.raises(PreloadCheckError):
+            check_preload()
+    assert run.call_args.args[0][:4] == [sys.executable, "-W", "error", "-m"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"null",
+        b"[]",
+        b'"text"',
+        b"false",
+        b"1",
+        *(
+            json.dumps({**dataclasses.asdict(clean_report()), **fields}).encode()
+            for fields in (
+                {"fork_safe": "false"},
+                {"fork_safe": 1},
+                {"supported": False},
+                {"fork_ok": False},
+                {"modules": [123]},
+                {"problems": ["unsafe"]},
+            )
+        ),
+    ],
+)
+def test_malformed_report_exits_with_no_verdict(
     monkeypatch: pytest.MonkeyPatch, payload: bytes
 ) -> None:
     def write_report(

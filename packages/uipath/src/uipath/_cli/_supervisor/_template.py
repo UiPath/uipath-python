@@ -60,13 +60,13 @@ class ForkBlocker:
     """One condition that stops the template from forking.
 
     Attributes:
-        kind: "threads_and_sockets" or "excluded_modules".
+        kind: "threads_and_sockets", "excluded_modules" or "sigchld".
         threads: The native threads the template holds.
         sockets: The open sockets, not counting the control socket.
         modules: The loaded modules marked not fork safe.
     """
 
-    kind: Literal["threads_and_sockets", "excluded_modules"]
+    kind: Literal["threads_and_sockets", "excluded_modules", "sigchld"]
     threads: object = None
     sockets: object = None
     modules: list[str] = field(default_factory=list)
@@ -74,6 +74,8 @@ class ForkBlocker:
     @property
     def message(self) -> str:
         """The sentence that says what failed."""
+        if self.kind == "sigchld":
+            return "the preload changed the SIGCHLD handler"
         if self.kind == "threads_and_sockets":
             return (
                 f"the fork template holds {self.threads} threads and "
@@ -84,8 +86,17 @@ class ForkBlocker:
         )
 
 
+def can_reap_workers() -> bool:
+    """The template must retain control of its workers' exit statuses."""
+    return sys.platform != "linux" or signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+
+
 def fork_blockers(
-    threads: object, sockets: object, excluded_loaded: list[str]
+    threads: object,
+    sockets: object,
+    excluded_loaded: list[str],
+    *,
+    can_reap: bool = True,
 ) -> list[ForkBlocker]:
     """What stops the template from forking, from what it reports after the preload.
 
@@ -93,11 +104,14 @@ def fork_blockers(
         threads: The number of native threads the template holds.
         sockets: The number of open sockets, not counting the control socket.
         excluded_loaded: The modules marked not fork safe that are loaded.
+        can_reap: Whether the template can wait for its own children.
 
     Returns:
         One blocker per failed condition; empty when the template may fork.
     """
     blockers: list[ForkBlocker] = []
+    if not can_reap:
+        blockers.append(ForkBlocker("sigchld"))
     if threads != 1 or sockets != 0:
         blockers.append(ForkBlocker("threads_and_sockets", threads, sockets))
     if excluded_loaded:
@@ -312,7 +326,7 @@ def _serve(
         {
             "event": "ready",
             "pid": os.getpid(),
-            "canReap": signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL,
+            "canReap": can_reap_workers(),
             "threads": _native_thread_count(),
             "sockets": _open_sockets(control_fd),
             "preloadSeconds": preload_seconds,

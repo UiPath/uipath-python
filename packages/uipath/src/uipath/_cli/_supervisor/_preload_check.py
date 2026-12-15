@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from ._config import take_worker_environment
 from ._linux_proc import read_stat, stat_fields
+from ._process_tree import interpreter_options
 from ._template import ForkBlocker, template_environment
 
 FORK_WAIT_SECONDS = 30.0
@@ -43,6 +44,7 @@ _EVENT_LABELS = {
 }
 _POLL_SECONDS = 0.05
 _COPY_BYTES = 65536
+_MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 _SITE_DIRECTORIES = ("site-packages", "dist-packages")
 
 
@@ -124,7 +126,7 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     share a temporary file. The child writes its report to a separate file opened
     by the parent. The caller's streams do not affect the open socket count.
     After the child has ended, or has been killed for running
-    past `timeout`, what it wrote is copied to this process's standard error. The check
+    past `timeout`, up to 1 MiB is copied to this process's standard error. The check
     waits for the child itself: a process a preload module leaves behind is counted in
     the report and neither delays it nor is ended by the check.
 
@@ -150,6 +152,13 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
             modules=[],
             problems=[],
         )
+    try:
+        return _check_in_child(timeout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise PreloadCheckError(f"could not run the preload check: {error}") from error
+
+
+def _check_in_child(timeout: float) -> PreloadReport:
     environ = dict(os.environ)
     environ.update(take_worker_environment(environ))
     env = template_environment(environ)
@@ -157,7 +166,13 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
         report_fd = report.fileno()
         try:
             finished = subprocess.run(
-                [sys.executable, "-m", __name__, str(report_fd)],
+                [
+                    sys.executable,
+                    *interpreter_options(),
+                    "-m",
+                    __name__,
+                    str(report_fd),
+                ],
                 env=env,
                 pass_fds=(report_fd,),
                 stdin=subprocess.DEVNULL,
@@ -178,7 +193,7 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
                 or f"the preload check process exited with code {finished.returncode}"
             )
         try:
-            return _report_from_json(json.load(report))
+            return _report_from_json(report.read())
         except (OSError, ValueError, TypeError, KeyError) as error:
             raise PreloadCheckError(
                 f"the preload check left no readable report: {error}"
@@ -188,11 +203,20 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
 def _forward(output_path: str) -> None:
     try:
         with open(output_path, "rb") as output:
-            while chunk := output.read(_COPY_BYTES):
+            # A descendant may keep appending after the measuring child exits.
+            size = os.fstat(output.fileno()).st_size
+            remaining = min(size, _MAX_DIAGNOSTIC_BYTES)
+            while remaining:
+                chunk = output.read(min(_COPY_BYTES, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
                 sys.stderr.write(chunk.decode(errors="replace"))
+            if size > _MAX_DIAGNOSTIC_BYTES:
+                sys.stderr.write("\n[preload diagnostics truncated]\n")
+        sys.stderr.flush()
     except OSError:
         return
-    sys.stderr.flush()
 
 
 def _failure_in(report: bytes) -> str | None:
@@ -203,11 +227,18 @@ def _failure_in(report: bytes) -> str | None:
     return f"the preload check failed: {failure}" if failure else None
 
 
-def _report_from_json(data: object) -> PreloadReport:
-    if not isinstance(data, dict):
-        raise ValueError("expected a JSON object for the preload report")
-    modules = [ModuleFinding(**module) for module in data.pop("modules")]
-    return PreloadReport(modules=modules, **data)
+def _report_from_json(data: bytes) -> PreloadReport:
+    from pydantic import TypeAdapter, ValidationError
+
+    try:
+        result = TypeAdapter(PreloadReport).validate_json(data, strict=True)
+    except ValidationError as error:
+        raise ValueError("invalid preload report fields") from error
+    if not result.supported or result.fork_safe != (
+        result.fork_ok is True and not result.problems
+    ):
+        raise ValueError("inconsistent preload verdict")
+    return result
 
 
 def _format_finding(finding: ModuleFinding) -> str:
@@ -441,6 +472,7 @@ def _measure() -> PreloadReport:
     from ._template import (
         _native_thread_count,
         _open_sockets,
+        can_reap_workers,
         fork_blockers,
         loaded_excluded,
         not_fork_safe_modules,
@@ -466,7 +498,9 @@ def _measure() -> PreloadReport:
     gc.collect()
     threads, sockets = _native_thread_count(), _open_sockets(-1)
     excluded_loaded = loaded_excluded(excluded)
-    blockers = fork_blockers(threads, sockets, excluded_loaded)
+    blockers = fork_blockers(
+        threads, sockets, excluded_loaded, can_reap=can_reap_workers()
+    )
     # Match the supervisor's decision before attempting a real fork.
     fork_ok = None if blockers else _fork_works()
     return PreloadReport(

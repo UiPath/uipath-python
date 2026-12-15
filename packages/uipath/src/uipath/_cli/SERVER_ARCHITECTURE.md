@@ -183,7 +183,7 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.11` and advertises `typed-job`,
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.12` and advertises `typed-job`,
 `memory-limit`, `usage` and `file-confinement`. For a job that started on that runtime, the executor can send
 this `RunJob` payload with a 512 MiB limit after preparing the attempt directory.
 
@@ -686,7 +686,9 @@ a report is available. The check cannot be combined with server modes, IPC or HT
 options, `--max-jobs`, `--spares` or internal worker and template options.
 
 The check starts a child interpreter with the template environment, including worker-only
-settings. It initializes the runtime factories, reads both provider groups and imports
+settings, and the same Python interpreter options. A changed `SIGCHLD` handler blocks
+the trial fork just as it blocks the template. The check initializes the runtime
+factories, reads both provider groups and imports
 the eligible preload modules in server order, followed by `(worker modules)`.
 A missing optional module or a module that raises `ImportError` gets `imported: false`
 and an explanation in `error`. Other import exceptions end the check with exit 2.
@@ -699,7 +701,9 @@ open sockets, child processes and resident memory. When Python emits an audit ev
 the report includes the source location. A thread started in compiled code may only
 show up in the count. The check reports child processes without waiting for them or
 ending them. Standard input is the null device. The parent collects child output in a
-temporary file and forwards it to stderr, including after a timeout of 300 seconds.
+temporary file and forwards up to 1 MiB to stderr, including after a timeout of 300
+seconds. It takes the file size once, so a descendant still writing cannot prolong
+forwarding. This limit applies to forwarding. Provision temporary storage separately.
 A separate inherited file descriptor carries the report. The caller's streams do not
 affect the socket count.
 
