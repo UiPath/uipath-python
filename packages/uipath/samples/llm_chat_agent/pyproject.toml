@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Sample agent demonstrating actual LLM calls with UiPath LLM Gateway"
 requires-python = ">=3.11"
 dependencies = [
-    "uipath>=2.16.3",
+    "uipath>=2.16.4",
 ]
 
 [dependency-groups]
