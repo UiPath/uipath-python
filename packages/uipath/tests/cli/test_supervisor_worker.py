@@ -33,8 +33,9 @@ def test_a_spawned_worker_checks_its_parent_before_preload() -> None:
     assert stopped.value.code == EXIT_CODE_STOPPED
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent death signal")
 def test_parent_death_signal_only_covers_preload() -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux parent death signal")
     import ctypes
     import signal
 
