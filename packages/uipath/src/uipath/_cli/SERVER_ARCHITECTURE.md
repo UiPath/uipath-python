@@ -9,10 +9,13 @@ A job executor sends one `RunJob` call per attempt. Choose the mode at startup.
 | Inline (default) | HTTP, IPC or both | Jobs share one interpreter and wait for an execution lock. |
 | Supervised (`--supervisor`) | IPC | Each active job has a worker process. Once all slots are occupied, the supervisor returns `busy` immediately. |
 
-Both modes expose `IPythonRuntimeServer` over IPC. The supervisor keeps job code out of the
-process that accepts requests. Workers can start before demand arrives, so a ready worker can
-run a job without waiting for interpreter startup and preload. A burst can still exhaust the
-ready workers.
+The supervisor always exposes `IPythonRuntimeServer` over IPC and requires `--ipc-pipe`.
+Inline mode exposes that interface only with `--ipc-pipe`. Without it, inline mode serves
+HTTP only.
+
+The supervisor keeps job code out of the process that accepts requests. Workers can start
+before demand arrives, so a ready worker can run a job without waiting for interpreter
+startup and preload. A burst can still exhaust the ready workers.
 
 ### Integrating a job executor
 
