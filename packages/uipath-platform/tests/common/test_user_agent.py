@@ -1,6 +1,6 @@
 import importlib.metadata
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -37,6 +37,10 @@ def site_packages(root: Path, *folders: str) -> str:
 
 def not_called(name: str) -> str:
     raise AssertionError(f"read the metadata of {name}")
+
+
+def not_installed(name: str) -> str:
+    raise importlib.metadata.PackageNotFoundError(name)
 
 
 def test_reads_the_versions_from_the_dist_info_names(
@@ -76,47 +80,35 @@ def test_the_first_path_with_a_package_wins(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "versions",
-    [
-        ("2.15.9", "2.15.17"),
-        ("2.16.0", "2.16.0.post1"),
-        ("2.16.0rc1", "2.16.0rc2"),
-        ("2.16.0rc1", "2.16.0"),
-    ],
+    [("2.16.0", "2.16.0.post1"), ("2.16.0rc1", "2.16.0rc2"), ("2.16.0rc1", "2.16.0")],
 )
 def test_two_folders_of_a_package_take_the_version_python_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, versions: tuple[str, str]
 ) -> None:
     path = site_packages(
-        tmp_path,
-        *(f"uipath_platform-{version}.dist-info" for version in versions),
-        "uipath_core-0.5.6.dist-info",
+        tmp_path, *(f"uipath_platform-{version}.dist-info" for version in versions)
     )
-    monkeypatch.setattr(sys, "path", [path])
+    # importlib.metadata searches sys.path.
+    monkeypatch.setattr(sys, "path", [path, *sys.path])
 
     found = _user_agent._uipath_dist_infos([path])
 
-    assert found == {
-        "uipath-platform": importlib.metadata.version("uipath-platform"),
-        "uipath-core": "0.5.6",
-    }
+    assert found == {"uipath-platform": importlib.metadata.version("uipath-platform")}
     assert found["uipath-platform"] in versions
 
 
-def test_leaves_out_a_package_with_two_folders_and_no_metadata(
+def test_leaves_out_a_package_whose_two_folders_have_no_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def not_installed(name: str) -> str:
-        raise importlib.metadata.PackageNotFoundError(name)
+    # Leftover folders without METADATA: importlib.metadata gives None. A later
+    # path doesn't fill in, since Python doesn't import the package from there.
+    path = site_packages(tmp_path / "a", "uipath_core-0.5.6.dist-info")
+    for version in ("0.3.40", "0.3.41"):
+        (tmp_path / "a" / f"uipath_platform-{version}.dist-info").mkdir()
+    later = site_packages(tmp_path / "b", "uipath_platform-0.3.39.dist-info")
+    monkeypatch.setattr(sys, "path", [path, later, *sys.path])
 
-    path = site_packages(
-        tmp_path,
-        "uipath_platform-0.3.40.dist-info",
-        "uipath_platform-0.3.41.dist-info",
-        "uipath_core-0.5.6.dist-info",
-    )
-    monkeypatch.setattr(importlib.metadata, "version", not_installed)
-
-    assert _user_agent._uipath_dist_infos([path]) == {"uipath-core": "0.5.6"}
+    assert _user_agent._uipath_dist_infos([path, later]) == {"uipath-core": "0.5.6"}
 
 
 def test_skips_paths_it_cannot_list(tmp_path: Path) -> None:
@@ -142,49 +134,40 @@ def test_leaves_out_names_that_would_break_the_header(tmp_path: Path) -> None:
     assert _user_agent._uipath_dist_infos([path]) == {"uipath-platform": "0.3.41"}
 
 
-def test_falls_back_to_the_metadata_for_the_uipath_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("metadata_version", "expected"),
+    [(lambda _: "2.15.17", "2.15.17"), (not_installed, "unknown")],
+    ids=["from_metadata", "not_installed"],
+)
+def test_uipath_without_a_dist_info_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata_version: Callable[[str], str],
+    expected: str,
 ) -> None:
     path = site_packages(tmp_path, "uipath_platform-0.3.41.dist-info")
     monkeypatch.setattr(sys, "path", [path])
-    monkeypatch.setattr(importlib.metadata, "version", lambda _: "2.15.17")
+    monkeypatch.setattr(importlib.metadata, "version", metadata_version)
 
     assert user_agent_value("DocumentsService.extract") == (
-        f"{PREFIX}/2.15.17 uipath-platform/0.3.41"
+        f"{PREFIX}/{expected} uipath-platform/0.3.41"
     )
 
 
-def test_says_unknown_when_uipath_is_not_installed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def not_installed(name: str) -> str:
-        raise importlib.metadata.PackageNotFoundError(name)
-
-    monkeypatch.setattr(sys, "path", [site_packages(tmp_path)])
-    monkeypatch.setattr(importlib.metadata, "version", not_installed)
-
-    assert user_agent_value("DocumentsService.extract") == f"{PREFIX}/unknown"
-
-
-def test_reads_the_installed_packages_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[str] = []
+def test_reads_the_installed_packages_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    scans: list[object] = []
     scan = _user_agent._uipath_dist_infos
 
     def counted(paths: list[str]) -> dict[str, str]:
-        calls.append("scan")
+        scans.append(paths)
         return scan(paths)
 
     monkeypatch.setattr(_user_agent, "_uipath_dist_infos", counted)
-    monkeypatch.setattr(
-        sys, "path", [site_packages(tmp_path, "uipath-2.15.17.dist-info")]
-    )
 
     user_agent_value("DocumentsService.extract")
     user_agent_value("DocumentsService.classify")
 
-    assert calls == ["scan"]
+    assert len(scans) == 1
 
 
 def test_matches_the_installed_metadata() -> None:

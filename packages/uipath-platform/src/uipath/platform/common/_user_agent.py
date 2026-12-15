@@ -46,20 +46,15 @@ def _versions() -> str:
 
 
 def _uipath_dist_infos(paths: Iterable[str]) -> dict[str, str]:
-    """Map each installed uipath package to its version, from its dist-info name.
+    """Map each installed `uipath` and `uipath-*` package to its version.
 
-    Installers name a package's metadata folder `<name>-<version>.dist-info`,
-    with any `-` in the name written as `_` (the PyPA "Recording installed
-    projects" spec), so the folder names give both without opening a file.
-    Packages are `uipath` and `uipath-*`.
-
-    The first path with a package wins, as it does for imports. A path can
-    hold two folders of one package, when a stale one is left beside the
-    installed one (an interrupted upgrade, a layered image). The names can't
-    tell which is installed, so that package's version comes from
-    `importlib.metadata`, as for any other tool that reads it.
+    Installers name a package's metadata folder `<name>-<version>.dist-info`
+    (PyPA "Recording installed projects"), so no file is opened. The first
+    path with a package wins, as for imports. If that path holds two folders
+    of the package (a stale one beside the installed one), `importlib.metadata`
+    picks the version, or the package is left out.
     """
-    found: dict[str, str] = {}
+    found: dict[str, str | None] = {}
     for path in paths:
         try:
             with os.scandir(path or ".") as entries:
@@ -75,34 +70,29 @@ def _uipath_dist_infos(paths: Iterable[str]) -> dict[str, str]:
         in_path: dict[str, set[str]] = {}
         for folder in folders:
             name, _, version = folder[: -len(_DIST_INFO)].partition("-")
-            name = _normalize(name)
+            # PEP 503: `uipath_langchain` and `UiPath.LangChain` are `uipath-langchain`.
+            name = re.sub(r"[-_.]+", "-", name).lower()
             if name != "uipath" and not name.startswith("uipath-"):
                 continue
-            if not (_HEADER_TOKEN.fullmatch(name) and _HEADER_TOKEN.fullmatch(version)):
-                continue
-            in_path.setdefault(name, set()).add(version)
+            if _HEADER_TOKEN.fullmatch(name) and _HEADER_TOKEN.fullmatch(version):
+                in_path.setdefault(name, set()).add(version)
         for name, versions in in_path.items():
-            if name in found:
-                continue
-            installed = (
-                versions.pop() if len(versions) == 1 else _metadata_version(name)
-            )
-            if installed:
-                found[name] = installed
-    return found
+            if name not in found:
+                found[name] = (
+                    versions.pop() if len(versions) == 1 else _metadata_version(name)
+                )
+    return {name: version for name, version in found.items() if version}
 
 
 def _metadata_version(name: str) -> str | None:
-    # Reads the package's METADATA, which the folder names avoid: only for a
-    # package with two folders, or a `uipath` install without one (a legacy
-    # egg, a zip on sys.path).
+    # Opens the package's METADATA: only for a package with two folders, or a
+    # `uipath` without one (a legacy egg, a zip on sys.path). A folder without
+    # METADATA gives None and broken metadata raises. Either way the package is
+    # left out, since the header must never fail a request.
     try:
         version = importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
+    except Exception:
         return None
-    return version if _HEADER_TOKEN.fullmatch(version) else None
-
-
-def _normalize(name: str) -> str:
-    # PEP 503: `uipath_langchain` and `UiPath.LangChain` are `uipath-langchain`.
-    return re.sub(r"[-_.]+", "-", name).lower()
+    if isinstance(version, str) and _HEADER_TOKEN.fullmatch(version):
+        return version
+    return None
