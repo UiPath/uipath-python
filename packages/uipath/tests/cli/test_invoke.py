@@ -4,11 +4,13 @@ import urllib.parse
 import uuid
 from unittest.mock import patch
 
+import httpx
 import pytest
 from click.testing import CliRunner
 from pytest_httpx import HTTPXMock
 
 from tests.cli.utils.project_details import ProjectDetails
+from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
 from uipath._cli import cli
 from uipath._cli.middlewares import MiddlewareResult
 
@@ -168,3 +170,65 @@ class TestInvoke:
                     "Failed to fetch user info. Please try reauthenticating."
                     in result.output
                 )
+
+    def test_invoke_sends_the_jobs_current_token_with_each_request(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        entrypoint: str,
+        monkeypatch: pytest.MonkeyPatch,
+        httpx_mock: HTTPXMock,
+        project_details: ProjectDetails,
+        job_token_host: FakeJobTokenHost,
+        job_clock: FakeClock,
+    ):
+        base_url = "https://cloud.uipath.com/organization/tenant"
+        monkeypatch.setenv("UIPATH_URL", base_url)
+        bearers: list[str] = []
+
+        def current_user(request: httpx.Request) -> httpx.Response:
+            bearers.append(request.headers["Authorization"])
+            job_clock.advance(3400)
+            workspace = {
+                "PersonalWorskpaceFeedId": "042e669a-c95f-46a3-87b0-9e5a98d7cf8a",
+                "PersonalWorkspace": {"Id": "123"},
+            }
+            return httpx.Response(200, json=workspace)
+
+        def releases(request: httpx.Request) -> httpx.Response:
+            bearers.append(request.headers["Authorization"])
+            release = {
+                "ProcessVersion": project_details.version,
+                "Id": "123",
+                "Key": "9d17b737-1283-4ebe-b1f5-7d88967b94e4",
+            }
+            return httpx.Response(200, json={"value": [release]})
+
+        def start_jobs(request: httpx.Request) -> httpx.Response:
+            bearers.append(request.headers["Authorization"])
+            return httpx.Response(201, json={"value": [{"Key": str(uuid.uuid4())}]})
+
+        httpx_mock.add_callback(
+            current_user,
+            url=f"{base_url}/orchestrator_/odata/Users/UiPath.Server.Configuration.OData.GetCurrentUserExtended?$expand=PersonalWorkspace",
+        )
+        httpx_mock.add_callback(
+            releases,
+            url=f"{base_url}/orchestrator_/odata/Releases/UiPath.Server.Configuration.OData.ListReleases?$select=Id,Key,ProcessVersion&$top=25&$filter=ProcessKey%20eq%20%27{urllib.parse.quote(project_details.name)}%27",
+        )
+        httpx_mock.add_callback(
+            start_jobs,
+            url=f"{base_url}/orchestrator_/odata/Jobs/UiPath.Server.Configuration.OData.StartJobs",
+        )
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            result = runner.invoke(cli, ["invoke", entrypoint, "{}"])
+
+        assert result.exit_code == 0, result.output
+        assert bearers == [
+            f"Bearer {START_TOKEN}",
+            f"Bearer {HOST_TOKEN}",
+            f"Bearer {HOST_TOKEN}",
+        ]

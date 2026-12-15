@@ -414,8 +414,8 @@ class LlmOpsHttpExporter(SpanExporter):
         self, url: str, payload: list[Dict[str, Any]], max_retries: int = 4
     ) -> SpanExportResult:
         """Send the HTTP request with retry logic."""
-        self._refresh_auth_token()
         for attempt in range(max_retries):
+            self._refresh_auth_token()
             try:
                 response = self.http_client.post(url, json=payload)
                 if response.status_code == 200:

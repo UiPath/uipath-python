@@ -119,16 +119,13 @@ Tools used: ['calculate']
 
 ### LLM Service Initialization
 
-```python
-from uipath.platform import UiPathApiConfig, UiPathExecutionContext
-from uipath.platform.chat import (
-    ChatModels,
-    UiPathLlmChatService,
-)
+`UiPath()` reads `UIPATH_URL` and the access token from the environment, and gets the job's current access token before every request.
 
-config = UiPathApiConfig()  # Loads from environment
-execution_context = UiPathExecutionContext()
-llm_service = UiPathLlmChatService(config=config, execution_context=execution_context)
+```python
+from uipath.platform import UiPath
+from uipath.platform.chat import ChatModels
+
+llm_service = UiPath().llm
 ```
 
 ### Making Chat Completions

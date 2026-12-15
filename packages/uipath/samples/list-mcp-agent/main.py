@@ -1,12 +1,24 @@
-import os
+from collections.abc import AsyncGenerator
 
+import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic.dataclasses import dataclass
 
 from uipath.platform import UiPath
+from uipath.platform.common import get_access_token_async
 from uipath.platform.orchestrator import McpServer
 from uipath.tracing import traced
+
+
+class JobAccessTokenAuth(httpx.Auth):
+    """Sends the job's current access token with every request."""
+
+    async def async_auth_flow(
+        self, request: httpx.Request
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        request.headers["Authorization"] = f"Bearer {await get_access_token_async()}"
+        yield request
 
 
 @dataclass
@@ -33,20 +45,13 @@ async def connect_and_list_tools(server: McpServer) -> list[str]:
     tool_descriptions = []
 
     try:
-        access_token = os.environ.get("UIPATH_ACCESS_TOKEN")
-        if not access_token:
-            tool_descriptions.append("No UIPATH_ACCESS_TOKEN environment variable found. Please authenticate using `uipath auth`")
-            return tool_descriptions
-
         if not server.mcp_url:
             tool_descriptions.append("No MCP URL available for this server")
             return tool_descriptions
 
-        headers = {"Authorization": f"Bearer {access_token}"}
-
         async with streamablehttp_client(
             url=server.mcp_url,
-            headers=headers,
+            auth=JobAccessTokenAuth(),
             timeout=60,
             sse_read_timeout=60,
         ) as (read, write, _):

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
 from uipath._cli._chat._bridge import SocketIOChatBridge, get_chat_bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
 from uipath.core.chat import UiPathConversationMessageEvent
@@ -1200,3 +1201,51 @@ class TestWaitForResumeEdgeCases:
         assert len(bridge._tool_resume_results) == 0
         assert len(bridge._tool_resume_pending) == 0
         assert len(bridge._expected_tool_call_ids) == 0
+
+
+class TestConnectFollowsTheJobsToken:
+    """Each connect and reconnect sends the job's token of that moment."""
+
+    async def test_a_reconnect_sends_the_jobs_current_token(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_token_host: FakeJobTokenHost,
+        job_clock: FakeClock,
+    ) -> None:
+        from unittest.mock import patch
+
+        from socketio import AsyncClient  # type: ignore[import-untyped]
+
+        monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
+        monkeypatch.delenv("CAS_WEBSOCKET_DISABLED", raising=False)
+        bridge = cast(
+            SocketIOChatBridge, get_chat_bridge(cast(Any, MockRuntimeContext()))
+        )
+        seen: dict[str, Any] = {}
+
+        class FakeClient:
+            def __init__(self, **_: Any) -> None:
+                self.handlers: dict[str, Any] = {}
+
+            def on(self, event: str, handler: Any) -> None:
+                self.handlers[event] = handler
+
+            async def connect(self, **kwargs: Any) -> None:
+                seen.update(kwargs)
+                await self.handlers["connect"]()
+
+            async def disconnect(self) -> None:
+                pass
+
+        with patch("socketio.AsyncClient", FakeClient):
+            await bridge.connect(timeout=1.0)
+
+        # The headers python-socketio sends on a connect, then on a later reconnect.
+        first = await AsyncClient()._get_real_value(seen["headers"])
+        job_clock.advance(3400)
+        reconnect = await AsyncClient()._get_real_value(seen["headers"])
+
+        assert first["Authorization"] == f"Bearer {START_TOKEN}"
+        assert reconnect["Authorization"] == f"Bearer {HOST_TOKEN}"
+        assert reconnect["X-UiPath-ConversationId"] == "test-conversation-id"
+        assert job_token_host.requests == [None]
