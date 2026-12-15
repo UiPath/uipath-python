@@ -851,9 +851,9 @@ class TestWriteDeclarationsFile:
         monkeypatch.setattr(denied, "winerror", winerror, raising=False)
         replace = Mock(side_effect=denied)
         monkeypatch.setattr(os, "replace", replace)
-        with pytest.raises(PermissionError) as caught:
+        with pytest.raises(DeclarationsLockedError, match=FILE) as caught:
             write_declarations_file(file, "after")
-        assert caught.value is denied
+        assert caught.value.__cause__ is denied
         assert replace.call_count == attempts
         assert path.read_text() == "before"
         assert list(tmp_path.iterdir()) == [path]

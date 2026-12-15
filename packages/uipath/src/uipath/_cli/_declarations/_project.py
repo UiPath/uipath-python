@@ -82,18 +82,23 @@ _T = TypeVar("_T")
 _WINDOWS_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08) if sys.platform == "win32" else ()
 
 
-def _retry_sharing_error(action: Callable[[], _T]) -> _T:
+def _retry_sharing_error(relative_path: str, action: Callable[[], _T]) -> _T:
     """On Windows, opening a file and replacing it can briefly block each other."""
-    for delay in _WINDOWS_RETRY_DELAYS:
+    delays = iter(_WINDOWS_RETRY_DELAYS)
+    while True:
         try:
             return action()
         except PermissionError as exc:
             # open() may report only EACCES, while os.replace() gives a WinError.
             code = getattr(exc, "winerror", None)
-            if exc.errno != errno.EACCES or code not in (None, 5, 32, 33):
-                raise
+            sharing_error = exc.errno == errno.EACCES and code in (None, 5, 32, 33)
+            delay = next(delays, None) if sharing_error else None
+            if delay is None:
+                raise DeclarationsLockedError(
+                    f"Cannot access {relative_path}. Check permissions and close any "
+                    "program using the file, then run the command again."
+                ) from exc
             time.sleep(delay)
-    return action()
 
 
 def _read_text(path: str) -> str:
@@ -102,7 +107,11 @@ def _read_text(path: str) -> str:
 
 
 def read_declarations_file(root: str) -> DeclarationsFile:
-    """The project's declarations file, read, or the one ``uipath resources add`` would create."""
+    """Read the project's declarations file, or return the one to create.
+
+    Raises:
+        DeclarationsLockedError: Access to the declarations file was denied.
+    """
     path = find_declarations_path(root)
     if path is None:
         return DeclarationsFile(
@@ -111,16 +120,17 @@ def read_declarations_file(root: str) -> DeclarationsFile:
             content="",
             exists=False,
         )
+    relative_path = os.path.relpath(path, root)
     return DeclarationsFile(
         path=path,
-        relative_path=os.path.relpath(path, root),
-        content=_retry_sharing_error(lambda: _read_text(path)),
+        relative_path=relative_path,
+        content=_retry_sharing_error(relative_path, lambda: _read_text(path)),
         exists=True,
     )
 
 
 class DeclarationsLockedError(Exception):
-    """Another command is editing the declarations file and did not finish in time."""
+    """The declarations file could not be locked or accessed."""
 
 
 class UnsafePathError(Exception):
@@ -278,8 +288,7 @@ def write_declarations_file(file: DeclarationsFile, content: str) -> None:
     Raises:
         DeclarationsChangedError: The file no longer reads as it did when the
             command started.
-        DeclarationsLockedError: Another command holds the file's lock for
-            longer than the wait allows.
+        DeclarationsLockedError: The lock timed out or access to the file was denied.
     """
 
     def write_if_unchanged() -> None:
@@ -293,7 +302,7 @@ def write_declarations_file(file: DeclarationsFile, content: str) -> None:
 
     with _exclusive_lock(file.path):
         # An editor outside the CLI may have saved the file during the wait.
-        _retry_sharing_error(write_if_unchanged)
+        _retry_sharing_error(file.relative_path, write_if_unchanged)
 
 
 def bindings_path(root: str) -> str:
