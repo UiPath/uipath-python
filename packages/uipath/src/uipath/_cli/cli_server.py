@@ -409,7 +409,11 @@ def _start_worker(options: _ServerOptions) -> None:
     with watch_parent_during_preload(options.parent_pid):
         _ensure_runtime_initialized()
         preload_modules()
-    run_worker(options.ipc_pipe, parent_pid=options.parent_pid)
+    run_worker(
+        options.ipc_pipe,
+        parent_pid=options.parent_pid,
+        supervisor_pid=options.parent_pid,
+    )
 
 
 def _use_supervisor(options: _ServerOptions) -> bool:

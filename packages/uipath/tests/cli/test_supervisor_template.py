@@ -643,6 +643,20 @@ def test_the_template_exits_cleanly_when_the_supervisor_goes_with_unread_events(
 
 
 @pytest.mark.timeout(120)
+def test_template_ignores_a_stale_stop_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux template only")
+    signals: list[int] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(pid))
+    monkeypatch.setattr(_template, "_start_ticks", lambda pid: 123)
+    _template._stop_child({45}, 46, 123)
+    _template._stop_child({45}, 45, 122)
+    assert not signals
+    _template._stop_child({45}, 45, 123)
+    assert signals == [45]
+
+
+@pytest.mark.timeout(120)
 def test_a_malformed_request_is_skipped_and_the_template_keeps_serving(
     template: TemplateProcess, pipe: str, tmp_path: Path
 ) -> None:
@@ -1030,7 +1044,7 @@ seen = sys.argv[1]
 
 def record(pipe, **options):
     with open(seen, "w") as stream:
-        json.dump({"pipe": pipe, **options}, stream)
+        json.dump({"pipe": pipe, "actual_parent": os.getppid(), **options}, stream)
 
 
 _template.run_worker = record
@@ -1054,7 +1068,9 @@ def test_a_forked_worker_is_single_use(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert json.loads(seen.read_text())["single_use"] is True
+    options = json.loads(seen.read_text())
+    assert options["single_use"] is True
+    assert options["parent_pid"] == options["actual_parent"]
 
 
 FORK_WITH_SUPERVISOR_SCRIPT = FORK_ONE_WORKER_SCRIPT.replace(

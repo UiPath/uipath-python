@@ -373,10 +373,15 @@ async def test_a_descriptor_in_pass_fds_is_inherited(tmp_path: Path) -> None:
 @pytest.mark.timeout(120)
 async def test_a_descriptor_outside_pass_fds_is_not_inherited() -> None:
     ours, theirs = socket.socketpair()
-    script = (
-        "import os, sys; "
-        "sys.exit(9 if os.path.exists('/proc/self/fd/' + sys.argv[1]) else 0)"
-    )
+    theirs.set_inheritable(True)
+    script = """
+import errno, os, sys
+try:
+    os.fstat(int(sys.argv[1]))
+except OSError as error:
+    sys.exit(0 if error.errno == errno.EBADF else 1)
+sys.exit(9)
+"""
     tree = await spawn_tree([sys.executable, "-c", script, str(theirs.fileno())])
     try:
         assert await tree.wait(30) == 0

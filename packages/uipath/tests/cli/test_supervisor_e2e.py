@@ -71,6 +71,8 @@ logger = logging.getLogger("e2e-eval")
 @dataclass
 class Input:
     name: str
+    barrier: str
+    count: int
     seconds: float = 1.0
     cpu: float = 0.2
 
@@ -79,6 +81,13 @@ async def main(input: Input) -> dict:
     logger.info("%s start pid=%s", input.name, os.getpid())
     with open("pid-" + input.name + ".txt", "w") as f:
         f.write(str(os.getpid()))
+    with open(os.path.join(input.barrier, input.name), "w"):
+        pass
+    deadline = time.monotonic() + 60
+    while len(os.listdir(input.barrier)) < input.count:
+        if time.monotonic() > deadline:
+            raise RuntimeError("The evaluation jobs did not overlap")
+        await asyncio.sleep(0.05)
     busy_until = time.thread_time() + input.cpu
     while time.thread_time() < busy_until:
         pass
@@ -205,6 +214,29 @@ async def test_jobs_run_side_by_side(
         )
     )
     assert [r.reason for r in results] == ["completed"] * 4
+
+
+@default_model
+@pytest.mark.timeout(120)
+async def test_two_clients_receive_only_their_own_jobs_callbacks(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    first, second = job_key(15), job_key(16)
+    async with RecordingClient(supervisor.pipe_name) as other:
+        running = [
+            start_gated(client, folder, first),
+            start_gated(other, folder, second),
+        ]
+        try:
+            await until(lambda: first in client.logs and second in other.logs, 30)
+        finally:
+            for key in (first, second):
+                release_job(folder(key), key)
+            results = await asyncio.gather(*running)
+        assert [r.reason for r in results] == ["completed", "completed"]
+        for owner, key in ((client, first), (other, second)):
+            assert set(owner.logs) == {key}
+            assert set(owner.results) == {key}
 
 
 @default_model
@@ -368,7 +400,7 @@ async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
         assert accepted is not None and accepted.reason == "completed"
 
 
-def make_eval_project(folder: Path, item: str) -> Path:
+def make_eval_project(folder: Path, item: str, barrier: Path, count: int) -> Path:
     (folder / "evaluations" / "eval-sets").mkdir(parents=True)
     (folder / "evaluations" / "evaluators").mkdir(parents=True)
     (folder / "main.py").write_text(EVAL_SCRIPT)
@@ -389,7 +421,11 @@ def make_eval_project(folder: Path, item: str) -> Path:
                     {
                         "id": item,
                         "name": item,
-                        "inputs": {"name": item, "seconds": 1.0, "cpu": 0.2},
+                        "inputs": {
+                            "name": item,
+                            "barrier": str(barrier),
+                            "count": count,
+                        },
                         "expectedOutput": {"result": item},
                         "evaluationCriterias": {"ExactMatchEvaluator": None},
                     }
@@ -432,10 +468,15 @@ def scores(result: Any) -> dict[str, float]:
 
 @pytest.mark.timeout(120)
 async def test_evaluation_jobs_run_side_by_side_in_their_own_folders(
-    supervisor: SupervisorProcess, client: RecordingClient, tmp_path: Path
+    supervisor: SupervisorProcess,
+    client: RecordingClient,
+    tmp_path: Path,
+    barrier: Path,
 ) -> None:
     items = [f"e{n}" for n in range(4)]
-    folders = [make_eval_project(tmp_path / item, item) for item in items]
+    folders = [
+        make_eval_project(tmp_path / item, item, barrier, len(items)) for item in items
+    ]
     keys = [job_key(81 + n) for n in range(4)]
     results = await asyncio.gather(
         *(
@@ -1157,6 +1198,33 @@ async def test_jobs_keep_running_after_the_template_is_killed(
     assert ready[0] == first_template
     assert ready[1] != first_template
     assert info.workerModel == "fork"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_supervisor_cleans_up_a_worker_group_after_both_leaders_exit(
+    project: Path,
+) -> None:
+    key = job_key(254)
+    pids: dict[str, int] = {}
+    try:
+        with running_supervisor(max_jobs=1, spares=0, env=FORK_ENV) as own:
+            async with RecordingClient(own.pipe_name) as client:
+                running = asyncio.ensure_future(
+                    client.proxy.RunJob(run_request(project, key, "block"))
+                )
+                pids = await read_pids(project, key)
+                (template,) = template_pids(own)
+                kill_process(template)
+                assert await gone(template, 10)
+                assert pid_alive(pids["child"])
+                kill_process(pids["worker"])
+                result = await asyncio.wait_for(running, 30)
+                assert result.reason == "crashed"
+                assert await gone(pids["child"], 10)
+    finally:
+        if pids and pid_alive(pids["child"]):
+            kill_process(pids["child"])
 
 
 @linux_only

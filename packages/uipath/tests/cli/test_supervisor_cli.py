@@ -462,7 +462,7 @@ def test_a_worker_ignores_the_supervisor_environment_switch(calls: _Calls) -> No
     assert calls.classic == []
 
 
-def test_the_worker_option_passes_the_parent_pid_on(
+def test_the_worker_option_uses_the_parent_pid_for_both_watchdog_and_supervisor(
     calls: _Calls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("os.getppid", lambda: 4242)
@@ -471,15 +471,6 @@ def test_the_worker_option_passes_the_parent_pid_on(
 
     assert (told.exit_code, untold.exit_code) == (0, 0)
     assert calls.worker == [("p", 4242), ("p", None)]
-
-
-def test_the_worker_option_takes_the_parent_pid_for_the_supervisor(
-    calls: _Calls,
-) -> None:
-    told = invoke(["--ipc-pipe", "p", "--worker", "--parent-pid", "4242"])
-    untold = invoke(["--ipc-pipe", "p", "--worker"])
-
-    assert (told.exit_code, untold.exit_code) == (0, 0)
     assert calls.worker_supervisors == [4242, None]
 
 

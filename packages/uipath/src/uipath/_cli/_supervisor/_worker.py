@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from uipath._cli._server_contract import EXIT_CODE_STOPPED, STOP_GRACE_SECONDS
 

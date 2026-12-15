@@ -182,7 +182,7 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.12` and advertises `typed-job`,
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.13` and advertises `typed-job`,
 `memory-limit`, `usage` and `file-confinement`. For a job that started on that runtime, the executor can send
 this `RunJob` payload with a 512 MiB limit after preparing the attempt directory.
 
@@ -413,7 +413,14 @@ File confinement alone does not determine who may connect to a Unix socket.
 
 The supervisor scans for exited children every five seconds off the event loop. On the
 event loop it checks ownership immediately before collecting each exit status. It leaves
-the fork template and spawned workers to their normal asyncio waiters. The log limits
+the fork template and spawned workers to their normal asyncio waiters. For a known
+forked worker adopted after template loss, it checks ownership and start time, then
+ends the original group before collecting its leader. While the template owns a worker,
+the supervisor targets the worker with a PID file descriptor or asks the template
+to stop the matching child. The template cleans up the group before reaping. Processes
+that leave the group and the loss of all cleanup owners require host supervision.
+
+The log limits
 refusals to one entry per reason per second and reports the suppressed count on the next
 entry for that reason.
 

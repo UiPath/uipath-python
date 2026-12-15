@@ -130,10 +130,14 @@ if sys.platform == "linux":
         registry check next to waitpid and use WNOHANG so neither step can suspend
         this task or block on a child that is still running.
         """
+        # Keep worker-side transport imports independent of the supervisor.
+        from ._fork import clean_up_adopted_worker
+
         reaped = 0
         for pid in candidates:
             if own(pid):
                 continue
+            clean_up_adopted_worker(pid)
             try:
                 done, _ = os.waitpid(pid, os.WNOHANG)
             except OSError:

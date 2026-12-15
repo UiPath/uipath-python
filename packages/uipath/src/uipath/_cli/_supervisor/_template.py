@@ -365,16 +365,35 @@ def _serve(
         buffer += chunk
         while b"\n" in buffer:
             line, buffer = buffer.split(b"\n", 1)
-            request = _parse_fork_request(line)
-            if request is not None:
+            request = _parse_request(line)
+            if request is None:
+                continue
+            if request["op"] == "stop":
+                _stop_child(children, request["pid"], request["startTicks"])
+            else:
                 _fork_worker(control, children, request, output_socket, supervisor_pid)
 
 
-def _parse_fork_request(line: bytes) -> dict[str, Any] | None:
+def _stop_child(children: set[int], pid: int, start_ticks: int) -> None:
+    # This loop is the only waiter. No PID can be reused between the identity
+    # check and the signal, even if the child has just exited.
+    if sys.platform != "linux" or pid not in children:
+        return
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        if _start_ticks(pid) == start_ticks:
+            # _reap ends the whole group before collecting the exit status.
+            os.kill(pid, signal.SIGKILL)
+
+
+def _parse_request(line: bytes) -> dict[str, Any] | None:
     try:
         request = json.loads(line)
         if not isinstance(request, dict):
             raise ValueError("the request is not an object")
+        if request.get("op") == "stop":
+            if any(type(request.get(key)) is not int for key in ("pid", "startTicks")):
+                raise ValueError("the stop request has no worker identity")
+            return request
         if request.get("op") != "fork":
             return None
         for key in ("workerId", "pipe"):

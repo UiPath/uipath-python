@@ -961,6 +961,23 @@ async def test_a_worker_survives_its_template_and_its_exit_is_still_seen(
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_template_stops_its_worker_when_pidfds_are_unavailable(
+    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await factory.start()
+    worker = await new_worker(factory, workers)
+
+    def unavailable(pid: int) -> int:
+        raise OSError("no pidfds")
+
+    monkeypatch.setattr(os, "pidfd_open", unavailable, raising=False)
+    worker.tree.kill()
+    assert await worker.tree.wait(10) is not None
+    assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_a_worker_whose_template_is_gone_can_still_be_killed(
     factory: ForkFactory, workers: list[Worker]
 ) -> None:
@@ -1378,7 +1395,10 @@ async def test_a_fork_not_answered_in_time_ends_the_template_so_no_late_worker_a
 
 @linux_only
 @pytest.mark.timeout(120)
-async def test_kill_ends_the_group_of_a_worker_that_is_a_zombie() -> None:
+@pytest.mark.parametrize("reaper_first", [False, True])
+async def test_kill_ends_the_group_of_a_worker_that_is_a_zombie(
+    reaper_first: bool,
+) -> None:
     script = (
         "import subprocess, sys; "
         "member = subprocess.Popen(['sleep', '600']); "
@@ -1390,6 +1410,7 @@ async def test_kill_ends_the_group_of_a_worker_that_is_a_zombie() -> None:
     assert leader.stdout is not None
     member = int(leader.stdout.readline())
     leader.stdout.close()
+    leader_start = start_ticks_of(leader.pid)
     control = types.SimpleNamespace(gone=True, closed=asyncio.Future())
     tree = ForkedTree(control)  # type: ignore[arg-type]
     try:
@@ -1399,15 +1420,22 @@ async def test_kill_ends_the_group_of_a_worker_that_is_a_zombie() -> None:
             return stat is not None and stat[0] == "Z"
 
         await until(is_zombie)
-        tree.bind(leader.pid, start_ticks_of(leader.pid))
+        tree.bind(leader.pid, leader_start)
         assert tree.alive() is False
 
-        tree.kill()
+        if reaper_first:
+            from uipath._cli._supervisor import _peers
 
+            assert await _peers.reap_adopted(lambda pid: pid != leader.pid) == 1
+            assert read_state_and_start(leader.pid) is None
+        else:
+            tree.kill()
         assert await gone(member, 10)
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            end_group(leader.pid)
+        stat = read_state_and_start(leader.pid)
+        if stat is not None and stat[1] == leader_start:
+            with contextlib.suppress(ProcessLookupError):
+                end_group(leader.pid)
         leader.wait()
 
 
@@ -1753,6 +1781,21 @@ def _forked_tree_of(process: "subprocess.Popen[bytes]") -> ForkedTree:
     tree = ForkedTree(control)  # type: ignore[arg-type]
     tree.bind(process.pid, start_ticks_of(process.pid))
     return tree
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_stale_reaper_scan_leaves_a_live_worker_alone() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True
+    )
+    try:
+        tree = _forked_tree_of(process)
+        _fork.clean_up_adopted_worker(tree.pid)
+        assert tree.alive()
+    finally:
+        process.kill()
+        process.wait()
 
 
 @linux_only
