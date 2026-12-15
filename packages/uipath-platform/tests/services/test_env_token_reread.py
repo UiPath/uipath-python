@@ -6,6 +6,7 @@ import pytest
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.common import _token_renewal
 from uipath.platform.common._base_service import BaseService
 from uipath.platform.common.auth import TokenData
 
@@ -18,6 +19,12 @@ URL = "https://cloud.uipath.com/org/tenant"
 @pytest.fixture
 def url(base_url: str, org: str, tenant: str) -> str:
     return f"{base_url}{org}{tenant}/endpoint"
+
+
+@pytest.fixture
+def renewal_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Act as if the job's token is being renewed."""
+    monkeypatch.setattr(_token_renewal, "_running", 1)
 
 
 @pytest.fixture
@@ -36,7 +43,8 @@ def _sent_auth(httpx_mock: HTTPXMock) -> list[str]:
     return [request.headers["Authorization"] for request in httpx_mock.get_requests()]
 
 
-class TestCallerHeaders:
+@pytest.mark.usefixtures("renewal_running")
+class TestEnvironmentSecret:
     def test_a_caller_supplied_authorization_header_is_left_alone(
         self,
         httpx_mock: HTTPXMock,
@@ -46,7 +54,7 @@ class TestCallerHeaders:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         httpx_mock.add_response(url=url, status_code=200, json={})
-        monkeypatch.setenv(ACCESS, "changed")
+        monkeypatch.setenv(ACCESS, "renewed")
         service = BaseService(config=env_config, execution_context=execution_context)
 
         service.request("GET", "/endpoint", headers={"authorization": "Bearer mine"})
@@ -70,6 +78,7 @@ class TestCallerHeaders:
         assert httpx_mock.get_requests()[0].headers["X-Test"] == "1"
 
 
+@pytest.mark.usefixtures("renewal_running")
 class TestStaticSecret:
     def test_an_explicit_secret_ignores_the_environment(
         self,
@@ -81,7 +90,7 @@ class TestStaticSecret:
         secret: str,
     ) -> None:
         httpx_mock.add_response(url=url, status_code=200, json={})
-        monkeypatch.setenv(ACCESS, "changed")
+        monkeypatch.setenv(ACCESS, "renewed")
         service = BaseService(config=config, execution_context=execution_context)
 
         service.request("GET", "/endpoint")
@@ -103,8 +112,8 @@ class TestStaticSecret:
         )
 
 
-class TestEnvironmentSecret:
-    def test_a_client_keeps_its_token_when_the_environment_changes(
+class TestWithoutRenewal:
+    def test_a_client_keeps_its_token_when_no_renewal_runs(
         self,
         httpx_mock: HTTPXMock,
         env_config: UiPathApiConfig,
@@ -138,27 +147,31 @@ class TestEnvironmentSecret:
         assert first.api_client.default_headers["Authorization"] == "Bearer token-a"
 
 
+@pytest.mark.usefixtures("renewal_running")
 class TestUiPathFactory:
-    def test_a_client_built_from_the_environment_is_flagged(
+    def test_a_client_built_from_the_environment_keeps_its_token(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("UIPATH_URL", URL)
         monkeypatch.setenv(ACCESS, "env-token")
         monkeypatch.delenv(UNATTENDED, raising=False)
         monkeypatch.setenv(JOB_KEY, "job-a")
-
         sdk = UiPath()
-
         assert sdk._config.secret_from_environment is True
         assert sdk._config.environment_job_key == "job-a"
+        assert sdk._config.secret == "env-token"
+
+        monkeypatch.setenv(ACCESS, "renewed")
+
         assert sdk.api_client.default_headers["Authorization"] == "Bearer env-token"
+        assert sdk._config.secret == "env-token"
 
     def test_an_explicit_secret_does_not(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("UIPATH_URL", URL)
         monkeypatch.setenv(ACCESS, "env-token")
 
         sdk = UiPath(secret="mine")
-        monkeypatch.setenv(ACCESS, "changed")
+        monkeypatch.setenv(ACCESS, "renewed")
 
         assert sdk._config.secret_from_environment is False
         assert sdk.api_client.default_headers["Authorization"] == "Bearer mine"

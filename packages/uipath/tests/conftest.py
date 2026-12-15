@@ -61,7 +61,6 @@ class FakeJobTokenHost:
 
     answer: Callable[[str | None], str] | None = None
     requests: list[str | None] = field(default_factory=list)
-    uninstall: Callable[[], None] = lambda: None
 
     def request(self, scopes: str | None) -> "Future[str]":
         self.requests.append(scopes)
@@ -81,9 +80,9 @@ def job_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
     monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
     host = FakeJobTokenHost()
-    host.uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
+    uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
     yield host
-    host.uninstall()
+    uninstall()
 
 
 @pytest.fixture

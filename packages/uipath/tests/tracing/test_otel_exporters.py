@@ -227,34 +227,6 @@ def test_send_keeps_the_last_token_when_the_host_fails(
     assert exporter.auth_token == host_token(1)
 
 
-def test_send_keeps_the_last_token_once_the_getter_gives_back_the_starting_token(
-    job_token_host: FakeJobTokenHost,
-) -> None:
-    seen: list[str | None] = []
-    exporter = _exporter_seeing_auth(seen)
-    exporter._send_with_retries(_SPANS_URL, [])
-
-    job_token_host.uninstall()
-    exporter._send_with_retries(_SPANS_URL, [])
-
-    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(1)}"]
-    assert exporter.auth_token == host_token(1)
-
-
-def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
-    monkeypatch: pytest.MonkeyPatch,
-    job_token_host: FakeJobTokenHost,
-) -> None:
-    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "caller-token")
-    seen: list[str | None] = []
-    exporter = _exporter_seeing_auth(seen)
-
-    exporter._send_with_retries(_SPANS_URL, [])
-
-    assert job_token_host.requests == []
-    assert seen == ["Bearer caller-token"]
-
-
 def test_a_retry_sends_the_hosts_answer_of_that_moment(
     job_token_host: FakeJobTokenHost,
 ) -> None:

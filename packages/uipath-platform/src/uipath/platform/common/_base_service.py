@@ -53,13 +53,6 @@ def _has_authorization_header(headers: Mapping[str, Any]) -> bool:
     return any(str(name).lower() == "authorization" for name in headers)
 
 
-def _loggable_headers(headers: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        name: "<redacted>" if str(name).lower() == "authorization" else value
-        for name, value in headers.items()
-    }
-
-
 def _get_caller_component() -> str:
     try:
         current: types.FrameType | None = sys._getframe(1)
@@ -193,7 +186,7 @@ class BaseService:
         self._client = Client(**client_kwargs)
         self._client_async = AsyncClient(**client_kwargs)
 
-        self._logger.debug(f"HEADERS: {_loggable_headers(default_headers)}")
+        self._logger.debug(f"HEADERS: {default_headers}")
 
         super().__init__()
 
@@ -227,9 +220,7 @@ class BaseService:
         **kwargs: Any,
     ) -> Response:
         self._logger.debug(f"Request: {method} {url}")
-        self._logger.debug(
-            f"HEADERS: {_loggable_headers(kwargs.get('headers') or self._client.headers)}"
-        )
+        self._logger.debug(f"HEADERS: {kwargs.get('headers', self._client.headers)}")
 
         specific_component = _get_caller_component()
 
@@ -275,7 +266,7 @@ class BaseService:
     ) -> Response:
         self._logger.debug(f"Request: {method} {url}")
         self._logger.debug(
-            f"HEADERS: {_loggable_headers(kwargs.get('headers') or self._client_async.headers)}"
+            f"HEADERS: {kwargs.get('headers', self._client_async.headers)}"
         )
 
         # Copy: never write into the caller's dict.

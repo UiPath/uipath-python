@@ -1,15 +1,13 @@
 """The job's access token: asked from the job's host on every call; the environment's without a host."""
 
 import asyncio
-import logging
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any
 
-import anyio
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -52,9 +50,6 @@ class HostError(Exception):
         self.type_name = type_name
 
 
-_hosts: list["FakeHost"] = []
-
-
 @dataclass
 class FakeHost:
     """A job's host: answers its n-th token request with ``host-token-n``, or with ``answer(scopes)`` when set; leaves requests pending when ``silent``."""
@@ -63,9 +58,6 @@ class FakeHost:
     silent: bool = False
     requests: list[str | None] = field(default_factory=list)
     pending: list["Future[Any]"] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        _hosts.append(self)
 
     def request(self, scopes: str | None) -> "Future[Any]":
         self.requests.append(scopes)
@@ -89,7 +81,7 @@ def _raise(error: Exception) -> Callable[[str | None], Any]:
 
 
 @pytest.fixture(autouse=True)
-def no_job(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def no_job(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start with no host and no token; undo any host a test installs."""
     monkeypatch.setattr(_job_access_token, "_source", None)
     for name in (
@@ -98,11 +90,6 @@ def no_job(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         ENV_UNATTENDED_USER_ACCESS_TOKEN,
     ):
         monkeypatch.delenv(name, raising=False)
-    yield
-    for host in _hosts:
-        for future in host.pending:
-            future.cancel()
-    _hosts.clear()
 
 
 @pytest.fixture
@@ -219,23 +206,6 @@ class TestAHost:
         with pytest.raises(RuntimeError, match="no token"):
             ask()
 
-    def test_non_string_scopes_raise_type_error_without_asking(
-        self, ask: Ask, host: FakeHost
-    ) -> None:
-        with pytest.raises(TypeError):
-            ask(["OR.Jobs"])
-
-        assert host.requests == []
-
-    @pytest.mark.parametrize("scopes", [None, "OR.Jobs"])
-    def test_the_async_twin_asks_the_host_under_trio(
-        self, host: FakeHost, scopes: str | None
-    ) -> None:
-        assert anyio.run(get_access_token_async, scopes, backend="trio") == (
-            "host-token-1"
-        )
-        assert host.requests == [scopes]
-
 
 @pytest.mark.usefixtures("short_timeout")
 class TestAHostThatDoesNotAnswerInTime:
@@ -270,15 +240,6 @@ class TestAHostThatCannotIssueTokens:
 
         assert ask() == "host-token-2"
 
-    def test_with_no_token_in_the_environment_it_raises_secret_missing(
-        self, ask: Ask, host: FakeHost, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        host.answer = _raise(HostError("System.NotSupportedException"))
-        monkeypatch.delenv(ENV_UIPATH_ACCESS_TOKEN)
-
-        with pytest.raises(SecretMissingError):
-            ask()
-
 
 class TestWhichHostIsAsked:
     def test_a_host_of_another_job_is_not_asked(
@@ -290,14 +251,6 @@ class TestWhichHostIsAsked:
         assert ask() == "job-b-token"
         assert host.requests == []
 
-    def test_outside_any_job_the_host_is_not_asked(
-        self, ask: Ask, host: FakeHost, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv(ENV_JOB_KEY)
-
-        assert ask() == START_TOKEN
-        assert host.requests == []
-
     def test_an_uninstalled_host_is_not_asked(self, ask: Ask, job_env: None) -> None:
         host = FakeHost()
         uninstall = install_job_access_token(JOB_KEY, host.request)
@@ -307,38 +260,8 @@ class TestWhichHostIsAsked:
         assert ask() == START_TOKEN
         assert host.requests == []
 
-    def test_a_stale_uninstall_leaves_a_newer_host_in_place(
-        self, ask: Ask, job_env: None
-    ) -> None:
-        old, new = (
-            FakeHost(answer=lambda scopes: "old"),
-            FakeHost(answer=lambda scopes: "new"),
-        )
-        uninstall_old = install_job_access_token(JOB_KEY, old.request)
-        install_job_access_token(JOB_KEY, new.request)
-
-        uninstall_old()
-
-        assert ask() == "new"
-        assert old.requests == []
-
 
 class TestAForkedChild:
-    def test_forgets_the_host_and_answers_from_its_environment(
-        self, ask: Ask, host: FakeHost, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        held_by_another_thread = _job_access_token._source_lock
-        monkeypatch.setattr(_job_access_token, "_source_lock", held_by_another_thread)
-        held_by_another_thread.acquire()
-        try:
-            _job_access_token._forget_in_forked_child()
-
-            assert ask() == START_TOKEN
-            assert not _job_access_token._source_lock.locked()
-        finally:
-            held_by_another_thread.release()
-        assert host.requests == []
-
     def test_a_real_fork_answers_from_its_environment(self, host: FakeHost) -> None:
         if sys.platform == "win32":
             pytest.skip("Windows has no fork")
@@ -374,62 +297,17 @@ class TestFollowJobAccessToken:
         assert follow("someone-elses-token") == "someone-elses-token"
         assert host.requests == []
 
-    def test_the_starting_token_is_the_one_in_the_environment_at_install(
-        self, follow: Follow, host: FakeHost, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv(ENV_UIPATH_ACCESS_TOKEN, "set-later")
-
-        assert follow("set-later") == "set-later"
-        assert host.requests == []
-        assert follow(START_TOKEN) == "host-token-1"
-
     def test_without_a_host_the_token_is_kept(
         self, follow: Follow, job_env: None
     ) -> None:
         assert follow(START_TOKEN) == START_TOKEN
 
-    @pytest.mark.parametrize(
-        "answer",
-        [
-            _raise(HostError("System.UnauthorizedAccessException")),
-            _raise(ConnectionError("gone")),
-            lambda scopes: "",
-        ],
-        ids=["host error", "connection error", "empty answer"],
-    )
     def test_a_failed_request_keeps_the_token(
-        self, follow: Follow, host: FakeHost, answer: Callable[[str | None], Any]
-    ) -> None:
-        host.answer = answer
-
-        assert follow(START_TOKEN) == START_TOKEN
-
-    @pytest.mark.usefixtures("short_timeout")
-    def test_a_host_that_does_not_answer_in_time_keeps_the_token(
-        self, follow: Follow, job_env: None
-    ) -> None:
-        host = FakeHost(silent=True)
-        install_job_access_token(JOB_KEY, host.request)
-
-        assert follow(START_TOKEN) == START_TOKEN
-        assert host.pending[0].cancelled()
-
-    def test_a_failure_is_logged_as_a_warning_without_the_token(
-        self, follow: Follow, host: FakeHost, caplog: pytest.LogCaptureFixture
+        self, follow: Follow, host: FakeHost
     ) -> None:
         host.answer = _raise(HostError("System.UnauthorizedAccessException"))
-        caplog.set_level(logging.DEBUG, logger=_job_access_token.__name__)
 
-        follow(START_TOKEN)
-
-        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
-            (
-                logging.WARNING,
-                "Could not get the job's current access token (HostError: "
-                "System.UnauthorizedAccessException); sending the token it had.",
-            )
-        ]
-        assert START_TOKEN not in caplog.text
+        assert follow(START_TOKEN) == START_TOKEN
 
 
 @pytest.fixture

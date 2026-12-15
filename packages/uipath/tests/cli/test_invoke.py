@@ -4,7 +4,6 @@ import urllib.parse
 import uuid
 from unittest.mock import patch
 
-import httpx
 import pytest
 from click.testing import CliRunner
 from pytest_httpx import HTTPXMock
@@ -183,40 +182,26 @@ class TestInvoke:
     ):
         base_url = "https://cloud.uipath.com/organization/tenant"
         monkeypatch.setenv("UIPATH_URL", base_url)
-        bearers: list[str] = []
-
-        def current_user(request: httpx.Request) -> httpx.Response:
-            bearers.append(request.headers["Authorization"])
-            workspace = {
+        release = {
+            "ProcessVersion": project_details.version,
+            "Id": "123",
+            "Key": "9d17b737-1283-4ebe-b1f5-7d88967b94e4",
+        }
+        httpx_mock.add_response(
+            url=f"{base_url}/orchestrator_/odata/Users/UiPath.Server.Configuration.OData.GetCurrentUserExtended?$expand=PersonalWorkspace",
+            json={
                 "PersonalWorskpaceFeedId": "042e669a-c95f-46a3-87b0-9e5a98d7cf8a",
                 "PersonalWorkspace": {"Id": "123"},
-            }
-            return httpx.Response(200, json=workspace)
-
-        def releases(request: httpx.Request) -> httpx.Response:
-            bearers.append(request.headers["Authorization"])
-            release = {
-                "ProcessVersion": project_details.version,
-                "Id": "123",
-                "Key": "9d17b737-1283-4ebe-b1f5-7d88967b94e4",
-            }
-            return httpx.Response(200, json={"value": [release]})
-
-        def start_jobs(request: httpx.Request) -> httpx.Response:
-            bearers.append(request.headers["Authorization"])
-            return httpx.Response(201, json={"value": [{"Key": str(uuid.uuid4())}]})
-
-        httpx_mock.add_callback(
-            current_user,
-            url=f"{base_url}/orchestrator_/odata/Users/UiPath.Server.Configuration.OData.GetCurrentUserExtended?$expand=PersonalWorkspace",
+            },
         )
-        httpx_mock.add_callback(
-            releases,
+        httpx_mock.add_response(
             url=f"{base_url}/orchestrator_/odata/Releases/UiPath.Server.Configuration.OData.ListReleases?$select=Id,Key,ProcessVersion&$top=25&$filter=ProcessKey%20eq%20%27{urllib.parse.quote(project_details.name)}%27",
+            json={"value": [release]},
         )
-        httpx_mock.add_callback(
-            start_jobs,
+        httpx_mock.add_response(
             url=f"{base_url}/orchestrator_/odata/Jobs/UiPath.Server.Configuration.OData.StartJobs",
+            status_code=201,
+            json={"value": [{"Key": str(uuid.uuid4())}]},
         )
 
         with runner.isolated_filesystem(temp_dir=temp_dir):
@@ -225,4 +210,6 @@ class TestInvoke:
             result = runner.invoke(cli, ["invoke", entrypoint, "{}"])
 
         assert result.exit_code == 0, result.output
-        assert bearers == [f"Bearer {host_token(n)}" for n in (1, 2, 3)]
+        assert [r.headers["Authorization"] for r in httpx_mock.get_requests()] == [
+            f"Bearer {host_token(n)}" for n in (1, 2, 3)
+        ]

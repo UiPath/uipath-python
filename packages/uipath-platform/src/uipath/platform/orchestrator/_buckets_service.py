@@ -1790,7 +1790,8 @@ class BucketsService(FolderContext, BaseService):
         if start:
             headers["Range"] = f"bytes={start}-"
         if access.requires_auth:
-            # The current token, as request() sends.
+            # The current token, as request() sends: it may have been renewed
+            # since the client was created.
             self._add_authorization(headers)
         client = self._client if access.requires_auth else self.custom_client
         # The read URL's query string is its signature: keep the download out

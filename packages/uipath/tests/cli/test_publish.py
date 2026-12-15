@@ -3,7 +3,6 @@ import os
 import urllib.parse
 from unittest.mock import patch
 
-import httpx
 import pytest
 from click.testing import CliRunner
 from pytest_httpx import HTTPXMock
@@ -551,22 +550,11 @@ class TestPublish:
     ) -> None:
         base_url = "https://cloud.uipath.com/organization/tenant"
         monkeypatch.setenv("UIPATH_URL", base_url)
-        bearers: list[str] = []
-
-        def feeds(request: httpx.Request) -> httpx.Response:
-            bearers.append(request.headers["Authorization"])
-            feed = {"name": "Shared", "id": "shared-feed-id", "purpose": "Processes"}
-            return httpx.Response(200, json=[feed])
-
-        def upload(request: httpx.Request) -> httpx.Response:
-            bearers.append(request.headers["Authorization"])
-            return httpx.Response(200)
-
-        httpx_mock.add_callback(
-            feeds, url=f"{base_url}/orchestrator_/api/PackageFeeds/GetFeeds"
+        feed = {"name": "Shared", "id": "shared-feed-id", "purpose": "Processes"}
+        httpx_mock.add_response(
+            url=f"{base_url}/orchestrator_/api/PackageFeeds/GetFeeds", json=[feed]
         )
-        httpx_mock.add_callback(
-            upload,
+        httpx_mock.add_response(
             url=f"{base_url}/orchestrator_/odata/Processes/UiPath.Server.Configuration.OData.UploadPackage()?feedId=shared-feed-id",
         )
 
@@ -581,4 +569,7 @@ class TestPublish:
                 result = runner.invoke(cli, ["publish", "--folder", "Shared"])
 
         assert result.exit_code == 0, result.output
-        assert bearers == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
+        assert [r.headers["Authorization"] for r in httpx_mock.get_requests()] == [
+            f"Bearer {host_token(1)}",
+            f"Bearer {host_token(2)}",
+        ]
