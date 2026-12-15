@@ -554,6 +554,7 @@ async def test_get_resource_overwrites_asks_studio_for_a_binding_the_job_does_no
     project_id: None,
     debug_job_config,
     httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
     binding_keys: object,
     carried: dict[str, object] | None,
 ) -> None:
@@ -561,7 +562,7 @@ async def test_get_resource_overwrites_asks_studio_for_a_binding_the_job_does_no
         _bindings_file(_asset_binding("MyAsset"), _process_binding("Sibling Project"))
     )
     debug_job_config(_naming(binding_keys, carried))
-    UiPathConfig.studio_solution_id = _SOLUTION_ID
+    monkeypatch.setattr(UiPathConfig, "studio_solution_id", _SOLUTION_ID)
     httpx_mock.add_response(
         method="POST",
         url=_OVERWRITES_URL,
