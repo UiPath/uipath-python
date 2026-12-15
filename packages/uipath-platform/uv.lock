@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [options]
@@ -1084,7 +1084,7 @@ wheels = [
 
 [[package]]
 name = "uipath-core"
-version = "0.6.0"
+version = "0.6.1"
 source = { editable = "../uipath-core" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
@@ -1116,7 +1116,7 @@ dev = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.29"
+version = "0.3.41"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
