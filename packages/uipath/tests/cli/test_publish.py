@@ -8,13 +8,7 @@ import pytest
 from click.testing import CliRunner
 from pytest_httpx import HTTPXMock
 
-from tests.conftest import (
-    HOST_TOKEN,
-    JOB_START,
-    FakeClock,
-    FakeJobTokenHost,
-    jwt_token,
-)
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._cli import cli
 
 
@@ -554,18 +548,13 @@ class TestPublish:
         monkeypatch: pytest.MonkeyPatch,
         httpx_mock: HTTPXMock,
         job_token_host: FakeJobTokenHost,
-        job_clock: FakeClock,
     ) -> None:
         base_url = "https://cloud.uipath.com/organization/tenant"
         monkeypatch.setenv("UIPATH_URL", base_url)
-        first_host_token = jwt_token("host-1", JOB_START + 3400 + 600)
-        answers = iter([first_host_token, HOST_TOKEN])
-        job_token_host.answer = lambda scopes: next(answers)
         bearers: list[str] = []
 
         def feeds(request: httpx.Request) -> httpx.Response:
             bearers.append(request.headers["Authorization"])
-            job_clock.advance(400)
             feed = {"name": "Shared", "id": "shared-feed-id", "purpose": "Processes"}
             return httpx.Response(200, json=[feed])
 
@@ -580,7 +569,6 @@ class TestPublish:
             upload,
             url=f"{base_url}/orchestrator_/odata/Processes/UiPath.Server.Configuration.OData.UploadPackage()?feedId=shared-feed-id",
         )
-        job_clock.advance(3400)
 
         with runner.isolated_filesystem(temp_dir=temp_dir):
             os.makedirs(".uipath")
@@ -593,4 +581,4 @@ class TestPublish:
                 result = runner.invoke(cli, ["publish", "--folder", "Shared"])
 
         assert result.exit_code == 0, result.output
-        assert bearers == [f"Bearer {first_host_token}", f"Bearer {HOST_TOKEN}"]
+        assert bearers == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
