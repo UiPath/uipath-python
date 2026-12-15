@@ -183,7 +183,7 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.9` and advertises `typed-job`,
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.10` and advertises `typed-job`,
 `memory-limit` and `usage`. For a job that started on that runtime, the executor can send
 this `RunJob` payload with a 512 MiB limit.
 
@@ -192,16 +192,20 @@ this `RunJob` payload with a 512 MiB limit.
   "jobKey": "a3559a11-7221-4bf3-80bd-d92793484543",
   "resumeVersion": 2,
   "command": "run",
+  "args": ["--resume"],
   "job": {
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.9",
+    "runtimeVersion": "2.16.10",
     "memoryLimitMb": 512
   }
 }
 ```
 
-To request a graceful stop for that attempt, send the same pair in `StopJob`.
+This example assumes one resumable entry point with its previous state available.
+The `--resume` flag instructs the runtime to restore that state. The `resumeVersion`
+field identifies the attempt for admission, callbacks and stops. To request a graceful
+stop for that attempt, send the same pair in `StopJob`.
 
 ```json
 {
@@ -318,8 +322,9 @@ silently. If a caller requires a capability, use a server that advertises it.
 2. **Check admission.** For a resume, a nonempty `job.runtimeVersion` must match the runtime
    label exactly. Both IPC services use the label captured at startup for admission and
    `GetServerInfo`. The label comes from `--runtime-version`, then `UIPATH_SERVER_RUNTIME_VERSION`,
-   then the installed `uipath` version, with `unknown` as the fallback. Check identity overrides
-   and the tenant reservation described below. An untyped request bypasses these checks.
+   then the installed `uipath` version, with `unknown` as the fallback. The supervisor passes
+   its resolved label to the template and workers. A worker-only override cannot change it.
+   Check identity overrides and the tenant reservation described below. An untyped request bypasses these checks.
 3. **Check command and server state.** An invalid command or a closing server returns `failed`.
    An unconfirmed worker exit pauses admission and returns `busy`. Otherwise, consume a matching
    early stop, reject a duplicate active attempt as `failed`, then check capacity. When full,
@@ -344,10 +349,19 @@ For example, tenant A requests the first worker. While it starts, tenant B recei
 Once A is dispatched, the server stays bound to A for its lifetime, even if the job fails.
 A later job from A can supply an organization missing from the original binding.
 
-Inline IPC consumes an early stop before binding the tenant, then commits the binding before
-waiting for the execution lock. A job without a typed tenant ID cannot establish a binding.
+Inline IPC reserves the identity while the request waits for the execution lock. It commits
+the binding after successfully entering the working directory. A queued stop or a failed
+directory change releases the reservation. A job without a typed tenant ID cannot bind the server.
 Legacy IPC and HTTP callers can omit identity metadata, so the executor must still route
 requests to the right server.
+
+### Per-job files
+
+Give each concurrent attempt a private writable working directory. Keep a shared package cache
+read-only and make its entry points and project files available to the job. The Functions
+runtime looks up the project in the working directory. A separate `job.configPath` with its
+own `runtime.dir` keeps results, logs and state apart, but code can still write relative files.
+The supervisor does not reject duplicate directories. Set a private `TMPDIR` per job.
 
 ### Environment precedence
 
@@ -375,7 +389,7 @@ last spelling wins. After the job, the worker restores its environment and worki
 ### Output and completion
 
 The supervisor relays `IPythonJobApi` callbacks to the current client. With
-`streamOutputOverIpc` enabled, a valid nonzero GUID is required for the job key. Token renewal
+`streamOutputOverIpc` enabled, a valid nonzero GUID is required before dispatch. Token renewal
 can also use the relay when streaming is off. A detached relay drops `SendLog`, returns false
 for `SetResult` and raises `RuntimeError` for `GetUserAccessToken`.
 
@@ -488,8 +502,9 @@ received a cancellation.
 - **Lost supervisor.** An unattached worker exits after `ATTACH_TIMEOUT_SECONDS` (300 seconds).
   On POSIX it also checks its parent every 0.5 seconds until the first call. After attachment,
   workers monitor the pipe connection. On disconnect they begin shutdown and arm a 30-second
-  exit timer for a stuck job. A spawned POSIX worker whose parent is gone ends its own process
-  group on detach. The fork template exits on control socket closure. A forked worker that
+  exit timer for a stuck job. On Linux a spawned worker requests a parent-death signal during
+  preload and restores the previous setting before serving. A spawned POSIX worker whose
+  parent is gone ends its own process group on detach. The fork template exits on control socket closure. A forked worker that
   loses its template ends its own group as it exits.
 
 ## 7. Preloading and fork safety
@@ -520,15 +535,18 @@ A job completing after fallback to spawn would otherwise hide a fork regression.
 
 1. The supervisor waits up to 300 seconds for the template's readiness report. It requires
    one native thread, zero sockets other than the control socket and no explicitly excluded
-   name already present in `sys.modules`. A violation raises `TemplateNotForkSafe`.
+   name already present in `sys.modules`. The template must retain the default `SIGCHLD`
+   handling to collect child exits. A violation raises `TemplateNotForkSafe`.
 2. On a fork request, the child closes its copy of the control socket, starts a new session,
    connects stdout and stderr to the output socket, reseeds NumPy if loaded and serves its
-   own IPC pipe. On normal exit it runs exit hooks and flushes streams before `os._exit`.
+   own IPC pipe. The child clears inherited `atexit` callbacks before startup. On normal exit
+   it runs its own exit hooks and flushes streams before `os._exit`.
 3. `OutputHub` accepts one stream for the expected worker ID. It checks the kernel's
    `SO_PEERCRED` PID against the PID reported by the template. An early connection waits for
    that reply. A missing, mismatched or duplicate peer cannot claim the label. The request,
    reply and output verification share the 30-second `FORK_TIMEOUT_SECONDS` budget.
-   If verification fails the supervisor discards that worker.
+   If verification fails the supervisor discards that worker. A lost template during
+   verification uses the same one-restart budget as a lost fork request.
 4. Both models attach through the private worker pipe. The supervisor calls `Register` and
    `GetServerInfo` with retries within a separate `WORKER_START_TIMEOUT_SECONDS` budget
    (300 seconds). Only an attached worker can enter the ready pool.
@@ -570,7 +588,8 @@ a kill. If the platform ends the worker first, the supervisor can instead report
 with the template. Using `RssAnon` as a fallback would charge those pages to each forked worker.
 Exited processes count as zero. Unreadable processes are skipped, and an exception in the
 probe logs one warning per job and sampling retries. If no reading is available, the sample
-contributes no peak. A persistently unreadable process can exceed its limit.
+contributes no peak. A persistently unreadable process can exceed its limit. A stalled read
+can delay later samples and shutdown of the thread pool. Use an external shutdown deadline.
 
 Sampling can also miss short peaks, Linux descendants outside the group and memory shared
 only among members of the same job. A deployment requiring a hard per-job bound needs
@@ -589,7 +608,7 @@ Options of `uipath server`. A command-line value wins over its environment varia
 | Option | Environment variable | Default | Meaning |
 |--------|----------------------|---------|---------|
 | `--client-socket` | `UIPATH_SERVER_SOCKET` | `/tmp/uipath-server.sock` | Unix socket the HTTP ready ack goes to. |
-| `--server-socket` | | `<private temp dir>/uipath-server-<pid>.sock` | Unix socket the HTTP server listens on. |
+| `--server-socket` | | `<private temp dir>/s` | Unix socket the HTTP server listens on. |
 | `--ipc-pipe` | | none | Pipe name of the IPC channel. |
 | `--port` | | 8765 | TCP port of the HTTP server (Windows or `--tcp`). |
 | `--tcp` | | off | HTTP over TCP also on Unix. |
@@ -619,7 +638,8 @@ interpreter, with options that reproduce its flags, warning settings and `-X` op
 The template defaults `OPENBLAS_NUM_THREADS` to 1 unless already set.
 
 The supervisor reads worker-only settings once at startup and removes the prefixed variables
-from its own environment. The unprefixed settings override inherited values in the children.
+from its own environment. The unprefixed settings override inherited values in the children
+except for the runtime label, which always comes from the supervisor.
 Forked workers inherit them from the template. The supervisor ignores an empty suffix and
 logs setting names only. A job that sets a prefixed name later cannot change the launch
 environment.
