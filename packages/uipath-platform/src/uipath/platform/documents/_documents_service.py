@@ -239,8 +239,6 @@ class _DocumentsServiceBase(FolderContext, BaseService):
         self.polling_timeout = polling_timeout
 
     def _get_common_headers(self) -> Dict[str, str]:
-        # The job key, when the code runs in an Orchestrator job, lets DU tie a
-        # call to the job that made it.
         return {
             "X-UiPath-Internal-ConsumptionSourceType": "CodedAgents",
             **header_job_key(),
