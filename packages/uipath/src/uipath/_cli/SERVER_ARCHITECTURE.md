@@ -198,7 +198,7 @@ this `RunJob` payload with a 512 MiB limit after preparing the attempt directory
     "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.11",
+    "runtimeVersion": "2.16.12",
     "memoryLimitMb": 512
   }
 }
@@ -763,6 +763,7 @@ Options of `uipath server`. A command-line value wins over its environment varia
 | `--supervisor` | `UIPATH_SERVER_SUPERVISOR` | off | Supervised IPC mode. Requires `--ipc-pipe`. |
 | `--max-jobs` | `UIPATH_SERVER_MAX_JOBS` | 8 | Concurrent slots. Minimum 1. |
 | `--spares` | `UIPATH_SERVER_SPARES` | 1 | Idle workers to keep ready. The value is nonnegative and capped at `--max-jobs`. |
+| `--check-preload` | | off | Check fork compatibility and exit. Add `--json` for JSON output. |
 | `--runtime-version` | `UIPATH_SERVER_RUNTIME_VERSION` | installed `uipath` version, else `unknown` | Version the server reports and a resumed job must have started on. |
 
 The remaining settings use environment variables only.
@@ -819,6 +820,7 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_supervisor/_fork.py` | `ForkFactory`, `ForkedTree`, the control protocol to the template. | |
 | `_supervisor/_template.py` | Preload, readiness reporting, forking and reaping. | |
 | `_supervisor/_worker.py` | Worker IPC service, attachment and shutdown. | |
+| `_supervisor/_preload_check.py` | Fork check, per-module measurements and report. | Imported only by `--check-preload`. |
 | `_supervisor/_process_tree.py` | Starting a process and ending its tree (process group, job object). | |
 | `_supervisor/_linux_proc.py` | Reading a process's state and start time from `/proc` (Linux). | Anything from this package. |
 | `_supervisor/_resources.py` | Reading private memory. | |
@@ -866,6 +868,7 @@ python -m pytest -o addopts= --no-cov -q -W error --tb=short @tests
 | `test_server_startup_weight.py` | Loading the command imports nothing heavy. |
 | `test_supervisor_cli.py`, `test_supervisor_service.py` | Options, mode selection and supervisor lifecycle with fake workers. |
 | `test_supervisor_pool.py`, `test_supervisor_spawn.py`, `test_supervisor_fork.py`, `test_supervisor_template.py`, `test_supervisor_worker.py` | Pool, process models and worker startup. |
+| `test_supervisor_preload_check.py` | Preload check, verdict and CLI reports. |
 | `test_supervisor_process_tree.py`, `test_supervisor_resources.py` | Process trees, memory reading. |
 | `test_supervisor_e2e.py` | A real supervisor with real workers, for each worker model. |
 
