@@ -224,6 +224,7 @@ async def _serve(config: SupervisorConfig) -> None:
             config.max_jobs,
             stop_timeout=config.stop_timeout,
             admission=Admission(version),
+            memory=private_bytes if memory_supported() else None,
         )
         server = _new_pipe_server(config.pipe_name, service)
         try:

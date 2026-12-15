@@ -362,13 +362,20 @@ class SupervisorService(IPythonRuntimeServer):
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)
-        call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
-        job.call = call
-        # A detached client can leave a late exception on the worker RPC.
-        call.add_done_callback(_read_outcome)
-        self._admission.admit(job.request)
-        await asyncio.wait({call})
-        result, clean = await self._outcome(job, worker, call, name)
+        before = None if worker.single_use else await self._read_tree(worker, name)
+        if job.killed:
+            await self._confirm_exit(job, worker, name)
+            self._finish(job, clean=False)
+            if job.exit_unconfirmed:
+                return _failed(f"Shutdown could not confirm worker exit for job {name}")
+            return _killed()
+        if job.stop_requested:
+            self._finish(job, clean=False)
+            return _stopped()
+        result, clean = await self._dispatch(job, worker, name)
+        if clean and not worker.single_use and not job.killed:
+            clean = not await self._left_processes(worker, before, name)
+        # A forced stop can also arrive during the final process scan.
         if job.killed:
             await self._confirm_exit(job, worker, name)
             if job.exit_unconfirmed:
