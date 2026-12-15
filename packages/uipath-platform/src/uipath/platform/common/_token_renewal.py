@@ -1,7 +1,4 @@
-"""Whether the job's access token is being renewed in this process.
-
-uipath 2.15.14 to 2.16.3 import these names. Nothing in this package reads them.
-"""
+"""Whether the job's access token is being renewed in this process."""
 
 # A count, so one renewal stopping does not switch off another.
 _running = 0

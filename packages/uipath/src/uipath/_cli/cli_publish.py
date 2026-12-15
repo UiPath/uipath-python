@@ -31,11 +31,13 @@ def get_most_recent_package():
     return nupkg_files_with_time[0][0]
 
 
-def get_available_feeds(base_url: str, token: str) -> list[tuple[str, str]]:
+def get_available_feeds(
+    base_url: str, headers: dict[str, str]
+) -> list[tuple[str, str]]:
     url = f"{base_url}/orchestrator_/api/PackageFeeds/GetFeeds"
 
     with httpx.Client(**get_httpx_client_kwargs()) as client:
-        response = client.get(url, headers=bearer_header(token))
+        response = client.get(url, headers=headers)
 
     if response.status_code != 200:
         console.error(
@@ -125,7 +127,7 @@ def publish(feed, folder):
     # If folder is provided directly, look it up
     if folder:
         with console.spinner("Fetching available package feeds..."):
-            available_feeds = get_available_feeds(base_url, token)
+            available_feeds = get_available_feeds(base_url, bearer_header(token))
 
         matching_feed = find_feed_by_folder_name(folder, available_feeds)
 
@@ -137,7 +139,7 @@ def publish(feed, folder):
             console.error(f"Folder '{folder}' not found.")
     elif feed is None:
         with console.spinner("Fetching available package feeds..."):
-            available_feeds = get_available_feeds(base_url, token)
+            available_feeds = get_available_feeds(base_url, bearer_header(token))
         console.display_options(
             [feed[0] for feed in available_feeds], "Select package feed:"
         )

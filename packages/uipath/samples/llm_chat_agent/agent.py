@@ -14,12 +14,13 @@ API Integrations:
 
 import asyncio
 import json
+import os
 from typing import Any
 
 import httpx
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-from uipath.platform import UiPath
+from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.chat import (
     AutoToolChoice,
     ChatModels,
@@ -27,8 +28,8 @@ from uipath.platform.chat import (
     ToolFunctionDefinition,
     ToolParametersDefinition,
     ToolPropertyDefinition,
+    UiPathLlmChatService,
 )
-from uipath.platform.errors import BaseUrlMissingError, SecretMissingError
 from uipath.tracing import traced
 
 # Load environment variables from .env file if it exists
@@ -299,11 +300,12 @@ async def main(input: AgentInput) -> AgentOutput:
     2. Tool/function calling
     3. Multi-turn conversations with tool results
     """
-    # UiPath() reads UIPATH_URL and the access token from the environment, and gets
-    # the job's current access token before every request.
-    try:
-        llm_service = UiPath().llm
-    except (BaseUrlMissingError, SecretMissingError):
+    # Initialize the LLM service
+    # Get credentials from environment variables
+    base_url = os.environ.get("UIPATH_URL")
+    access_token = os.environ.get("UIPATH_ACCESS_TOKEN")
+
+    if not base_url or not access_token:
         error_msg = """
         Missing required environment variables. Please set:
         - UIPATH_URL: Your UiPath Orchestrator URL (e.g., https://cloud.uipath.com/org/tenant)
@@ -317,6 +319,10 @@ async def main(input: AgentInput) -> AgentOutput:
         """
         print(error_msg)
         return AgentOutput(response=error_msg.strip(), tool_calls_made=[])
+
+    config = UiPathApiConfig(base_url=base_url, secret=access_token)
+    execution_context = UiPathExecutionContext()
+    llm_service = UiPathLlmChatService(config=config, execution_context=execution_context)
 
     # Prepare the conversation
     messages = [

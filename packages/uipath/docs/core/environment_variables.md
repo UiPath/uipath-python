@@ -127,7 +127,7 @@ The default value is `INFORMATION`
 The runtime environment automatically includes certain variables (such as `UIPATH_FOLDER_KEY`, `UIPATH_ROBOT_KEY`), eliminating the need for manual configuration.
 
 ### Access Token
-`UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` hold the token the job started with for the whole job, and a process the job starts inherits that same token. When your code needs a token, call `get_access_token()` right before the call that uses it:
+`UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` hold the token the job started with for the whole job. `UiPath()` clients configured from the environment, the trace exporter and the CLI get the job's current token right before each send. When your own code needs a token, call `get_access_token()`, or `await get_access_token_async()`, right before the call that uses it:
 
 ```python
 from uipath.platform.common import get_access_token
@@ -135,15 +135,4 @@ from uipath.platform.common import get_access_token
 token = get_access_token()
 ```
 
-Async code calls `await get_access_token_async()`. Pass `scopes` as one space-separated string to get a token with those scopes; without it, the token carries the job's default scopes.
-
-Everything in the SDK that sends the job's token gets it this way right before it sends: `UiPath()` clients configured from the environment, the trace exporter, the CLI commands, and the conversational, voice and debugging connections each time they connect or reconnect. When the call fails, they send the token they had and log a warning. A token your code reads from the environment and keeps, and a client created with an explicit `secret=`, keep the token they started with until it expires.
-
-#### How `get_access_token()` decides
-In a job connected to its host, each call asks the host for a token with `scopes`, or with the job's default scopes, and returns the host's answer. Outside a job connected to its host, and on a host that does not issue tokens, it returns the token in the environment and ignores `scopes`.
-
-`get_access_token()` raises:
-
-- `SecretMissingError` when there is no host to ask and no token in the environment.
-- `TypeError` when `scopes` is not a string.
-- `TimeoutError` when the host did not answer within 30 seconds, `RuntimeError` when it answered with no token, or the error the host reported.
+In a job connected to its host, each call asks the host for a token with `scopes`, one space-separated string, or with the job's default scopes, and raises `TimeoutError` when the host does not answer within 30 seconds. Elsewhere it returns the token in the environment.

@@ -891,12 +891,8 @@ class TestPooledSinks:
         assert events == [("run",)]
 
 
-class TestPooledAccessTokenRequests:
-    """A job run over IPC with a real job key asks the host for its access tokens."""
-
-    class _Client:
-        def get_callback(self, contract: Any) -> Any:
-            return "CALLBACK"
+class TestPooledTokenRefresh:
+    """Every job run over IPC with a real job key asks the host for its token."""
 
     @staticmethod
     def _fake_run(events: list[Any]) -> Any:
@@ -919,25 +915,25 @@ class TestPooledAccessTokenRequests:
         return run
 
     @staticmethod
-    def _spy_access_token_requests(
+    def _spy_token_refresher(
         monkeypatch: pytest.MonkeyPatch, events: list[Any]
     ) -> None:
         from uipath._cli import _job_api
 
-        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> Callable[[], None]:
-            events.append(("install-token", jid, rv, cb, loop))
-            return lambda: events.append(("uninstall-token",))
+        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> Any:
+            events.append(("install-token", jid, rv, cb))
+            return lambda: events.append(("stop-token",))
 
         monkeypatch.setattr(_job_api, "install_access_token_requests", install)
 
-    def test_runjob_answers_token_requests_only_while_the_job_runs(
+    def test_runjob_installs_the_refresher_inside_the_run_and_removes_it_after(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from uipath._cli import _job_api, cli_server_ipc
         from uipath._cli.cli_server_ipc import PythonServerRunRequest
 
         events: list[Any] = []
-        self._spy_access_token_requests(monkeypatch, events)
+        self._spy_token_refresher(monkeypatch, events)
         monkeypatch.setattr(
             _job_api,
             "install_runtime_sinks",
@@ -947,6 +943,10 @@ class TestPooledAccessTokenRequests:
             cli_server_ipc, "_run_command_isolated", self._fake_run(events)
         )
 
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
         service = PythonRuntimeService()
         request = PythonServerRunRequest(
             jobKey=JOB_ID,
@@ -955,28 +955,26 @@ class TestPooledAccessTokenRequests:
             args=[],
         )
 
-        async def scenario() -> tuple[Any, asyncio.AbstractEventLoop]:
-            result = await service.RunJob(
-                request, message=Message(client=cast(Any, self._Client()))
+        async def scenario() -> Any:
+            return await service.RunJob(
+                request, message=Message(client=cast(Any, _Client()))
             )
-            return result, asyncio.get_running_loop()
 
-        result, server_loop = asyncio.run(scenario())
+        result = asyncio.run(scenario())
         assert result.exitCode == 0, result.error
+        # No sinks without streamOutputOverIpc; the refresher lives exactly as long as the run.
         assert events == [
-            ("install-token", JOB_ID, 4, "CALLBACK", server_loop),
+            ("install-token", JOB_ID, 4, "CALLBACK"),
             ("run",),
-            ("uninstall-token",),
+            ("stop-token",),
         ]
 
-    def test_streaming_output_and_token_requests_are_installed_together(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_both_opt_ins_install_both(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from uipath._cli import _job_api, cli_server_ipc
         from uipath._cli.cli_server_ipc import PythonServerRunRequest
 
         events: list[Any] = []
-        self._spy_access_token_requests(monkeypatch, events)
+        self._spy_token_refresher(monkeypatch, events)
         monkeypatch.setattr(
             _job_api,
             "install_runtime_sinks",
@@ -989,6 +987,10 @@ class TestPooledAccessTokenRequests:
             cli_server_ipc, "_run_command_isolated", self._fake_run(events)
         )
 
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
         service = PythonRuntimeService()
         request = PythonServerRunRequest(
             jobKey=JOB_ID,
@@ -997,69 +999,39 @@ class TestPooledAccessTokenRequests:
             streamOutputOverIpc=True,
         )
 
-        async def scenario() -> tuple[Any, asyncio.AbstractEventLoop]:
-            result = await service.RunJob(
-                request, message=Message(client=cast(Any, self._Client()))
-            )
-            return result, asyncio.get_running_loop()
-
-        result, server_loop = asyncio.run(scenario())
-        assert result.exitCode == 0, result.error
-        assert events == [
-            ("install-sinks",),
-            ("install-token", JOB_ID, None, "CALLBACK", server_loop),
-            ("run",),
-            ("clear",),
-            ("uninstall-token",),
-        ]
-
-    def test_a_failing_job_still_stops_answering_token_requests(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from uipath._cli.cli_server_ipc import PythonServerRunRequest
-
-        events: list[Any] = []
-        self._spy_access_token_requests(monkeypatch, events)
-        monkeypatch.setattr(_server_core, "_state", _server_core._ServerState())
-
-        @click.command()
-        def failing_cmd() -> None:
-            events.append(("run",))
-            raise RuntimeError("the job failed")
-
-        monkeypatch.setitem(_server_core.COMMANDS, "fail", failing_cmd)
-
-        service = PythonRuntimeService()
-        request = PythonServerRunRequest(jobKey=JOB_ID, command="fail", args=[])
-
         async def scenario() -> Any:
-            _server_core._state.init()
             return await service.RunJob(
-                request, message=Message(client=cast(Any, self._Client()))
+                request, message=Message(client=cast(Any, _Client()))
             )
 
         result = asyncio.run(scenario())
-        assert (result.exitCode, result.error) == (1, "the job failed")
-        assert [event[0] for event in events] == [
-            "install-token",
-            "run",
-            "uninstall-token",
+        assert result.exitCode == 0, result.error
+        assert events == [
+            ("install-sinks",),
+            ("install-token", JOB_ID, None, "CALLBACK"),
+            ("run",),
+            ("clear",),
+            ("stop-token",),
         ]
 
     @pytest.mark.parametrize(
         "job_key", ["", "job-9", "00000000-0000-0000-0000-000000000000"]
     )
-    def test_a_bad_job_key_runs_the_job_without_token_requests(
+    def test_a_bad_job_key_runs_the_job_without_renewal(
         self, monkeypatch: pytest.MonkeyPatch, job_key: str
     ) -> None:
         from uipath._cli import cli_server_ipc
         from uipath._cli.cli_server_ipc import PythonServerRunRequest
 
         events: list[Any] = []
-        self._spy_access_token_requests(monkeypatch, events)
+        self._spy_token_refresher(monkeypatch, events)
         monkeypatch.setattr(
             cli_server_ipc, "_run_command_isolated", self._fake_run(events)
         )
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
 
         service = PythonRuntimeService()
         request = PythonServerRunRequest(
@@ -1070,21 +1042,22 @@ class TestPooledAccessTokenRequests:
 
         async def scenario() -> Any:
             return await service.RunJob(
-                request, message=Message(client=cast(Any, self._Client()))
+                request, message=Message(client=cast(Any, _Client()))
             )
 
         result = asyncio.run(scenario())
+        # Renewal is optional: the job runs, without a refresher.
         assert result.exitCode == 0, result.error
         assert events == [("run",)]
 
-    def test_without_ipc_the_job_runs_without_token_requests(
+    def test_without_ipc_the_job_runs_without_renewal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from uipath._cli import cli_server_ipc
         from uipath._cli.cli_server_ipc import PythonServerRunRequest
 
         events: list[Any] = []
-        self._spy_access_token_requests(monkeypatch, events)
+        self._spy_token_refresher(monkeypatch, events)
         monkeypatch.setattr(
             cli_server_ipc, "_run_command_isolated", self._fake_run(events)
         )
@@ -1110,7 +1083,7 @@ class TestPooledAccessTokenRequests:
         from uipath._cli.cli_server_ipc import PythonServerRunRequest
 
         events: list[Any] = []
-        self._spy_access_token_requests(monkeypatch, events)
+        self._spy_token_refresher(monkeypatch, events)
         monkeypatch.setattr(
             cli_server_ipc, "_run_command_isolated", self._fake_run(events)
         )

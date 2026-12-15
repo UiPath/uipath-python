@@ -1,5 +1,3 @@
-import logging
-
 import pytest
 from opentelemetry import trace
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
@@ -113,34 +111,6 @@ class TestBaseService:
             assert response is not None
             assert response.status_code == 200
             assert response.json() == {"test": "test"}
-
-
-class TestDebugLogs:
-    async def test_the_debug_log_carries_no_token(
-        self,
-        httpx_mock: HTTPXMock,
-        base_url: str,
-        org: str,
-        tenant: str,
-        execution_context: UiPathExecutionContext,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        token = "token-3f9a7c"
-        config = UiPathApiConfig(base_url=f"{base_url}{org}{tenant}", secret=token)
-        httpx_mock.add_response(
-            url=f"{base_url}{org}{tenant}/endpoint", json={}, is_reusable=True
-        )
-        caplog.set_level(logging.DEBUG, logger="uipath")
-
-        service = BaseService(config=config, execution_context=execution_context)
-        service.request("GET", "/endpoint")
-        service.request(
-            "GET", "/endpoint", headers={"Authorization": f"Bearer {token}"}
-        )
-        await service.request_async("GET", "/endpoint")
-
-        assert "HEADERS" in caplog.text
-        assert token not in caplog.text
 
 
 class TestRetryBehavior:

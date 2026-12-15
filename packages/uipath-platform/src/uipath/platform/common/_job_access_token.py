@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from anyio import to_thread
@@ -39,12 +38,11 @@ TokenRequest = Callable[[str | None], "Future[Any]"]
 @dataclass
 class _JobTokenSource:
     job_key: str
-    start_token: str | None = field(repr=False)
+    start_token: str | None
     request: TokenRequest
 
 
 _source: _JobTokenSource | None = None
-_source_lock = threading.Lock()
 
 
 def install_job_access_token(job_key: str, request: TokenRequest) -> Callable[[], None]:
@@ -54,10 +52,8 @@ def install_job_access_token(job_key: str, request: TokenRequest) -> Callable[[]
     once, with a future that another thread settles.
     """
     global _source
-    source = _JobTokenSource(job_key, _environment_token(), request)
-    with _source_lock:
-        _source = source
-    return lambda: _forget(source)
+    _source = _JobTokenSource(job_key, _environment_token(), request)
+    return _forget
 
 
 def get_access_token(scopes: str | None = None) -> str:
@@ -69,9 +65,6 @@ def get_access_token(scopes: str | None = None) -> str:
     Args:
         scopes: Space-separated scopes. Without them, the token carries the job's
             default scopes.
-
-    Returns:
-        The access token.
 
     Raises:
         TypeError: ``scopes`` is not a string.
@@ -86,40 +79,23 @@ def get_access_token(scopes: str | None = None) -> str:
         return _environment_token_or_raise()
     future = source.request(wire_scopes)
     try:
-        error = future.exception(timeout=_REQUEST_TIMEOUT_S)
+        answer = future.result(timeout=_REQUEST_TIMEOUT_S)
     except TimeoutError:
         future.cancel()
         raise TimeoutError(
-            "The host did not answer the access token request within "
-            f"{_REQUEST_TIMEOUT_S:g} seconds."
+            f"The host did not answer within {_REQUEST_TIMEOUT_S:g} seconds."
         ) from None
-    if error is not None:
-        if getattr(error, "type_name", None) in _HOST_CANNOT_ISSUE:
+    except Exception as e:
+        if getattr(e, "type_name", None) in _HOST_CANNOT_ISSUE:
             return _environment_token_or_raise()
-        raise error
-    answer = future.result()
+        raise
     if not isinstance(answer, str) or not answer:
         raise RuntimeError("The host answered the access token request with no token.")
     return answer
 
 
 async def get_access_token_async(scopes: str | None = None) -> str:
-    """Return a current access token for the job, as ``get_access_token`` does.
-
-    Args:
-        scopes: Space-separated scopes. Without them, the token carries the job's
-            default scopes.
-
-    Returns:
-        The access token.
-
-    Raises:
-        TypeError: ``scopes`` is not a string.
-        TimeoutError: The host did not answer within 30 seconds.
-        RuntimeError: The host answered with no token.
-        SecretMissingError: There is no host to ask and no token in the environment.
-        Exception: Any other error the host reports.
-    """
+    """Return a current access token for the job, as ``get_access_token`` does."""
     # A worker thread: ``request`` may refuse to run on an event loop's thread.
     return await to_thread.run_sync(get_access_token, scopes, abandon_on_cancel=True)
 
@@ -141,11 +117,7 @@ def follow_job_access_token(token: str, *, from_job_environment: bool = False) -
 async def follow_job_access_token_async(
     token: str, *, from_job_environment: bool = False
 ) -> str:
-    """The job's current token in place of ``token``, or ``token`` itself.
-
-    The job's token replaces ``token`` when it is the job's starting token, or when the
-    caller took it from this job's environment. A failure keeps ``token``.
-    """
+    """The job's current token in place of ``token``, as ``follow_job_access_token`` gives it."""
     if not _should_follow(token, from_job_environment):
         return token
     try:
@@ -154,22 +126,14 @@ async def follow_job_access_token_async(
         return _keep(token, e)
 
 
-def _forget(source: _JobTokenSource) -> None:
+def _forget() -> None:
     global _source
-    with _source_lock:
-        if _source is source:
-            _source = None
-
-
-def _forget_in_forked_child() -> None:
-    """A forked child has none of its parent's threads, so it cannot reach the host."""
-    global _source, _source_lock
     _source = None
-    _source_lock = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_in_forked_child)
+    # A forked child has none of its parent's threads, so it cannot reach the host.
+    os.register_at_fork(after_in_child=_forget)
 
 
 def _current_source() -> _JobTokenSource | None:

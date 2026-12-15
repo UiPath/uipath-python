@@ -163,10 +163,10 @@ class _RelayHub:
 
 
 @pytest.fixture
-async def serve() -> AsyncIterator[Callable[[_RelayHub], Awaitable[str]]]:
+async def serve() -> AsyncIterator[Callable[[Any], Awaitable[str]]]:
     servers: list[TestServer] = []
 
-    async def start(state: _RelayHub) -> str:
+    async def start(state: Any) -> str:
         app = web.Application()
         app.router.add_post("/hub/negotiate", state.negotiate)
         app.router.add_get("/hub", state.websocket)
@@ -300,24 +300,6 @@ class _TokenHub:
         await self._sockets[-1].close()
 
 
-@pytest.fixture
-async def token_hub_url() -> AsyncIterator[Callable[[_TokenHub], Awaitable[str]]]:
-    servers: list[TestServer] = []
-
-    async def start(state: _TokenHub) -> str:
-        app = web.Application()
-        app.router.add_post("/hub/negotiate", state.negotiate)
-        app.router.add_get("/hub", state.websocket)
-        server = TestServer(app)
-        await server.start_server()
-        servers.append(server)
-        return str(server.make_url("/hub"))
-
-    yield start
-    for server in servers:
-        await server.close()
-
-
 async def _eventually(condition: Callable[[], bool]) -> None:
     for _ in range(250):
         if condition():
@@ -327,13 +309,11 @@ async def _eventually(condition: Callable[[], bool]) -> None:
 
 
 async def test_a_reconnect_sends_the_jobs_current_token(
-    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    serve: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
 ) -> None:
     state = _TokenHub()
-    bridge = SignalRDebugBridge(
-        hub_url=await token_hub_url(state), access_token=START_TOKEN
-    )
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token=START_TOKEN)
     await bridge.connect()
     try:
         await state.drop_connection()
@@ -351,13 +331,11 @@ async def test_a_reconnect_sends_the_jobs_current_token(
 
 
 async def test_each_command_carries_the_jobs_current_token(
-    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    serve: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
 ) -> None:
     state = _TokenHub()
-    bridge = SignalRDebugBridge(
-        hub_url=await token_hub_url(state), access_token=START_TOKEN
-    )
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token=START_TOKEN)
     await bridge.connect()
     try:
         await bridge.emit_execution_started()
@@ -372,13 +350,11 @@ async def test_each_command_carries_the_jobs_current_token(
 
 
 async def test_a_reconnect_keeps_the_token_the_hub_issued(
-    token_hub_url: Callable[[_TokenHub], Awaitable[str]],
+    serve: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
 ) -> None:
     state = _TokenHub(own_token="hub-token")
-    bridge = SignalRDebugBridge(
-        hub_url=await token_hub_url(state), access_token=START_TOKEN
-    )
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token=START_TOKEN)
     await bridge.connect()
     try:
         await state.drop_connection()
