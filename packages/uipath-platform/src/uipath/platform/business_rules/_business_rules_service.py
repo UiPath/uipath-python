@@ -1464,7 +1464,8 @@ class BusinessRulesService(FolderContext, BaseService):
         """Stop a bulk evaluation job.
 
         The service answers at once with the job still ``running``; it stops
-        shortly after, and its status then reads ``cancelled``.
+        shortly after, and its status then reads ``cancelled``. Cancelling a
+        cancelled job again returns it unchanged.
 
         Args:
             job_id: The job's id, as the submit returned it.
@@ -1475,7 +1476,7 @@ class BusinessRulesService(FolderContext, BaseService):
         Raises:
             ValueError: If ``job_id`` is not a GUID.
             EnrichedException: 404 ``JOB_NOT_FOUND`` for a job the caller may
-                not see; 409 ``JOB_NOT_CANCELLABLE`` once it has finished; 403
+                not see; 409 ``JOB_NOT_CANCELLABLE`` once it has completed or failed; 403
                 ``FOLDER_FORBIDDEN`` when the caller may see it but neither
                 submitted it nor may edit business rules in its folder.
         """
