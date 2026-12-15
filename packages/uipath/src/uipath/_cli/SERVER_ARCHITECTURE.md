@@ -96,10 +96,9 @@ worker logs a warning and continues the job without that scope.
 domain socket elsewhere. The message limit is 30 MiB (`_MAX_MESSAGE_BYTES` in `_job_api.py`).
 A job call has no server-side execution deadline.
 
-A worker serves `uipath-worker-<supervisor pid>-<worker id>`. The supervisor is the intended
-client. The first call attaches the worker. At this layer, access depends on OS permissions
-and the worker accepts the first caller without verifying its identity. On Unix, `uipath-ipc`
-makes the socket file owner-only. Processes running as the same user share this boundary.
+A worker serves `uipath-worker-<supervisor pid>-<worker id>`. The first call attaches the
+worker. On Linux the worker accepts only its supervisor (see [Who may connect](#who-may-connect)).
+Other platforms rely on OS permissions. On Unix, `uipath-ipc` makes the socket file owner-only.
 `remove_stale_pipe` asks `uipath-ipc` for the socket path to clean up after worker exit.
 The separate Linux output socket has its own peer check (section 7).
 
@@ -198,7 +197,7 @@ this `RunJob` payload with a 512 MiB limit after preparing the attempt directory
     "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.12",
+    "runtimeVersion": "2.16.13",
     "memoryLimitMb": 512
   }
 }
@@ -936,6 +935,7 @@ python -m pytest -o addopts= --no-cov -q -W error --tb=short @tests
 | `test_supervisor_cli.py`, `test_supervisor_service.py` | Options, mode selection and supervisor lifecycle with fake workers. |
 | `test_supervisor_pool.py`, `test_supervisor_spawn.py`, `test_supervisor_fork.py`, `test_supervisor_template.py`, `test_supervisor_worker.py` | Pool, process models and worker startup. |
 | `test_supervisor_preload_check.py` | Preload check, verdict and CLI reports. |
+| `test_supervisor_peers.py` | Linux peer identity, process ancestry, child adoption and transport checks. |
 | `test_supervisor_process_tree.py`, `test_supervisor_resources.py` | Process trees, memory reading. |
 | `test_supervisor_e2e.py` | A real supervisor with real workers, for each worker model. |
 
