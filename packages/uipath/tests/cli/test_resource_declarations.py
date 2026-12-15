@@ -1,14 +1,18 @@
 """Tests for reading, editing and deriving bindings from ``uipath_resources.py``."""
 
+import errno
 import json
 import os
 import stat
 import tempfile
 import textwrap
 import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
+from uipath._cli._declarations import _project
 from uipath._cli._declarations._bindings import (
     BindingsDerivationError,
     BindingsFileError,
@@ -34,6 +38,7 @@ from uipath._cli._declarations._project import (
     DeclarationsLockedError,
     UnsafePathError,
     _exclusive_lock,
+    read_declarations_file,
     write_declarations_file,
 )
 
@@ -783,40 +788,94 @@ class TestWriteDeclarationsFile:
             )
             assert stat.S_IMODE(os.stat(folder).st_mode) == 0o700
 
-    def test_concurrent_writers_never_lose_a_line(self, tmp_path) -> None:
-        import threading
+    def test_read_retries_when_windows_is_replacing_the_file(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        (tmp_path / FILE).write_bytes(b"a = 1\r\n")
+        monkeypatch.setattr(_project, "_WINDOWS_RETRY_DELAYS", (0,))
+        busy = PermissionError(errno.EACCES, "Permission denied")
+        opener = Mock(wraps=open, side_effect=[busy, DEFAULT])
+        monkeypatch.setattr(_project, "open", opener, raising=False)
 
+        assert read_declarations_file(str(tmp_path)).content == "a = 1\r\n"
+        assert opener.call_count == 2
+
+    def test_replace_retries_when_a_windows_reader_has_the_file_open(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        path = tmp_path / FILE
+        path.write_text("before")
+        file = read_declarations_file(str(tmp_path))
+        monkeypatch.setattr(_project, "_WINDOWS_RETRY_DELAYS", (0,))
+        busy = PermissionError(errno.EACCES, "Access denied")
+        monkeypatch.setattr(busy, "winerror", 5, raising=False)
+        replace = Mock(wraps=os.replace, side_effect=[busy, DEFAULT])
+        monkeypatch.setattr(os, "replace", replace)
+
+        write_declarations_file(file, "after")
+        assert replace.call_count == 2
+        assert path.read_text() == "after"
+        assert list(tmp_path.iterdir()) == [path]
+
+    def test_retry_does_not_overwrite_an_intervening_edit(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        path = tmp_path / FILE
+        path.write_text("before")
+        file = read_declarations_file(str(tmp_path))
+        monkeypatch.setattr(_project, "_WINDOWS_RETRY_DELAYS", (0,))
+
+        def edit_and_fail(source, destination) -> None:
+            path.write_text("edited")
+            raise PermissionError(errno.EACCES, "Access denied")
+
+        monkeypatch.setattr(os, "replace", edit_and_fail)
+        with pytest.raises(DeclarationsChangedError):
+            write_declarations_file(file, "after")
+        assert path.read_text() == "edited"
+        assert list(tmp_path.iterdir()) == [path]
+
+    @pytest.mark.parametrize(
+        ("delays", "winerror", "attempts"),
+        [((0, 0), 32, 3), ((), 5, 1), ((0, 0), 1314, 1)],
+        ids=["persistent-sharing-violation", "no-retries", "other-permission-error"],
+    )
+    def test_failed_replace_preserves_the_original_and_surfaces_the_error(
+        self, tmp_path, monkeypatch, delays, winerror, attempts
+    ) -> None:
+        path = tmp_path / FILE
+        path.write_text("before")
+        file = read_declarations_file(str(tmp_path))
+        monkeypatch.setattr(_project, "_WINDOWS_RETRY_DELAYS", delays)
+        denied = PermissionError(errno.EACCES, "Access denied")
+        monkeypatch.setattr(denied, "winerror", winerror, raising=False)
+        replace = Mock(side_effect=denied)
+        monkeypatch.setattr(os, "replace", replace)
+        with pytest.raises(DeclarationsLockedError, match=FILE) as caught:
+            write_declarations_file(file, "after")
+        assert caught.value.__cause__ is denied
+        assert replace.call_count == attempts
+        assert path.read_text() == "before"
+        assert list(tmp_path.iterdir()) == [path]
+
+    def test_concurrent_writers_never_lose_a_line(self, tmp_path) -> None:
         path = tmp_path / "uipath_resources.py"
         path.write_text("")
-        errors: list[BaseException] = []
 
         def append(line: str) -> None:
             for _ in range(200):
-                current = path.read_text() if path.exists() else ""
-                file = DeclarationsFile(
-                    path=str(path),
-                    relative_path="uipath_resources.py",
-                    content=current,
-                    exists=True,
-                )
+                file = read_declarations_file(str(tmp_path))
                 try:
-                    write_declarations_file(file, current + line + "\n")
+                    write_declarations_file(file, file.content + line + "\n")
                     return
                 except DeclarationsChangedError:
                     continue
-            errors.append(AssertionError(f"{line} never got written"))
+            raise AssertionError(f"{line} never got written")
 
-        threads = [
-            threading.Thread(target=append, args=(f"line_{i} = {i}",)) for i in range(8)
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        assert errors == []
-        assert sorted(path.read_text().splitlines()) == sorted(
-            f"line_{i} = {i}" for i in range(8)
-        )
+        lines = [f"line_{i} = {i}" for i in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(append, lines))
+        assert sorted(path.read_text().splitlines()) == sorted(lines)
 
     def test_writes_through_a_temporary_file_and_leaves_none_behind(
         self, tmp_path
