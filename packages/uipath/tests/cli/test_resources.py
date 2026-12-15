@@ -1,16 +1,21 @@
 """Tests for ``uipath resources`` and the bindings regeneration in ``pack`` and ``push``."""
 
+import errno
 import json
 import os
 import zipfile
 from typing import Any
+from unittest.mock import Mock
 
+import click
 import pytest
 from click.testing import CliRunner
 from utils.project_details import ProjectDetails  # type: ignore[import-not-found]
 
 from tests.cli.utils.common import configure_env_vars
 from uipath._cli import cli
+from uipath._cli._declarations import _project
+from uipath._cli.cli_resources import regenerate_bindings
 
 CONNECTION_ID = "3121165f-ce9b-4503-8c10-289ae6b21bd8"
 FILE = "uipath_resources.py"
@@ -36,6 +41,60 @@ def project(runner: CliRunner, temp_dir: str, project_details: ProjectDetails):
     with runner.isolated_filesystem(temp_dir=temp_dir):
         write_pyproject(project_details)
         yield
+
+
+@pytest.mark.usefixtures("project")
+class TestDeclarationsAccess:
+    @pytest.mark.parametrize(
+        ("operation", "args"),
+        [
+            ("read", ["add", "B", "--kind", "queue"]),
+            ("read", ["remove", "A"]),
+            ("read", ["list"]),
+            ("read", ["generate-bindings"]),
+            ("replace", ["add", "B", "--kind", "queue"]),
+            ("replace", ["remove", "A"]),
+        ],
+    )
+    def test_persistent_access_error_is_reported_as_json(
+        self, runner: CliRunner, monkeypatch, operation, args
+    ) -> None:
+        assert (
+            runner.invoke(cli, ["resources", "add", "A", "--kind", "queue"]).exit_code
+            == 0
+        )
+        before = read_file()
+        denied = Mock(side_effect=PermissionError(errno.EACCES, "Access denied"))
+        monkeypatch.setattr(_project, "_WINDOWS_RETRY_DELAYS", (0, 0))
+        if operation == "read":
+            monkeypatch.setattr(_project, "open", denied, raising=False)
+        else:
+            monkeypatch.setattr(os, "replace", denied)
+
+        result = runner.invoke(cli, ["--format", "json", "resources", *args])
+        assert result.exit_code == 1
+        assert json.loads(result.stdout) == {
+            "error": f"Cannot access {FILE}. Check permissions and close any program "
+            "using the file, then run the command again."
+        }
+        assert denied.call_count == 3
+        assert read_file() == before
+
+    def test_access_error_is_reported_to_the_console_and_logger(
+        self, runner: CliRunner, monkeypatch
+    ) -> None:
+        assert (
+            runner.invoke(cli, ["resources", "add", "A", "--kind", "queue"]).exit_code
+            == 0
+        )
+        denied = Mock(side_effect=PermissionError(errno.EPERM, "Access denied"))
+        monkeypatch.setattr(_project, "open", denied, raising=False)
+        result = runner.invoke(cli, ["resources", "remove", "A"])
+        assert result.exit_code == 1
+        assert f"Cannot access {FILE}" in result.output
+        assert "Traceback" not in result.output
+        with pytest.raises(click.ClickException, match="Cannot access"):
+            regenerate_bindings(os.getcwd(), via_logger=True)
 
 
 @pytest.mark.usefixtures("project")
