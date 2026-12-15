@@ -452,7 +452,10 @@ async def test_evaluation_jobs_run_side_by_side_in_their_own_folders(
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize(("reuse_limit", "expect_reuse"), [(None, False), ("2", True)])
+@pytest.mark.parametrize(
+    ("reuse_limit", "expect_reuse"),
+    [(None, False), ("2", sys.platform in ("linux", "win32"))],
+)
 async def test_spawn_reuse_is_opt_in_and_each_job_gets_a_clean_environment(
     project: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -932,7 +935,7 @@ async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
 
 
 @pytest.mark.timeout(120)
-async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
+async def test_a_child_left_behind_by_a_finished_job_prevents_worker_reuse(
     project: Path, worker_model: str
 ) -> None:
     key = job_key(161)
@@ -941,7 +944,7 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
         spares=1,
         env={
             "UIPATH_SERVER_WORKER_MODEL": worker_model,
-            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "1",
+            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "2",
         },
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
@@ -978,7 +981,12 @@ async def test_a_child_started_just_before_its_job_ends_does_not_outlive_its_wor
 ) -> None:
     key = job_key(163)
     with running_supervisor(
-        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+        max_jobs=1,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
+            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "2",
+        },
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(
@@ -1310,6 +1318,10 @@ async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neig
     assert (await other).reason == "completed"
 
 
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "win32"),
+    reason="requires /proc or Windows process enumeration",
+)
 @pytest.mark.timeout(120)
 async def test_ready_workers_killed_from_outside_do_not_stop_the_next_jobs(
     folder: Folders, barrier: Path, worker_model: str

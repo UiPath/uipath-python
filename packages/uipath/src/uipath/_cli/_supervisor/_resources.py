@@ -7,7 +7,6 @@ MEMORY_POLL_SECONDS = 0.5
 
 _KIB = 1024
 _ROLLUP_FIELDS = ("Private_Clean:", "Private_Dirty:", "Private_Hugetlb:")
-_STATUS_FIELD = "RssAnon:"
 
 
 def memory_supported() -> bool:
@@ -22,12 +21,15 @@ def private_bytes(pids: Iterable[int]) -> int | None:
         pids: The processes to measure.
 
     Returns:
-        The total in bytes, or None where memory is not measured. A process that is
-        gone, or cannot be opened or read, counts 0.
+        The total in bytes, or None if no measurement is available. Processes
+        that have exited count as zero. Unreadable processes are skipped.
     """
     if not memory_supported():
         return None
-    return sum(_private_bytes_of(pid) for pid in pids)
+    measurements = [
+        value for pid in pids if (value := _private_bytes_of(pid)) is not None
+    ]
+    return sum(measurements) if measurements else None
 
 
 def _kib_total(text: str, fields: tuple[str, ...]) -> int:
@@ -44,15 +46,17 @@ def _read_proc(pid: int, name: str) -> str:
         return handle.read()
 
 
-def _linux_private_bytes(pid: int) -> int:
-    try:
-        return _kib_total(_read_proc(pid, "smaps_rollup"), _ROLLUP_FIELDS)
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        return _kib_total(_read_proc(pid, "status"), (_STATUS_FIELD,))
-    except (OSError, ValueError, IndexError):
-        return 0
+def _linux_private_bytes(pid: int) -> int | None:
+    # RssAnon in status includes pages shared with the preload template.
+    for name in ("smaps_rollup", "smaps"):
+        try:
+            return _kib_total(_read_proc(pid, name), _ROLLUP_FIELDS)
+        except (FileNotFoundError, ProcessLookupError):
+            if name == "smaps":
+                return 0
+        except (OSError, ValueError, IndexError):
+            continue
+    return None
 
 
 if sys.platform == "win32":  # pragma: no cover
@@ -95,28 +99,28 @@ if sys.platform == "win32":  # pragma: no cover
 
     _kernel32 = _load_kernel32()
 
-    def _private_bytes_of(pid: int) -> int:
+    def _private_bytes_of(pid: int) -> int | None:
         handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return 0
+            # ERROR_INVALID_PARAMETER means the PID has already gone.
+            return 0 if ctypes.get_last_error() == 87 else None
         try:
             exit_code = wintypes.DWORD()
-            if (
-                not _kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                or exit_code.value != _STILL_ACTIVE
-            ):
+            if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return None
+            if exit_code.value != _STILL_ACTIVE:
                 return 0
             counters = _ProcessMemoryCountersEx()
             counters.cb = ctypes.sizeof(counters)
             if not _kernel32.K32GetProcessMemoryInfo(
                 handle, ctypes.byref(counters), counters.cb
             ):
-                return 0
+                return None
             return int(counters.PrivateUsage)
         finally:
             _kernel32.CloseHandle(handle)
 
 else:
 
-    def _private_bytes_of(pid: int) -> int:
+    def _private_bytes_of(pid: int) -> int | None:
         return _linux_private_bytes(pid)

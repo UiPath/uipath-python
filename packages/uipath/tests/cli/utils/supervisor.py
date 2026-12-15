@@ -128,6 +128,14 @@ def pid_alive(pid: int) -> bool:
         if created is not None and created > seen + _CLOCK_SLACK_SECONDS:
             return False
         return code.value == 259
+    if sys.platform != "linux":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
     try:
         with open(f"/proc/{pid}/status") as f:
             for line in f:
@@ -916,6 +924,11 @@ def worker_pids_of(supervisor_pid: int) -> list[int]:
             check=True,
         ).stdout
         return [int(line) for line in shown.split()]
+    if sys.platform != "linux":
+        processes = subprocess.check_output(
+            ["ps", "-axww", "-o", "pid=,command="], text=True
+        )
+        return [int(row.split()[0]) for row in processes.splitlines() if needle in row]
     found = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():

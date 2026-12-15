@@ -10,7 +10,13 @@ import time
 from collections.abc import Mapping
 from typing import Any, Protocol, cast
 
-from ._linux_proc import ENDED_STATES, read_state_and_start
+from ._linux_proc import (
+    ENDED_STATES,
+    parse_start_ticks,
+    read_stat,
+    read_state_and_start,
+    stat_fields,
+)
 
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
 WORKER_OUTPUT_ENCODING = "utf-8"
@@ -144,23 +150,29 @@ def normalize_exit_code(code: int | None) -> int:
 
 _monotonic = time.monotonic
 _scan_lock = threading.Lock()
-_scan: tuple[float, dict[int, list[int]]] | None = None
+_ProcessGroups = dict[int, list[tuple[int, int]]]
+_scan: tuple[float, _ProcessGroups] | None = None
 
 
-def _scan_process_groups() -> dict[int, list[int]]:
-    groups: dict[int, list[int]] = {}
+def _scan_process_groups() -> _ProcessGroups:
+    groups: _ProcessGroups = {}
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
         try:
-            with open(f"/proc/{name}/stat", "rb") as stat:
-                content = stat.read()
-            # The command name can hold any bytes, so read bytes and skip past it.
-            state, _parent, group = content[content.rindex(b")") + 2 :].split()[:3]
-            if state.decode("ascii") in ENDED_STATES:
+            pid = int(name)
+            content = read_stat(pid)
+            state, _parent, group = stat_fields(content)[:3]
+            if state in ENDED_STATES:
                 continue
-            groups.setdefault(int(group), []).append(int(name))
-        except (OSError, ValueError):
+            groups.setdefault(int(group), []).append((pid, parse_start_ticks(content)))
+        except (
+            FileNotFoundError,
+            ProcessLookupError,
+            PermissionError,
+            IndexError,
+            ValueError,
+        ):
             continue
     return groups
 
@@ -183,19 +195,21 @@ def process_group_members(leader: int) -> list[int]:
         leader: The pid of the process that is also the process group id.
 
     Returns:
-        The pids, the leader first when the scan does not list it.
+        The pids, leader first.
     """
     global _scan
     with _scan_lock:
-        now = _monotonic()
-        if _scan is None or now - _scan[0] >= _SCAN_MAX_AGE_SECONDS:
-            try:
-                _scan = (now, _scan_process_groups())
-            except OSError:
-                return [leader]
-        members = list(_scan[1].get(leader, []))
-    if leader not in members:
-        members.insert(0, leader)
+        if _scan is None or _monotonic() - _scan[0] >= _SCAN_MAX_AGE_SECONDS:
+            groups = _scan_process_groups()
+            _scan = (_monotonic(), groups)
+        children = _scan[1].get(leader, [])
+    # A cached PID can have been reassigned to a different job.
+    members = [leader]
+    for pid, start in children:
+        if pid != leader:
+            seen = read_state_and_start(pid)
+            if seen is not None and seen[0] not in ENDED_STATES and seen[1] == start:
+                members.append(pid)
     return members
 
 
@@ -464,7 +478,7 @@ if sys.platform == "win32":  # pragma: no cover
                     ctypes.get_last_error() != _ERROR_MORE_DATA
                     and listing.NumberOfAssignedProcesses <= capacity
                 ):
-                    return []
+                    raise ctypes.WinError(ctypes.get_last_error())
                 capacity = max(listing.NumberOfAssignedProcesses, capacity * 2)
 
         def kill(self) -> None:

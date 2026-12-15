@@ -388,6 +388,10 @@ async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as
         process.wait()
 
 
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "win32"),
+    reason="requires /proc or Windows process handles",
+)
 @pytest.mark.timeout(120)
 async def test_a_process_ended_from_outside_is_not_alive_before_the_loop_hears_of_it(
     tmp_path: Path,

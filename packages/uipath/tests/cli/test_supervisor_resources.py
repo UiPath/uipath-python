@@ -279,8 +279,9 @@ async def test_one_scan_serves_every_tree_within_the_interval(
     scans: list[int] = []
     real_scan = _process_tree._scan_process_groups
 
-    def counting_scan() -> dict[int, list[int]]:
+    def counting_scan() -> _process_tree._ProcessGroups:
         scans.append(1)
+        clock.now += _process_tree._SCAN_MAX_AGE_SECONDS * 2
         return real_scan()
 
     clock = ScanClock()
@@ -308,8 +309,32 @@ async def test_one_scan_serves_every_tree_within_the_interval(
     assert len(scans) == 3
 
 
+def test_cached_child_pids_are_checked_before_the_next_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = ScanClock()
+    monkeypatch.setattr(_process_tree, "_monotonic", clock)
+    monkeypatch.setattr(_process_tree, "_scan", (clock.now, {10: [(10, 1), (12, 2)]}))
+    monkeypatch.setattr(_process_tree, "read_state_and_start", lambda pid: ("S", 2))
+    assert process_group_members(10) == [10, 12]
+    monkeypatch.setattr(_process_tree, "read_state_and_start", lambda pid: ("S", 3))
+    assert process_group_members(10) == [10]
+
+
+def test_a_failed_scan_is_distinguishable_from_a_worker_with_no_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failed() -> None:
+        raise OSError("cannot list processes")
+
+    monkeypatch.setattr(_process_tree, "_scan_process_groups", failed)
+    forget_process_scan()
+    with pytest.raises(OSError, match="cannot list processes"):
+        process_group_members(10)
+
+
 @linux_only
-def test_a_process_without_smaps_rollup_is_measured_from_its_status(
+def test_a_process_without_smaps_rollup_is_measured_from_smaps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     block = bytearray(64 * 1024 * 1024)
@@ -328,13 +353,35 @@ def test_a_process_without_smaps_rollup_is_measured_from_its_status(
 
     measured = private_bytes([os.getpid()])
 
-    assert reads == ["smaps_rollup", "status"]
+    assert reads == ["smaps_rollup", "smaps"]
     assert measured is not None
     assert measured > 60 * 1024 * 1024
 
 
+def test_unreadable_private_memory_is_not_replaced_with_shared_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreadable(pid: int, name: str) -> str:
+        if name == "status":
+            return "RssAnon: 131072 kB"
+        raise PermissionError(name)
+
+    monkeypatch.setattr(_resources, "_read_proc", unreadable)
+    assert _resources._linux_private_bytes(42) is None
+
+
+def test_missing_measurements_are_distinct_from_a_zero_peak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_resources, "memory_supported", lambda: True)
+    monkeypatch.setattr(_resources, "_private_bytes_of", {1: None, 2: 8192, 3: 0}.get)
+    assert private_bytes([1]) is None
+    assert private_bytes([1, 2]) == 8192
+    assert private_bytes([3]) == 0
+
+
 @linux_only
-def test_a_process_whose_name_is_not_text_is_measured_from_its_status(
+def test_a_process_whose_name_is_not_text_is_measured_from_smaps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     real_read = _resources._read_proc
@@ -381,9 +428,22 @@ def test_the_scan_is_reused_for_half_the_poll_interval() -> None:
 
 @linux_only
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("rollup", [True, False])
 async def test_pages_a_forked_child_shares_with_its_parent_are_not_private(
-    tmp_path: Path, trees: list[SpawnedTree]
+    tmp_path: Path,
+    trees: list[SpawnedTree],
+    monkeypatch: pytest.MonkeyPatch,
+    rollup: bool,
 ) -> None:
+    if not rollup:
+        real_read = _resources._read_proc
+
+        def without_rollup(pid: int, name: str) -> str:
+            if name == "smaps_rollup":
+                raise FileNotFoundError(name)
+            return real_read(pid, name)
+
+        monkeypatch.setattr(_resources, "_read_proc", without_rollup)
     tree = await start(FORKING_PARENT, tmp_path)
     trees.append(tree)
     await until(

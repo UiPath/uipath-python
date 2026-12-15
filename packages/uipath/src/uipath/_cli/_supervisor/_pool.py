@@ -299,6 +299,9 @@ class WorkerPool:
                     self._give_back(waiter.result())
                 raise
         worker.jobs_run += 1
+        # A worker on its final assignment needs no before/after reuse checks.
+        if not self._factory.reusable or worker.jobs_run >= self._reuse_limit:
+            worker.single_use = True
         self._balance()
         return worker
 
@@ -310,14 +313,7 @@ class WorkerPool:
             clean: Whether the job left the worker fit for another job.
         """
         worker.relay.target = None
-        if (
-            clean
-            and not self._closed
-            and self._factory.reusable
-            and not worker.single_use
-            and worker.tree.alive()
-            and worker.jobs_run < self._reuse_limit
-        ):
+        if clean and not self._closed and not worker.single_use and worker.tree.alive():
             worker.label = f"worker {worker.worker_id}"
             self._offer(worker)
         else:

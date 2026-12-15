@@ -3,6 +3,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1459,7 +1460,7 @@ def sampled(
 
 def limited(limit: int | None, key: str = "a") -> PythonServerRunRequest:
     return PythonServerRunRequest(
-        jobKey=key, job=PythonJobSettings(memoryLimitMb=limit)
+        jobKey=key, command="run", job=PythonJobSettings(memoryLimitMb=limit)
     )
 
 
@@ -1631,15 +1632,74 @@ async def test_a_probe_that_fails_does_not_fail_the_job(
     _service.logger.addHandler(records)
     try:
         run, worker = await start_request(service, source, limited(256))
-        await until(lambda: len(records.records) >= 1, WAIT)
+        await until(lambda: len(probe.calls) >= 3, WAIT)
         worker.proxy.finish()
         result = await outcome(run)
     finally:
         _service.logger.removeHandler(records)
     assert result.reason == "completed"
     assert result.usage is not None and result.usage.peakMemoryMb is None
-    assert len(probe.calls) == 1
     assert len(records.records) == 1
+
+
+async def test_a_transient_read_failure_does_not_disable_the_limit(
+    source: FakeSource,
+) -> None:
+    probe = Probe(300 * MIB)
+    probe.error = OSError("transient error")
+    run, worker = await start_request(sampled(source, probe), source, limited(256))
+    await until(lambda: len(probe.calls) >= 2, WAIT)
+    probe.error = None
+
+    result = await outcome(run)
+    assert result.reason == "memory_limit"
+    assert result.usage.peakMemoryMb == 300
+    assert not worker.tree.alive()
+
+
+async def test_a_stalled_sample_does_not_hold_a_completed_job_or_inflate_duration(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    probe = Probe(300 * MIB, gate=gate)
+    service = sampled(source, probe)
+    clock = SimpleNamespace(perf_counter=lambda: 10.0, monotonic=time.monotonic)
+    monkeypatch.setattr(_service, "time", clock)
+    try:
+        run, worker = await start_request(service, source, limited(256))
+        await until(lambda: bool(probe.calls), WAIT)
+        clock.perf_counter = lambda: 12.0
+        worker.proxy.finish()
+        await settle()
+        clock.perf_counter = lambda: 30.0
+        result = await asyncio.wait_for(run, 2)
+    finally:
+        gate.set()
+    assert result.reason == "completed"
+    assert result.usage is not None
+    assert result.usage.durationSeconds == 2.0
+    assert result.usage.peakMemoryMb is None
+    assert await running_jobs(service) == 0
+
+
+async def test_a_late_success_after_memory_cancellation_cannot_hide_the_limit(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = FakeWorkerProxy.RunJob
+
+    async def late_success(
+        proxy: FakeWorkerProxy, req: PythonServerRunRequest
+    ) -> PythonServerRunJobResult:
+        try:
+            return await original(proxy, req)
+        except asyncio.CancelledError:
+            return PythonServerRunJobResult(0)
+
+    monkeypatch.setattr(FakeWorkerProxy, "RunJob", late_success)
+    service = sampled(source, Probe(300 * MIB))
+    result = await service.RunJob(limited(256))
+    assert (result.exitCode, result.reason) == (137, "memory_limit")
+    assert source.released == [(source.workers[0], False)]
 
 
 async def test_a_probe_without_an_answer_is_ignored(source: FakeSource) -> None:
@@ -1695,7 +1755,7 @@ async def test_a_sample_of_a_worker_without_processes_is_not_a_sample(
     assert probe.calls == []
 
 
-async def test_a_sampler_that_ends_with_an_error_is_logged_and_the_job_still_ends(
+async def test_failed_memory_kill_holds_the_slot_until_exit(
     source: FakeSource,
 ) -> None:
     gate = threading.Event()
@@ -1710,10 +1770,18 @@ async def test_a_sampler_that_ends_with_an_error_is_logged_and_the_job_still_end
 
         cast(Any, worker.tree).kill = failing_kill
         gate.set()
+        await until(lambda: worker.proxy.cancelled, WAIT)
+        assert not run.done()
+        assert source.released == []
+        assert await running_jobs(service) == 1
+        assert not (await service.GetServerInfo()).healthy
+        assert (await service.RunJob(request("b"))).reason == "busy"
+        cast(FakeTree, worker.tree).exit(137)
         result = await outcome(run)
     finally:
         _service.logger.removeHandler(records)
     assert result.reason == "memory_limit"
+    assert (await service.GetServerInfo()).healthy
     assert source.released == [(worker, False)]
     assert len(records.records) == 2
     assert "cannot kill" in "".join(
@@ -1899,11 +1967,12 @@ async def test_closing_kills_every_job_even_when_one_kill_raises(
     assert cast(FakeTree, second_worker.tree).killed is True
     assert await running_jobs(service) == 0
     assert {id(w) for w, _ in source.released} == {id(first_worker), id(second_worker)}
+    assert (await outcome(first)).reason == "failed"
     assert (await outcome(second)).reason == "killed"
     kills = [r for r in collector.records if r.getMessage().startswith("Killing")]
     assert len(kills) == 1
     assert kills[0].getMessage() == "Killing the worker of job a failed"
-    assert kills[0].levelno == logging.WARNING
+    assert kills[0].levelno == logging.ERROR
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -2161,18 +2230,55 @@ async def test_the_tree_is_read_in_a_thread_before_and_after_the_job(
 
 
 class GatedReadTree(FakeTree):
-    def __init__(self) -> None:
+    def __init__(self, gate_on_read: int = 1) -> None:
         super().__init__()
         self.reading = threading.Event()
         self.release_read = threading.Event()
-        self._gated = True
+        self._gate_on_read = gate_on_read
 
     def pids(self) -> list[int]:
-        if self._gated:
-            self._gated = False
+        self._gate_on_read -= 1
+        if self._gate_on_read == 0:
             self.reading.set()
             assert self.release_read.wait(30)
         return super().pids()
+
+
+async def test_a_forced_stop_during_the_final_scan_waits_for_exit(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    tree = GatedReadTree(gate_on_read=2)
+    tree.survives_kill = True
+    source.make_tree = lambda: tree
+    run, worker = await start_job(service, source)
+    worker.proxy.finish()
+    try:
+        await until(tree.reading.is_set, WAIT)
+        stopping = asyncio.ensure_future(service.StopJob(stop("a", force=True)))
+        await until(lambda: tree.killed, WAIT)
+    finally:
+        tree.release_read.set()
+    assert not await asyncio.wait_for(stopping, WAIT)
+    assert not run.done()
+    assert source.released == []
+    tree.exit(137)
+    assert (await outcome(run)).reason == "completed"
+    assert source.released == [(worker, False)]
+
+
+async def test_a_stalled_tree_read_retires_the_worker(
+    service: SupervisorService, source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = GatedReadTree(gate_on_read=2)
+    source.make_tree = lambda: tree
+    run, worker = await start_job(service, source)
+    monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.1)
+    try:
+        worker.proxy.finish()
+        assert (await outcome(run)).reason == "completed"
+        assert source.released == [(worker, False)]
+    finally:
+        tree.release_read.set()
 
 
 async def stop_during_the_first_read(
@@ -2245,6 +2351,16 @@ async def test_a_single_use_worker_does_not_have_its_tree_read(
     assert result.reason == "completed"
     assert trees[0].read_threads == []
     assert source.released == [(worker, True)]
+
+
+async def test_an_empty_final_process_list_prevents_reuse(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source)
+    cast(FakeTree, worker.tree).members = []
+    worker.proxy.finish()
+    assert (await outcome(run)).reason == "completed"
+    assert source.released == [(worker, False)]
 
 
 @pytest.mark.parametrize("failing_read", [0, 1])

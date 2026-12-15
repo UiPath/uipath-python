@@ -254,12 +254,18 @@ async def test_a_clean_reusable_worker_is_handed_out_again(
     assert fake(worker).closed is False
 
 
+@pytest.mark.parametrize("limit", [1, 2])
 async def test_a_worker_is_retired_at_the_reuse_limit(
     make_pool: Callable[..., WorkerPool],
+    limit: int,
 ) -> None:
-    pool = make_pool(FakeFactory(), spares=0, reuse_limit=2)
+    pool = make_pool(FakeFactory(), spares=0, reuse_limit=limit)
     worker = await pool.acquire()
-    worker.jobs_run = 2
+    if limit == 2:
+        assert not worker.single_use
+        pool.release(worker, clean=True)
+        assert await pool.acquire() is worker
+    assert worker.single_use
 
     pool.release(worker, clean=True)
     await settle()

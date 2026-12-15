@@ -142,8 +142,8 @@ class PythonServerRunRequest:
     ``Capability.TYPED_JOB``. Send it only to such a server: one without that capability
     ignores ``job`` and ``userVariables`` and runs the request with
     ``environmentVariables`` alone. ``job.memoryLimitMb`` is enforced only by a server
-    that also lists ``Capability.MEMORY_LIMIT``; a client that needs the limit enforced
-    checks for that capability before it sends the job.
+    that also lists ``Capability.MEMORY_LIMIT``. This is a sampled limit on private
+    memory. Short peaks, unreadable processes and shared pages can be missed.
 
     A typed request overriding a tenant ID, organization ID, UiPath URL or access
     token through ``userVariables`` must include both ``job.tenantId`` and
@@ -174,6 +174,8 @@ class PythonServerStopJobRequest:
 
 @dataclass
 class PythonJobUsage:
+    """Peak sampled private MiB and time spent on the worker RPC, excluding cleanup."""
+
     peakMemoryMb: int | None = None
     durationSeconds: float = 0.0
 
