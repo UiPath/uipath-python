@@ -201,7 +201,9 @@ def _failure_in(report: bytes) -> str | None:
     return f"the preload check failed: {failure}" if failure else None
 
 
-def _report_from_json(data: dict[str, Any]) -> PreloadReport:
+def _report_from_json(data: object) -> PreloadReport:
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object for the preload report")
     modules = [ModuleFinding(**module) for module in data.pop("modules")]
     return PreloadReport(modules=modules, **data)
 

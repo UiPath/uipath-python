@@ -1,12 +1,14 @@
 import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import call, patch
 
 import pytest
 from click.testing import CliRunner
@@ -312,6 +314,25 @@ os.register_at_fork(before=lambda: os._exit(42))
     assert "pc_blocked" in report["problems"][0]
 
 
+def test_a_timed_out_trial_fork_is_stopped_and_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("workers are forked on Linux only")
+    monkeypatch.setattr(_preload_check, "FORK_WAIT_SECONDS", 0.0)
+    with patch.object(_preload_check, "os") as system:
+        system.fork.return_value = 123
+        system.waitpid.side_effect = [(0, 0), (123, signal.SIGKILL)]
+
+        assert _preload_check._fork_works() is False
+
+        system.kill.assert_called_once_with(123, signal.SIGKILL)
+        assert system.waitpid.call_args_list == [
+            call(123, system.WNOHANG),
+            call(123, 0),
+        ]
+
+
 @linux_only
 @pytest.mark.timeout(300)
 def test_an_unsuccessful_trial_fork_fails_an_otherwise_clean_check(
@@ -576,6 +597,27 @@ def test_the_command_exits_with_2_and_the_reason_when_there_is_no_report(
     assert "the child failed" in result.output
 
 
+@pytest.mark.parametrize("payload", [b"null", b"[]", b'"text"', b"false", b"1"])
+def test_non_object_report_exits_with_no_verdict(
+    monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
+    def write_report(
+        command: list[str], *, pass_fds: tuple[int, ...], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        (fd,) = pass_fds
+        os.write(fd, payload)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(_preload_check, "_supported", lambda: True)
+    monkeypatch.setattr(subprocess, "run", write_report)
+
+    result = CliRunner().invoke(cli_server.server, ["--check-preload", "--json"])
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "no readable report" in result.stderr
+
+
 def test_json_prints_no_fork_safety_where_nothing_is_checked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -602,6 +644,38 @@ def test_json_prints_the_report_as_one_object(
     parsed = json.loads(result.stdout)
     assert parsed["fork_safe"] is True
     assert parsed["modules"][0]["module"] == "httpx"
+
+
+def test_audit_sources_are_deduplicated_per_module_and_import_site() -> None:
+    recorder = _preload_check._Recorder()
+    recorder("socket.__new__", ())
+    assert recorder.sources == {}
+    for module in ("first", "second"):
+        recorder.current = module
+        recorder("unrelated", ())
+        for _ in range(2):
+            recorder("socket.__new__", ())
+
+    assert set(recorder.sources) == {"first", "second"}
+    assert recorder.sources["first"] == recorder.sources["second"]
+    (source,) = recorder.sources["first"]
+    assert "test_supervisor_preload_check.py:" in source
+    assert source.endswith(" (socket)")
+
+
+def test_text_report_includes_resource_growth_and_optional_import_failures() -> None:
+    report = clean_report()
+    report.modules = [
+        finding("busy", sockets_added=2, children_added=3, megabytes_added=1.25),
+        finding("optional", imported=False, error="not installed"),
+    ]
+
+    lines = format_report(report).splitlines()
+
+    assert "+2 sockets" in lines[0]
+    assert "+3 child processes" in lines[0]
+    assert "+1.2 MB" in lines[0]
+    assert "optional" in lines[1] and "not imported: not installed" in lines[1]
 
 
 def test_the_report_shows_a_module_that_added_a_thread_with_its_source() -> None:
