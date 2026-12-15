@@ -373,19 +373,29 @@ def install_access_token_requests(
     callback: Any,
     loop: asyncio.AbstractEventLoop,
 ) -> Callable[[], None]:
-    """Answer the job's access token requests over ``callback`` on ``loop``; returns the uninstall function.
-
-    ``loop`` must run on a different thread than the job's code.
-    """
+    """Answer the job's access token requests over ``callback`` on ``loop``; returns the uninstall function."""
     from uipath.platform.common._job_access_token import install_job_access_token
 
     def request(scopes: str | None) -> "Future[Any]":
+        if _runs_on(loop):
+            raise RuntimeError(
+                "get_access_token() was called on the thread that runs the job's IPC "
+                "connection, where it would block the host's answer. Call it from "
+                "another thread, or await get_access_token_async()."
+            )
         dto = PythonUserAccessTokenRequestDto(
             jobKey=job_key, resumeVersion=resume_version, scopes=scopes
         )
         return asyncio.run_coroutine_threadsafe(callback.GetUserAccessToken(dto), loop)
 
     return install_job_access_token(job_key, request)
+
+
+def _runs_on(loop: asyncio.AbstractEventLoop) -> bool:
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False
 
 
 def is_wire_job_key(job_key: str | None) -> TypeGuard[str]:

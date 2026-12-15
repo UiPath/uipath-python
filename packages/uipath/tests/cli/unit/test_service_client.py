@@ -35,12 +35,27 @@ def test_service_commands_send_the_jobs_current_token(
     assert bearers == [f"Bearer {START_TOKEN}", f"Bearer {HOST_TOKEN}"]
 
 
+def test_outside_a_job_service_commands_send_uipath_access_token_first(
+    monkeypatch: pytest.MonkeyPatch, httpx_mock: HTTPXMock
+) -> None:
+    monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "auth-token")
+    monkeypatch.setenv("UNATTENDED_USER_ACCESS_TOKEN", "unattended-token")
+    monkeypatch.delenv("UIPATH_JOB_KEY", raising=False)
+    httpx_mock.add_response(json={})
+    client = ServiceCommandBase.get_client(_context())
+
+    client.api_client.request("GET", "/orchestrator_/odata/Assets")
+
+    assert httpx_mock.get_requests()[0].headers["Authorization"] == "Bearer auth-token"
+
+
 @pytest.mark.parametrize("access_token", [None, ""])
-def test_service_commands_without_a_token_ask_to_authenticate(
+def test_service_commands_without_uipath_access_token_ask_to_authenticate(
     monkeypatch: pytest.MonkeyPatch, access_token: str | None
 ) -> None:
     monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
-    monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("UNATTENDED_USER_ACCESS_TOKEN", "unattended-token")
     if access_token is None:
         monkeypatch.delenv("UIPATH_ACCESS_TOKEN", raising=False)
     else:

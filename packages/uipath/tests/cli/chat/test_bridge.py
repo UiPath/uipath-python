@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.cli.chat.conftest import SocketIOEndpoint
 from tests.conftest import HOST_TOKEN, START_TOKEN, FakeClock, FakeJobTokenHost
 from uipath._cli._chat._bridge import SocketIOChatBridge, get_chat_bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
@@ -1211,40 +1212,28 @@ class TestConnectFollowsTheJobsToken:
         monkeypatch: pytest.MonkeyPatch,
         job_token_host: FakeJobTokenHost,
         job_clock: FakeClock,
+        socketio_endpoint: SocketIOEndpoint,
     ) -> None:
-        from unittest.mock import patch
-
-        from socketio import AsyncClient  # type: ignore[import-untyped]
-
         monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
+        monkeypatch.setenv("CAS_WEBSOCKET_HOST", socketio_endpoint.host)
         monkeypatch.delenv("CAS_WEBSOCKET_DISABLED", raising=False)
         bridge = cast(
             SocketIOChatBridge, get_chat_bridge(cast(Any, MockRuntimeContext()))
         )
-        seen: dict[str, Any] = {}
+        await bridge.connect(timeout=5)
+        client = bridge._require_client()
+        client.reconnection_delay = 0
+        client.randomization_factor = 0
+        try:
+            job_clock.advance(3400)
+            await socketio_endpoint.drop()
+            await socketio_endpoint.wait_for_connects(2)
+        finally:
+            # shutdown() only stops a reconnect still connecting; disconnect() then closes it.
+            await client.shutdown()
+            await client.disconnect()
 
-        class FakeClient:
-            def __init__(self, **_: Any) -> None:
-                self.handlers: dict[str, Any] = {}
-
-            def on(self, event: str, handler: Any) -> None:
-                self.handlers[event] = handler
-
-            async def connect(self, **kwargs: Any) -> None:
-                seen.update(kwargs)
-                await self.handlers["connect"]()
-
-            async def disconnect(self) -> None:
-                pass
-
-        with patch("socketio.AsyncClient", FakeClient):
-            await bridge.connect(timeout=1.0)
-
-        # The headers python-socketio sends on a connect, then on a later reconnect.
-        first = await AsyncClient()._get_real_value(seen["headers"])
-        job_clock.advance(3400)
-        reconnect = await AsyncClient()._get_real_value(seen["headers"])
-
+        first, reconnect = socketio_endpoint.handshakes
         assert first["Authorization"] == f"Bearer {START_TOKEN}"
         assert reconnect["Authorization"] == f"Bearer {HOST_TOKEN}"
         assert reconnect["X-UiPath-ConversationId"] == "test-conversation-id"

@@ -36,6 +36,24 @@ def job_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def waits_follow_the_job_clock(
+    monkeypatch: pytest.MonkeyPatch, job_clock: FakeClock
+) -> None:
+    """A caller waits for the host until it answers or ``job_clock`` reaches the caller's deadline."""
+
+    def wait_settled(pending: Any, until: float) -> bool:
+        deadline = time.monotonic() + 5
+        while not pending.settled.is_set():
+            if job_clock.mono >= until:
+                return False
+            assert time.monotonic() < deadline, "still waiting on the job clock"
+            time.sleep(0.001)
+        return True
+
+    monkeypatch.setattr(_job_access_token, "_wait_settled", wait_settled)
+
+
 @pytest.fixture
 def ipc_loop() -> Iterator[asyncio.AbstractEventLoop]:
     loop = asyncio.new_event_loop()
@@ -44,6 +62,14 @@ def ipc_loop() -> Iterator[asyncio.AbstractEventLoop]:
     )
     thread.start()
     yield loop
+
+    async def cancel_unanswered_requests() -> None:
+        tasks = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run_coroutine_threadsafe(cancel_unanswered_requests(), loop).result(5)
     loop.call_soon_threadsafe(loop.stop)
     thread.join(timeout=5)
     loop.close()
@@ -158,6 +184,35 @@ def _wait_until(condition: Callable[[], object]) -> None:
     while not condition():
         assert time.monotonic() < deadline, "timed out waiting"
         time.sleep(0.005)
+
+
+def _count_joins(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Record each default-scope caller that joins a request to the host."""
+    joined: list[Any] = []
+    join = _job_access_token._join_default
+
+    def counted(source: Any) -> Any:
+        place = join(source)
+        if isinstance(place, _job_access_token._Joined):
+            joined.append(place)
+        return place
+
+    monkeypatch.setattr(_job_access_token, "_join_default", counted)
+    return joined
+
+
+def _in_thread(call: Callable[[], str]) -> Callable[[], str]:
+    """Run ``call`` in a thread; the returned function joins it and returns its result."""
+    results: list[str] = []
+    thread = threading.Thread(target=lambda: results.append(call()))
+    thread.start()
+
+    def result() -> str:
+        thread.join(timeout=5)
+        assert results, "the call did not return"
+        return results[0]
+
+    return result
 
 
 def test_requests_carry_the_job_and_its_scopes_to_the_callback_on_its_loop(
@@ -317,11 +372,85 @@ class TestAHostThatDoesNotAnswerInTime:
         assert api.requests == [_dto()]
 
 
+class TestASlowHost:
+    def test_the_caller_leaves_at_2_seconds_and_the_late_answer_is_held(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        ipc_loop: asyncio.AbstractEventLoop,
+        job_clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        held = HeldAnswer(ipc_loop)
+        api = start_job(START_TOKEN, FakeJobApi(held))
+        joined = _count_joins(monkeypatch)
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+
+        job_clock.advance(2)
+        assert result() == START_TOKEN
+        held.release(HOST_TOKEN)
+
+        assert joined[0].pending.settled.wait(timeout=5)
+        assert ask() == HOST_TOKEN
+        assert api.requests == [_dto()]
+
+    def test_a_request_nobody_waits_on_is_cancelled_on_the_ipc_loop_at_its_deadline(
+        self,
+        ask: Ask,
+        start_job: StartJob,
+        ipc_loop: asyncio.AbstractEventLoop,
+        job_clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(_job_access_token, "_REQUEST_TIMEOUT_S", 0.3)
+        held = HeldAnswer(ipc_loop)
+        start_job(START_TOKEN, FakeJobApi(held))
+        joined = _count_joins(monkeypatch)
+        result = _in_thread(ask)
+        _wait_until(lambda: joined)
+
+        job_clock.advance(2)
+        assert result() == START_TOKEN
+
+        assert held.cancelled.wait(timeout=5)
+
+
+class TestCallsOnTheIpcLoopThread:
+    def test_a_synchronous_call_fails_at_once(
+        self, start_job: StartJob, ipc_loop: asyncio.AbstractEventLoop
+    ) -> None:
+        api = start_job(EXPIRED_START_TOKEN)
+
+        async def on_the_ipc_loop() -> str:
+            return get_access_token()
+
+        with pytest.raises(RuntimeError, match="thread that runs the job's IPC"):
+            asyncio.run_coroutine_threadsafe(on_the_ipc_loop(), ipc_loop).result(5)
+        assert api.requests == []
+
+    def test_an_async_call_gets_the_hosts_token(
+        self, start_job: StartJob, ipc_loop: asyncio.AbstractEventLoop
+    ) -> None:
+        api = start_job(EXPIRED_START_TOKEN)
+
+        async def on_the_ipc_loop() -> str:
+            return await get_access_token_async()
+
+        token = asyncio.run_coroutine_threadsafe(on_the_ipc_loop(), ipc_loop).result(5)
+
+        assert token == HOST_TOKEN
+        assert api.threads == ["test-ipc-loop"]
+
+
 def test_callers_in_threads_and_async_code_share_one_request(
-    start_job: StartJob, ipc_loop: asyncio.AbstractEventLoop
+    start_job: StartJob,
+    ipc_loop: asyncio.AbstractEventLoop,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     held = HeldAnswer(ipc_loop)
     api = start_job(START_TOKEN, FakeJobApi(held))
+    joined = _count_joins(monkeypatch)
     from_threads: list[str] = []
     threads = [
         threading.Thread(target=lambda: from_threads.append(get_access_token()))
@@ -332,8 +461,7 @@ def test_callers_in_threads_and_async_code_share_one_request(
         tasks = [asyncio.create_task(get_access_token_async()) for _ in range(3)]
         for thread in threads:
             thread.start()
-        await asyncio.to_thread(_wait_until, lambda: api.requests)
-        await asyncio.sleep(0.1)
+        await asyncio.to_thread(_wait_until, lambda: len(joined) == 6)
         held.release(HOST_TOKEN)
         return list(await asyncio.gather(*tasks))
 

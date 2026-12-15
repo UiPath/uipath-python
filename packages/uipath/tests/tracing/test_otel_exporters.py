@@ -245,6 +245,23 @@ def test_send_keeps_the_hosts_token_when_the_host_fails_near_its_expiry(
     assert exporter.auth_token == host_token
 
 
+def test_send_keeps_the_hosts_token_once_the_getter_gives_back_the_starting_token(
+    job_token_host: FakeJobTokenHost, job_clock: FakeClock
+) -> None:
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+    job_clock.advance(3400)
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    # The starting token has expired; the host's token is valid for another hour.
+    job_clock.advance(300)
+    job_token_host.uninstall()
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert seen == [f"Bearer {HOST_TOKEN}", f"Bearer {HOST_TOKEN}"]
+    assert exporter.auth_token == HOST_TOKEN
+
+
 def test_send_keeps_a_token_other_than_the_jobs_without_asking_the_host(
     monkeypatch: pytest.MonkeyPatch,
     job_token_host: FakeJobTokenHost,
