@@ -36,6 +36,7 @@ from .business_rules import (
     BusinessRuleEvaluationJob,
     BusinessRuleExecution,
     BusinessRuleExecutionSummary,
+    BusinessRuleJobFile,
     BusinessRuleJobInput,
     BusinessRuleRunResult,
     BusinessRuleStatus,
@@ -1200,12 +1201,9 @@ class BusinessRulesService(FolderContext, BaseService):
     def submit_evaluation_job(
         self,
         name: str,
+        input_file: BusinessRuleJobFile,
         *,
-        input_bucket_key: str,
-        input_path: str,
-        output_bucket_key: Optional[str] = None,
-        output_path: Optional[str] = None,
-        output_layout: Optional[str] = None,
+        output_location: Optional[BusinessRuleJobFile] = None,
         version: Optional[str] = None,
         decision_names: Optional[List[str]] = None,
         caller: Optional[BusinessRuleCaller] = None,
@@ -1218,17 +1216,17 @@ class BusinessRulesService(FolderContext, BaseService):
         Each line of the file is one evaluation, carrying the rule's inputs by
         name. The job runs asynchronously: poll ``retrieve_evaluation_job()``
         until ``completed_at`` is set, then read the result files from the
-        output bucket.
+        output bucket. A ``businessRule`` binding remaps ``name`` and the
+        folder, as it does for ``run()``.
 
         Args:
             name: The name of the deployed rule to run.
-            input_bucket_key: The input bucket's key (its GUID, not its id).
-            input_path: The file's path in the bucket, no leading slash.
-            output_bucket_key: Where the results go; defaults to the input's bucket.
-            output_path: The folder in the bucket for the results; the service
-                defaults to ``business-rules/jobs/``.
-            output_layout: ``perChunk`` (the default, one file per chunk) or
-                ``single``.
+            input_file: The input bucket's key (its GUID, not its id) and the
+                file's path in it, no leading slash.
+            output_location: Where the results go: ``bucket_key`` defaults to
+                the input's bucket, ``path`` (a folder in it) to
+                ``business-rules/jobs/``, and ``layout`` to ``perChunk``, one
+                file per chunk; ``single`` asks for one file.
             version: The rule version to run; defaults to the active version.
             decision_names: The decisions to evaluate; defaults to the whole model.
             caller: Who is submitting, for the execution audit. Fields left
@@ -1243,7 +1241,8 @@ class BusinessRulesService(FolderContext, BaseService):
             BusinessRuleEvaluationJob: The job's id, status and creation time.
 
         Raises:
-            ValueError: If ``name`` is blank or a required folder is missing.
+            ValueError: If ``name`` is blank, ``input_file`` lacks a bucket key or
+                a path, or a required folder is missing.
             FolderNotFoundException: If no folder matches ``folder_path``.
             EnrichedException: If the service refuses the job; notably 422
                 ``IDEMPOTENCY_KEY_REUSED`` for a key sent with a different request.
@@ -1251,34 +1250,34 @@ class BusinessRulesService(FolderContext, BaseService):
         Examples:
             ```python
             from uipath.platform import UiPath
+            from uipath.platform.business_rules import BusinessRuleJobFile
 
             client = UiPath()
 
             job = client.business_rules.submit_evaluation_job(
                 "Loan Pricing",
-                input_bucket_key="8f14e45f-ceea-4e7a-9b1f-2c3d4e5f6a70",
-                input_path="loans/2026-12.jsonl",
+                BusinessRuleJobFile(
+                    bucket_key="8f14e45f-ceea-4e7a-9b1f-2c3d4e5f6a70",
+                    path="loans/2026-12.jsonl",
+                ),
                 folder_path="Finance",
             )
             ```
         """
-        body = _bucket_job_body(
-            name,
-            input_bucket_key,
-            input_path,
-            output_bucket_key,
-            output_path,
-            output_layout,
-            version,
-            decision_names,
-            caller,
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
         )
-        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        body = _bucket_job_body(
+            name, input_file, output_location, version, decision_names, caller
+        )
+        headers = _job_submit_headers(
+            self._management_folder_key(folder_key, folder_path), idempotency_key
+        )
         response = self.request(
             "POST",
             url=_EVALUATION_JOBS_ENDPOINT,
             json=body,
-            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            headers=headers,
             scoped="tenant",
         )
         return BusinessRuleEvaluationJob.model_validate(response.json())
@@ -1286,12 +1285,9 @@ class BusinessRulesService(FolderContext, BaseService):
     async def submit_evaluation_job_async(
         self,
         name: str,
+        input_file: BusinessRuleJobFile,
         *,
-        input_bucket_key: str,
-        input_path: str,
-        output_bucket_key: Optional[str] = None,
-        output_path: Optional[str] = None,
-        output_layout: Optional[str] = None,
+        output_location: Optional[BusinessRuleJobFile] = None,
         version: Optional[str] = None,
         decision_names: Optional[List[str]] = None,
         caller: Optional[BusinessRuleCaller] = None,
@@ -1303,25 +1299,21 @@ class BusinessRulesService(FolderContext, BaseService):
 
         See ``submit_evaluation_job()`` for the arguments.
         """
-        body = _bucket_job_body(
-            name,
-            input_bucket_key,
-            input_path,
-            output_bucket_key,
-            output_path,
-            output_layout,
-            version,
-            decision_names,
-            caller,
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
         )
-        resolved_folder_key = await self._management_folder_key_async(
-            folder_key, folder_path
+        body = _bucket_job_body(
+            name, input_file, output_location, version, decision_names, caller
+        )
+        headers = _job_submit_headers(
+            await self._management_folder_key_async(folder_key, folder_path),
+            idempotency_key,
         )
         response = await self.request_async(
             "POST",
             url=_EVALUATION_JOBS_ENDPOINT,
             json=body,
-            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            headers=headers,
             scoped="tenant",
         )
         return BusinessRuleEvaluationJob.model_validate(response.json())
@@ -1343,7 +1335,8 @@ class BusinessRulesService(FolderContext, BaseService):
         No bucket is involved. The job runs asynchronously: poll
         ``retrieve_evaluation_job()`` until ``completed_at`` is set; its
         ``results.items`` then holds the result lines when they are few
-        enough to carry there.
+        enough to carry there. A ``businessRule`` binding remaps ``name`` and
+        the folder, as it does for ``run()``.
 
         Args:
             name: The name of the deployed rule to run.
@@ -1384,13 +1377,18 @@ class BusinessRulesService(FolderContext, BaseService):
             )
             ```
         """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
         body = _inline_job_body(name, inputs, version, decision_names, caller)
-        resolved_folder_key = self._management_folder_key(folder_key, folder_path)
+        headers = _job_submit_headers(
+            self._management_folder_key(folder_key, folder_path), idempotency_key
+        )
         response = self.request(
             "POST",
             url=_INLINE_EVALUATION_JOBS_ENDPOINT,
             json=body,
-            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            headers=headers,
             scoped="tenant",
         )
         return BusinessRuleEvaluationJob.model_validate(response.json())
@@ -1411,15 +1409,19 @@ class BusinessRulesService(FolderContext, BaseService):
 
         See ``submit_inline_evaluation_job()`` for the arguments.
         """
+        name, folder_key, folder_path = self._overridden_resource(
+            name, folder_key=folder_key, folder_path=folder_path
+        )
         body = _inline_job_body(name, inputs, version, decision_names, caller)
-        resolved_folder_key = await self._management_folder_key_async(
-            folder_key, folder_path
+        headers = _job_submit_headers(
+            await self._management_folder_key_async(folder_key, folder_path),
+            idempotency_key,
         )
         response = await self.request_async(
             "POST",
             url=_INLINE_EVALUATION_JOBS_ENDPOINT,
             json=body,
-            headers=_job_submit_headers(resolved_folder_key, idempotency_key),
+            headers=headers,
             scoped="tenant",
         )
         return BusinessRuleEvaluationJob.model_validate(response.json())
@@ -2006,30 +2008,24 @@ def _job_rule_fields(
 
 def _bucket_job_body(
     name: str,
-    input_bucket_key: str,
-    input_path: str,
-    output_bucket_key: Optional[str],
-    output_path: Optional[str],
-    output_layout: Optional[str],
+    input_file: BusinessRuleJobFile,
+    output_location: Optional[BusinessRuleJobFile],
     version: Optional[str],
     decision_names: Optional[List[str]],
     caller: Optional[BusinessRuleCaller],
 ) -> Dict[str, Any]:
-    if not _has_value(input_bucket_key) or not _has_value(input_path):
-        raise ValueError("input_bucket_key and input_path must be specified")
+    if not (input_file.bucket_key and _has_value(input_file.bucket_key)) or not (
+        input_file.path and _has_value(input_file.path)
+    ):
+        raise ValueError("input_file must carry a bucket_key and a path")
     body = _job_rule_fields(name, version, decision_names, caller)
-    body["input"] = {"bucketKey": input_bucket_key, "path": input_path}
-    output = {
-        field: value
-        for field, value in (
-            ("bucketKey", output_bucket_key),
-            ("path", output_path),
-            ("layout", output_layout),
+    body["input"] = {"bucketKey": input_file.bucket_key, "path": input_file.path}
+    if output_location is not None:
+        output = output_location.model_dump(
+            by_alias=True, include={"bucket_key", "path", "layout"}, exclude_none=True
         )
-        if value and _has_value(value)
-    }
-    if output:
-        body["output"] = output
+        if output:
+            body["output"] = output
     return body
 
 
