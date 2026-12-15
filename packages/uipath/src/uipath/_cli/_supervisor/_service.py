@@ -229,10 +229,10 @@ class SupervisorService(IPythonRuntimeServer):
             healthy=healthy,
         )
 
-    async def RunJob(
-        self, request: PythonServerRunRequest, *, message: Any = None
-    ) -> PythonServerRunJobResult:
-        """Run a job on a worker and report how it ended."""
+    def _run_refusal(
+        self, request: PythonServerRunRequest
+    ) -> PythonServerRunJobResult | None:
+        """Check the request and server before consuming a stop or reserving a slot."""
         validation_error = attempt_error(request)
         if validation_error is not None:
             return _failed(validation_error)
@@ -269,6 +269,15 @@ class SupervisorService(IPythonRuntimeServer):
                 "The server is waiting for a worker to exit",
                 JobEndReason.BUSY,
             )
+        return None
+
+    async def RunJob(
+        self, request: PythonServerRunRequest, *, message: Any = None
+    ) -> PythonServerRunJobResult:
+        """Run a job on a worker and report how it ended."""
+        refusal = self._run_refusal(request)
+        if refusal is not None:
+            return refusal
         key = _table_key(request)
         name = _display_name(request)
         if request.jobKey and self._take_early_stop(key):

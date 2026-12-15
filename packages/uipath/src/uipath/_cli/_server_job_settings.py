@@ -223,6 +223,14 @@ def _grant_problem(name: str, path: str) -> str | None:
     return None
 
 
+def _listed_path_problem(job: PythonJobSettings) -> str | None:
+    for name in ("readablePaths", "writablePaths"):
+        for path in getattr(job, name) or []:
+            if problem := _grant_problem(f"job.{name}", path):
+                return problem
+    return None
+
+
 def _confinement_problem(
     request: PythonServerRunRequest, job: PythonJobSettings
 ) -> str | None:
@@ -245,11 +253,8 @@ def _confinement_problem(
         ):
             if value and (problem := _grant_problem(field, value)):
                 return problem
-    for name in ("readablePaths", "writablePaths"):
-        for path in getattr(job, name) or []:
-            if problem := _grant_problem(f"job.{name}", path):
-                return problem
-    return None
+    # Validate explicit path lists even when the job does not request confinement.
+    return _listed_path_problem(job)
 
 
 def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult | None:
