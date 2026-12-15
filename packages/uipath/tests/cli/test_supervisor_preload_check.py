@@ -153,6 +153,11 @@ def test_the_default_preload_is_fork_safe(tmp_path: Path) -> None:
     assert (report["threads"], report["sockets"]) == (1, 0)
     assert report["problems"] == []
     names = [item["module"] for item in report["modules"]]
+    assert names[:3] == [
+        "(runtime factories)",
+        "(fork exclusion providers)",
+        "(preload providers)",
+    ]
     assert names[-1] == "(worker modules)"
     assert "httpx" in names
 
@@ -187,6 +192,32 @@ def test_a_preload_module_that_opens_a_socket_is_named_when_the_callers_stderr_i
     assert report["sockets"] == 1
     assert finding_of(report, "pc_socket_module")["sockets_added"] == 1
     assert any("pc_socket_module" in problem for problem in report["problems"])
+
+
+@linux_only
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    ("group", "stage", "source", "added"),
+    [
+        ("uipath.runtime.factories", "(runtime factories)", THREAD_MODULE, "threads"),
+        (NOT_FORK_SAFE_GROUP, "(fork exclusion providers)", SOCKET_MODULE, "sockets"),
+        ("uipath.preload", "(preload providers)", THREAD_MODULE, "threads"),
+    ],
+)
+def test_events_during_discovery_name_the_stage_and_source(
+    tmp_path: Path, group: str, stage: str, source: str, added: str
+) -> None:
+    directory = module_directory(tmp_path)
+    fake_distribution(directory, group, "pc_startup", source + names_returning())
+
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    assert code == 1
+    assert report["fork_ok"] is None
+    assert any(stage in problem for problem in report["problems"])
+    finding = finding_of(report, stage)
+    assert finding[f"{added}_added"] == 1
+    assert any("pc_startup.py:" in location for location in finding["sources"])
 
 
 @linux_only
@@ -546,6 +577,11 @@ def test_the_command_exits_0_and_says_nothing_was_checked_off_linux(
         ["--supervisor"],
         ["--worker"],
         ["--fork-template"],
+        ["--max-jobs", "2"],
+        ["--spares", "0"],
+        ["--control-fd", "0"],
+        ["--output-socket", "pc-output.sock"],
+        ["--parent-pid", "1234"],
         ["--ipc-pipe", "pc-pipe"],
         ["--client-socket", "pc.sock"],
         ["--server-socket", "pc.sock"],

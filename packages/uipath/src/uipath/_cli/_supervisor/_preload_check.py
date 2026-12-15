@@ -18,6 +18,8 @@ import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from types import FrameType
@@ -58,7 +60,7 @@ class ModuleFinding:
     """What importing one preload module did to the process.
 
     Attributes:
-        module: A preload module, or "(worker modules)".
+        module: A module name or a startup stage in parentheses.
         imported: False when the module is not installed or its import failed.
         error: Why it was not imported.
         seconds: How long the import took.
@@ -95,7 +97,7 @@ class PreloadReport:
         excluded_loaded: Modules marked not fork safe that are loaded.
         fork_ok: Whether a process forked after the preload exited cleanly; None when
             no fork was tried.
-        modules: One finding per preload module, in import order.
+        modules: Findings for discovery and imports, in execution order.
         problems: One sentence per reason the template would not fork.
     """
 
@@ -258,10 +260,46 @@ def format_report(report: PreloadReport) -> str:
 
 class _Recorder:
     def __init__(self) -> None:
+        self.findings: list[ModuleFinding] = []
         self.current: str | None = None
         self.sources: dict[str, list[str]] = {}
         stdlib = {sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib")}
         self._stdlib = tuple(os.path.normcase(path) for path in stdlib if path)
+
+    @contextmanager
+    def measure(self, name: str, *, optional: bool = False) -> Iterator[None]:
+        """Record the resources added by one stage of template startup."""
+        from ._template import _native_thread_count, _open_sockets
+
+        threads, sockets = _native_thread_count(), _open_sockets(-1)
+        children, megabytes = _child_process_count(), _resident_megabytes()
+        imported, error = True, None
+        self.current = name
+        started = time.perf_counter()
+        try:
+            yield
+        except ImportError as import_error:
+            if not optional:
+                raise _ModuleRaised(name, import_error) from import_error
+            imported, error = False, str(import_error)
+        except Exception as raised:
+            raise _ModuleRaised(name, raised) from raised
+        finally:
+            seconds = time.perf_counter() - started
+            self.current = None
+        self.findings.append(
+            ModuleFinding(
+                module=name,
+                imported=imported,
+                error=error,
+                seconds=round(seconds, 3),
+                threads_added=_native_thread_count() - threads,
+                sockets_added=_open_sockets(-1) - sockets,
+                children_added=_child_process_count() - children,
+                megabytes_added=round(_resident_megabytes() - megabytes, 1),
+                sources=self.sources.get(name, []),
+            )
+        )
 
     def __call__(self, event: str, args: tuple[Any, ...]) -> None:
         if self.current is None or event not in _EVENT_LABELS:
@@ -330,36 +368,6 @@ def _resident_megabytes() -> float:
             if line.startswith("VmRSS:"):
                 return int(line.split()[1]) / 1024
     return 0.0
-
-
-def _import(name: str, recorder: _Recorder, load: Any) -> ModuleFinding:
-    from ._template import _native_thread_count, _open_sockets
-
-    threads, sockets = _native_thread_count(), _open_sockets(-1)
-    children, megabytes = _child_process_count(), _resident_megabytes()
-    imported, error = True, None
-    recorder.current = name
-    started = time.perf_counter()
-    try:
-        load()
-    except ImportError as import_error:
-        imported, error = False, str(import_error)
-    except Exception as raised:
-        raise _ModuleRaised(name, raised) from raised
-    finally:
-        seconds = time.perf_counter() - started
-        recorder.current = None
-    return ModuleFinding(
-        module=name,
-        imported=imported,
-        error=error,
-        seconds=round(seconds, 3),
-        threads_added=_native_thread_count() - threads,
-        sockets_added=_open_sockets(-1) - sockets,
-        children_added=_child_process_count() - children,
-        megabytes_added=round(_resident_megabytes() - megabytes, 1),
-        sources=recorder.sources.get(name, []),
-    )
 
 
 def _load_preload_module(name: str) -> None:
@@ -441,17 +449,20 @@ def _measure() -> PreloadReport:
 
     if sys.platform != "linux":
         raise RuntimeError(_LINUX_ONLY)
-    _ensure_runtime_initialized()
-    excluded = not_fork_safe_modules(strict=True)
-    names = preload_module_names(excluded, strict=True)
     recorder = _Recorder()
     _announce_thread_starts()
     sys.addaudithook(recorder)
-    findings = [
-        _import(name, recorder, lambda name=name: _load_preload_module(name))
-        for name in names
-    ]
-    findings.append(_import(WORKER_MODULES_ENTRY, recorder, import_worker_modules))
+    with recorder.measure("(runtime factories)"):
+        _ensure_runtime_initialized()
+    with recorder.measure("(fork exclusion providers)"):
+        excluded = not_fork_safe_modules(strict=True)
+    with recorder.measure("(preload providers)"):
+        names = preload_module_names(excluded, strict=True)
+    for name in names:
+        with recorder.measure(name, optional=True):
+            _load_preload_module(name)
+    with recorder.measure(WORKER_MODULES_ENTRY):
+        import_worker_modules()
     gc.collect()
     threads, sockets = _native_thread_count(), _open_sockets(-1)
     excluded_loaded = loaded_excluded(excluded)
@@ -466,8 +477,8 @@ def _measure() -> PreloadReport:
         children=_child_process_count(),
         excluded_loaded=excluded_loaded,
         fork_ok=fork_ok,
-        modules=findings,
-        problems=_problems(blockers, findings, fork_ok),
+        modules=recorder.findings,
+        problems=_problems(blockers, recorder.findings, fork_ok),
     )
 
 

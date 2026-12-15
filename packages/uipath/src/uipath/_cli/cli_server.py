@@ -360,6 +360,11 @@ def _validate_check_options(options: _ServerOptions) -> None:
         ("--worker", options.worker),
         ("--fork-template", options.fork_template),
         ("--ipc-pipe", options.ipc_pipe is not None),
+        ("--max-jobs", options.max_jobs is not None),
+        ("--spares", options.spares is not None),
+        ("--control-fd", options.control_fd is not None),
+        ("--output-socket", options.output_socket is not None),
+        ("--parent-pid", options.parent_pid is not None),
     ):
         if given:
             raise click.UsageError(f"--check-preload cannot be combined with {name}")

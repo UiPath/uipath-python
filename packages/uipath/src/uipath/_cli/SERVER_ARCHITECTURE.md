@@ -682,8 +682,8 @@ itself starts no server. It can only see the packages and settings present at ch
   continues with the remaining providers.
 
 Omit `--json` for a text report. With `--json`, stdout contains one JSON object when
-a report is available. The check cannot be combined with `--supervisor`, `--worker`,
-`--fork-template`, `--ipc-pipe` or HTTP options.
+a report is available. The check cannot be combined with server modes, IPC or HTTP
+options, `--max-jobs`, `--spares` or internal worker and template options.
 
 The check starts a child interpreter with the template environment, including worker-only
 settings. It initializes the runtime factories, reads both provider groups and imports
@@ -691,7 +691,10 @@ the eligible preload modules in server order, followed by `(worker modules)`.
 A missing optional module or a module that raises `ImportError` gets `imported: false`
 and an explanation in `error`. Other import exceptions end the check with exit 2.
 
-For each import, the report records elapsed time and increases in native thread count,
+The first three entries in `modules` cover `(runtime factories)`, `(fork exclusion providers)`
+and `(preload providers)`. Check their `sources` for work that began during discovery,
+before the first named module was imported. For each stage and module, the report
+records elapsed time and increases in native thread count,
 open sockets, child processes and resident memory. When Python emits an audit event,
 the report includes the source location. A thread started in compiled code may only
 show up in the count. The check reports child processes without waiting for them or
