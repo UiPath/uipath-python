@@ -55,6 +55,7 @@ class ForkedTree:
         self.pid = 0
         self._start_ticks = 0
         self._control = control
+        self.cancelled_pipe: str | None = None
         self._exited: asyncio.Future[int] = asyncio.get_running_loop().create_future()
 
     def bind(self, pid: int, start_ticks: int) -> None:
@@ -66,6 +67,8 @@ class ForkedTree:
         """Record the exit code the template reported."""
         if not self._exited.done():
             self._exited.set_result(code)
+            if self.cancelled_pipe is not None:
+                remove_stale_pipe(self.cancelled_pipe)
 
     def alive(self) -> bool:
         """Whether the worker is still running."""
@@ -428,6 +431,8 @@ class ForkFactory:
             )
             if ready is None:
                 raise TemplateGone("the fork template exited before it was ready")
+            if ready.get("canReap") is False:
+                raise TemplateNotForkSafe("the preload changed the SIGCHLD handler")
             threads, sockets = ready.get("threads"), ready.get("sockets")
             if threads != 1 or sockets != 0:
                 raise TemplateNotForkSafe(
@@ -502,11 +507,14 @@ class ForkFactory:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             if not connected.done() or connected.cancelled():
+                if control.gone:
+                    raise _ControlLost("template lost during output verification")
                 raise WorkerUnavailable("could not verify the forked worker's output")
             await attach(worker)
         except BaseException:
             answer.cancel()
             self._output.forget(worker)
+            tree.cancelled_pipe = pipe_name
             tree.kill()
             tree.close()
             remove_stale_pipe(pipe_name)

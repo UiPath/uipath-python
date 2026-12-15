@@ -151,6 +151,9 @@ def _fork_worker(
     if pid == 0:
         code = 1
         try:
+            # Only run cleanup registered by this job. The template owns the
+            # resources and exit callbacks created during preload.
+            atexit._clear()
             control.close()
             os.setsid()
             if output_socket is not None:
@@ -221,11 +224,14 @@ def _serve(
     preload_seconds: float,
     excluded_loaded: list[str],
 ) -> None:
+    if sys.platform != "linux":
+        raise RuntimeError("The fork template runs on Linux only")
     _send(
         control,
         {
             "event": "ready",
             "pid": os.getpid(),
+            "canReap": signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL,
             "threads": _native_thread_count(),
             "sockets": _open_sockets(control_fd),
             "preloadSeconds": preload_seconds,
@@ -234,8 +240,6 @@ def _serve(
         },
     )
 
-    if sys.platform != "linux":
-        raise RuntimeError("The fork template runs on Linux only")
     children: set[int] = set()
     buffer = b""
     poller = select.poll()

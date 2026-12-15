@@ -429,6 +429,38 @@ def test_start_ticks_are_read_after_the_last_parenthesis() -> None:
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_template_must_be_able_to_reap_workers(
+    factory: ForkFactory, preload_in_template: Any
+) -> None:
+    preload_in_template(
+        "fork_child_signal",
+        "import signal\nsignal.signal(signal.SIGCHLD, signal.SIG_IGN)",
+    )
+    with pytest.raises(TemplateNotForkSafe, match="SIGCHLD"):
+        await factory.start()
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_worker_exit_does_not_run_template_cleanup(
+    tmp_path: Path, factory: ForkFactory, preload_in_template: Any
+) -> None:
+    marker = tmp_path / "cleanup"
+    preload_in_template(
+        "fork_exit_handler",
+        f"import atexit\nfrom pathlib import Path\natexit.register(Path({str(marker)!r}).touch)\n",
+    )
+    await factory.start()
+    worker = await factory.create()
+    await detach(worker)
+    assert await worker.tree.wait(10) == 0
+    assert not marker.exists()
+    await factory.aclose()
+    assert marker.exists()
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_an_unsafe_preload_is_refused(
     factory: ForkFactory, spawns: Spawns, preload_in_template: Any
 ) -> None:
@@ -615,6 +647,28 @@ async def test_a_ready_template_is_logged_with_its_pid(
         message.startswith(f"fork template ready: pid={factory.template_pid}")
         for message in messages
     ), messages
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_template_lost_before_output_verification_is_retried(
+    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await factory.start()
+    original = factory._control
+    assert original is not None
+    from uipath._cli._supervisor._peer_credentials import peer_pid
+
+    def lose_first_template(writer: asyncio.StreamWriter) -> int | None:
+        if not original.gone:
+            original.terminate()
+            return None
+        return peer_pid(writer)
+
+    monkeypatch.setattr(_output, "peer_pid", lose_first_template)
+    worker = await new_worker(factory, workers)
+    assert factory.template_pid != original.process.pid
+    assert await worker.proxy.Register() is True
 
 
 @linux_only
