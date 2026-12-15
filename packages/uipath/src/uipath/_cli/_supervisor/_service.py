@@ -304,6 +304,8 @@ class SupervisorService(IPythonRuntimeServer):
             worker.relay.target = message.client.get_callback(IPythonJobApi)
         call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
         job.call = call
+        # A detached client can leave a late exception on the worker RPC.
+        call.add_done_callback(_read_outcome)
         await asyncio.wait({call})
         result, clean = await self._outcome(job, worker, call, name)
         if job.killed:
@@ -327,7 +329,9 @@ class SupervisorService(IPythonRuntimeServer):
         )
         if error is None:
             reported = call.result()
-            reason = reported.reason or reason_for_exit_code(reported.exitCode)
+            reason = reported.reason or reason_for_exit_code(
+                reported.exitCode, stopped=None
+            )
             result = PythonServerRunJobResult(reported.exitCode, reported.error, reason)
             return result, reason in (JobEndReason.COMPLETED, JobEndReason.FAILED)
         if job.killed:

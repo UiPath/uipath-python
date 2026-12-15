@@ -18,10 +18,36 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     unique_pipe,
     with_proxy,
 )
+from uipath._cli._server_contract import EXIT_CODE_STOPPED
 from uipath._cli._supervisor import _worker
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
 
 pytestmark = pytest.mark.usefixtures("fresh_server_state")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent death signal")
+def test_a_spawned_worker_checks_its_parent_before_preload() -> None:
+    with pytest.raises(SystemExit) as stopped:
+        with _worker.watch_parent_during_preload(os.getppid() + 1):
+            pytest.fail("worker started preload after supervisor exit")
+    assert stopped.value.code == EXIT_CODE_STOPPED
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent death signal")
+def test_parent_death_signal_only_covers_preload() -> None:
+    import ctypes
+    import signal
+
+    def death_signal() -> int:
+        current = ctypes.c_int()
+        if ctypes.CDLL(None).prctl(2, ctypes.byref(current), 0, 0, 0) != 0:
+            pytest.skip("parent death signal is unavailable")
+        return current.value
+
+    initial = death_signal()
+    with _worker.watch_parent_during_preload(os.getppid()):
+        assert death_signal() == signal.SIGKILL
+    assert death_signal() == initial
 
 
 def _serve_in_background(pipe_name: str, **kwargs: Any) -> threading.Thread:

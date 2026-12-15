@@ -5,6 +5,8 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Callable
 
 from uipath._cli._server_contract import EXIT_CODE_STOPPED, STOP_GRACE_SECONDS
@@ -21,6 +23,35 @@ WORKER_MODULES = (
     "uipath._cli.cli_server_ipc",
     "uipath._cli._supervisor._output",
 )
+
+
+@contextmanager
+def watch_parent_during_preload(parent_pid: int | None) -> Iterator[None]:
+    """Cover Linux spawn startup before the IPC parent monitor can run.
+
+    Only the freshly spawned worker uses this. Once it starts serving, the
+    disconnect handler needs to shut down the whole group, including helpers.
+    """
+    if sys.platform != "linux" or parent_pid is None:
+        yield
+        return
+    import ctypes
+
+    set_death_signal, get_death_signal = 1, 2
+    previous = ctypes.c_int()
+    libc = ctypes.CDLL(None, use_errno=True)
+    armed = (
+        libc.prctl(get_death_signal, ctypes.byref(previous), 0, 0, 0) == 0
+        and libc.prctl(set_death_signal, signal.SIGKILL, 0, 0, 0) == 0
+    )
+    try:
+        # A parent that exited before registration produces no notification.
+        if os.getppid() != parent_pid:
+            raise SystemExit(EXIT_CODE_STOPPED)
+        yield
+    finally:
+        if armed and libc.prctl(set_death_signal, previous.value, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "Cannot restore parent death signal")
 
 
 def import_worker_modules() -> None:

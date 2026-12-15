@@ -386,16 +386,22 @@ async def test_closing_the_hub_returns_when_the_writer_is_stuck(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_output, "_CLOSE_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(_output, "_MAX_QUEUED_LINES", 1)
     blocked = BlockedEmit()
     hub = OutputHub(blocked)
     reader = watched(hub, make_worker("w"))
-    reader.feed_data(b"one\ntwo\nthree\n")
-    reader.feed_eof()
+    reader.feed_data(b"one\n")
     await asyncio.wait_for(asyncio.to_thread(blocked.entered.wait, WAIT), WAIT)
     try:
+        reader.feed_data(b"two\n")
+        reader.feed_eof()
         await asyncio.wait_for(hub.aclose(), 5.0)
     finally:
         blocked.release.set()
+    assert hub._writer is not None
+    await asyncio.to_thread(hub._writer.join, WAIT)
+    assert not hub._writer.is_alive()
+    assert blocked.lines == ["[w] one", "[w] two"]
 
 
 async def test_a_lines_label_is_taken_when_the_line_is_read() -> None:

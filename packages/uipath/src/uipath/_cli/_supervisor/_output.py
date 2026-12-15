@@ -5,7 +5,6 @@ import codecs
 import logging
 import queue
 import threading
-import time
 from collections.abc import Callable
 
 from ._pool import Worker
@@ -40,7 +39,9 @@ class OutputHub:
                 a flushed print.
         """
         self._emit = emit or _print_flushed
-        self._queue: queue.Queue[str | None] = queue.Queue(_MAX_QUEUED_LINES)
+        # Only the event loop enqueues lines. Reserve one slot for shutdown
+        # so a stalled writer can always drain the queue and exit later.
+        self._queue: queue.Queue[str | None] = queue.Queue(_MAX_QUEUED_LINES + 1)
         self._writer: threading.Thread | None = None
         self._dropped = 0
         self._queued_chars = 0
@@ -84,12 +85,8 @@ class OutputHub:
         await asyncio.to_thread(self._finish_writer, writer)
 
     def _finish_writer(self, writer: threading.Thread) -> None:
-        deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
-        try:
-            self._queue.put(None, timeout=_CLOSE_WAIT_SECONDS)
-        except queue.Full:
-            return
-        writer.join(max(0.0, deadline - time.monotonic()))
+        self._queue.put_nowait(None)
+        writer.join(_CLOSE_WAIT_SECONDS)
 
     def _write_lines(self) -> None:
         while True:
@@ -144,10 +141,9 @@ class OutputHub:
                 and self._queued_chars + len(text) + reserve > _MAX_QUEUED_CHARS
             ):
                 return False
-            try:
-                self._queue.put_nowait(text)
-            except queue.Full:
+            if self._queue.qsize() >= _MAX_QUEUED_LINES:
                 return False
+            self._queue.put_nowait(text)
             self._queued_chars += len(text)
             return True
 

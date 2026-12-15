@@ -257,10 +257,11 @@ def server(
                 "--worker serves only the pipe: drop --client-socket, "
                 "--server-socket, --port and --tcp"
             )
-        from ._supervisor._worker import run_worker
+        from ._supervisor._worker import run_worker, watch_parent_during_preload
 
-        _ensure_runtime_initialized()
-        preload_modules()
+        with watch_parent_during_preload(parent_pid):
+            _ensure_runtime_initialized()
+            preload_modules()
         run_worker(ipc_pipe, parent_pid=parent_pid)
         return
     if supervisor:
