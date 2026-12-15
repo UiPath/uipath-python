@@ -67,7 +67,7 @@ def _early(request: PythonServerRunRequest, job: PythonJobSettings) -> dict[str,
 
 
 _GOVERNANCE_VARIABLES = frozenset(
-    name.casefold()
+    name.upper()
     for name in (
         "UIPATH_GOVERNANCE_ENABLED",
         "UIPATH_GOVERNANCE_DIR",
@@ -81,7 +81,7 @@ def _user_variables(request: PythonServerRunRequest) -> dict[str, str]:
     return {
         name: value
         for name, value in (request.userVariables or {}).items()
-        if name.casefold() not in _GOVERNANCE_VARIABLES
+        if name.upper() not in _GOVERNANCE_VARIABLES
     }
 
 
@@ -127,14 +127,12 @@ def _is_of_kind(value: object, kind: type) -> bool:
 def _merged(*layers: dict[str, str]) -> dict[str, str]:
     if not _NAMES_IGNORE_CASE:
         return {name: value for layer in layers for name, value in layer.items()}
-    merged: dict[str, str] = {}
-    for layer in layers:
-        for name, value in layer.items():
-            folded = name.casefold()
-            for existing in [key for key in merged if key.casefold() == folded]:
-                del merged[existing]
-            merged[name] = value
-    return merged
+    # Windows os.environ uppercases names. Preserve the last spelling and
+    # value for every key that will refer to the same environment entry.
+    by_name = {
+        name.upper(): (name, value) for layer in layers for name, value in layer.items()
+    }
+    return dict(by_name.values())
 
 
 def identity_variable_error(request: PythonServerRunRequest) -> str | None:
@@ -149,10 +147,10 @@ def identity_variable_error(request: PythonServerRunRequest) -> str | None:
     if job is None or not overrides:
         return None
     if _NAMES_IGNORE_CASE:
-        overrides = {name.casefold(): value for name, value in overrides.items()}
+        overrides = {name.upper(): value for name, value in overrides.items()}
     if not (job.tenantId or "").strip() or not (job.organizationId or "").strip():
         for name in _IDENTITY_VARIABLES:
-            key = name.casefold() if _NAMES_IGNORE_CASE else name
+            key = name.upper() if _NAMES_IGNORE_CASE else name
             if key in overrides:
                 return f"The job variable {name} requires job.tenantId and job.organizationId"
         return None
@@ -160,7 +158,7 @@ def identity_variable_error(request: PythonServerRunRequest) -> str | None:
         (_TENANT_ID, job.tenantId),
         (_ORGANIZATION_ID, job.organizationId),
     ):
-        key = name.casefold() if _NAMES_IGNORE_CASE else name
+        key = name.upper() if _NAMES_IGNORE_CASE else name
         if declared and overrides.get(key, declared).casefold() != declared.casefold():
             return f"The job variable {name} conflicts with the declared job identity"
     return None

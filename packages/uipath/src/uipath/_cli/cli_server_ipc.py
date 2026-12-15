@@ -58,6 +58,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 the runtime version resolved here.
         """
         self._admission = admission or Admission(runtime_version())
+        self._pending: dict[object, PythonServerRunRequest] = {}
         self.runtime_version = self._admission.runtime_version
 
     async def Register(self, message: "Message[None]") -> bool:
@@ -73,7 +74,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         malformed = malformed_job(request)
         if malformed is not None:
             return malformed
-        refusal = self._admission.refusal(request)
+        refusal = self._admission.refusal(request, pending=self._pending.values())
         if refusal is not None:
             console.warning(
                 f"Refused job {_run_id(request.jobKey, request.resumeVersion)}: "
@@ -154,17 +155,30 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 on_run_start = _install
                 on_run_end = _uninstall
 
-        result = await _run_command_isolated(
-            cmd,
-            args,
-            job_environment(request),
-            request.workingDirectory,
-            on_run_start=on_run_start,
-            on_run_end=on_run_end,
-            job_key=request.jobKey or None,
-            resume_version=request.resumeVersion,
-            on_admit=lambda: self._admission.admit(request),
-        )
+        reservation = object()
+
+        def reserve() -> None:
+            self._pending[reservation] = request
+
+        def start() -> None:
+            self._admission.admit(request)
+            if on_run_start is not None:
+                on_run_start()
+
+        try:
+            result = await _run_command_isolated(
+                cmd,
+                args,
+                job_environment(request),
+                request.workingDirectory,
+                on_run_start=start,
+                on_run_end=on_run_end,
+                job_key=request.jobKey or None,
+                resume_version=request.resumeVersion,
+                on_admit=reserve,
+            )
+        finally:
+            self._pending.pop(reservation, None)
 
         # Await, don't block: these share this loop, and the peer may unregister the job once this returns.
         for handler in installed:

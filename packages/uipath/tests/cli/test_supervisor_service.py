@@ -1220,6 +1220,23 @@ async def test_an_invalid_command_neither_takes_a_worker_nor_pins_a_tenant(
     assert admission.refusal(typed_request("b", "t2")) is None
 
 
+@pytest.mark.parametrize(
+    "key", ["", "not-a-guid", "00000000-0000-0000-0000-000000000000"]
+)
+async def test_invalid_stream_key_does_not_reserve_or_pin(
+    source: FakeSource, key: str
+) -> None:
+    admission = Admission("1")
+    service = SupervisorService(source, max_jobs=1, admission=admission)
+    invalid = typed_request(key, "a")
+    invalid.streamOutputOverIpc = True
+    result = await service.RunJob(invalid)
+    assert result.reason == "failed"
+    assert result.error and "jobKey" in result.error
+    assert source.acquire_count == 0
+    assert admission.refusal(typed_request("valid", "b")) is None
+
+
 async def test_conflicting_tenant_variable_is_refused_before_acquiring_a_worker(
     service: SupervisorService, source: FakeSource
 ) -> None:

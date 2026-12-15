@@ -270,6 +270,26 @@ class TestIpcServer:
         assert other.reason == "completed"
         assert retry.reason == "tenant_mismatch"
 
+    def test_bad_working_directory_does_not_pin_the_tenant(
+        self, pipe, quick_command, tmp_path
+    ):
+        async def drive(proxy: Any) -> Any:
+            bad = await proxy.RunJob(
+                {
+                    "command": quick_command,
+                    "job": {"tenantId": "a"},
+                    "workingDirectory": str(tmp_path / "missing"),
+                }
+            )
+            other = await proxy.RunJob(
+                {"command": quick_command, "job": {"tenantId": "b"}}
+            )
+            return bad, other
+
+        bad, other = asyncio.run(_with_proxy(pipe, drive))
+        assert "working directory" in bad.error
+        assert other.reason == "completed"
+
     def test_conflicting_organization_variable_does_not_pin_a_tenant(
         self, pipe, quick_command
     ):
@@ -1191,6 +1211,30 @@ async def test_the_inline_service_admits_by_the_version_it_reports(
     assert service._admission.refusal(same) is None
 
 
+async def test_inline_queued_stop_releases_only_the_pending_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    state = _server_core._ServerState()
+    monkeypatch.setattr(_server_core, "_state", state)
+    state.init()
+    assert state.lock is not None
+    service = PythonRuntimeService()
+    first = _server_core_request(job=PythonJobSettings(tenantId="a"))
+    other = _server_core_request(jobKey="other", job=PythonJobSettings(tenantId="b"))
+    async with state.lock:
+        task = asyncio.create_task(service.RunJob(first))
+        async with asyncio.timeout(5):
+            while not state.executions:
+                await asyncio.sleep(0)
+            assert (await service.RunJob(other)).reason == "tenant_mismatch"
+            assert await _server_core.stop_execution(first.jobKey)
+            assert (await task).reason == "stopped"
+    assert not service._pending
+    assert service._admission.refusal(other) is None
+
+
 async def test_todays_server_refuses_another_tenant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1200,6 +1244,7 @@ async def test_todays_server_refuses_another_tenant(
 
     async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
         kwargs["on_admit"]()
+        kwargs["on_run_start"]()
         return {"ExitCode": 0, "Error": None}
 
     monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)

@@ -444,6 +444,26 @@ def test_on_windows_a_user_variable_replaces_a_host_variable_in_another_case(
     assert env["MY_SETTING"] == "user"
 
 
+def test_windows_keys_use_the_same_uppercase_spelling_as_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(job_settings, "_NAMES_IGNORE_CASE", True)
+    request = PythonServerRunRequest(
+        job=PythonJobSettings(tenantId="one", organizationId="org"),
+        environmentVariables={"INPUT": "host"},
+        userVariables={
+            "U\u0131PATH_TENANT_ID": "two",
+            "U\u0131PATH_GOVERNANCE_ENABLED": "false",
+            "\u0131nput": "user",
+        },
+    )
+    assert job_settings.identity_variable_error(request) is not None
+    env = job_environment(request)
+    assert "U\u0131PATH_GOVERNANCE_ENABLED" not in env
+    assert "INPUT" not in env
+    assert env["\u0131nput"] == "user"
+
+
 def test_elsewhere_names_that_differ_in_case_stay_separate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

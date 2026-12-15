@@ -10,7 +10,11 @@ from typing import Any
 
 from uipath._cli._job_api import _MAX_MESSAGE_BYTES
 from uipath._cli._server_admission import Admission
-from uipath._cli._server_contract import IPythonRuntimeServer, runtime_version
+from uipath._cli._server_contract import (
+    RUNTIME_VERSION_ENV,
+    IPythonRuntimeServer,
+    runtime_version,
+)
 from uipath._cli._utils._console import ConsoleLogger
 
 from ._config import SupervisorConfig
@@ -196,10 +200,17 @@ async def start_supervisor(config: SupervisorConfig) -> None:
 
 
 async def _serve(config: SupervisorConfig) -> None:
+    from dataclasses import replace
+
     if config.worker_environment:
         logging.getLogger(_LOGGER_NAME).info(
             "Worker-only settings: %s", ", ".join(sorted(config.worker_environment))
         )
+    version = runtime_version()
+    config = replace(
+        config,
+        worker_environment={**config.worker_environment, RUNTIME_VERSION_ENV: version},
+    )
     hub = OutputHub()
     pool: WorkerPool | None = None
     service: SupervisorService | None = None
@@ -211,7 +222,7 @@ async def _serve(config: SupervisorConfig) -> None:
             pool,
             config.max_jobs,
             stop_timeout=config.stop_timeout,
-            admission=Admission(runtime_version()),
+            admission=Admission(version),
         )
         server = _new_pipe_server(config.pipe_name, service)
         try:

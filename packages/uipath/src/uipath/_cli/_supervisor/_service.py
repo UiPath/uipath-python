@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._job_api import IPythonJobApi, is_wire_job_key
 from uipath._cli._server_admission import Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
@@ -212,6 +212,8 @@ class SupervisorService(IPythonRuntimeServer):
             return _failed("Missing or invalid field: 'command'")
         if request.command not in SERVER_COMMANDS:
             return _failed(f"Unknown command: {request.command}")
+        if request.streamOutputOverIpc and not is_wire_job_key(request.jobKey):
+            return _failed("streamOutputOverIpc needs a valid jobKey (Guid)")
         if self._closing:
             return _failed("The server is shutting down")
         if not self._healthy:
@@ -342,6 +344,7 @@ class SupervisorService(IPythonRuntimeServer):
         job.call = call
         # A detached client can leave a late exception on the worker RPC.
         call.add_done_callback(_read_outcome)
+        self._admission.admit(job.request)
         await asyncio.wait({call})
         result, clean = await self._outcome(job, worker, call, name)
         if job.killed:

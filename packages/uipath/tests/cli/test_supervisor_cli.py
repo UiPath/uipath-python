@@ -747,7 +747,23 @@ async def test_the_service_gets_an_admission_for_this_servers_runtime(
     events = _Events()
     servers = _install_fakes(monkeypatch, events, _FakePool(events))
 
-    await _app.start_supervisor(SupervisorConfig("pipe-name", 3, 1, "auto", 50))
+    create_source = _app.create_source
+
+    async def check_version(config: SupervisorConfig, output: Any) -> Any:
+        assert config.worker_environment["UIPATH_SERVER_RUNTIME_VERSION"] == "9.9.9"
+        return await create_source(config, output)
+
+    monkeypatch.setattr(_app, "create_source", check_version)
+    await _app.start_supervisor(
+        SupervisorConfig(
+            "pipe-name",
+            3,
+            1,
+            "auto",
+            50,
+            worker_environment={"UIPATH_SERVER_RUNTIME_VERSION": "conflict"},
+        )
+    )
 
     admission = servers[0].service.admission
     assert isinstance(admission, Admission)
