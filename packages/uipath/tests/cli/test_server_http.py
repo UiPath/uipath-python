@@ -329,6 +329,19 @@ async def test_unix_server_without_a_socket_path_listens_on_a_generated_one(
 
 
 @UNIX_ONLY
+def test_private_listener_fits_even_with_a_long_temp_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long_dir = tmp_path / ("t" * 105)
+    long_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_dir))
+    with _server_http._unix_listener(None) as (_, path):
+        assert len(os.fsencode(path)) <= 103
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert not Path(path).parent.exists()
+
+
+@UNIX_ONLY
 async def test_unix_server_removes_its_socket_file_when_cancelled(
     socket_dir: Path,
 ) -> None:

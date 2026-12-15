@@ -159,10 +159,17 @@ def canonical_job_key(job_key: str | None) -> str:
     """Match equivalent GUIDs for lookup while keeping opaque keys case-sensitive."""
     if not job_key:
         return ""
+    value = job_key
+    if len(value) == 38 and (value[0], value[-1]) in (("{", "}"), ("(", ")")):
+        value = value[1:-1]
+    if len(value) not in (32, 36):
+        return job_key
     try:
-        return str(uuid.UUID(job_key))
+        guid = uuid.UUID(value)
     except ValueError:
         return job_key
+    # UUID() strips arbitrary hyphens, so check the spelling before merging keys.
+    return str(guid) if value.lower() in (str(guid), guid.hex) else job_key
 
 
 def valid_resume_version(value: object) -> bool:
@@ -191,12 +198,12 @@ def run_id(job_key: str, resume_version: int | None) -> str:
     return job_key if resume_version is None else f"{job_key}-{resume_version}"
 
 
-def reason_for_exit_code(exit_code: int) -> str:
-    """Map a job's exit code to a ``JobEndReason`` value."""
+def reason_for_exit_code(exit_code: int, *, stopped: bool | None) -> str:
+    """Use None only for a legacy worker that supplied no completion reason."""
+    if stopped or (stopped is None and exit_code == EXIT_CODE_STOPPED):
+        return JobEndReason.STOPPED
     if exit_code == 0:
         return JobEndReason.COMPLETED
-    if exit_code == EXIT_CODE_STOPPED:
-        return JobEndReason.STOPPED
     return JobEndReason.FAILED
 
 

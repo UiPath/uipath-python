@@ -94,7 +94,20 @@ def test_exact_contract_values() -> None:
     [(0, "completed"), (143, "stopped"), (1, "failed"), (2, "failed")],
 )
 def test_reason_for_exit_code(code: int, reason: str) -> None:
-    assert reason_for_exit_code(code) == reason
+    assert reason_for_exit_code(code, stopped=None) == reason
+
+
+def test_current_worker_uses_the_stop_outcome_even_for_143() -> None:
+    assert reason_for_exit_code(143, stopped=False) == "failed"
+    assert reason_for_exit_code(143, stopped=True) == "stopped"
+
+
+def test_only_supported_guid_spellings_share_a_stop_key() -> None:
+    key = "12345678-9abc-4def-8123-456789abcdef"
+    for equivalent in (key.upper(), key.replace("-", ""), f"{{{key}}}", f"({key})"):
+        assert _server_contract.canonical_job_key(equivalent) == key
+    for opaque in (key + "-", "-" + key.replace("-", "", 1), f"({key}}}", "ABC"):
+        assert _server_contract.canonical_job_key(opaque) == opaque
 
 
 @pytest.mark.parametrize(

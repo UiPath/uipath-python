@@ -275,7 +275,11 @@ def _unix_listener(path: str | None) -> Iterator[tuple[socket.socket, str]]:
     with contextlib.ExitStack() as stack:
         if not path:
             directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="uip-"))
-            path = generate_socket_path(directory)
+            path = os.path.join(directory, "s")
+            # BSD sockets allow 103 path bytes plus the terminating NUL.
+            if len(os.fsencode(path)) > 103:
+                short = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))
+                path = os.path.join(short, "s")
         elif os.path.exists(path):
             os.unlink(path)
         listener = stack.enter_context(
