@@ -31,6 +31,7 @@ from uipath._cli._supervisor._preload_check import (
 from uipath._cli._supervisor._process_tree import server_command
 from uipath._cli._supervisor._template import (
     NOT_FORK_SAFE_ENV,
+    NOT_FORK_SAFE_GROUP,
     fork_blockers,
     template_environment,
 )
@@ -200,6 +201,7 @@ def test_a_preload_module_that_starts_a_thread_fails_the_check_and_is_named(
     assert code == 1
     assert report["fork_safe"] is False
     assert report["threads"] == 2
+    assert report["fork_ok"] is None
     assert found["threads_added"] == 1
     assert any("pc_thread_module.py" in source for source in found["sources"])
     assert all(source.endswith(" (thread)") for source in found["sources"])
@@ -218,6 +220,7 @@ def test_a_preload_module_that_opens_a_socket_fails_the_check_and_is_named(
 
     found = finding_of(report, "pc_socket_module")
     assert code == 1
+    assert report["fork_ok"] is None
     assert report["sockets"] == 1
     assert found["sockets_added"] == 1
     assert any(
@@ -247,7 +250,86 @@ def test_an_excluded_module_that_another_preload_module_imports_fails_the_check(
 
     assert code == 1
     assert report["excluded_loaded"] == ["pc_excluded_dep"]
+    assert report["fork_ok"] is None
+    assert len(report["problems"]) == 1
     assert any("pc_excluded_dep" in problem for problem in report["problems"])
+
+
+@linux_only
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("group", ["uipath.preload", NOT_FORK_SAFE_GROUP])
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "raise ImportError('provider dependency missing')",
+            "provider dependency missing",
+        ),
+        (
+            "def names():\n    raise RuntimeError('provider list unavailable')\n",
+            "provider list unavailable",
+        ),
+        ("def names():\n    return 'os'\n", "collection of module names"),
+        (names_returning("ok", " "), "nonempty module name"),
+    ],
+)
+def test_a_failed_provider_prevents_a_verdict(
+    tmp_path: Path, group: str, source: str, expected: str
+) -> None:
+    directory = module_directory(tmp_path)
+    fake_distribution(directory, group, "pc_provider", source)
+
+    done = run_check(tmp_path, {"PYTHONPATH": python_path_with(directory)}, "--json")
+
+    assert done.returncode == 2
+    assert done.stdout == ""
+    message = next(
+        line for line in done.stderr.splitlines() if line.startswith("Error:")
+    )
+    assert f"{group} provider pc_provider failed" in message
+    assert expected in message
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_a_blocked_template_does_not_attempt_a_fork(tmp_path: Path) -> None:
+    source = (
+        SOCKET_MODULE
+        + """
+import os
+os.register_at_fork(before=lambda: os._exit(42))
+"""
+    )
+    directory = module_directory(tmp_path, pc_blocked=source)
+    preload(directory, "pc_blocked")
+
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    assert code == 1
+    assert report["fork_safe"] is False
+    assert report["fork_ok"] is None
+    assert len(report["problems"]) == 1
+    assert "pc_blocked" in report["problems"][0]
+
+
+@linux_only
+@pytest.mark.timeout(300)
+def test_an_unsuccessful_trial_fork_fails_an_otherwise_clean_check(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(
+        tmp_path,
+        pc_bad_fork="import os\nos.register_at_fork(after_in_child=lambda: os._exit(3))",
+    )
+    preload(directory, "pc_bad_fork")
+
+    code, report, _ = run_json(tmp_path, {"PYTHONPATH": python_path_with(directory)})
+
+    assert code == 1
+    assert report["fork_safe"] is False
+    assert report["fork_ok"] is False
+    assert len(report["problems"]) == 1
+    assert "did not exit cleanly" in report["problems"][0]
 
 
 @linux_only
@@ -286,6 +368,23 @@ def test_a_worker_only_variable_is_part_of_the_environment_that_is_checked(
     assert code == 1
     assert report["fork_safe"] is False
     assert report["threads"] == 2
+
+
+@linux_only
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("status", [0, 7])
+def test_check_requires_a_report_even_if_the_child_exits_cleanly(
+    tmp_path: Path, status: int
+) -> None:
+    directory = module_directory(tmp_path, pc_exit=f"import os\nos._exit({status})")
+    preload(directory, "pc_exit")
+
+    done = run_check(tmp_path, {"PYTHONPATH": python_path_with(directory)}, "--json")
+
+    assert done.returncode == 2
+    assert done.stdout == ""
+    expected = "no readable report" if status == 0 else "exited with code 7"
+    assert expected in done.stderr
 
 
 @linux_only

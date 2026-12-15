@@ -20,7 +20,6 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from importlib.util import find_spec
-from pathlib import Path
 from types import FrameType
 from typing import Any, Callable
 
@@ -30,6 +29,7 @@ from ._template import ForkBlocker, template_environment
 
 FORK_WAIT_SECONDS = 30.0
 WORKER_MODULES_ENTRY = "(worker modules)"
+_LINUX_ONLY = "The preload check runs on Linux only"
 
 _EVENT_LABELS = {
     "_thread.start_new_thread": "thread",
@@ -119,9 +119,9 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
 
     The child gets the environment the fork template gets, worker-only settings
     included. Its standard input is the null device and its standard output and error
-    are one regular file in the directory of the report; none is a pipe, a socket or a
-    descriptor of the caller, so the open sockets it counts do not depend on what the
-    caller's streams are. After the child has ended, or has been killed for running
+    share a temporary file. The child writes its report to a separate file opened
+    by the parent. The caller's streams do not affect the open socket count.
+    After the child has ended, or has been killed for running
     past `timeout`, what it wrote is copied to this process's standard error. The check
     waits for the child itself: a process a preload module leaves behind is counted in
     the report and neither delays it nor is ended by the check.
@@ -151,39 +151,39 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     environ = dict(os.environ)
     environ.update(take_worker_environment(environ))
     env = template_environment(environ)
-    with tempfile.TemporaryDirectory(prefix="uipath-preload-check-") as directory:
-        report_path = Path(directory) / "report.json"
-        output_path = Path(directory) / "output.txt"
+    with tempfile.TemporaryFile() as report, tempfile.NamedTemporaryFile() as output:
+        report_fd = report.fileno()
         try:
-            with open(output_path, "wb") as output:
-                finished = subprocess.run(
-                    [sys.executable, "-m", __name__, str(report_path)],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=output,
-                    timeout=timeout,
-                )
+            finished = subprocess.run(
+                [sys.executable, "-m", __name__, str(report_fd)],
+                env=env,
+                pass_fds=(report_fd,),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                timeout=timeout,
+            )
         except subprocess.TimeoutExpired:
-            _forward(output_path)
             raise PreloadCheckError(
                 f"the preload check did not finish within {timeout:g} seconds"
             ) from None
-        _forward(output_path)
+        finally:
+            _forward(output.name)
+        report.seek(0)
         if finished.returncode != 0:
             raise PreloadCheckError(
-                _failure_in(report_path)
+                _failure_in(report.read())
                 or f"the preload check process exited with code {finished.returncode}"
             )
         try:
-            return _report_from_json(json.loads(report_path.read_text()))
+            return _report_from_json(json.load(report))
         except (OSError, ValueError, TypeError, KeyError) as error:
             raise PreloadCheckError(
                 f"the preload check left no readable report: {error}"
             ) from None
 
 
-def _forward(output_path: Path) -> None:
+def _forward(output_path: str) -> None:
     try:
         with open(output_path, "rb") as output:
             while chunk := output.read(_COPY_BYTES):
@@ -193,9 +193,9 @@ def _forward(output_path: Path) -> None:
     sys.stderr.flush()
 
 
-def _failure_in(report_path: Path) -> str | None:
+def _failure_in(report: bytes) -> str | None:
     try:
-        failure = json.loads(report_path.read_text()).get("failure")
+        failure = json.loads(report).get("failure")
     except (OSError, ValueError, AttributeError):
         return None
     return f"the preload check failed: {failure}" if failure else None
@@ -204,6 +204,21 @@ def _failure_in(report_path: Path) -> str | None:
 def _report_from_json(data: dict[str, Any]) -> PreloadReport:
     modules = [ModuleFinding(**module) for module in data.pop("modules")]
     return PreloadReport(modules=modules, **data)
+
+
+def _format_finding(finding: ModuleFinding) -> str:
+    parts = [f"{finding.module}  {finding.seconds:.2f}s"]
+    if finding.threads_added > 0:
+        parts.append(f"+{finding.threads_added} threads")
+    if finding.sockets_added > 0:
+        parts.append(f"+{finding.sockets_added} sockets")
+    if finding.children_added > 0:
+        parts.append(f"+{finding.children_added} child processes")
+    if finding.megabytes_added > 0:
+        parts.append(f"+{finding.megabytes_added:.1f} MB")
+    if not finding.imported:
+        parts.append(f"not imported: {finding.error}")
+    return "  ".join(parts)
 
 
 def format_report(report: PreloadReport) -> str:
@@ -222,18 +237,7 @@ def format_report(report: PreloadReport) -> str:
         )
     lines: list[str] = []
     for finding in report.modules:
-        parts = [f"{finding.module}  {finding.seconds:.2f}s"]
-        if finding.threads_added > 0:
-            parts.append(f"+{finding.threads_added} threads")
-        if finding.sockets_added > 0:
-            parts.append(f"+{finding.sockets_added} sockets")
-        if finding.children_added > 0:
-            parts.append(f"+{finding.children_added} child processes")
-        if finding.megabytes_added > 0:
-            parts.append(f"+{finding.megabytes_added:.1f} MB")
-        if not finding.imported:
-            parts.append(f"not imported: {finding.error}")
-        lines.append("  ".join(parts))
+        lines.append(_format_finding(finding))
         lines.extend(f"    {source}" for source in finding.sources)
     lines.append(
         f"Totals: {report.threads} threads, {report.sockets} sockets, "
@@ -304,7 +308,7 @@ def _announce_thread_starts() -> None:
 
 def _child_process_count() -> int:
     if sys.platform != "linux":
-        raise RuntimeError("The preload check runs on Linux only")
+        raise RuntimeError(_LINUX_ONLY)
     own = os.getpid()
     count = 0
     for name in os.listdir("/proc"):
@@ -366,7 +370,7 @@ def _load_preload_module(name: str) -> None:
 
 def _fork_works() -> bool:
     if sys.platform != "linux":
-        raise RuntimeError("The preload check runs on Linux only")
+        raise RuntimeError(_LINUX_ONLY)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -397,7 +401,7 @@ def _fork_works() -> bool:
 
 
 def _problems(
-    blockers: list[ForkBlocker], findings: list[ModuleFinding], fork_ok: bool
+    blockers: list[ForkBlocker], findings: list[ModuleFinding], fork_ok: bool | None
 ) -> list[str]:
     added_threads = ", ".join(f.module for f in findings if f.threads_added > 0)
     added_sockets = ", ".join(f.module for f in findings if f.sockets_added > 0)
@@ -412,7 +416,7 @@ def _problems(
             problems.append(f"{blocker.message} ({named})")
         else:
             problems.append(blocker.message)
-    if not fork_ok:
+    if fork_ok is False:
         problems.append(
             "a process forked after the preload did not exit cleanly, so a worker "
             "forked from the template would not run"
@@ -434,10 +438,10 @@ def _measure() -> PreloadReport:
     from ._worker import import_worker_modules
 
     if sys.platform != "linux":
-        raise RuntimeError("The preload check runs on Linux only")
+        raise RuntimeError(_LINUX_ONLY)
     _ensure_runtime_initialized()
-    excluded = not_fork_safe_modules()
-    names = preload_module_names(excluded)
+    excluded = not_fork_safe_modules(strict=True)
+    names = preload_module_names(excluded, strict=True)
     recorder = _Recorder()
     _announce_thread_starts()
     sys.addaudithook(recorder)
@@ -450,10 +454,11 @@ def _measure() -> PreloadReport:
     threads, sockets = _native_thread_count(), _open_sockets(-1)
     excluded_loaded = loaded_excluded(excluded)
     blockers = fork_blockers(threads, sockets, excluded_loaded)
-    fork_ok = _fork_works()
+    # Match the supervisor's decision before attempting a real fork.
+    fork_ok = None if blockers else _fork_works()
     return PreloadReport(
         supported=True,
-        fork_safe=not blockers and fork_ok,
+        fork_safe=fork_ok is True,
         threads=threads,
         sockets=sockets,
         children=_child_process_count(),
@@ -464,20 +469,22 @@ def _measure() -> PreloadReport:
     )
 
 
-def main(report_path: str) -> None:
+def main(report_fd: int) -> None:
     """Measure the preload in this process and write the report as JSON.
 
     Args:
-        report_path: Where to write the report.
+        report_fd: Temporary file descriptor inherited from the parent.
     """
-    try:
-        report = _measure()
-    except _ModuleRaised as raised:
-        Path(report_path).write_text(json.dumps({"failure": str(raised)}))
-        traceback.print_exception(raised)
-        sys.exit(1)
-    Path(report_path).write_text(json.dumps(dataclasses.asdict(report)))
+    os.set_inheritable(report_fd, False)
+    with os.fdopen(report_fd, "w", encoding="utf-8") as output:
+        try:
+            report = _measure()
+        except Exception as raised:
+            json.dump({"failure": str(raised)}, output)
+            traceback.print_exception(raised)
+            sys.exit(1)
+        json.dump(dataclasses.asdict(report), output)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(int(sys.argv[1]))

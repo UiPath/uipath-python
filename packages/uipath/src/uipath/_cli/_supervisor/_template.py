@@ -36,25 +36,20 @@ NOT_FORK_SAFE_ENV = "UIPATH_SERVER_NOT_FORK_SAFE_MODULES"
 _REAP_INTERVAL_SECONDS = 0.1
 
 
-def not_fork_safe_modules() -> frozenset[str]:
+def not_fork_safe_modules(*, strict: bool = False) -> frozenset[str]:
     """Preload modules the template must not import.
+
+    Args:
+        strict: Fail the preload check if a provider cannot supply its exclusions.
+            Template startup logs the failure and continues.
 
     Returns:
         The names returned by every `uipath.preload.not_fork_safe` entry point plus
         those in the comma-separated `UIPATH_SERVER_NOT_FORK_SAFE_MODULES`.
     """
-    from importlib.metadata import entry_points
+    from ..cli_server import preload_provider_modules
 
-    from .._utils._console import ConsoleLogger
-
-    names: set[str] = set()
-    for entry_point in entry_points(group=NOT_FORK_SAFE_GROUP):
-        try:
-            names.update(entry_point.load()())
-        except Exception as error:
-            ConsoleLogger().warning(
-                f"Failed to load entry point {entry_point.name}: {error}"
-            )
+    names = preload_provider_modules(NOT_FORK_SAFE_GROUP, strict=strict)
     raw = os.environ.get(NOT_FORK_SAFE_ENV, "")
     names.update(name.strip() for name in raw.split(",") if name.strip())
     return frozenset(names)
