@@ -905,8 +905,9 @@ class StudioClient:
 
         A binding with no entry at all is not asked for when ``binding_keys``,
         the bindings the job says it answers, names it: Studio resolved it and
-        found no overwrite. One the job does not name, as when the project's
-        file is not the one Studio resolved, is still asked for.
+        found no overwrite. A binding that the job does not name is still asked
+        for, for example when the project's bindings file is not the one Studio
+        resolved.
         """
         if not os.path.exists(UiPathConfig.bindings_file_path):
             return {}
