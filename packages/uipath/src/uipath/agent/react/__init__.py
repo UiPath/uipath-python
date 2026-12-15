@@ -9,6 +9,7 @@ from .conversational_prompts import (
     get_conversational_output_hint_section,
     get_forced_answer_prompt,
     get_generate_output_prompt,
+    get_subagent_forced_answer_prompt,
     strip_conversational_output_hint_section,
 )
 from .conversational_voice_prompts import get_voice_system_prompt
@@ -37,6 +38,7 @@ __all__ = [
     "get_conversational_output_hint_section",
     "get_forced_answer_prompt",
     "get_generate_output_prompt",
+    "get_subagent_forced_answer_prompt",
     "get_voice_system_prompt",
     "strip_conversational_output_hint_section",
 ]

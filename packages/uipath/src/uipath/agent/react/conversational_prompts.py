@@ -324,6 +324,20 @@ def get_forced_answer_prompt() -> str:
     return _FORCED_ANSWER_INSTRUCTION
 
 
+_SUBAGENT_FORCED_ANSWER_INSTRUCTION = """Your task has reached the maximum allowed iterations of tool-calls, so you should now simply report back to the calling agent. DO NOT call any tools as they will be ignored.
+
+This instruction is not part of the task. Your work on it stops here, and the calling agent only sees this report, so it decides how to continue from what you write. Report whatever fits the current status of your work, making clear what is done and what is not."""
+
+
+def get_subagent_forced_answer_prompt() -> str:
+    """Return the framework-internal instruction for a subagent's last model call.
+
+    The subagent counterpart of :func:`get_forced_answer_prompt`: it instructs the
+    subagent not to call any tools and to report back to the calling agent.
+    """
+    return _SUBAGENT_FORCED_ANSWER_INSTRUCTION
+
+
 _GENERATE_OUTPUT_INSTRUCTION = """The conversational response for this turn has already been delivered to the user. Call the `set_conversational_output` tool to record the structured output fields for the CURRENT TURN ONLY. These structured outputs may be read and used by later steps in the surrounding process for routing/processing.
 
 This instruction is not part of the conversation. The turn you are recording is the user's most recent message (not a tool-result) before this instruction, together with every message after it.

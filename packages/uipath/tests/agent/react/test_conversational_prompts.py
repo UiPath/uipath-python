@@ -13,6 +13,7 @@ from uipath.agent.react.conversational_prompts import (
     get_conversational_output_hint_section,
     get_forced_answer_prompt,
     get_generate_output_prompt,
+    get_subagent_forced_answer_prompt,
     get_user_settings_template,
     strip_conversational_output_hint_section,
 )
@@ -435,6 +436,56 @@ class TestGetForcedAnswerPrompt:
             assert tool_name not in instruction
         # `task`, `glob` and `delete` are ordinary words as well as tool names,
         # so catch them the way a tool would be written rather than by substring.
+        assert "`" not in instruction
+
+
+class TestGetSubagentForcedAnswerPrompt:
+    """Tests for get_subagent_forced_answer_prompt, in the style of the above."""
+
+    def test_returns_non_empty_string(self):
+        instruction = get_subagent_forced_answer_prompt()
+        assert isinstance(instruction, str)
+        assert instruction.strip()
+
+    def test_forbids_calling_a_tool(self):
+        """The tools stay bound, so the instruction must prohibit the call."""
+        instruction = _flat(get_subagent_forced_answer_prompt()).lower()
+
+        assert "do not call any tools" in instruction
+        assert "ignored" in instruction
+
+    def test_reports_to_the_calling_agent_not_the_user(self):
+        """A subagent's final message goes back to the agent that delegated."""
+        instruction = _flat(get_subagent_forced_answer_prompt()).lower()
+
+        assert "calling agent" in instruction
+        assert "user" not in instruction
+
+    def test_does_not_promise_a_new_turn(self):
+        """The subagent does not resume; the calling agent decides what follows."""
+        instruction = _flat(get_subagent_forced_answer_prompt()).lower()
+
+        assert "new turn" not in instruction
+        assert "paused" not in instruction
+
+    def test_excludes_itself_from_the_task(self):
+        """It arrives as a user message, so it has to disclaim being part of it."""
+        assert "This instruction is not part of the task." in _flat(
+            get_subagent_forced_answer_prompt()
+        )
+
+    def test_asks_what_is_left_unfinished(self):
+        """Unlike a user, the calling agent needs to know the task is incomplete."""
+        instruction = _flat(get_subagent_forced_answer_prompt()).lower()
+
+        assert "what is done and what is not" in instruction
+
+    def test_does_not_name_any_tool(self):
+        """The visible set differs per subagent; it reads its own list."""
+        instruction = get_subagent_forced_answer_prompt()
+
+        for tool_name in ("write_todos", "read_file", "write_file", "web_search"):
+            assert tool_name not in instruction
         assert "`" not in instruction
 
 
