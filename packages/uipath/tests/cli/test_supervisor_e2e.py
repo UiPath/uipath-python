@@ -1470,6 +1470,20 @@ def two_directories(folder: Folders) -> tuple[Path, Path]:
 
 @needs_landlock
 @pytest.mark.timeout(120)
+async def test_a_bad_job_directory_fails_after_confinement_without_running_job_code(
+    confining: RecordingClient, folder: Folders
+) -> None:
+    directory = folder("bad-temp")
+    (directory / "__uipath").write_text("not a directory")
+    result, outputs = await run_in(confining, directory, 398, "env")
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert "Cannot create job temporary directory" in str(result.error)
+    assert outputs == {}
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
 async def test_a_confined_job_works_in_its_own_directory_and_not_in_its_neighbours(
     confining: RecordingClient, two_directories: tuple[Path, Path]
 ) -> None:

@@ -151,6 +151,7 @@ class FakeSource:
             proxy=FakeWorkerProxy(),
             label=f"worker w{len(self.workers) + 1}",
             single_use=self.single_use,
+            capabilities=self.worker_capabilities,
         )
         self.workers.append(worker)
         self.handed_out.put_nowait(worker)
@@ -2537,6 +2538,35 @@ async def test_a_refused_confined_job_does_not_use_up_capacity(
     assert await running_jobs(service) == 1
     worker.proxy.finish()
     await outcome(first)
+
+
+async def test_fallback_during_acquisition_refuses_before_dispatch_or_tenant_pin(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    source.model = "fork"
+    source.worker_capabilities = frozenset({"file-confinement"})
+    source.acquire_gate = asyncio.Event()
+    first = typed_request("a", "t1")
+    first.workingDirectory = "/work"
+    first.job.confineFileAccess = True
+    pending = asyncio.ensure_future(service.RunJob(first))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+
+    source.model = "spawn"
+    source.worker_capabilities = frozenset()
+    source.acquire_gate.set()
+    refused = await outcome(pending)
+    assert (refused.exitCode, refused.reason) == (78, "confinement_unavailable")
+    unused = source.handed_out.get_nowait()
+    assert unused.proxy.run_requests == []
+    assert source.released == [(unused, True)]
+    assert await running_jobs(service) == 0
+
+    other = asyncio.ensure_future(service.RunJob(typed_request("b", "t2")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+    assert (await outcome(other)).reason == "completed"
 
 
 async def test_a_job_that_is_not_confined_runs_where_no_worker_can_confine(

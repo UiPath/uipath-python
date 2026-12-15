@@ -558,11 +558,17 @@ class FakeLibc:
     def __init__(self, failing: str | None = None) -> None:
         self.failing = failing
         self.rules = 0
+        self.handled = 0
+        self.grants: list[int] = []
 
-    def syscall(self, number: int, *args: object) -> int:
+    def syscall(self, number: int, *args: Any) -> int:
+        import ctypes
+
         if number == 444:
+            self.handled = ctypes.cast(args[0], ctypes.POINTER(ctypes.c_uint64))[0]
             return os.open(os.devnull, os.O_RDONLY)
         if number == 445:
+            self.grants.append(ctypes.cast(args[2], ctypes.POINTER(ctypes.c_uint64))[0])
             self.rules += 1
             return -1 if self.failing == "landlock_add_rule" else 0
         return -1 if self.failing == "landlock_restrict_self" else 0
@@ -597,6 +603,22 @@ def use_fake_libc(monkeypatch: pytest.MonkeyPatch, libc: FakeLibc) -> None:
     monkeypatch.setattr(_server_confinement, "thread_count", lambda: 1)
     monkeypatch.setattr(_server_confinement, "_libc", lambda: libc)
     monkeypatch.setattr(ctypes, "get_errno", lambda: errno.EACCES)
+
+
+@pytest.mark.skipif(not on_linux, reason="Linux Landlock rules")
+@pytest.mark.parametrize("abi", [3, 4, 5, 6])
+def test_device_control_is_handled_when_supported_and_never_granted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abi: int
+) -> None:
+    libc = FakeLibc()
+    use_fake_libc(monkeypatch, libc)
+    monkeypatch.setattr(_server_confinement, "landlock_abi", lambda: abi)
+    confine([os.devnull], [str(tmp_path)])
+
+    ioctl_dev = 1 << 15
+    assert bool(libc.handled & ioctl_dev) is (abi >= 5)
+    assert len(libc.grants) == 2
+    assert all(not rights & ioctl_dev for rights in libc.grants)
 
 
 @pytest.mark.skipif(not on_linux, reason="the system calls are Linux-only")

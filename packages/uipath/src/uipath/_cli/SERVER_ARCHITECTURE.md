@@ -338,10 +338,13 @@ The worker probes the host kernel at runtime. It needs Linux [Landlock ABI 3 or 
 to restrict both writes and file truncation. An older or unavailable ABI leaves ordinary jobs
 available. Only a single-threaded, single-use forked worker can advertise this capability.
 Spawned workers, including the fallback in section 7, cannot offer it even with a reuse limit of one.
+If the pool switches to spawn while a job is waiting, the supervisor checks the acquired
+worker before dispatch. Refusing an incompatible worker leaves the tenant unbound.
 
 Landlock applies to the worker and the threads and child processes it creates. It cannot be
 undone. The worker consumes an early stop before it changes the process. Before applying the
 rules, it removes its own listening socket file while retaining the supervisor's open connection.
+It creates the default temporary directory only after the rules take effect.
 A confined worker cannot take another assignment. The supervisor retires it even on failure.
 
 - **Writable paths** include `workingDirectory`, `job.jobWorkingDirectory`, `job.writablePaths`
@@ -353,14 +356,20 @@ A confined worker cannot take another assignment. The supervisor retires it even
   applying job variables. A variable cannot add a grant.
 - **Temporary files** default to `<workingDirectory>/__uipath/tmp` if the working directory
   exists and the request has no `TMPDIR`. A supplied `TMPDIR` still needs write access.
+  If the worker cannot create the default directory, it returns `failed` (exit code 1).
+  Check the attempt directory and permissions before retrying.
   Clients opening named IPC pipes by name use their own temporary directory to locate them.
+- **Shared memory** in `/dev/shm` is outside the default grants. Python `multiprocessing`
+  locks, queues and process pools that use it can raise `PermissionError`. Adding `/dev/shm`
+  to `job.writablePaths` shares that directory with other jobs that have the same access.
 - **Path validation** rejects malformed grants with `failed`. Only `job.readablePaths` may
   explicitly grant `/proc` itself. Omit it unless the job needs process information. Entries
   below it are rejected, including resolved symlink targets. Missing paths get no rule.
   The server does not create a missing working directory.
 
 This capability limits filesystem access. Network access, filesystem socket connections
-and already open descriptors need separate controls. ABI 6 and later also restrict signals
+and already open descriptors need separate controls. On ABI 5 and later the worker withholds
+the device-control right on all path grants. ABI 6 and later also restrict signals
 and abstract Unix socket connections outside the worker's Landlock domain.
 
 ## 5. A job from start to end in the supervised server

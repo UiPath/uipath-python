@@ -65,6 +65,10 @@ def _confinement_refused(error: str) -> PythonServerRunJobResult:
     )
 
 
+class _JobSetupError(Exception):
+    """The worker cannot prepare the requested job directory."""
+
+
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
@@ -106,22 +110,25 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 "File confinement needs a worker that runs one job only"
             )
         try:
-            if "TMPDIR" not in environment and os.path.isdir(
-                str(request.workingDirectory)
-            ):
-                temporary = os.path.join(
-                    str(request.workingDirectory), "__uipath", "tmp"
-                )
-                os.makedirs(temporary, exist_ok=True)
-                environment["TMPDIR"] = temporary
-            tempfile.tempdir = None
             readable, writable = confinement_paths(request)
             if self._before_confine is not None:
                 self._before_confine()
             confine(readable, writable)
         except OSError as error:
             raise ConfinementUnavailable(str(error)) from error
+
+        # Confinement is permanent even if temporary directory setup fails.
         self._confined = True
+        tempfile.tempdir = None
+        if "TMPDIR" not in environment and os.path.isdir(str(request.workingDirectory)):
+            temporary = os.path.join(str(request.workingDirectory), "__uipath", "tmp")
+            try:
+                os.makedirs(temporary, exist_ok=True)
+            except OSError as error:
+                raise _JobSetupError(
+                    f"Cannot create job temporary directory: {error}"
+                ) from error
+            environment["TMPDIR"] = temporary
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")

@@ -1505,6 +1505,38 @@ async def test_a_single_use_service_confines_with_the_paths_of_the_request(
     assert len(recorder.calls) == 1
 
 
+async def test_confined_worker_creates_temporary_directory_only_after_confinement(
+    tmp_path: Any, recorder: _RunRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    temporary = tmp_path / "__uipath" / "tmp"
+
+    def apply_rules(read: Any, write: Any) -> None:
+        assert not temporary.exists()
+
+    monkeypatch.setattr(cli_server_ipc, "confine", apply_rules)
+    service = PythonRuntimeService(single_use=True)
+    result = await service.RunJob(_confined_request(tmp_path))
+    assert result.reason == "completed"
+    assert temporary.is_dir()
+
+
+async def test_temp_setup_failure_fails_the_job_and_retires_the_confined_worker(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    (tmp_path / "__uipath").write_text("not a directory")
+    service = PythonRuntimeService(single_use=True)
+    result = await service.RunJob(_confined_request(tmp_path))
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert "Cannot create job temporary directory" in str(result.error)
+    assert len(confined) == 1
+    assert "file-confinement" not in (await service.GetServerInfo()).capabilities
+    second = await service.RunJob(_server_core_request(jobKey="job-2"))
+    assert second.reason == "confinement_unavailable"
+    assert recorder.calls == []
+
+
 async def test_a_confined_job_gets_a_temp_directory_in_its_working_directory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

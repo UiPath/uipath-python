@@ -115,6 +115,14 @@ def _confines(request: PythonServerRunRequest) -> bool:
     return request.job is not None and request.job.confineFileAccess is True
 
 
+def _confinement_unavailable() -> PythonServerRunJobResult:
+    return PythonServerRunJobResult(
+        EXIT_CODE_REFUSED,
+        "File confinement is not available on this server",
+        JobEndReason.CONFINEMENT_UNAVAILABLE,
+    )
+
+
 def _read_outcome(call: "asyncio.Future[Any]") -> None:
     if not call.cancelled():
         call.exception()
@@ -254,11 +262,7 @@ class SupervisorService(IPythonRuntimeServer):
             _confines(request)
             and Capability.FILE_CONFINEMENT not in self._source.worker_capabilities
         ):
-            return PythonServerRunJobResult(
-                EXIT_CODE_REFUSED,
-                "File confinement is not available on this server",
-                JobEndReason.CONFINEMENT_UNAVAILABLE,
-            )
+            return _confinement_unavailable()
         if not self._healthy:
             return PythonServerRunJobResult(
                 EXIT_CODE_BUSY,
@@ -381,6 +385,14 @@ class SupervisorService(IPythonRuntimeServer):
         if job.stop_requested:
             self._finish(job, clean=True)
             return _stopped()
+        # Acquisition can race with a switch from fork to spawn. Check the
+        # actual worker before dispatch commits a tenant to this supervisor.
+        if (
+            _confines(job.request)
+            and Capability.FILE_CONFINEMENT not in worker.capabilities
+        ):
+            self._finish(job, clean=True)
+            return _confinement_unavailable()
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)

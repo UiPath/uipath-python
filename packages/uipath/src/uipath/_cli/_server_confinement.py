@@ -35,7 +35,9 @@ _READ_DIR = 1 << 3
 _REFER = 1 << 13
 _TRUNCATE = 1 << 14
 _ABI_1_RIGHTS = (1 << 13) - 1
-_HANDLED_RIGHTS = _ABI_1_RIGHTS | _REFER | _TRUNCATE
+_WRITABLE_RIGHTS = _ABI_1_RIGHTS | _REFER | _TRUNCATE
+_IOCTL_DEV = 1 << 15
+_IOCTL_DEV_ABI = 5
 _READ_RIGHTS = _EXECUTE | _READ_FILE | _READ_DIR
 _FILE_RIGHTS = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE
 
@@ -181,7 +183,7 @@ def confine(readable: Sequence[str], writable: Sequence[str]) -> None:
 
     After this call the calling thread, every thread it creates and every child
     process can touch only the readable paths (read and execute) and the writable
-    paths (every file-system right). From Landlock ABI 6 the process can also signal
+    paths. From ABI 5 no path grant includes device control. From ABI 6 the process can signal
     only processes inside its own rule set and connect only to abstract unix sockets
     inside it. The restriction cannot be undone, and a thread that exists already is
     not restricted, so the process must have exactly one thread. A path that cannot be
@@ -215,19 +217,24 @@ def _restrict(abi: int, readable: Sequence[str], writable: Sequence[str]) -> Non
     import ctypes
 
     libc = _libc()
+    # Device control is separate from reading or writing a path. Handle the
+    # right when the kernel supports it and omit it from every grant.
+    handled = _WRITABLE_RIGHTS
+    if abi >= _IOCTL_DEV_ABI:
+        handled |= _IOCTL_DEV
     if abi >= _SCOPE_ABI:
         attribute: Any = (ctypes.c_uint64 * 3)(
-            _HANDLED_RIGHTS, 0, _SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL
+            handled, 0, _SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL
         )
         size = _SCOPE_ATTRIBUTE_BYTES
     else:
-        attribute = ctypes.c_uint64(_HANDLED_RIGHTS)
+        attribute = ctypes.c_uint64(handled)
         size = _FILE_SYSTEM_ATTRIBUTE_BYTES
     ruleset = libc.syscall(_SYSCALL_CREATE_RULESET, ctypes.byref(attribute), size, 0)
     if ruleset < 0:
         raise ConfinementUnavailable(f"landlock_create_ruleset failed: {_error_text()}")
     try:
-        for paths, rights in ((readable, _READ_RIGHTS), (writable, _HANDLED_RIGHTS)):
+        for paths, rights in ((readable, _READ_RIGHTS), (writable, _WRITABLE_RIGHTS)):
             for path in paths:
                 _allow(libc, ruleset, path, rights)
         if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0:
