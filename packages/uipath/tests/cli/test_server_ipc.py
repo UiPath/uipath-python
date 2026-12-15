@@ -1320,6 +1320,7 @@ class _RunRecorder:
 
     async def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         kwargs["on_admit"]()
+        kwargs["on_run_start"]()
         self.calls.append(args)
         return {"ExitCode": 0, "Error": None}
 
@@ -1553,6 +1554,22 @@ async def test_a_confined_job_gets_a_temp_directory_in_its_working_directory(
     assert recorder.calls[0][2]["TMPDIR"] == expected
     assert os.path.isdir(expected)
     assert tempfile.tempdir is None
+
+
+async def test_confined_jobs_sharing_a_package_get_private_temp_directories(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    package = tmp_path / "package"
+    package.mkdir()
+    for index in range(2):
+        work = tmp_path / str(index)
+        work.mkdir()
+        request = _confined_request(package)
+        request.job.jobWorkingDirectory = str(work)
+        result = await PythonRuntimeService(single_use=True).RunJob(request)
+        assert result.exitCode == 0
+        assert recorder.calls[index][2]["TMPDIR"] == str(work / "__uipath" / "tmp")
+    assert not (package / "__uipath").exists()
 
 
 async def test_a_confined_job_keeps_its_own_temp_directory(

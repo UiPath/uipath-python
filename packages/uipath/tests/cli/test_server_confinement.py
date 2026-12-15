@@ -577,6 +577,31 @@ class FakeLibc:
         return -1 if self.failing == "prctl" else 0
 
 
+@pytest.mark.skipif(not on_linux, reason="Linux Landlock rules")
+@pytest.mark.parametrize("target", ["/", "/proc", "/proc/self", "/changed"])
+def test_opened_grant_is_checked_before_adding_a_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    libc = FakeLibc()
+    use_fake_libc(monkeypatch, libc)
+    monkeypatch.setattr(os, "readlink", lambda path: target)
+    with pytest.raises(ConfinementUnavailable, match="grant"):
+        confine([], [str(tmp_path)])
+    assert libc.rules == 0
+
+
+@pytest.mark.skipif(not on_linux, reason="Linux Landlock rules")
+@pytest.mark.parametrize("target", ["/", "/proc", "/proc/self"])
+def test_implicit_writable_grants_are_checked_too(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    libc = FakeLibc()
+    use_fake_libc(monkeypatch, libc)
+    with pytest.raises(ConfinementUnavailable, match="grant"):
+        confine([], [target])
+    assert libc.rules == 0
+
+
 @pytest.fixture
 def open_descriptors(monkeypatch: pytest.MonkeyPatch) -> set[int]:
     held: set[int] = set()

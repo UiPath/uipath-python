@@ -216,6 +216,8 @@ def _grant_problem(name: str, path: str) -> str | None:
         # Relative settings such as configPath do not grant any access.
         return f"Every entry of '{name}' must be an absolute path" if listed else None
     spellings = _spellings(path)
+    if "/" in spellings:
+        return f"{label} would grant the filesystem root"
     if any(p.startswith("/proc/") for p in spellings):
         return f"{label} is below /proc; only /proc itself can be listed"
     if "/proc" in spellings and name != "job.readablePaths":

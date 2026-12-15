@@ -247,6 +247,20 @@ def _restrict(abi: int, readable: Sequence[str], writable: Sequence[str]) -> Non
         os.close(ruleset)
 
 
+def _check_open_grant(descriptor: int, expected: str, rights: int) -> None:
+    """Recheck the opened object before adding its descriptor to the ruleset."""
+    try:
+        target = os.readlink(f"/proc/self/fd/{descriptor}")
+    except OSError as error:
+        raise ConfinementUnavailable("Cannot verify the opened grant") from error
+    if target != expected:
+        raise ConfinementUnavailable("The grant changed while it was being opened")
+    if target == "/" or target.startswith("/proc/"):
+        raise ConfinementUnavailable("The opened grant is outside the allowed paths")
+    if target == "/proc" and rights != _READ_RIGHTS:
+        raise ConfinementUnavailable("Only an explicit read grant can include /proc")
+
+
 def _allow(libc: Any, ruleset: int, path: str, rights: int) -> None:
     if sys.platform != "linux":
         raise ConfinementUnavailable("Landlock is available on Linux only")
@@ -256,11 +270,13 @@ def _allow(libc: Any, ruleset: int, path: str, rights: int) -> None:
         _pack_ = 1
         _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
 
+    expected = os.path.realpath(path)
     try:
         descriptor = os.open(path, os.O_PATH | os.O_CLOEXEC)
     except OSError:
         return
     try:
+        _check_open_grant(descriptor, expected, rights)
         allowed = (
             rights
             if stat.S_ISDIR(os.fstat(descriptor).st_mode)

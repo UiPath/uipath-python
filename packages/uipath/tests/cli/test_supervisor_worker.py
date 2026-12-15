@@ -19,7 +19,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     with_proxy,
 )
 from uipath._cli._server_contract import EXIT_CODE_STOPPED
-from uipath._cli._supervisor import _template, _worker
+from uipath._cli._supervisor import _process_tree, _template, _worker
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
 
 pytestmark = pytest.mark.usefixtures("fresh_server_state")

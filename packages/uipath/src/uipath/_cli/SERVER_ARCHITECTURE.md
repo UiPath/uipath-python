@@ -183,9 +183,9 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.10` and advertises `typed-job`,
-`memory-limit` and `usage`. For a job that started on that runtime, the executor can send
-this `RunJob` payload with a 512 MiB limit.
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.11` and advertises `typed-job`,
+`memory-limit`, `usage` and `file-confinement`. For a job that started on that runtime, the executor can send
+this `RunJob` payload with a 512 MiB limit after preparing the attempt directory.
 
 ```json
 {
@@ -193,11 +193,12 @@ this `RunJob` payload with a 512 MiB limit.
   "resumeVersion": 2,
   "command": "run",
   "args": ["--resume"],
+  "workingDirectory": "/jobs/example/resume-2",
   "job": {
     "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.10",
+    "runtimeVersion": "2.16.11",
     "memoryLimitMb": 512
   }
 }
@@ -354,11 +355,18 @@ A confined worker cannot take another assignment. The supervisor retires it even
   `job.packageDirectory`, `job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`,
   an absolute `job.configPath` and `job.readablePaths`. The runtime builds these rules before
   applying job variables. A variable cannot add a grant.
-- **Temporary files** default to `<workingDirectory>/__uipath/tmp` if the working directory
-  exists and the request has no `TMPDIR`. A supplied `TMPDIR` still needs write access.
+- **Temporary files** default to `<jobWorkingDirectory>/__uipath/tmp` when the executor
+  supplies a job directory. Otherwise the worker uses `<workingDirectory>/__uipath/tmp`.
+  A supplied `TMPDIR` takes precedence and still needs write access.
+  Using a shared cache as `workingDirectory` grants it write access even if it is also
+  listed as the package directory. The executor must supply private writable paths.
   If the worker cannot create the default directory, it returns `failed` (exit code 1).
   Check the attempt directory and permissions before retrying.
   Clients opening named IPC pipes by name use their own temporary directory to locate them.
+- **Grant boundaries.** The server rejects the filesystem root and rechecks the opened
+  descriptor when constructing the ruleset. The executor must control the grant paths.
+  Landlock does not cover every [file metadata operation](https://docs.kernel.org/userspace-api/landlock.html),
+  including permission changes. Use OS ownership and separate mounts when these matter.
 - **Shared memory** in `/dev/shm` is outside the default grants. Python `multiprocessing`
   locks, queues and process pools that use it can raise `PermissionError`. Adding `/dev/shm`
   to `job.writablePaths` shares that directory with other jobs that have the same access.

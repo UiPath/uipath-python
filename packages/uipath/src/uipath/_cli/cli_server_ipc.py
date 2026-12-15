@@ -17,6 +17,7 @@ from ._server_contract import (
     EXIT_CODE_REFUSED,
     Capability,
     IPythonRuntimeServer,
+    JobEndReason,
     Message,
     PythonServerInfo,
     PythonServerRunJobResult,
@@ -120,8 +121,17 @@ class PythonRuntimeService(IPythonRuntimeServer):
         # Confinement is permanent even if temporary directory setup fails.
         self._confined = True
         tempfile.tempdir = None
-        if "TMPDIR" not in environment and os.path.isdir(str(request.workingDirectory)):
-            temporary = os.path.join(str(request.workingDirectory), "__uipath", "tmp")
+        if "TMPDIR" not in environment:
+            job_dir = request.job.jobWorkingDirectory if request.job else None
+            base = job_dir or request.workingDirectory
+            if not base or not os.path.isdir(base):
+                if not job_dir:
+                    # Preserve the normal working-directory error from the core.
+                    return
+                raise _JobSetupError(
+                    "Cannot create job temporary directory: missing job directory"
+                )
+            temporary = os.path.join(base, "__uipath", "tmp")
             try:
                 os.makedirs(temporary, exist_ok=True)
             except OSError as error:
@@ -224,9 +234,15 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 on_run_start = _install
                 on_run_end = _uninstall
 
+        environment = job_environment(request)
         reservation = object()
 
         def reserve() -> None:
+            # Consume early stops before the irreversible confinement step.
+            if self._confined:
+                raise ConfinementUnavailable("This worker has confined a job already")
+            if request.job is not None and request.job.confineFileAccess:
+                self._confine(request, environment)
             self._pending[reservation] = request
 
         started = False
@@ -242,7 +258,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             result = await _run_command_isolated(
                 cmd,
                 args,
-                job_environment(request),
+                environment,
                 request.workingDirectory,
                 on_run_start=start,
                 on_run_end=on_run_end,
@@ -250,6 +266,10 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 resume_version=request.resumeVersion,
                 on_admit=reserve,
             )
+        except ConfinementUnavailable as error:
+            return _confinement_refused(str(error))
+        except _JobSetupError as error:
+            return _job_result(1, str(error))
         finally:
             self._pending.pop(reservation, None)
 

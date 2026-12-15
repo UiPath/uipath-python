@@ -564,6 +564,17 @@ def test_typed_paths_on_an_ordinary_job_do_not_create_grants() -> None:
     assert malformed_job(PythonServerRunRequest(job=job)) is None
 
 
+@pytest.mark.parametrize("entry", ["/", "/data/..", "//"])
+def test_root_cannot_be_a_directory_grant(entry: str) -> None:
+    request = PythonServerRunRequest(
+        workingDirectory="/work",
+        job=PythonJobSettings(confineFileAccess=True, readablePaths=[entry]),
+    )
+    result = malformed_job(request)
+    assert result is not None
+    assert "filesystem root" in str(result.error)
+
+
 def test_confinement_without_a_working_directory_is_reported() -> None:
     job = PythonJobSettings(confineFileAccess=True)
 
