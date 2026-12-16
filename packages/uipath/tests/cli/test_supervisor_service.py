@@ -798,6 +798,17 @@ async def test_a_job_labels_its_worker_while_it_runs_and_restores_the_label_afte
     assert worker.label == "worker w1"
 
 
+async def test_a_worker_label_is_one_bounded_line_without_changing_the_request(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    key = "alpha [β]\n" + "x" * 200
+    run, worker = await start_job(service, source, key, 3)
+    assert worker.label == "job alpha ?β??" + "x" * 118 + "-3"
+    assert worker.proxy.run_requests[0].jobKey == key
+    worker.proxy.finish()
+    await outcome(run)
+
+
 async def test_a_worker_failing_with_an_exception_ends_the_job_failed_and_names_it(
     source: FakeSource,
 ) -> None:

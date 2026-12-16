@@ -69,6 +69,14 @@ def _table_key(request: PythonServerRunRequest | PythonServerStopJobRequest) -> 
     return (canonical_job_key(request.jobKey), request.resumeVersion)
 
 
+def _display_name(request: PythonServerRunRequest | PythonServerStopJobRequest) -> str:
+    # Only the display form is bounded. Lookup and IPC use the original key.
+    key = str(request.jobKey)[:128]
+    if not key.isprintable() or "[" in key or "]" in key:
+        key = "".join(c if c.isprintable() and c not in "[]" else "?" for c in key)
+    return run_id(key, request.resumeVersion)
+
+
 @dataclass
 class _Job:
     request: PythonServerRunRequest
@@ -185,7 +193,7 @@ class SupervisorService(IPythonRuntimeServer):
                 JobEndReason.BUSY,
             )
         key = _table_key(request)
-        name = run_id(request.jobKey, request.resumeVersion)
+        name = _display_name(request)
         if request.jobKey and self._take_early_stop(key):
             return _stopped()
         if request.jobKey and key in self._jobs:
@@ -224,7 +232,7 @@ class SupervisorService(IPythonRuntimeServer):
         key = _table_key(request)
         logger.debug(
             "StopJob for %s (force=%s)",
-            run_id(request.jobKey, request.resumeVersion),
+            _display_name(request),
             request.forceStop,
         )
         job = self._jobs.get(key)
@@ -375,7 +383,7 @@ class SupervisorService(IPythonRuntimeServer):
         logger.error(
             "Cannot confirm exit of worker %s for job %s. Pausing admission.",
             worker.worker_id,
-            run_id(job.request.jobKey, job.request.resumeVersion),
+            _display_name(job.request),
         )
 
     async def _confirm_exit(self, job: _Job, worker: Worker, name: str) -> None:
@@ -474,7 +482,7 @@ class SupervisorService(IPythonRuntimeServer):
             if not job.exit_unconfirmed:
                 logger.exception(
                     "Killing the worker of job %s failed",
-                    run_id(job.request.jobKey, job.request.resumeVersion),
+                    _display_name(job.request),
                 )
             self._mark_unconfirmed(job, worker)
         if job.call is not None:
@@ -501,7 +509,7 @@ class SupervisorService(IPythonRuntimeServer):
         await asyncio.shield(task)
 
     async def _end_vanished(self, job: _Job, worker: Worker) -> None:
-        name = run_id(job.request.jobKey, job.request.resumeVersion)
+        name = _display_name(job.request)
         try:
             job.stop_requested = True
             if not job.killed:
