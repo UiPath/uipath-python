@@ -569,7 +569,7 @@ class BusinessRuleJobProgress(BaseModel):
 
 
 class BusinessRuleJobFile(BaseModel):
-    """Where a bucket job reads its input or writes its results."""
+    """The JSON Lines file a bucket job reads: a bucket and a path in it."""
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -577,17 +577,42 @@ class BusinessRuleJobFile(BaseModel):
         extra="allow",
     )
 
-    bucket_key: Optional[str] = Field(default=None, alias="bucketKey")
+    bucket_key: Optional[str] = Field(
+        default=None,
+        alias="bucketKey",
+        description="The bucket's key (its GUID, not its id).",
+    )
     path: Optional[str] = Field(default=None, alias="path")
+
+
+class BusinessRuleJobOutput(BaseModel):
+    """Where a bucket job writes its results, and in what shape."""
+
+    model_config = ConfigDict(
+        validate_by_name=True,
+        validate_by_alias=True,
+        extra="allow",
+    )
+
+    bucket_key: Optional[str] = Field(
+        default=None,
+        alias="bucketKey",
+        description="Defaults to the input's bucket.",
+    )
+    path: Optional[str] = Field(
+        default=None,
+        alias="path",
+        description="The folder in the bucket; defaults to ``business-rules/jobs/``.",
+    )
     layout: Optional[str] = Field(
         default=None,
         alias="layout",
-        description="Output only: ``perChunk`` or ``single``.",
+        description="``perChunk`` (the default, one file per chunk) or ``single``.",
     )
     compression: Optional[str] = Field(
         default=None,
         alias="compression",
-        description="Output only: present when the result files are compressed.",
+        description="Read only: present when the result files are compressed.",
     )
 
 
@@ -724,7 +749,7 @@ class BusinessRuleEvaluationJob(BaseModel):
     input: Optional[BusinessRuleJobFile] = Field(
         default=None, alias="input", description="Bucket jobs only."
     )
-    output: Optional[BusinessRuleJobFile] = Field(
+    output: Optional[BusinessRuleJobOutput] = Field(
         default=None, alias="output", description="Bucket jobs only."
     )
     stats: Optional[BusinessRuleJobStats] = Field(default=None, alias="stats")
