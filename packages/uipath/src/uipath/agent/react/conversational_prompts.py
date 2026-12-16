@@ -307,7 +307,7 @@ def strip_conversational_output_hint_section(assembled_system_prompt: str) -> st
     )
 
 
-_FORCED_ANSWER_INSTRUCTION = """Your turn has reached the maximum allowed iterations of tool-calls, so you should now simply provide a conversational response to the user. DO NOT call any tools as they will be ignored.
+_FORCED_ANSWER_INSTRUCTION = """Your turn has reached the maximum number of tool-calling iterations, so you should now simply provide a conversational response to the user. DO NOT call any tools as they will be ignored.
 
 This instruction is not part of the conversation. Your work is simply paused; the user's next message starts a new turn with a fresh budget of tool-call iterations, and you can pick up from where you are now.
 
@@ -324,7 +324,7 @@ def get_forced_answer_prompt() -> str:
     return _FORCED_ANSWER_INSTRUCTION
 
 
-_SUBAGENT_FORCED_ANSWER_INSTRUCTION = """Your task has reached the maximum allowed iterations of tool-calls, so you should now simply report back to the calling agent. DO NOT call any tools as they will be ignored.
+_SUBAGENT_FORCED_ANSWER_INSTRUCTION = """Your task has reached the maximum number of tool-calling iterations, so you should now simply report back to the calling agent. DO NOT call any tools as they will be ignored.
 
 This instruction is not part of the task. Your work on it stops here, and the calling agent only sees this report, so it decides how to continue from what you write. Report whatever fits the current status of your work, making clear what is done and what is not."""
 
