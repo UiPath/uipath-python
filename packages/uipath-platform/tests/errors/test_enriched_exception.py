@@ -352,6 +352,14 @@ class TestDocumentsExtraction:
         assert problem.pointer == "/Config/Format"
         assert problem.message == "settings-invalid: Format must be Json."
 
+    def test_a_gateway_body_on_a_documents_url_keeps_its_message(self):
+        body = json.dumps({"message": "Rate limit exceeded", "code": "429"})
+        exc = EnrichedException(_make_error(429, body=body, url=_DOCUMENTS_URL))
+        assert exc.error_info is not None
+        assert exc.error_info.message == "Rate limit exceeded"
+        assert exc.error_info.error_code == "429"
+        assert DocumentsProblem.from_exception(exc) is None
+
     def test_documents_problem_ignores_other_services(self):
         exc = EnrichedException(_make_error(400, body=self._BODY, url=_APPS_URL))
         assert DocumentsProblem.from_exception(exc) is None
