@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
@@ -57,28 +57,38 @@ def allow_document_type_change(
     return {"allowChangeOfDocumentType": True}
 
 
+def not_complete(status: str = "Running") -> OperationNotCompleteException:
+    return OperationNotCompleteException(operation_id="op", status=status)
+
+
+def failed(status: str = "Failed") -> OperationFailedException:
+    return OperationFailedException(
+        operation_id="op", status=status, error="Dummy error"
+    )
+
+
 async def wait_for_outcomes(
     service: DocumentsService | DocumentsServiceV2,
     mode: str,
-    outcomes: list[tuple[Any, Any, Any]],
+    outcomes: list[Any],
 ) -> Any:
-    """Waits through `_wait_for_operation`, or its async twin, on `outcomes` in turn."""
+    """Waits through `_wait_until_complete`, or its async twin, on `outcomes` in turn.
 
-    def result_getter() -> tuple[Any, Any, Any]:
-        return outcomes.pop(0)
+    A check raises its outcome if it is an exception, and returns it otherwise.
+    """
 
-    async def result_getter_async() -> tuple[Any, Any, Any]:
-        return outcomes.pop(0)
+    def retrieve() -> Any:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    statuses: dict[str, Any] = {
-        "wait_statuses": ["NotStarted", "Running"],
-        "success_status": "Succeeded",
-    }
+    async def retrieve_async() -> Any:
+        return retrieve()
+
     if mode == "async":
-        return await service._wait_for_operation_async(
-            result_getter=result_getter_async, **statuses
-        )
-    return service._wait_for_operation(result_getter=result_getter, **statuses)
+        return await service._wait_until_complete_async(retrieve_async)
+    return service._wait_until_complete(retrieve)
 
 
 @pytest.fixture
@@ -3071,7 +3081,7 @@ class TestDocumentsService:
     @pytest.mark.parametrize("mode", ["sync", "async"])
     @pytest.mark.asyncio
     @patch("uipath.platform.documents._documents_service.time")
-    async def test_wait_for_operation_timeout(
+    async def test_wait_until_complete_timeout(
         self,
         mock_time: Mock,
         service: DocumentsService,
@@ -3079,65 +3089,34 @@ class TestDocumentsService:
     ):
         # ARRANGE
         mock_time.monotonic.side_effect = [0, 10, 30, 60, 200, 280, 310, 350]
-
-        def mock_result_getter():
-            return "Running", None, None
-
-        async def mock_result_getter_async():
-            return "Running", None, None
+        outcomes = [not_complete()] * 7
 
         # ACT & ASSERT
         with pytest.raises(TimeoutError, match="Operation timed out."):
-            if mode == "async":
-                await service._wait_for_operation_async(
-                    result_getter=mock_result_getter_async,
-                    wait_statuses=["NotStarted", "Running"],
-                    success_status="Succeeded",
-                )
-            else:
-                service._wait_for_operation(
-                    result_getter=mock_result_getter,
-                    wait_statuses=["NotStarted", "Running"],
-                    success_status="Succeeded",
-                )
+            await wait_for_outcomes(service, mode, outcomes)
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
     @pytest.mark.asyncio
-    async def test_wait_for_operation_failed(
+    async def test_wait_until_complete_raises_the_failure(
         self,
         service: DocumentsService,
         mode: str,
     ):
         # ARRANGE
-
-        def mock_result_getter():
-            return "Failed", "Dummy error", None
-
-        async def mock_result_getter_async():
-            return "Failed", "Dummy error", None
+        outcomes = [not_complete(), failed()]
 
         # ACT & ASSERT
         with pytest.raises(
-            Exception, match="Operation failed with status: Failed, error: Dummy error"
+            OperationFailedException,
+            match="Operation 'op' failed with status: Failed error: Dummy error",
         ):
-            if mode == "async":
-                await service._wait_for_operation_async(
-                    result_getter=mock_result_getter_async,
-                    wait_statuses=["NotStarted", "Running"],
-                    success_status="Succeeded",
-                )
-            else:
-                service._wait_for_operation(
-                    result_getter=mock_result_getter,
-                    wait_statuses=["NotStarted", "Running"],
-                    success_status="Succeeded",
-                )
+            await wait_for_outcomes(service, mode, outcomes)
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
     @pytest.mark.asyncio
     @patch("uipath.platform.documents._documents_service.asyncio")
     @patch("uipath.platform.documents._documents_service.time")
-    async def test_wait_for_operation_sleeps_only_between_checks(
+    async def test_wait_until_complete_sleeps_only_between_checks(
         self,
         mock_time: Mock,
         mock_asyncio: Mock,
@@ -3147,11 +3126,7 @@ class TestDocumentsService:
         # ARRANGE
         mock_time.monotonic.return_value = 0
         mock_asyncio.sleep = AsyncMock()
-        outcomes = [
-            ("NotStarted", None, None),
-            ("Running", None, None),
-            ("Succeeded", None, {"done": True}),
-        ]
+        outcomes = [not_complete("NotStarted"), not_complete(), {"done": True}]
 
         # ACT
         result = await wait_for_outcomes(service, mode, outcomes)
@@ -3166,7 +3141,7 @@ class TestDocumentsService:
     @pytest.mark.asyncio
     @patch("uipath.platform.documents._documents_service.asyncio")
     @patch("uipath.platform.documents._documents_service.time")
-    async def test_wait_for_operation_checks_last_at_the_deadline(
+    async def test_wait_until_complete_checks_last_at_the_deadline(
         self,
         mock_time: Mock,
         mock_asyncio: Mock,
@@ -3179,7 +3154,7 @@ class TestDocumentsService:
         # The wait starts at 0, and the checks end at 0, 2 and 3.
         mock_time.monotonic.side_effect = [0, 0, 2, 3]
         mock_asyncio.sleep = AsyncMock()
-        outcomes = [("Running", None, None)] * 3
+        outcomes = [not_complete()] * 3
 
         # ACT & ASSERT
         with pytest.raises(TimeoutError, match="Operation timed out."):
@@ -3194,7 +3169,7 @@ class TestDocumentsService:
     @pytest.mark.parametrize("mode", ["sync", "async"])
     @pytest.mark.asyncio
     @patch("uipath.platform.documents._documents_service.time")
-    async def test_wait_for_operation_reports_a_failure_near_the_deadline(
+    async def test_wait_until_complete_reports_a_failure_near_the_deadline(
         self,
         mock_time: Mock,
         service: DocumentsService,
@@ -3203,10 +3178,12 @@ class TestDocumentsService:
         # ARRANGE
         # The failure comes back from a check that ends after the timeout.
         mock_time.monotonic.side_effect = [0, 5, 12]
-        outcomes = [("Running", None, None), ("Failed", "Dummy error", None)]
+        outcomes = [not_complete(), failed()]
 
         # ACT & ASSERT
-        with pytest.raises(RuntimeError, match="status: Failed, error: Dummy error"):
+        with pytest.raises(
+            OperationFailedException, match="status: Failed error: Dummy error"
+        ):
             await wait_for_outcomes(service, mode, outcomes)
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -3876,6 +3853,375 @@ class TestDocumentsService:
                     tag=tag,
                     operation_id=str(uuid4()),
                 )
+
+
+async def call_in_mode(
+    service: DocumentsService | DocumentsServiceV2,
+    mode: str,
+    method: str,
+    **kwargs: Any,
+) -> Any:
+    """Calls `method`, or its `_async` twin in async mode."""
+    if mode == "async":
+        return await getattr(service, f"{method}_async")(**kwargs)
+    return getattr(service, method)(**kwargs)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+class TestBlockingMethods:
+    """A blocking method waits on a single-check retrieve.
+
+    For a failed operation it raises `OperationFailedException`, which is also a
+    `RuntimeError`, the type these methods raised before.
+    """
+
+    PROJECT_ID = str(UUID(int=0))  # pretrained
+
+    @pytest.fixture
+    def url(
+        self, base_url: str, org: str, tenant: str, service: DocumentsService
+    ) -> Callable[[str], str]:
+        def url(path: str) -> str:
+            return f"{base_url}{org}{tenant}/du_/api/framework/projects/{self.PROJECT_ID}/{path}?api-version={api_version(service)}"
+
+        return url
+
+    def mock_digitization(
+        self,
+        httpx_mock: HTTPXMock,
+        url: Callable[[str], str],
+        document_id: str,
+        status: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=url("digitization/start"), json={"documentId": document_id}
+        )
+        httpx_mock.add_response(
+            url=url(f"digitization/result/{document_id}"),
+            json={"status": status, "result": {}, "error": "Corrupt document"},
+        )
+
+    @pytest.mark.parametrize(
+        "method,kwargs",
+        [
+            ("classify", {"project_type": ProjectType.PRETRAINED}),
+            (
+                "extract",
+                {
+                    "project_type": ProjectType.PRETRAINED,
+                    "document_type_name": "Invoice",
+                },
+            ),
+        ],
+    )
+    async def test_failed_digitization(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+        method: str,
+        kwargs: dict[str, Any],
+    ):
+        # ARRANGE
+        document_id = str(uuid4())
+        self.mock_digitization(httpx_mock, url, document_id, "Failed")
+
+        # ACT & ASSERT
+        # Nothing is started after the failed digitization: pytest-httpx fails
+        # any request that isn't mocked.
+        with pytest.raises(
+            RuntimeError,
+            match=f"Digitization '{document_id}' failed with status: Failed error: Corrupt document",
+        ) as exc_info:
+            await call_in_mode(service, mode, method, file=b"test content", **kwargs)
+        assert isinstance(exc_info.value, OperationFailedException)
+
+    async def test_classify(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+    ):
+        # ARRANGE
+        operation_id = str(uuid4())
+        self.mock_digitization(httpx_mock, url, str(uuid4()), "Succeeded")
+        httpx_mock.add_response(
+            url=url("classifiers/ml-classification/classification/start"),
+            json={"operationId": operation_id},
+        )
+        httpx_mock.add_response(
+            url=url(
+                f"classifiers/ml-classification/classification/result/{operation_id}"
+            ),
+            json={"status": "Failed", "error": "Dummy error"},
+        )
+
+        # ACT & ASSERT
+        with pytest.raises(
+            RuntimeError,
+            match=f"Classification '{operation_id}' failed with status: Failed error: Dummy error",
+        ) as exc_info:
+            await call_in_mode(
+                service,
+                mode,
+                "classify",
+                project_type=ProjectType.PRETRAINED,
+                file=b"test content",
+            )
+        assert isinstance(exc_info.value, OperationFailedException)
+
+    async def test_extract(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+    ):
+        # ARRANGE
+        operation_id = str(uuid4())
+        self.mock_digitization(httpx_mock, url, str(uuid4()), "Succeeded")
+        httpx_mock.add_response(
+            url=url("document-types"),
+            json={"documentTypes": [{"id": "invoices", "name": "Invoice"}]},
+        )
+        httpx_mock.add_response(
+            url=url("extractors/invoices/extraction/start"),
+            json={"operationId": operation_id},
+        )
+        httpx_mock.add_response(
+            url=url(f"extractors/invoices/extraction/result/{operation_id}"),
+            json={"status": "Failed", "error": "Dummy error"},
+        )
+
+        # ACT & ASSERT
+        with pytest.raises(
+            RuntimeError,
+            match=f"Extraction '{operation_id}' failed with status: Failed error: Dummy error",
+        ) as exc_info:
+            await call_in_mode(
+                service,
+                mode,
+                "extract",
+                project_type=ProjectType.PRETRAINED,
+                document_type_name="Invoice",
+                file=b"test content",
+            )
+        assert isinstance(exc_info.value, OperationFailedException)
+
+    async def test_create_validate_classification_action(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+        classification_response: dict,  # type: ignore
+    ):
+        # ARRANGE
+        operation_id = str(uuid4())
+        classification_result = ClassificationResult.model_validate(
+            {
+                **classification_response["classificationResults"][0],
+                "ProjectId": self.PROJECT_ID,
+                "ProjectType": ProjectType.PRETRAINED.value,
+                "ClassifierId": "ml-classification",
+                "Tag": None,
+            }
+        )
+        httpx_mock.add_response(
+            url=url("classifiers/ml-classification/validation/start"),
+            json={"operationId": operation_id},
+        )
+        httpx_mock.add_response(
+            url=url(f"classifiers/ml-classification/validation/result/{operation_id}"),
+            json={"status": "Failed", "error": "Dummy error"},
+        )
+
+        # ACT & ASSERT
+        with pytest.raises(
+            RuntimeError,
+            match=f"Create Validate Classification Action '{operation_id}' failed with status: Failed error: Dummy error",
+        ) as exc_info:
+            await call_in_mode(
+                service,
+                mode,
+                "create_validate_classification_action",
+                classification_results=[classification_result],
+                action_title="TestAction",
+            )
+        assert isinstance(exc_info.value, OperationFailedException)
+
+    async def test_create_validate_extraction_action(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+        modern_extraction_response: dict,  # type: ignore
+    ):
+        # ARRANGE
+        operation_id = str(uuid4())
+        extraction_response = ExtractionResponse.model_validate(
+            {
+                **modern_extraction_response,
+                "projectId": self.PROJECT_ID,
+                "projectType": ProjectType.PRETRAINED.value,
+                "extractorId": "invoices",
+                "tag": None,
+                "documentTypeId": "invoices",
+            }
+        )
+        httpx_mock.add_response(
+            url=url("extractors/invoices/validation/start"),
+            json={"operationId": operation_id},
+        )
+        httpx_mock.add_response(
+            url=url(f"extractors/invoices/validation/result/{operation_id}"),
+            json={"status": "Failed", "error": "Dummy error"},
+        )
+
+        # ACT & ASSERT
+        with pytest.raises(
+            RuntimeError,
+            match=f"Create Validate Extraction Action '{operation_id}' failed with status: Failed error: Dummy error",
+        ) as exc_info:
+            await call_in_mode(
+                service,
+                mode,
+                "create_validate_extraction_action",
+                extraction_response=extraction_response,
+                action_title="TestAction",
+            )
+        assert isinstance(exc_info.value, OperationFailedException)
+
+    def validation_action(
+        self, kind: str, action_response: dict[str, Any], operation_id: str
+    ) -> tuple[ValidateClassificationAction | ValidateExtractionAction, str, str]:
+        """A pretrained validation action, its result path and its operation name."""
+        fields = {
+            **action_response,
+            "projectId": self.PROJECT_ID,
+            "projectType": ProjectType.PRETRAINED.value,
+            "tag": None,
+            "operationId": operation_id,
+        }
+        if kind == "classification":
+            return (
+                ValidateClassificationAction.model_validate(
+                    {**fields, "classifierId": "ml-classification"}
+                ),
+                f"classifiers/ml-classification/validation/result/{operation_id}",
+                "Validate Classification Action",
+            )
+        return (
+            ValidateExtractionAction.model_validate(
+                {**fields, "extractorId": "invoices", "documentTypeId": "invoices"}
+            ),
+            f"extractors/invoices/validation/result/{operation_id}",
+            "Validate Extraction Action",
+        )
+
+    @pytest.mark.parametrize("kind", ["classification", "extraction"])
+    async def test_get_validate_result_waits_for_the_task(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+        kind: str,
+        create_validation_action_response: dict,  # type: ignore
+        classification_response: dict,  # type: ignore
+        modern_extraction_response: dict,  # type: ignore
+    ):
+        # ARRANGE
+        operation_id = str(uuid4())
+        validation_action, path, _ = self.validation_action(
+            kind, create_validation_action_response, operation_id
+        )
+        completed = {
+            "actionStatus": "Completed",
+            "validatedClassificationResults": classification_response[
+                "classificationResults"
+            ],
+            "validatedExtractionResults": modern_extraction_response[
+                "extractionResult"
+            ],
+        }
+        for result in [
+            {"actionStatus": "Unassigned"},
+            {"actionStatus": "Pending"},
+            completed,
+        ]:
+            httpx_mock.add_response(
+                url=url(path), json={"status": "Succeeded", "result": result}
+            )
+
+        # ACT
+        response = await call_in_mode(
+            service,
+            mode,
+            f"get_validate_{kind}_result",
+            validation_action=validation_action,
+        )
+
+        # ASSERT
+        assert len(httpx_mock.get_requests()) == 3
+        if kind == "classification":
+            assert [r.document_id for r in response] == [
+                classification_response["classificationResults"][0]["DocumentId"]
+            ]
+        else:
+            assert (
+                response.extraction_result.document_id
+                == (modern_extraction_response["extractionResult"]["DocumentId"])
+            )
+            assert response.document_type_id == "invoices"
+
+    @pytest.mark.parametrize("kind", ["classification", "extraction"])
+    @pytest.mark.parametrize(
+        "body,failure",
+        [
+            (
+                {"status": "Failed", "error": "Dummy error"},
+                "failed with status: Failed error: Dummy error",
+            ),
+            (
+                {"status": "Succeeded", "result": {"actionStatus": "Unexpected"}},
+                "failed with status: Unexpected error: None",
+            ),
+        ],
+        ids=["failed-operation", "unexpected-task-status"],
+    )
+    async def test_get_validate_result(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        url: Callable[[str], str],
+        mode: str,
+        kind: str,
+        body: dict[str, Any],
+        failure: str,
+        create_validation_action_response: dict,  # type: ignore
+    ):
+        # ARRANGE
+        operation_id = str(uuid4())
+        validation_action, path, operation_name = self.validation_action(
+            kind, create_validation_action_response, operation_id
+        )
+        httpx_mock.add_response(url=url(path), json=body)
+
+        # ACT & ASSERT
+        with pytest.raises(
+            RuntimeError, match=f"{operation_name} '{operation_id}' {failure}"
+        ) as exc_info:
+            await call_in_mode(
+                service,
+                mode,
+                f"get_validate_{kind}_result",
+                validation_action=validation_action,
+            )
+        assert isinstance(exc_info.value, OperationFailedException)
 
 
 @pytest.mark.parametrize(

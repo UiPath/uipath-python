@@ -1,8 +1,12 @@
-class OperationFailedException(Exception):
+class OperationFailedException(RuntimeError):
     """Raised when attempting to get results from a failed operation.
 
     This exception is raised when attempting to retrieve results from operation
     that failed to complete successfully.
+
+    It is a `RuntimeError` because the blocking documents methods, such as
+    `extract`, raised a plain `RuntimeError` for a failed operation before they
+    raised this exception: code that catches `RuntimeError` still catches it.
     """
 
     def __init__(
