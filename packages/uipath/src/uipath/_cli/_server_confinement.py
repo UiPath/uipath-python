@@ -47,9 +47,7 @@ _SCOPE_ABI = 6
 _SCOPE_ATTRIBUTE_BYTES = 24
 _FILE_SYSTEM_ATTRIBUTE_BYTES = 8
 
-# /proc is absent on purpose: readable, it shows the command line and status of every
-# other process, and a rule below /proc stops matching once the kernel drops its cached
-# entries, so a job cannot be given just its own entries. A client may list /proc itself.
+# A path rule covers the whole subtree. Keep /proc outside all job grants.
 _SYSTEM_READABLE = (
     "/usr",
     "/lib",
@@ -247,7 +245,7 @@ def _restrict(abi: int, readable: Sequence[str], writable: Sequence[str]) -> Non
         os.close(ruleset)
 
 
-def _check_open_grant(descriptor: int, expected: str, rights: int) -> None:
+def _check_open_grant(descriptor: int, expected: str) -> None:
     """Recheck the opened object before adding its descriptor to the ruleset."""
     try:
         target = os.readlink(f"/proc/self/fd/{descriptor}")
@@ -255,10 +253,8 @@ def _check_open_grant(descriptor: int, expected: str, rights: int) -> None:
         raise ConfinementUnavailable("Cannot verify the opened grant") from error
     if target != expected:
         raise ConfinementUnavailable("The grant changed while it was being opened")
-    if target == "/" or target.startswith("/proc/"):
+    if target in ("/", "/proc") or target.startswith("/proc/"):
         raise ConfinementUnavailable("The opened grant is outside the allowed paths")
-    if target == "/proc" and rights != _READ_RIGHTS:
-        raise ConfinementUnavailable("Only an explicit read grant can include /proc")
 
 
 def _allow(libc: Any, ruleset: int, path: str, rights: int) -> None:
@@ -276,7 +272,7 @@ def _allow(libc: Any, ruleset: int, path: str, rights: int) -> None:
     except OSError:
         return
     try:
-        _check_open_grant(descriptor, expected, rights)
+        _check_open_grant(descriptor, expected)
         allowed = (
             rights
             if stat.S_ISDIR(os.fstat(descriptor).st_mode)

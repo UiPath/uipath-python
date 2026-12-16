@@ -444,9 +444,18 @@ def test_a_relative_path_entry_is_reported(field: str) -> None:
 
 @pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
 @pytest.mark.parametrize(
-    "entry", ["/proc/meminfo", "/proc/self", "/proc/../proc/1", "//proc/self"]
+    "entry",
+    [
+        "/proc",
+        "/proc/",
+        "//proc",
+        "/proc/meminfo",
+        "/proc/self",
+        "/proc/../proc/1",
+        "//proc/self",
+    ],
 )
-def test_an_entry_below_proc_is_reported(field: str, entry: str) -> None:
+def test_a_proc_grant_is_reported(field: str, entry: str) -> None:
     job = PythonJobSettings(**{field: [entry]})  # type: ignore[arg-type]
 
     refusal = malformed_job(PythonServerRunRequest(job=job))
@@ -456,7 +465,7 @@ def test_an_entry_below_proc_is_reported(field: str, entry: str) -> None:
     assert refusal.error is not None
     assert f"job.{field}" in refusal.error
     assert entry in refusal.error
-    assert "only /proc itself" in refusal.error
+    assert "cannot grant /proc" in refusal.error
 
 
 @pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
@@ -465,26 +474,6 @@ def test_proc_look_alikes_are_accepted(field: str, entry: str) -> None:
     job = PythonJobSettings(**{field: [entry]})  # type: ignore[arg-type]
 
     assert malformed_job(PythonServerRunRequest(job=job)) is None
-
-
-@pytest.mark.parametrize("entry", ["/proc", "/proc/"])
-def test_proc_itself_is_accepted_in_the_readable_list(entry: str) -> None:
-    job = PythonJobSettings(readablePaths=[entry])
-
-    assert malformed_job(PythonServerRunRequest(job=job)) is None
-
-
-@pytest.mark.parametrize("entry", ["/proc", "/proc/", "//proc"])
-def test_proc_itself_in_the_writable_list_is_reported(entry: str) -> None:
-    job = PythonJobSettings(writablePaths=[entry])
-
-    refusal = malformed_job(PythonServerRunRequest(job=job))
-
-    assert refusal is not None
-    assert (refusal.exitCode, refusal.reason) == (1, "failed")
-    assert refusal.error is not None
-    assert "job.writablePaths" in refusal.error
-    assert entry in refusal.error
 
 
 @pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
@@ -515,22 +504,24 @@ def test_a_link_into_proc_is_reported(field: str, tmp_path: Path) -> None:
     assert (refusal.exitCode, refusal.reason) == (1, "failed")
     assert refusal.error is not None
     assert f"job.{field}" in refusal.error
-    assert "only /proc itself" in refusal.error
+    assert "cannot grant /proc" in refusal.error
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
-def test_a_link_to_proc_itself_is_reported_in_the_writable_list(
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+def test_a_link_to_proc_itself_is_reported(
     tmp_path: Path,
+    field: str,
 ) -> None:
     link = tmp_path / "proc"
     link.symlink_to("/proc")
-    job = PythonJobSettings(writablePaths=[str(link)])
+    job = PythonJobSettings(**{field: [str(link)]})  # type: ignore[arg-type]
 
     refusal = malformed_job(PythonServerRunRequest(job=job))
 
     assert refusal is not None
     assert refusal.error is not None
-    assert "job.writablePaths" in refusal.error
+    assert f"job.{field}" in refusal.error
 
 
 @pytest.mark.parametrize(

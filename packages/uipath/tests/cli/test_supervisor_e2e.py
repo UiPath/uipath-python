@@ -1629,68 +1629,20 @@ async def test_a_server_on_spawned_workers_refuses_a_confined_job(
 
 @needs_landlock
 @pytest.mark.timeout(120)
-async def test_a_confined_job_that_lists_proc_reads_what_the_kernel_allows_there(
-    confining: RecordingClient, two_directories: tuple[Path, Path]
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+async def test_proc_grants_are_rejected_before_starting_a_confined_job(
+    confining: RecordingClient, folder: Folders, field: str
 ) -> None:
-    first = two_directories[0]
-    listed = confined_job(readablePaths=["/proc"])
+    directory = folder("invalid-grant")
+    job = confined_job(**{field: ["/proc"]})
 
-    _, status = await run_in(
-        confining, first, 360, "read", listed, path="/proc/self/status"
-    )
-    _, command_line = await run_in(
-        confining, first, 361, "proc", listed, name="cmdline"
-    )
-    _, environment = await run_in(confining, first, 362, "proc", listed, name="environ")
+    result, outputs = await run_in(confining, directory, 360, "env", job)
 
-    assert status["outcome"] == "ok"
-    assert command_line["outcome"] == "ok"
-    assert environment["outcome"] == "PermissionError"
-
-
-@needs_landlock
-@pytest.mark.timeout(120)
-async def test_landlock_refuses_what_the_kernel_guards_even_when_proc_is_listed(
-    confining: RecordingClient, two_directories: tuple[Path, Path]
-) -> None:
-    first_dir, second_dir = two_directories
-    listed = confined_job(readablePaths=["/proc"])
-    first_key = job_key(370)
-    first = asyncio.ensure_future(
-        run_in(confining, first_dir, 370, "announce", listed, seconds=60)
-    )
-    first_pid = (await read_pids(first_dir, first_key))["worker"]
-    try:
-        reads = {}
-        for number, name in enumerate(("cmdline", "environ", "maps"), start=371):
-            _, reads[name] = await run_in(
-                confining, second_dir, number, "proc", listed, name=name, pid=first_pid
-            )
-        _, cwd = await run_in(
-            confining, second_dir, 374, "list", listed, path=f"/proc/{first_pid}/cwd"
-        )
-        controls = {}
-        for number, name in enumerate(("cmdline", "environ", "maps"), start=375):
-            _, controls[name] = await run_in(
-                confining, second_dir, number, "proc", None, name=name, pid=first_pid
-            )
-        _, cwd_control = await run_in(
-            confining, second_dir, 378, "list", None, path=f"/proc/{first_pid}/cwd"
-        )
-    finally:
-        release_job(first_dir, first_key)
-    await first
-
-    assert reads["cmdline"]["outcome"] == "ok"
-    assert reads["environ"]["outcome"] == "PermissionError"
-    assert reads["maps"]["outcome"] == "PermissionError"
-    assert cwd["outcome"] == "PermissionError"
-    assert {name: found["outcome"] for name, found in controls.items()} == {
-        "cmdline": "ok",
-        "environ": "ok",
-        "maps": "ok",
-    }
-    assert cwd_control["outcome"] == "ok"
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert f"job.{field}" in str(result.error)
+    assert outputs == {}
+    fresh, _ = await run_in(confining, directory, 361, "env")
+    assert fresh.reason == "completed"
 
 
 @needs_landlock

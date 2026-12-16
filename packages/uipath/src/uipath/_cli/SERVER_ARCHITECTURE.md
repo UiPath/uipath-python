@@ -370,10 +370,9 @@ A confined worker cannot take another assignment. The supervisor retires it even
 - **Shared memory** in `/dev/shm` is outside the default grants. Python `multiprocessing`
   locks, queues and process pools that use it can raise `PermissionError`. Adding `/dev/shm`
   to `job.writablePaths` shares that directory with other jobs that have the same access.
-- **Path validation** rejects malformed grants with `failed`. Only `job.readablePaths` may
-  explicitly grant `/proc` itself. Omit it unless the job needs process information. Entries
-  below it are rejected, including resolved symlink targets. Missing paths get no rule.
-  The server does not create a missing working directory.
+- **Path validation** rejects malformed grants with `failed`. Both read and write
+  grants exclude `/proc` and paths below it, including resolved symlink targets.
+  Missing paths get no rule. The server does not create a missing working directory.
 
 This capability limits filesystem access. Network access, filesystem socket connections
 and already open descriptors need separate controls. On ABI 5 and later the worker withholds

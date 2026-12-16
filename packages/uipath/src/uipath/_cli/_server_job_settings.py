@@ -218,10 +218,8 @@ def _grant_problem(name: str, path: str) -> str | None:
     spellings = _spellings(path)
     if "/" in spellings:
         return f"{label} would grant the filesystem root"
-    if any(p.startswith("/proc/") for p in spellings):
-        return f"{label} is below /proc; only /proc itself can be listed"
-    if "/proc" in spellings and name != "job.readablePaths":
-        return f"{label} is /proc, which is allowed only in 'job.readablePaths'"
+    if any(p == "/proc" or p.startswith("/proc/") for p in spellings):
+        return f"{label} cannot grant /proc or any path below it"
     return None
 
 
@@ -267,12 +265,10 @@ def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult |
     is not a map of strings to strings. It is also unusable when ``confineFileAccess`` is
     set without an absolute working directory, or when a typed path used for
     confinement contains NUL or points at or below ``/proc``. Entries in the path
-    lists must be absolute and free of NUL characters. Only ``readablePaths`` may
-    list ``/proc`` itself. These checks cover paths and their symlink targets. Nothing
-    is checked when ``job`` is absent. The text names fields and type names only, never a
-    value; the exceptions are the answers for a path below ``/proc``, for ``/proc`` in
-    ``writablePaths`` and for a path with a NUL character, which name that path in a form
-    that is safe to print.
+    lists must be absolute, free of NUL characters and outside ``/proc``. These
+    checks cover paths and their symlink targets. Nothing is checked when
+    ``job`` is absent. Errors name fields and types. Errors for explicit path
+    entries also include a printable representation of the path.
 
     Args:
         request: The request to check.

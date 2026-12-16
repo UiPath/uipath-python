@@ -480,16 +480,6 @@ def test_the_default_readable_paths_hold_no_proc_entry(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.skipif(not on_linux, reason="/proc is a Linux path")
-def test_proc_is_readable_when_the_job_lists_it(tmp_path: Path) -> None:
-    readable, writable = confinement_paths(
-        request_in(tmp_path, readablePaths=["/proc"])
-    )
-
-    assert "/proc" in readable
-    assert "/proc" not in writable
-
-
 @pytest.mark.parametrize(
     "field",
     [
@@ -592,13 +582,17 @@ def test_opened_grant_is_checked_before_adding_a_rule(
 
 @pytest.mark.skipif(not on_linux, reason="Linux Landlock rules")
 @pytest.mark.parametrize("target", ["/", "/proc", "/proc/self"])
-def test_implicit_writable_grants_are_checked_too(
-    monkeypatch: pytest.MonkeyPatch, target: str
+@pytest.mark.parametrize("writable", [True, False])
+def test_implicit_grants_are_checked_too(
+    monkeypatch: pytest.MonkeyPatch, target: str, writable: bool
 ) -> None:
     libc = FakeLibc()
     use_fake_libc(monkeypatch, libc)
     with pytest.raises(ConfinementUnavailable, match="grant"):
-        confine([], [target])
+        if writable:
+            confine([], [target])
+        else:
+            confine([target], [])
     assert libc.rules == 0
 
 
