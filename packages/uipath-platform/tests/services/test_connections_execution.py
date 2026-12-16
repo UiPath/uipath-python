@@ -12,6 +12,7 @@ import sniffio
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.common import ExecutionSourceContext, UiPathConfig
 from uipath.platform.common._bindings import (
     ConnectionResourceOverwrite,
     _resource_overwrites,
@@ -1527,3 +1528,190 @@ class TestTracedInputs:
         httpx_mock.add_response(url=f"{instance_url}/files/report..v1.pdf", json={})
 
         assert service.execute_activity(CONNECTION_ID, "files/report..v1.pdf").ok
+
+
+class TestExecutableHeaders:
+    """The access policy headers on an execute call: the automation that makes the call."""
+
+    PROCESS_KEY = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+
+    @pytest.fixture(autouse=True)
+    def _deployed_job(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> Any:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("UIPATH_JOB_KEY", "job-key-abc")
+        monkeypatch.setenv("UIPATH_PROCESS_UUID", self.PROCESS_KEY)
+        monkeypatch.delenv("UIPATH_IS_DEBUG", raising=False)
+        UiPathConfig.reset()
+        yield
+        UiPathConfig.reset()
+
+    def test_execute_activity_in_a_job(
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert request.headers["x-uipath-is-executable-type"] == "Agent"
+        assert request.headers["x-uipath-is-executable-id"] == self.PROCESS_KEY
+
+    def test_execute_http_in_a_job_keeps_vendor_headers_in_the_body(
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{instance_url}/http-request",
+            json={"code": 200, "statusText": "OK", "headers": {}, "body": {}},
+        )
+
+        service.execute_http(
+            CONNECTION_ID,
+            "/v2/tickets",
+            "GET",
+            headers={"x-uipath-is-executable-type": "AgenticProcess"},
+        )
+
+        request = sent(httpx_mock)
+        assert request.headers["x-uipath-is-executable-type"] == "Agent"
+        assert request.headers["x-uipath-is-executable-id"] == self.PROCESS_KEY
+        # A vendor header goes to the vendor in the proxy body, not to Integration Service.
+        assert json.loads(request.content)["headers"] == {
+            "x-uipath-is-executable-type": "AgenticProcess"
+        }
+
+    async def test_execute_activity_async_in_a_job(
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        await service.execute_activity_async(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert request.headers["x-uipath-is-executable-id"] == self.PROCESS_KEY
+
+    def test_debug_run_sends_no_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("UIPATH_IS_DEBUG", "true")
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert "x-uipath-is-executable-type" not in request.headers
+        assert "x-uipath-is-executable-id" not in request.headers
+
+    def test_local_run_sends_no_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("UIPATH_JOB_KEY", raising=False)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert "x-uipath-is-executable-type" not in request.headers
+        assert "x-uipath-is-executable-id" not in request.headers
+
+    @pytest.mark.parametrize("source", ["playground", "eval"])
+    def test_playground_or_eval_run_sends_no_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        source: str,
+    ) -> None:
+        # `uipath dev` and `uipath eval` run a job's code as a debug run.
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        with ExecutionSourceContext(source):
+            service.execute_activity(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert "x-uipath-is-executable-type" not in request.headers
+        assert "x-uipath-is-executable-id" not in request.headers
+
+    def test_runtime_source_sends_the_headers(
+        self, httpx_mock: HTTPXMock, service: ConnectionsService, instance_url: str
+    ) -> None:
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        with ExecutionSourceContext("runtime"):
+            service.execute_activity(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert request.headers["x-uipath-is-executable-type"] == "Agent"
+        assert request.headers["x-uipath-is-executable-id"] == self.PROCESS_KEY
+
+    def test_each_retry_sends_the_headers_once(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Integration Service answers 400 to an executable header that comes two times.
+        monkeypatch.setattr("time.sleep", lambda _: None)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", status_code=503)
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[1])
+
+        result = service.execute_activity(CONNECTION_ID, "tickets", max_retries=1)
+
+        assert result.ok
+        requests = httpx_mock.get_requests()
+        assert len(requests) == 2
+        for request in requests:
+            assert request.headers.get_list("x-uipath-is-executable-type") == ["Agent"]
+            assert request.headers.get_list("x-uipath-is-executable-id") == [
+                self.PROCESS_KEY
+            ]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "6F1C2A3B4D5E4F608A7B9C0D1E2F3A4B",
+            "urn:uuid:6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+            "  {6F1C2A3B-4D5E-4F60-8A7B-9C0D1E2F3A4B}  ",
+        ],
+        ids=["no-hyphens", "urn", "braces-and-spaces"],
+    )
+    def test_process_key_in_another_guid_form_is_sent_canonical(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        instance_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+        raw: str,
+    ) -> None:
+        # The AuthZ engine reads only the "D" form: lower case, with hyphens.
+        monkeypatch.setenv("UIPATH_PROCESS_UUID", raw)
+        UiPathConfig.reset()
+        httpx_mock.add_response(url=f"{instance_url}/tickets", json=[])
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+
+        assert sent(httpx_mock).headers["x-uipath-is-executable-id"] == self.PROCESS_KEY
+
+    def test_service_url_override_keeps_the_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ConnectionsService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("UIPATH_SERVICE_URL_ELEMENTS", "http://localhost:8123")
+        httpx_mock.add_response(json=[])
+
+        service.execute_activity(CONNECTION_ID, "tickets")
+
+        request = sent(httpx_mock)
+        assert request.url.host == "localhost"
+        assert request.headers["x-uipath-is-executable-type"] == "Agent"
+        assert request.headers["x-uipath-is-executable-id"] == self.PROCESS_KEY
