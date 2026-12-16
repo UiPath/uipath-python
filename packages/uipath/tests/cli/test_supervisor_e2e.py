@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import sys
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -836,6 +837,45 @@ async def test_a_forked_worker_runs_the_job_inside_the_scope_from_a_worker_only_
     assert outputs["variable"] is None
     assert outputs["pid"] != supervisor_pid
     assert scope_file.read_text().splitlines() == [str(outputs["pid"])]
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_force_stop_with_a_stalled_template_preserves_the_other_worker(
+    folder: Folders,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("requires Linux signals")
+    blocked, neighbour, followup = (job_key(i) for i in (262, 263, 264))
+    with running_supervisor(max_jobs=2, spares=0, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            target = asyncio.ensure_future(
+                client.proxy.RunJob(run_request(folder(blocked), blocked, "block"))
+            )
+            other = start_gated(client, folder, neighbour)
+            pids = await read_pids(folder(blocked), blocked)
+            await until(started(client, neighbour), 30)
+            (template,) = template_pids(own)
+            os.kill(template, signal.SIGSTOP)
+            try:
+                assert await client.proxy.StopJob(
+                    PythonServerStopJobRequest(jobKey=blocked, forceStop=True)
+                )
+                assert (await target).reason == "killed"
+                assert await gone(pids["worker"], 5)
+                assert await gone(pids["child"], 5)
+                assert not other.done()
+                fresh = await client.proxy.RunJob(
+                    run_request(folder(followup), followup, "sleep", seconds=0.1)
+                )
+                assert fresh.reason == "completed"
+                assert len(template_pids(own)) == 2
+                assert (await client.proxy.GetServerInfo()).healthy
+            finally:
+                if pid_alive(template):
+                    os.kill(template, signal.SIGCONT)
+                release_job(folder(neighbour), neighbour)
+            assert (await other).reason == "completed"
 
 
 @linux_only

@@ -24,6 +24,7 @@ FORK_TIMEOUT_SECONDS = 30.0
 
 _CLOSE_GRACE_SECONDS = 5.0
 _REAP_SECONDS = 5.0
+_EXIT_REPORT_SECONDS = 2.0
 _EVENT_LIMIT_BYTES = 65536
 _POLL_SECONDS = 0.05
 
@@ -56,6 +57,9 @@ class ForkedTree:
         self._start_ticks = 0
         self._control = control
         self.cancelled_pipe: str | None = None
+        self.output: asyncio.StreamReader | None = None
+        self._output_writer: asyncio.StreamWriter | None = None
+        self._exit_timer: asyncio.TimerHandle | None = None
         self._exited: asyncio.Future[int] = asyncio.get_running_loop().create_future()
 
     def bind(self, pid: int, start_ticks: int) -> None:
@@ -63,8 +67,15 @@ class ForkedTree:
         self.pid = pid
         self._start_ticks = start_ticks
 
+    def _bind_output(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.output, self._output_writer = reader, writer
+
     def report_exit(self, code: int) -> None:
         """Record the exit code the template reported."""
+        if self._exit_timer is not None:
+            self._exit_timer.cancel()
         if not self._exited.done():
             self._exited.set_result(code)
             if self.cancelled_pipe is not None:
@@ -78,11 +89,29 @@ class ForkedTree:
             return not self._control.gone
         return self._running()
 
+    def _expect_exit(self) -> None:
+        if self._exit_timer is None and not self._control.gone:
+            self._exit_timer = asyncio.get_running_loop().call_later(
+                _EXIT_REPORT_SECONDS, self._retire_unresponsive_template
+            )
+
+    def _retire_unresponsive_template(self) -> None:
+        if self._exited.done() or self._control.gone:
+            return
+        logger.warning(
+            "Fork template failed to report the exit of worker %s after a kill. Retiring it.",
+            self.pid,
+        )
+        self._control.terminate()
+
     def kill(self) -> None:
         """End the worker's process group, unless it is known to have exited."""
         if sys.platform != "linux":
             return
-        if self._exited.done() or not self._holds_pid():
+        if self.pid <= 0 or self._exited.done():
+            return
+        self._expect_exit()
+        if not self._holds_pid():
             return
         try:
             os.killpg(self.pid, signal.SIGKILL)
@@ -124,6 +153,8 @@ class ForkedTree:
 
     def close(self) -> None:
         """End whatever is left of the worker; idempotent."""
+        if self._output_writer is not None:
+            self._output_writer.close()
         self.kill()
 
     def _holds_pid(self) -> bool:
@@ -489,7 +520,7 @@ class ForkFactory:
             asyncio.get_running_loop().create_future()
         )
         control.pending[worker_id] = _Pending(tree, answer, pipe_name)
-        connected = self._output.expect(worker, forked=answer)
+        connected = self._output.expect(worker, forked=answer, bind=tree._bind_output)
         deadline = asyncio.get_running_loop().time() + FORK_TIMEOUT_SECONDS
         try:
             await self._ask(

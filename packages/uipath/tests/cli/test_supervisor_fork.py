@@ -24,11 +24,14 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     fake_distribution,
     gone,
     group_of,
+    job_key,
+    make_project,
     names_returning,
     no_default_event_loop,
     pid_alive,
     python_path_with,
     read_pid,
+    run_request,
     settle,
     start_ticks_of,
     unique_pipe,
@@ -47,7 +50,12 @@ from uipath._cli._supervisor._fork import (
 )
 from uipath._cli._supervisor._linux_proc import parse_start_ticks, read_state_and_start
 from uipath._cli._supervisor._output import OutputHub
-from uipath._cli._supervisor._pool import Worker, WorkerUnavailable, detach
+from uipath._cli._supervisor._pool import (
+    Worker,
+    WorkerUnavailable,
+    detach,
+    read_output_to_end,
+)
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     remove_stale_pipe,
@@ -331,6 +339,56 @@ async def test_a_forked_worker_serves_and_is_single_use(
     assert worker.single_use is True
     assert worker.label == f"worker {worker.worker_id}"
     assert group_of(worker.tree.pid) == worker.tree.pid
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_retirement_closes_a_forked_workers_output_even_when_a_helper_keeps_it(
+    factory: ForkFactory,
+    hub: RecordingHub,
+    workers: list[Worker],
+    emitted: list[str],
+    tmp_path: Path,
+) -> None:
+    await factory.start()
+    background = set(hub._tasks)
+    worker = await new_worker(factory, workers)
+    project = make_project(tmp_path / "output")
+    marker = project / "helper.pid"
+    try:
+        result = await worker.proxy.RunJob(
+            run_request(project, job_key(265), "hold_output", stream=False)
+        )
+        assert result.reason == "completed"
+        await detach(worker)
+        assert await worker.tree.wait(10) == 0
+        await read_output_to_end(worker.tree)
+        worker.tree.close()
+
+        await until(lambda: hub._tasks <= background, 5)
+        await until(lambda: any("last worker line" in line for line in emitted), 5)
+        assert pid_alive(int(marker.read_text()))
+    finally:
+        if marker.exists():
+            with contextlib.suppress(ProcessLookupError):
+                end_process(int(marker.read_text()))
+
+
+@linux_only
+@on_the_shared_template
+@pytest.mark.timeout(120)
+async def test_a_forked_worker_flushes_its_buffered_log_on_exit(
+    shared_factory: ForkFactory, shared_workers: list[Worker], tmp_path: Path
+) -> None:
+    worker = await new_worker(shared_factory, shared_workers)
+    project = make_project(tmp_path / "logging")
+    result = await worker.proxy.RunJob(
+        run_request(project, job_key(266), "buffered", stream=False)
+    )
+    assert result.reason == "completed"
+    await detach(worker)
+    assert await worker.tree.wait(10) == 0
+    assert (project / "buffered.log").read_text().strip() == "flushed on worker exit"
 
 
 @linux_only

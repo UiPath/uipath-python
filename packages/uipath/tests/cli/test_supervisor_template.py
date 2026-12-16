@@ -910,7 +910,8 @@ async def test_only_one_reader_can_claim_a_worker_after_pid_confirmation(
     worker.tree.pid = 42
     forked.set_result(None)
     results = await asyncio.gather(*readers[1:])
-    assert results.count(worker) == 1
+    (claimed,) = [item for item in results if item is not None]
+    assert claimed.worker is worker
     assert results.count(None) == 1
 
 
@@ -928,7 +929,8 @@ async def test_a_cancelled_fork_cannot_claim_a_replacement_worker(
     hub.expect(replacement)
 
     assert await reader is None
-    assert await hub._claim("a1", os.getpid()) is replacement
+    claimed = await hub._claim("a1", os.getpid())
+    assert claimed is not None and claimed.worker is replacement
 
 
 async def test_an_expectation_is_dropped_when_its_connection_ends(

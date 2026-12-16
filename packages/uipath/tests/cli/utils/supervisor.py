@@ -521,6 +521,24 @@ def main(input: Input) -> dict:
             time.sleep(0.02)
         sys.stdout.write("last-" + input.key)
         return {"pid": os.getpid()}
+    if input.mode == "buffered":
+        from logging.handlers import MemoryHandler
+
+        target = logging.FileHandler("buffered.log")
+        buffered = logging.getLogger("e2e-buffered")
+        buffered.propagate = False
+        buffered.addHandler(MemoryHandler(10, target=target))
+        buffered.warning("flushed on worker exit")
+        return {"pid": os.getpid()}
+    if input.mode == "hold_output":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        with open("helper.pid", "w") as f:
+            f.write(str(child.pid))
+        print("last worker line", flush=True)
+        return {"pid": os.getpid()}
     if input.mode == "block":
         child = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(600)"]

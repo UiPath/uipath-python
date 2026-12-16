@@ -9,6 +9,7 @@ import atexit
 import contextlib
 import gc
 import json
+import logging
 import os
 import select
 import signal
@@ -159,6 +160,11 @@ def _fork_worker(
             # Only run cleanup registered by this job. The template owns the
             # resources and exit callbacks created during preload.
             atexit._clear()
+            # logging.shutdown was registered on import and cleared above.
+            # Its weakref list is process-local after fork. Flush only the
+            # handlers this worker creates, never the template's buffers.
+            logging._handlerList.clear()  # type: ignore[attr-defined]
+            atexit.register(logging.shutdown)
             control.close()
             os.setsid()
             if output_socket is not None:

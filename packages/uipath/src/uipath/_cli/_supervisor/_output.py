@@ -34,10 +34,14 @@ def _print_flushed(line: str) -> None:
     print(line, flush=True)
 
 
+_BindOutput = Callable[[asyncio.StreamReader, asyncio.StreamWriter], None]
+
+
 class _ExpectedOutput(NamedTuple):
     worker: Worker
     forked: asyncio.Future[Any] | None
     connected: asyncio.Future[None]
+    bind: _BindOutput | None
 
 
 class OutputHub:
@@ -82,19 +86,26 @@ class OutputHub:
         self._track(task)
 
     def expect(
-        self, worker: Worker, *, forked: asyncio.Future[Any] | None = None
+        self,
+        worker: Worker,
+        *,
+        forked: asyncio.Future[Any] | None = None,
+        bind: _BindOutput | None = None,
     ) -> asyncio.Future[None]:
         """Accept one output connection from the worker's process.
 
         Args:
             worker: The worker whose `worker_id` the connection names first.
             forked: The template reply that binds the PID, if still pending.
+            bind: Give the verified streams to the worker for retirement.
 
         Returns:
             A future that completes when the worker claims its output connection.
         """
         connected: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._expected[worker.worker_id] = _ExpectedOutput(worker, forked, connected)
+        self._expected[worker.worker_id] = _ExpectedOutput(
+            worker, forked, connected, bind
+        )
         return connected
 
     def forget(self, worker: Worker) -> None:
@@ -108,7 +119,7 @@ class OutputHub:
             del self._expected[worker.worker_id]
             expected.connected.cancel()
 
-    async def _claim(self, worker_id: str, pid: int) -> Worker | None:
+    async def _claim(self, worker_id: str, pid: int) -> _ExpectedOutput | None:
         expected = self._expected.get(worker_id)
         if expected is None:
             return None
@@ -126,8 +137,7 @@ class OutputHub:
         ):
             return None
         del self._expected[worker_id]
-        expected.connected.set_result(None)
-        return expected.worker
+        return expected
 
     async def listen(self) -> str:
         """Accept connections whose first line is a worker id and the rest its output.
@@ -238,9 +248,12 @@ class OutputHub:
             if pid is None:
                 return
             worker_id, rest = first
-            worker = await self._claim(worker_id, pid)
-            if worker is not None:
-                await self._pump(lambda: worker.label, reader, rest)
+            claimed = await self._claim(worker_id, pid)
+            if claimed is not None:
+                if claimed.bind is not None:
+                    claimed.bind(reader, writer)
+                claimed.connected.set_result(None)
+                await self._pump(lambda: claimed.worker.label, reader, rest)
         finally:
             writer.close()
             with contextlib.suppress(Exception):
