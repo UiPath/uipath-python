@@ -1134,13 +1134,25 @@ async def test_a_forked_worker_runs_the_job_inside_the_scope_from_a_worker_only_
 
 @linux_only
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("without_pidfd", [False, True])
 async def test_force_stop_with_a_stalled_template_preserves_the_other_worker(
-    folder: Folders,
+    folder: Folders, tmp_path: Path, without_pidfd: bool
 ) -> None:
     if sys.platform != "linux":
         pytest.skip("requires Linux signals")
+    env = dict(FORK_ENV)
+    if without_pidfd:
+        # Force the supervisor to ask the stalled template to stop its child.
+        hooks = tmp_path / "hooks"
+        hooks.mkdir()
+        (hooks / "sitecustomize.py").write_text(
+            "import signal\n"
+            "if hasattr(signal, 'pidfd_send_signal'):\n"
+            "    del signal.pidfd_send_signal\n"
+        )
+        env["PYTHONPATH"] = python_path_with(hooks)
     blocked, neighbour, followup = (job_key(i) for i in (262, 263, 264))
-    with running_supervisor(max_jobs=2, spares=0, env=FORK_ENV) as own:
+    with running_supervisor(max_jobs=2, spares=0, env=env) as own:
         async with RecordingClient(own.pipe_name) as client:
             target = asyncio.ensure_future(
                 client.proxy.RunJob(run_request(folder(blocked), blocked, "block"))

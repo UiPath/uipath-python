@@ -95,6 +95,7 @@ class ForkedTree:
         """Record the exit code the template reported."""
         if self._exit_timer is not None:
             self._exit_timer.cancel()
+            self._control.process.exited.remove_done_callback(self._finish_stop)
         if not self._exited.done():
             self._exited.set_result(code)
         if _forked_workers.get(self.pid) is self:
@@ -117,13 +118,21 @@ class ForkedTree:
         return process_group_members(self.pid)
 
     def _expect_exit(self) -> None:
-        if self._exit_timer is None and not self._control.gone:
+        if self._exit_timer is None:
             self._exit_timer = asyncio.get_running_loop().call_later(
                 _EXIT_REPORT_SECONDS, self._retire_unresponsive_template
             )
+            # Closing the control pipe can precede adoption. The template's
+            # exit completes the handoff even if nobody is waiting on this tree.
+            self._control.process.exited.add_done_callback(self._finish_stop)
+
+    def _finish_stop(self, _: asyncio.Future[int]) -> None:
+        if self._exit_timer is not None:
+            self._exit_timer.cancel()
+        self.end_owned_group()
 
     def _retire_unresponsive_template(self) -> None:
-        if self._exited.done() or self._control.gone:
+        if self._exited.done() or self._control.process.exited.done():
             return
         logger.warning(
             "Fork template failed to report the exit of worker %s after a kill. Retiring it.",
@@ -135,9 +144,9 @@ class ForkedTree:
         """Only the process that owns the worker may signal its numeric group."""
         if sys.platform != "linux" or self.pid <= 0 or self._exited.done():
             return
-        self._expect_exit()
         if self.end_owned_group():
             return
+        self._expect_exit()
         # A pidfd stays bound across a concurrent template waitpid. Open it
         # before checking start ticks, including during reparenting.
         try:
