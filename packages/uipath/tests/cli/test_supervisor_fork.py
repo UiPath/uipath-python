@@ -28,8 +28,10 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     no_default_event_loop,
     pid_alive,
     python_path_with,
+    read_pid,
     settle,
     start_ticks_of,
+    unique_pipe,
     until,
     wait_without_yielding,
     worker_pids_of,
@@ -736,6 +738,96 @@ async def test_concurrent_creates_share_one_restart(
     assert created[0].tree.pid != created[1].tree.pid
     for worker in created:
         assert await worker.proxy.Register() is True
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_the_template_control_descriptor_is_private_during_preload(
+    tmp_path: Path, factory: ForkFactory, preload_in_template: Any
+) -> None:
+    marker = tmp_path / "inheritable"
+    preload_in_template(
+        "fork_descriptor",
+        f"""
+import os
+import sys
+from pathlib import Path
+
+fd = int(sys.argv[sys.argv.index("--control-fd") + 1])
+Path({str(marker)!r}).write_text(str(os.get_inheritable(fd)))
+""",
+    )
+    await factory.start()
+    assert marker.read_text() == "False"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_template_blocked_in_preload_ends_with_the_supervisor(
+    tmp_path: Path, preload_in_template: Any
+) -> None:
+    marker = tmp_path / "template.pid"
+    preload_in_template(
+        "fork_wait_in_preload",
+        f"""
+import os
+import sys
+import time
+from pathlib import Path
+
+if "--fork-template" in sys.argv:
+    Path({str(marker)!r}).write_text(str(os.getpid()))
+    time.sleep(120)
+""",
+    )
+    pipe = unique_pipe("template-preload")
+    command, env = server_command(
+        "--supervisor",
+        "--ipc-pipe",
+        pipe,
+        "--spares",
+        "0",
+        extra_environment={"UIPATH_SERVER_WORKER_MODEL": "fork"},
+    )
+    supervisor = subprocess.Popen(command, env=env)
+    template = None
+    try:
+        template = await read_pid(marker, timeout=60)
+        supervisor.kill()
+        supervisor.wait(10)
+        assert await gone(template, 5)
+    finally:
+        supervisor.kill()
+        supervisor.wait(10)
+        if template is not None and pid_alive(template):
+            with contextlib.suppress(ProcessLookupError):
+                end_process(template)
+        remove_stale_pipe(pipe)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_worker_exit_is_seen_even_if_the_template_socket_is_held_open(
+    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep a duplicate of the template end, just like a helper that outlives it.
+    with contextlib.ExitStack() as copies:
+
+        async def hold_socket(
+            command: list[str], env: dict[str, str] | None, pass_fds: tuple[int, ...]
+        ) -> SpawnedTree:
+            copies.callback(os.close, os.dup(pass_fds[0]))
+            return await spawn_tree(command, env, pass_fds)
+
+        monkeypatch.setattr(_fork, "spawn_tree", hold_socket)
+        await factory.start()
+        worker = await new_worker(factory, workers)
+        pid = factory.template_pid
+        end_process(pid)
+        assert await gone(pid, 10)
+        worker.tree.kill()
+        assert await worker.tree.wait(5) == 1
+        assert not worker.tree.alive()
 
 
 @linux_only

@@ -169,6 +169,8 @@ class _Control:
 
     def start_reading(self, reader: asyncio.StreamReader) -> None:
         self.reader_task = asyncio.ensure_future(self._read(reader))
+        # A helper may hold the peer open after the template itself has exited.
+        self.process.exited.add_done_callback(lambda _: self.lose())
 
     async def send(self, request: dict[str, Any]) -> None:
         if self.gone:
@@ -407,6 +409,8 @@ class ForkFactory:
             output_path = await self._output.listen()
             command, base_env = server_command(
                 "--fork-template",
+                "--parent-pid",
+                str(os.getpid()),
                 "--control-fd",
                 str(theirs.fileno()),
                 "--output-socket",

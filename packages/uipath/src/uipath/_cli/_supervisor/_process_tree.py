@@ -161,6 +161,7 @@ class SpawnedTree(ProcessTree, Protocol):
     """A process tree started by `spawn_tree`."""
 
     output: asyncio.StreamReader
+    exited: asyncio.Future[int]
 
 
 class _Protocol(asyncio.SubprocessProtocol):
@@ -194,10 +195,10 @@ class _BaseTree:
         self, transport: asyncio.SubprocessTransport, protocol: _Protocol
     ) -> None:
         self._transport = transport
-        self._protocol = protocol
+        self.exited = protocol.exited
         self.pid: int = transport.get_pid()
         self.output: asyncio.StreamReader = protocol.output
-        protocol.exited.add_done_callback(lambda _: self._on_exit())
+        self.exited.add_done_callback(lambda _: self._on_exit())
 
     def _on_exit(self) -> None:
         pass
@@ -207,9 +208,7 @@ class _BaseTree:
 
     async def wait(self, timeout: float) -> int | None:
         try:
-            code = await asyncio.wait_for(
-                asyncio.shield(self._protocol.exited), timeout
-            )
+            code = await asyncio.wait_for(asyncio.shield(self.exited), timeout)
         except asyncio.TimeoutError:
             return None
         return normalize_exit_code(code)

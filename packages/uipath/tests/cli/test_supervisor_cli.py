@@ -193,7 +193,7 @@ class _Calls:
         self.supervisor: list[SupervisorConfig] = []
         self.classic: list[tuple[Any, ...]] = []
         self.worker: list[tuple[str, int | None]] = []
-        self.template: list[tuple[int, str | None]] = []
+        self.template: list[tuple[int, str | None, int | None]] = []
         self.preload = 0
         self.runtime_initialised = 0
 
@@ -222,8 +222,10 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
 
     monkeypatch.setattr(_worker, "run_worker", run_worker)
 
-    def run_template(control_fd: int, output_socket: str | None) -> None:
-        recorded.template.append((control_fd, output_socket))
+    def run_template(
+        control_fd: int, output_socket: str | None, parent_pid: int | None
+    ) -> None:
+        recorded.template.append((control_fd, output_socket, parent_pid))
 
     monkeypatch.setattr(_template, "run_template", run_template)
     monkeypatch.setattr(cli_server, "_fork_template_supported", lambda: True)
@@ -454,12 +456,22 @@ def test_a_worker_with_the_supervisor_flag_is_a_usage_error(calls: _Calls) -> No
 
 
 def test_the_fork_template_option_runs_the_template(calls: _Calls) -> None:
-    result = invoke(["--fork-template", "--control-fd", "7", "--output-socket", "/s"])
+    result = invoke(
+        [
+            "--fork-template",
+            "--control-fd",
+            "7",
+            "--output-socket",
+            "/s",
+            "--parent-pid",
+            "4242",
+        ]
+    )
     bare = invoke(["--fork-template", "--control-fd", "8"])
 
     assert (result.exit_code, bare.exit_code) == (0, 0)
-    assert calls.template == [(7, "/s"), (8, None)]
-    assert calls.runtime_initialised == 2
+    assert calls.template == [(7, "/s", 4242), (8, None, None)]
+    assert calls.runtime_initialised == 0
     assert calls.preload == 0
     assert calls.supervisor == []
     assert calls.classic == []
@@ -475,7 +487,7 @@ def test_the_fork_template_ignores_the_supervisor_environment_switch(
     )
 
     assert result.exit_code == 0, result.output
-    assert calls.template == [(7, None)]
+    assert calls.template == [(7, None, None)]
     assert calls.supervisor == []
     assert calls.classic == []
 

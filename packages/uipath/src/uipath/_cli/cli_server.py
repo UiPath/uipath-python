@@ -280,8 +280,7 @@ def server(
             raise click.UsageError("--fork-template is supported on Linux only")
         from ._supervisor._template import run_template
 
-        _ensure_runtime_initialized()
-        run_template(control_fd, output_socket)
+        run_template(control_fd, output_socket, parent_pid)
         return
     if worker:
         if switched_on_by_flag:

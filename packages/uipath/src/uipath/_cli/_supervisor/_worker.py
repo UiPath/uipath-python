@@ -27,10 +27,10 @@ WORKER_MODULES = (
 
 @contextmanager
 def watch_parent_during_preload(parent_pid: int | None) -> Iterator[None]:
-    """Cover Linux spawn startup before the IPC parent monitor can run.
+    """Cover a Linux worker or template until it can monitor its supervisor.
 
-    Only the freshly spawned worker uses this. Once it starts serving, the
-    disconnect handler needs to shut down the whole group, including helpers.
+    Restore the previous signal before serving so the disconnect handler can
+    shut down the whole group, including helpers.
     """
     if sys.platform != "linux" or parent_pid is None:
         yield

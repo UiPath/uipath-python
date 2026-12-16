@@ -20,7 +20,12 @@ from typing import Any
 
 from ._linux_proc import parse_start_ticks, read_stat
 from ._process_tree import normalize_exit_code
-from ._worker import WORKER_MODULES, import_worker_modules, run_worker
+from ._worker import (
+    WORKER_MODULES,
+    import_worker_modules,
+    run_worker,
+    watch_parent_during_preload,
+)
 
 NOT_FORK_SAFE_GROUP = "uipath.preload.not_fork_safe"
 NOT_FORK_SAFE_ENV = "UIPATH_SERVER_NOT_FORK_SAFE_MODULES"
@@ -184,7 +189,9 @@ def _fork_worker(
     )
 
 
-def run_template(control_fd: int, output_socket: str | None) -> None:
+def run_template(
+    control_fd: int, output_socket: str | None, parent_pid: int | None = None
+) -> None:
     """Preload, report readiness, then fork a worker for each request on ``control_fd``.
 
     Args:
@@ -192,17 +199,25 @@ def run_template(control_fd: int, output_socket: str | None) -> None:
             closes.
         output_socket: The hub's output socket that forked workers send their output
             to; None leaves their output where it is.
+        parent_pid: Supervisor to watch until the control socket is served.
     """
     if sys.platform != "linux":
         raise RuntimeError("The fork template runs on Linux only")
-    control = socket.socket(fileno=control_fd)
-    started = time.perf_counter()
-    excluded_loaded = _preload()
-    preload_seconds = round(time.perf_counter() - started, 2)
-    try:
-        _serve(control, control_fd, output_socket, preload_seconds, excluded_loaded)
-    except ConnectionError:
-        return
+    with socket.socket(fileno=control_fd) as control:
+        # pass_fds made this inheritable for the launch. Keep it out of helpers
+        # started by runtime initialization and preload providers.
+        control.set_inheritable(False)
+        with watch_parent_during_preload(parent_pid):
+            from uipath._cli import _ensure_runtime_initialized
+
+            _ensure_runtime_initialized()
+            started = time.perf_counter()
+            excluded_loaded = _preload()
+            preload_seconds = round(time.perf_counter() - started, 2)
+        try:
+            _serve(control, control_fd, output_socket, preload_seconds, excluded_loaded)
+        except ConnectionError:
+            return
 
 
 def _preload() -> list[str]:
