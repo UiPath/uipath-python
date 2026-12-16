@@ -164,7 +164,7 @@ def _inject_trace_context(headers: dict[str, str]) -> None:
 
 
 class BaseService:
-    max_retry_after_delay: float = _MAX_RETRY_AFTER_DELAY
+    _max_retry_after_delay: float = _MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self, config: UiPathApiConfig, execution_context: UiPathExecutionContext

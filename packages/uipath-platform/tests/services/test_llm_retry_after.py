@@ -1,8 +1,11 @@
+import re
+
 import pytest
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.chat import UiPathLlmChatService, UiPathOpenAIService
+from uipath.platform.chat._model_capabilities import _reset_cache
 from uipath.platform.common._base_service import BaseService
 from uipath.platform.orchestrator import AssetsService
 
@@ -26,6 +29,13 @@ def sync_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     sleeps: list[float] = []
     monkeypatch.setattr(f"{_BASE_SERVICE}.request.retry.sleep", sleeps.append)
     return sleeps
+
+
+@pytest.fixture
+def clean_discovery_cache():
+    _reset_cache()
+    yield
+    _reset_cache()
 
 
 def _rate_limited_then_ok(httpx_mock: HTTPXMock, retry_after: str) -> None:
@@ -92,3 +102,46 @@ async def test_other_services_still_cap_retry_after_at_120_seconds(
     await service.request_async("GET", "/assets")
 
     assert async_sleeps == [120.0]
+
+
+async def test_chat_completions_waits_retry_after_up_to_600_seconds(
+    config: UiPathApiConfig,
+    execution_context: UiPathExecutionContext,
+    httpx_mock: HTTPXMock,
+    async_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    clean_discovery_cache: None,
+):
+    monkeypatch.setenv("UIPATH_LLM_SERVICE", "agenthub")
+    completions = re.compile(r".*/llm/api/chat/completions.*")
+    httpx_mock.add_response(
+        url=re.compile(r".*/llm/api/discovery.*"), json=[], is_optional=True
+    )
+    httpx_mock.add_response(
+        url=completions, status_code=429, headers={"retry-after": "600"}
+    )
+    httpx_mock.add_response(
+        url=completions,
+        json={
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 1234567890,
+            "model": "gpt-4.1-2025-04-14",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hello"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+    service = UiPathLlmChatService(config=config, execution_context=execution_context)
+
+    result = await service.chat_completions(
+        messages=[{"role": "user", "content": "Hi"}], model="gpt-4.1-2025-04-14"
+    )
+
+    assert result.choices[0].message.content == "Hello"
+    assert async_sleeps == [600.0]

@@ -29,7 +29,6 @@ from ..common._config import UiPathApiConfig
 from ..common._endpoints_manager import EndpointManager
 from ..common._execution_context import UiPathExecutionContext
 from ..common._models import Endpoint
-from ..common.retry import LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 from ._model_capabilities import should_skip_temperature
 from .llm_gateway import (
     ChatCompletion,
@@ -49,6 +48,8 @@ NORMALIZED_API_VERSION = (
 
 DEFAULT_REQUESTING_PRODUCT = "uipath-python-sdk"
 DEFAULT_REQUESTING_FEATURE = "llm-call"
+
+_LLM_GATEWAY_MAX_RETRY_AFTER_DELAY: float = 600.0
 
 # Models that only accept function tools with a specific reasoning effort (keyed by
 # lowercase model name). gpt-5.6-terra requires reasoning_effort "none" when tools
@@ -171,7 +172,7 @@ class UiPathOpenAIService(BaseService):
     API format and is suitable for applications that need direct OpenAI API compatibility.
     """
 
-    max_retry_after_delay = LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
+    _max_retry_after_delay = _LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,
@@ -396,7 +397,7 @@ class UiPathLlmChatService(BaseService):
     providers and includes enhanced features for enterprise use cases.
     """
 
-    max_retry_after_delay = LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
+    _max_retry_after_delay = _LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,
