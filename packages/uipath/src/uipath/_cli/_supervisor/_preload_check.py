@@ -582,6 +582,16 @@ def _measure(stage_fd: int) -> PreloadReport:
     )
 
 
+def _write_report(fd: int, payload: dict[str, Any]) -> None:
+    # The parent owns the temporary file. Only write to its inherited descriptor.
+    remaining = memoryview(json.dumps(payload).encode("utf-8"))
+    while remaining:
+        written = os.write(fd, remaining)
+        if not written:
+            raise OSError("no progress writing the preload report")
+        remaining = remaining[written:]
+
+
 def main(report_fd: int, stage_fd: int) -> int:
     """Measure the preload in this process and write the report as JSON.
 
@@ -594,15 +604,17 @@ def main(report_fd: int, stage_fd: int) -> int:
     """
     os.set_inheritable(report_fd, False)
     os.set_inheritable(stage_fd, False)
-    with os.fdopen(report_fd, "w", encoding="utf-8") as output:
+    try:
         try:
             report = _measure(stage_fd)
         except Exception as raised:
-            json.dump({"failure": str(raised)}, output)
+            _write_report(report_fd, {"failure": str(raised)})
             traceback.print_exception(raised)
             return 1
-        json.dump(dataclasses.asdict(report), output)
-    return 0
+        _write_report(report_fd, dataclasses.asdict(report))
+        return 0
+    finally:
+        os.close(report_fd)
 
 
 if __name__ == "__main__":

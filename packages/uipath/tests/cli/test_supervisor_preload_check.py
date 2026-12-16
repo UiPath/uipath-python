@@ -795,6 +795,27 @@ def test_diagnostic_limit_includes_a_truncation_notice(
     assert capsys.readouterr().err == "1234\n[preload diagnostics truncated]\n"
 
 
+def test_report_survives_short_writes(tmp_path: Path) -> None:
+    payload = {"failure": "a preload failed in caffè"}
+    with (tmp_path / "report").open("w+b") as output:
+        with patch.object(_preload_check, "os", wraps=os) as system:
+            system.write.side_effect = lambda fd, data: os.write(fd, data[:3])
+            _preload_check._write_report(output.fileno(), payload)
+        output.seek(0)
+        assert json.load(output) == payload
+
+
+def test_stalled_report_write_fails_and_closes_the_descriptor() -> None:
+    with (
+        patch.object(_preload_check, "_measure", return_value=clean_report()),
+        patch.object(_preload_check, "os") as system,
+    ):
+        system.write.return_value = 0
+        with pytest.raises(OSError, match="no progress writing the preload report"):
+            _preload_check.main(report_fd=10, stage_fd=11)
+        system.close.assert_called_once_with(10)
+
+
 def test_probe_inherits_the_template_interpreter_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
