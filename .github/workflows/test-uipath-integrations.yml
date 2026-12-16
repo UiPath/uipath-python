@@ -114,6 +114,12 @@ jobs:
           PYBIN=$(command -v python || command -v python3)
           "$PYBIN" "$GITHUB_WORKSPACE/_scripts/.github/scripts/write_uv_overrides.py"
 
+      - name: Apply local wheel overrides to the package project
+        shell: bash
+        env:
+          UV_PROJECT_MANIFEST: uipath-integrations-python/packages/${{ matrix.package }}/pyproject.toml
+        run: uv run --no-project --with tomlkit==0.13.3 python "$GITHUB_WORKSPACE/_scripts/.github/scripts/apply_uv_project_overrides.py" "$GITHUB_WORKSPACE/$UV_PROJECT_MANIFEST"
+
       - name: Install dependencies and run tests
         shell: bash
         working-directory: uipath-integrations-python/packages/${{ matrix.package }}
@@ -217,6 +223,16 @@ jobs:
         run: |
           PYBIN=$(command -v python || command -v python3)
           "$PYBIN" "$GITHUB_WORKSPACE/_scripts/.github/scripts/write_uv_overrides.py"
+
+      - name: Apply local wheel overrides to both projects
+        shell: bash
+        env:
+          UV_PACKAGE_MANIFEST: uipath-integrations-python/packages/${{ matrix.package }}/pyproject.toml
+          UV_TESTCASE_MANIFEST: uipath-integrations-python/packages/${{ matrix.package }}/testcases/${{ matrix.testcase }}/pyproject.toml
+        run: |
+          script="$GITHUB_WORKSPACE/_scripts/.github/scripts/apply_uv_project_overrides.py"
+          uv run --no-project --with tomlkit==0.13.3 python "$script" "$GITHUB_WORKSPACE/$UV_PACKAGE_MANIFEST"
+          uv run --no-project --with tomlkit==0.13.3 python "$script" "$GITHUB_WORKSPACE/$UV_TESTCASE_MANIFEST"
 
       - name: Install dependencies
         working-directory: uipath-integrations-python/packages/${{ matrix.package }}
