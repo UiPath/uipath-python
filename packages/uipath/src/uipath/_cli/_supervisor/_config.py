@@ -42,6 +42,11 @@ def _number(
         raise ValueError(f"{name} must be a number, got {raw!r}") from None
 
 
+def _configured_tmpdir(value: str | None) -> str | None:
+    # Leave the default directory to the pipe transport when TMPDIR is unset.
+    return os.path.realpath(value) if value else None
+
+
 def take_worker_environment(
     environ: MutableMapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -58,21 +63,20 @@ def take_worker_environment(
         removed and not returned.
 
     Raises:
-        ValueError: When worker and supervisor would use different pipe directories.
+        ValueError: When a POSIX worker overrides the supervisor's TMPDIR setting.
     """
     env = os.environ if environ is None else environ
-    # On POSIX both ends of a named pipe use TMPDIR (or /tmp). The supervisor
-    # also uses it to remove the socket after a worker exits.
+    # On POSIX, the listener, client and socket cleanup must share one TMPDIR.
     worker_tmpdir = env.get(f"{WORKER_ENV_PREFIX}TMPDIR")
-    if sys.platform != "win32" and worker_tmpdir is not None:
-        supervisor_tmpdir = env.get("TMPDIR") or "/tmp"
-        if os.path.realpath(worker_tmpdir or "/tmp") != os.path.realpath(
-            supervisor_tmpdir
-        ):
-            raise ValueError(
-                f"{WORKER_ENV_PREFIX}TMPDIR must match TMPDIR on POSIX. "
-                "Set TMPDIR on the supervisor so both ends use the same pipe directory."
-            )
+    if (
+        sys.platform != "win32"
+        and worker_tmpdir is not None
+        and _configured_tmpdir(worker_tmpdir) != _configured_tmpdir(env.get("TMPDIR"))
+    ):
+        raise ValueError(
+            f"{WORKER_ENV_PREFIX}TMPDIR must match TMPDIR on POSIX. "
+            "Set TMPDIR on the supervisor so both ends use the same pipe directory."
+        )
     taken: dict[str, str] = {}
     for key in [key for key in env if key.startswith(WORKER_ENV_PREFIX)]:
         value = env.pop(key)

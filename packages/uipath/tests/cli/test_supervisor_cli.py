@@ -305,10 +305,20 @@ def test_the_supervisor_command_takes_the_worker_environment(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes live under TMPDIR")
-def test_a_conflicting_worker_tmpdir_is_rejected_before_startup(calls: _Calls) -> None:
+@pytest.mark.parametrize(
+    ("parent", "worker"),
+    [("parent", "worker"), (None, "worker"), ("parent", ""), ("", "worker")],
+)
+def test_a_conflicting_worker_tmpdir_is_rejected_before_startup(
+    calls: _Calls, monkeypatch: pytest.MonkeyPatch, parent: str | None, worker: str
+) -> None:
+    if parent is None:
+        monkeypatch.delenv("TMPDIR", raising=False)
+    else:
+        monkeypatch.setenv("TMPDIR", parent)
     result = invoke(
         ["--supervisor", "--ipc-pipe", "p"],
-        env={"TMPDIR": "/tmp", "UIPATH_SERVER_WORKER_ENV_TMPDIR": "/tmp/worker"},
+        env={"UIPATH_SERVER_WORKER_ENV_TMPDIR": worker},
     )
 
     assert result.exit_code == 2
@@ -316,14 +326,23 @@ def test_a_conflicting_worker_tmpdir_is_rejected_before_startup(calls: _Calls) -
     assert calls.supervisor == []
 
 
+def test_an_empty_worker_tmpdir_keeps_the_transport_default() -> None:
+    env = {"UIPATH_SERVER_WORKER_ENV_TMPDIR": ""}
+    assert take_worker_environment(env) == {"TMPDIR": ""}
+
+
 def test_the_worker_can_share_the_supervisors_tmpdir(calls: _Calls) -> None:
+    directory = os.getcwd()
     result = invoke(
         ["--supervisor", "--ipc-pipe", "p"],
-        env={"TMPDIR": "/tmp", "UIPATH_SERVER_WORKER_ENV_TMPDIR": "/tmp/"},
+        env={
+            "TMPDIR": directory,
+            "UIPATH_SERVER_WORKER_ENV_TMPDIR": directory + os.sep,
+        },
     )
 
     assert result.exit_code == 0, result.output
-    assert calls.supervisor[0].worker_environment == {"TMPDIR": "/tmp/"}
+    assert calls.supervisor[0].worker_environment == {"TMPDIR": directory + os.sep}
 
 
 def test_the_supervisor_mode_does_not_preload(calls: _Calls) -> None:
