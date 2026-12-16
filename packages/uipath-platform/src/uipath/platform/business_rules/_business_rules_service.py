@@ -1498,7 +1498,7 @@ class BusinessRulesService(FolderContext, BaseService):
         )
         return BusinessRuleEvaluationJob.model_validate(response.json())
 
-    def list_evaluation_job_results(
+    def inline_evaluation_job_results(
         self,
         job_id: str,
         *,
@@ -1538,7 +1538,7 @@ class BusinessRulesService(FolderContext, BaseService):
 
             token = None
             while True:
-                page = client.business_rules.list_evaluation_job_results(
+                page = client.business_rules.inline_evaluation_job_results(
                     job.job_id, continuation_token=token
                 )
                 for line in page.items:
@@ -1557,7 +1557,7 @@ class BusinessRulesService(FolderContext, BaseService):
         )
         return _to_results_page(response.json())
 
-    async def list_evaluation_job_results_async(
+    async def inline_evaluation_job_results_async(
         self,
         job_id: str,
         *,
@@ -1566,7 +1566,7 @@ class BusinessRulesService(FolderContext, BaseService):
     ) -> PagedResult[BusinessRuleJobResultLine]:
         """Asynchronously list one page of an inline job's result lines.
 
-        See ``list_evaluation_job_results()`` for the arguments.
+        See ``inline_evaluation_job_results()`` for the arguments.
         """
         response = await self.request_async(
             "GET",

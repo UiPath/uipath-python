@@ -3497,7 +3497,7 @@ class TestListEvaluationJobResults:
         page = await _call(
             mode,
             service,
-            "list_evaluation_job_results",
+            "inline_evaluation_job_results",
             JOB_ID,
             limit=2,
             continuation_token="bzoy",
@@ -3524,7 +3524,7 @@ class TestListEvaluationJobResults:
             json={"items": [_result_line(0)], "next": None},
         )
 
-        page = service.list_evaluation_job_results(JOB_ID)
+        page = service.inline_evaluation_job_results(JOB_ID)
 
         assert page.continuation_token is None
         assert page.has_more is False
@@ -3545,7 +3545,7 @@ class TestListEvaluationJobResults:
         )
 
         with pytest.raises(EnrichedException) as excinfo:
-            await _call(mode, service, "list_evaluation_job_results", JOB_ID)
+            await _call(mode, service, "inline_evaluation_job_results", JOB_ID)
 
         assert excinfo.value.status_code == 409
 
@@ -3554,7 +3554,7 @@ class TestListEvaluationJobResults:
         self, httpx_mock: HTTPXMock, service: BusinessRulesService, mode: str
     ) -> None:
         with pytest.raises(ValueError, match="limit"):
-            await _call(mode, service, "list_evaluation_job_results", JOB_ID, limit=0)
+            await _call(mode, service, "inline_evaluation_job_results", JOB_ID, limit=0)
 
         assert httpx_mock.get_requests() == []
 
@@ -3570,7 +3570,7 @@ class TestListEvaluationJobResults:
             json={"items": [], "next": None},
         )
 
-        service.list_evaluation_job_results(JOB_ID, continuation_token="  ")
+        service.inline_evaluation_job_results(JOB_ID, continuation_token="  ")
 
         request = httpx_mock.get_request()
         assert request is not None
@@ -3591,7 +3591,7 @@ class TestListEvaluationJobResults:
             },
         )
 
-        page = service.list_evaluation_job_results(JOB_ID)
+        page = service.inline_evaluation_job_results(JOB_ID)
 
         assert page.continuation_token == "bzox"
 
@@ -3610,4 +3610,4 @@ class TestListEvaluationJobResults:
         )
 
         with pytest.raises(ValueError, match="carries no cursor"):
-            await _call(mode, service, "list_evaluation_job_results", JOB_ID)
+            await _call(mode, service, "inline_evaluation_job_results", JOB_ID)
