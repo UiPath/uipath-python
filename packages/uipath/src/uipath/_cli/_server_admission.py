@@ -10,7 +10,10 @@ from ._server_contract import (
 )
 from ._server_job_settings import identity_variable_error
 
-__all__ = ["Admission"]
+__all__ = ["Admission", "WORKER_START_FAILED"]
+
+# Only on the private worker connection. The supervisor returns "failed" to clients.
+WORKER_START_FAILED = "worker_start_failed"
 
 
 def _pair(organization: str | None, tenant: str | None) -> str:
@@ -55,7 +58,7 @@ class Admission:
 
         Args:
             request: The request to check.
-            pending: Jobs reserving their tenant while they wait for a worker.
+            pending: Jobs reserving their tenant until their worker outcome is known.
 
         Returns:
             The result to send back when the request is refused, else None.

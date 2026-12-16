@@ -1,8 +1,6 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
-from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -14,7 +12,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     settle,
     until,
 )
-from uipath._cli._server_admission import Admission
+from uipath._cli._server_admission import WORKER_START_FAILED, Admission
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,
     PythonJobSettings,
@@ -1135,59 +1133,53 @@ async def test_pending_acquisition_reserves_the_tenant_only_until_it_ends(
     assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
 
 
-async def test_bad_directory_takes_no_worker_or_tenant_pin(
-    source: FakeSource, tmp_path: Path
+async def test_only_a_confirmed_start_failure_releases_the_tenant(
+    service: SupervisorService, source: FakeSource
 ) -> None:
-    service = SupervisorService(source, max_jobs=1)
-    invalid = typed_request("a", "t1")
-    invalid.workingDirectory = str(tmp_path / "file")
-    Path(invalid.workingDirectory).touch()
-    result = await asyncio.wait_for(service.RunJob(invalid), WAIT)
-    assert (result.exitCode, result.reason) == (1, "failed")
-    assert result.error and "working directory" in result.error
-    assert source.acquire_count == 0
-    assert await running_jobs(service) == 0
-
-    valid = typed_request("b", "t2")
-    valid.workingDirectory = str(tmp_path)
-    run = asyncio.create_task(service.RunJob(valid))
+    first = typed_request("a", "t1")
+    first.workingDirectory = "relative"
+    run = asyncio.create_task(service.RunJob(first))
     worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    assert (await service.RunJob(typed_request("b", "t2"))).reason == "tenant_mismatch"
+
+    error = "Cannot change to working directory"
+    worker.proxy.finish(1, error, WORKER_START_FAILED)
+    result = await outcome(run)
+    assert (result.exitCode, result.error, result.reason) == (1, error, "failed")
+    assert source.released == [(worker, False)]
+
+    retry = asyncio.create_task(service.RunJob(typed_request("b", "t2")))
+    second = await asyncio.wait_for(source.handed_out.get(), WAIT)
     # A command that actually ran can fail with the same message.
-    worker.proxy.finish(1, "Cannot change to working directory")
-    assert (await outcome(run)).reason == "failed"
+    second.proxy.finish(1, error)
+    assert (await outcome(retry)).reason == "failed"
     assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
 
 
-async def test_stop_during_directory_check_releases_only_the_reservation(
-    source: FakeSource, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+async def test_a_lost_worker_reply_keeps_the_tenant(
+    service: SupervisorService, source: FakeSource
 ) -> None:
-    entered = asyncio.Event()
-    release = Event()
-    loop = asyncio.get_running_loop()
-
-    def wait_for_directory(directory: str) -> bool:
-        loop.call_soon_threadsafe(entered.set)
-        return release.wait(WAIT)
-
-    monkeypatch.setattr(_service, "_can_enter", wait_for_directory)
-    service = SupervisorService(source, max_jobs=2)
-    first = typed_request("a", "t1")
-    first.workingDirectory = str(tmp_path)
-    other = typed_request("b", "t2")
-    run = asyncio.create_task(service.RunJob(first))
-    try:
-        await asyncio.wait_for(entered.wait(), WAIT)
-        assert (await service.RunJob(other)).reason == "tenant_mismatch"
-        assert await service.StopJob(stop("a"))
-        assert (await outcome(run)).reason == "stopped"
-        assert source.acquire_count == 0
-    finally:
-        release.set()
-
-    retry = asyncio.create_task(service.RunJob(other))
+    run = asyncio.create_task(service.RunJob(typed_request("a", "t1")))
     worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    worker.proxy.run_error = RuntimeError("lost reply")
     worker.proxy.finish()
-    assert (await outcome(retry)).reason == "completed"
+    assert (await outcome(run)).reason == "failed"
+    assert (await service.RunJob(typed_request("b", "t2"))).reason == "tenant_mismatch"
+
+
+async def test_one_start_failure_cannot_release_another_jobs_tenant(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    a = asyncio.create_task(service.RunJob(typed_request("a", "t1")))
+    first = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    b = asyncio.create_task(service.RunJob(typed_request("b", "t1")))
+    second = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    second.proxy.finish()
+    assert (await outcome(b)).reason == "completed"
+    first.proxy.finish(1, "bad directory", WORKER_START_FAILED)
+    assert (await outcome(a)).reason == "failed"
+    assert (await service.RunJob(typed_request("c", "t2"))).reason == "tenant_mismatch"
 
 
 async def test_a_refused_job_takes_no_worker_and_no_slot(

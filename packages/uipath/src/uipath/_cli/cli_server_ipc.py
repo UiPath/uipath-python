@@ -1,7 +1,7 @@
 import asyncio
 from typing import Any
 
-from ._server_admission import Admission
+from ._server_admission import WORKER_START_FAILED, Admission
 from ._server_contract import (
     Capability,
     IPythonRuntimeServer,
@@ -50,14 +50,19 @@ def _job_result(
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
-    def __init__(self, admission: Admission | None = None) -> None:
+    def __init__(
+        self, admission: Admission | None = None, *, report_start_failure: bool = False
+    ) -> None:
         """Create the service and resolve the runtime version it reports.
 
         Args:
             admission: The check applied to every request; by default one for
                 the runtime version resolved here.
+            report_start_failure: Tell the supervisor when a command failed before
+                it started. Only enabled on the private worker connection.
         """
         self._admission = admission or Admission(runtime_version())
+        self._report_start_failure = report_start_failure
         self._pending: dict[object, PythonServerRunRequest] = {}
         self.runtime_version = self._admission.runtime_version
 
@@ -160,7 +165,11 @@ class PythonRuntimeService(IPythonRuntimeServer):
         def reserve() -> None:
             self._pending[reservation] = request
 
+        started = False
+
         def start() -> None:
+            nonlocal started
+            started = True
             self._admission.admit(request)
             if on_run_start is not None:
                 on_run_start()
@@ -185,6 +194,8 @@ class PythonRuntimeService(IPythonRuntimeServer):
             if handler is not None:
                 await handler.aflush_pending()
 
+        if self._report_start_failure and not started and result["ExitCode"] == 1:
+            return PythonServerRunJobResult(1, result["Error"], WORKER_START_FAILED)
         return _job_result(
             result["ExitCode"], result["Error"], stopped=bool(result.get("Stopped"))
         )

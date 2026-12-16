@@ -5,12 +5,10 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from os import X_OK, access
-from os.path import isdir
 from typing import Any, Protocol
 
 from uipath._cli._job_api import IPythonJobApi, is_wire_job_key
-from uipath._cli._server_admission import Admission
+from uipath._cli._server_admission import WORKER_START_FAILED, Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
@@ -70,10 +68,6 @@ class WorkerSource(Protocol):
         ...
 
 
-def _can_enter(directory: str) -> bool:
-    return isdir(directory) and access(directory, X_OK)
-
-
 def _table_key(request: PythonServerRunRequest | PythonServerStopJobRequest) -> _JobKey:
     return (canonical_job_key(request.jobKey), request.resumeVersion)
 
@@ -93,6 +87,7 @@ class _Job:
     worker: Worker | None = None
     acquiring: "asyncio.Future[Worker] | None" = None
     call: "asyncio.Future[PythonServerRunJobResult] | None" = None
+    refused_before_start: bool = False
     stop_requested: bool = False
     killed: bool = False
     exit_unconfirmed: bool = False
@@ -205,7 +200,7 @@ class SupervisorService(IPythonRuntimeServer):
             return malformed
         refusal = self._admission.refusal(
             request,
-            pending=(job.request for job in self._jobs.values() if job.call is None),
+            pending=(job.request for job in self._jobs.values()),
         )
         if refusal is not None:
             logger.warning(
@@ -310,22 +305,8 @@ class SupervisorService(IPythonRuntimeServer):
         expiry = self._early_stops.pop(key, None)
         return expiry is not None and expiry > time.monotonic()
 
-    async def _prepare_worker(self, request: PythonServerRunRequest) -> Worker:
-        # Check while the reservation is still cancellable. Never change the
-        # supervisor's cwd or undo a tenant pin based on a worker's error text.
-        directory = request.workingDirectory
-        if (
-            request.job is not None
-            and request.job.tenantId
-            and isinstance(directory, str)
-            and directory
-            and not await asyncio.to_thread(_can_enter, directory)
-        ):
-            raise ValueError("Cannot change to working directory")
-        return await self._source.acquire()
-
     async def _acquire(self, job: _Job, name: str) -> Worker | PythonServerRunJobResult:
-        pending = asyncio.ensure_future(self._prepare_worker(job.request))
+        pending = asyncio.ensure_future(self._source.acquire())
         job.acquiring = pending
         try:
             await asyncio.wait({pending})
@@ -364,7 +345,6 @@ class SupervisorService(IPythonRuntimeServer):
         job.call = call
         # A detached client can leave a late exception on the worker RPC.
         call.add_done_callback(_read_outcome)
-        self._admission.admit(job.request)
         await asyncio.wait({call})
         result, clean = await self._outcome(job, worker, call, name)
         if job.killed:
@@ -388,6 +368,11 @@ class SupervisorService(IPythonRuntimeServer):
         )
         if error is None:
             reported = call.result()
+            if reported.reason == WORKER_START_FAILED and reported.exitCode == 1:
+                job.refused_before_start = True
+                return PythonServerRunJobResult(
+                    1, reported.error, JobEndReason.FAILED
+                ), False
             reason = reported.reason or reason_for_exit_code(
                 reported.exitCode, stopped=None
             )
@@ -470,6 +455,10 @@ class SupervisorService(IPythonRuntimeServer):
 
     def _finish(self, job: _Job, clean: bool) -> None:
         if self._jobs.get(job.table_key) is job:
+            # Until now the table reserved this identity. A lost response or a
+            # killed worker cannot prove that the command never started.
+            if job.call is not None and not job.refused_before_start:
+                self._admission.admit(job.request)
             del self._jobs[job.table_key]
         worker = job.worker
         if worker is not None and not job.released:
