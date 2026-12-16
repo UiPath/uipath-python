@@ -25,6 +25,8 @@ from importlib.util import find_spec
 from types import FrameType
 from typing import Any, Callable
 
+from uipath._cli._server_contract import RUNTIME_VERSION_ENV, runtime_version
+
 from ._config import take_worker_environment
 from ._linux_proc import read_stat, stat_fields
 from ._process_tree import interpreter_options
@@ -159,8 +161,10 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
 
 
 def _check_in_child(timeout: float) -> PreloadReport:
+    version = runtime_version()
     environ = dict(os.environ)
     environ.update(take_worker_environment(environ))
+    environ[RUNTIME_VERSION_ENV] = version
     env = template_environment(environ)
     with tempfile.TemporaryFile() as report, tempfile.NamedTemporaryFile() as output:
         report_fd = report.fileno()
@@ -172,6 +176,7 @@ def _check_in_child(timeout: float) -> PreloadReport:
                     "-m",
                     __name__,
                     str(report_fd),
+                    version,
                 ],
                 env=env,
                 pass_fds=(report_fd,),
@@ -293,6 +298,7 @@ class _Recorder:
     def __init__(self) -> None:
         self.findings: list[ModuleFinding] = []
         self.current: str | None = None
+        self.sigchld_source: str | None = None
         self.sources: dict[str, list[str]] = {}
         stdlib = {sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib")}
         self._stdlib = tuple(os.path.normcase(path) for path in stdlib if path)
@@ -300,8 +306,9 @@ class _Recorder:
     @contextmanager
     def measure(self, name: str, *, optional: bool = False) -> Iterator[None]:
         """Record the resources added by one stage of template startup."""
-        from ._template import _native_thread_count, _open_sockets
+        from ._template import _native_thread_count, _open_sockets, can_reap_workers
 
+        could_reap = can_reap_workers()
         threads, sockets = _native_thread_count(), _open_sockets(-1)
         children, megabytes = _child_process_count(), _resident_megabytes()
         imported, error = True, None
@@ -318,6 +325,8 @@ class _Recorder:
         finally:
             seconds = time.perf_counter() - started
             self.current = None
+        if could_reap and not can_reap_workers():
+            self.sigchld_source = name
         self.findings.append(
             ModuleFinding(
                 module=name,
@@ -442,7 +451,10 @@ def _fork_works() -> bool:
 
 
 def _problems(
-    blockers: list[ForkBlocker], findings: list[ModuleFinding], fork_ok: bool | None
+    blockers: list[ForkBlocker],
+    findings: list[ModuleFinding],
+    fork_ok: bool | None,
+    sigchld_source: str | None = None,
 ) -> list[str]:
     added_threads = ", ".join(f.module for f in findings if f.threads_added > 0)
     added_sockets = ", ".join(f.module for f in findings if f.sockets_added > 0)
@@ -455,6 +467,8 @@ def _problems(
         named = "; ".join(part for part in culprits if part)
         if blocker.kind == "threads_and_sockets" and named:
             problems.append(f"{blocker.message} ({named})")
+        elif blocker.kind == "sigchld" and sigchld_source:
+            problems.append(f"{blocker.message} (changed by {sigchld_source})")
         else:
             problems.append(blocker.message)
     if fork_ok is False:
@@ -512,15 +526,20 @@ def _measure() -> PreloadReport:
         excluded_loaded=excluded_loaded,
         fork_ok=fork_ok,
         modules=recorder.findings,
-        problems=_problems(blockers, recorder.findings, fork_ok),
+        problems=_problems(
+            blockers, recorder.findings, fork_ok, recorder.sigchld_source
+        ),
     )
 
 
-def main(report_fd: int) -> None:
+def main(report_fd: int) -> int:
     """Measure the preload in this process and write the report as JSON.
 
     Args:
         report_fd: Temporary file descriptor inherited from the parent.
+
+    Returns:
+        The exit status for the measuring child.
     """
     os.set_inheritable(report_fd, False)
     with os.fdopen(report_fd, "w", encoding="utf-8") as output:
@@ -529,9 +548,22 @@ def main(report_fd: int) -> None:
         except Exception as raised:
             json.dump({"failure": str(raised)}, output)
             traceback.print_exception(raised)
-            sys.exit(1)
+            return 1
         json.dump(dataclasses.asdict(report), output)
+    return 0
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    # The CLI reloads .env on import. Match --runtime-version on the template.
+    os.environ[RUNTIME_VERSION_ENV] = sys.argv[2]
+    status = main(int(sys.argv[1]))
+    # The report is closed. A non-daemon thread left by a preload must not
+    # keep the parent waiting for interpreter shutdown and hide that report.
+    if any(
+        t is not threading.current_thread() and not t.daemon
+        for t in threading.enumerate()
+    ):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(status)
+    sys.exit(status)

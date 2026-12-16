@@ -234,7 +234,59 @@ def test_preload_that_changes_sigchld_blocks_the_trial_fork(tmp_path: Path) -> N
     assert code == 1
     assert report["fork_safe"] is False
     assert report["fork_ok"] is None
-    assert any("SIGCHLD" in problem for problem in report["problems"])
+    assert any(
+        "SIGCHLD" in problem and "pc_sigchld" in problem
+        for problem in report["problems"]
+    )
+
+
+@linux_only
+@pytest.mark.timeout(60)
+def test_a_non_daemon_thread_cannot_hide_the_completed_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = THREAD_MODULE.replace("daemon=True", "daemon=False")
+    directory = module_directory(tmp_path, pc_non_daemon=source)
+    preload(directory, "pc_non_daemon")
+    monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
+    monkeypatch.chdir(tmp_path)
+
+    report = check_preload(timeout=20)
+
+    assert report.fork_safe is False
+    assert report.fork_ok is None
+    assert any("pc_non_daemon" in problem for problem in report.problems)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+def test_preload_uses_the_runtime_label_resolved_by_the_supervisor(
+    tmp_path: Path,
+) -> None:
+    directory = module_directory(
+        tmp_path,
+        pc_version=(
+            "import os\n"
+            "if os.environ['UIPATH_SERVER_RUNTIME_VERSION'] != 'runtime-from-cli':\n"
+            "    raise RuntimeError('wrong runtime label')\n"
+        ),
+    )
+    preload(directory, "pc_version")
+    (tmp_path / ".env").write_text("UIPATH_SERVER_RUNTIME_VERSION=from-dotenv\n")
+
+    done = run_check(
+        tmp_path,
+        {
+            "PYTHONPATH": python_path_with(directory),
+            "UIPATH_SERVER_WORKER_ENV_UIPATH_SERVER_RUNTIME_VERSION": "worker",
+        },
+        "--runtime-version",
+        "runtime-from-cli",
+        "--json",
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert finding_of(json.loads(done.stdout), "pc_version")["imported"] is True
 
 
 @linux_only
