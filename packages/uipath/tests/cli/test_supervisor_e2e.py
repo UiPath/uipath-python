@@ -685,6 +685,35 @@ async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime
     assert after.runningJobs == 0
 
 
+@pytest.mark.timeout(120)
+async def test_resume_uses_the_advertised_runtime_despite_a_launch_directory_dotenv(
+    project: Path, worker_model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("UIPATH_SERVER_RUNTIME_VERSION=from-file\n")
+    monkeypatch.chdir(tmp_path)
+    with running_supervisor(
+        max_jobs=1,
+        spares=1,
+        env={"UIPATH_SERVER_WORKER_MODEL": worker_model},
+        runtime_version="from-cli",
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            result = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    job_key(155),
+                    "sleep",
+                    resume_version=2,
+                    job=PythonJobSettings(
+                        tenantId="t", runtimeVersion=info.runtimeVersion
+                    ),
+                )
+            )
+    assert info.runtimeVersion == "from-cli"
+    assert (result.exitCode, result.reason) == (0, "completed")
+
+
 @default_model
 @pytest.mark.timeout(120)
 async def test_a_large_result_passes_through_the_supervisor(

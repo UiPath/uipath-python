@@ -71,7 +71,14 @@ def server_command(
         env = dict(os.environ)
         env["__PYVENV_LAUNCHER__"] = sys.executable
     if extra_environment:
+        from uipath._cli._server_contract import RUNTIME_VERSION_ENV
+
         env = {**(os.environ if env is None else env), **extra_environment}
+        # Child CLI startup reloads the launch directory's .env with override
+        # enabled. Give the supervisor's resolved runtime command-line priority.
+        version = extra_environment.get(RUNTIME_VERSION_ENV)
+        if version and "--runtime-version" not in server_args:
+            server_args += ("--runtime-version", version)
     entry = _CLI_ENTRY
     if "--worker" in server_args or "--fork-template" in server_args:
         # OutputHub reads UTF-8 from interpreter startup. Restore the original

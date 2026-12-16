@@ -788,7 +788,11 @@ LISTENING_TIMEOUT_SECONDS = 90.0
 
 @contextlib.contextmanager
 def running_supervisor(
-    *, max_jobs: int = 4, spares: int = 2, env: dict[str, str] | None = None
+    *,
+    max_jobs: int = 4,
+    spares: int = 2,
+    env: dict[str, str] | None = None,
+    runtime_version: str | None = None,
 ) -> Iterator[SupervisorProcess]:
     pipe_name = unique_pipe("uipath-e2e")
     command, tree_env = server_command(
@@ -800,6 +804,8 @@ def running_supervisor(
         "--spares",
         str(spares),
     )
+    if runtime_version is not None:
+        command.extend(["--runtime-version", runtime_version])
     process_env = dict(tree_env if tree_env is not None else os.environ)
     process_env.update(env or {})
     process = subprocess.Popen(
