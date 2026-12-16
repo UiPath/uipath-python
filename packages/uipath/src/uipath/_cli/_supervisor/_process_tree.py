@@ -73,7 +73,7 @@ def server_command(
     if extra_environment:
         env = {**(os.environ if env is None else env), **extra_environment}
     entry = _CLI_ENTRY
-    if "--worker" in server_args:
+    if "--worker" in server_args or "--fork-template" in server_args:
         # OutputHub reads UTF-8 from interpreter startup. Restore the original
         # environment before loading the CLI so jobs and their children inherit it.
         if env is None:

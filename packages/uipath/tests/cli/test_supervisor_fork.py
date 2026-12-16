@@ -600,13 +600,16 @@ async def test_the_template_is_started_with_the_worker_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     template_command_with_real_environment(monkeypatch)
-    factory = ForkFactory(hub, {"UIPATH_TEST_WORKER_ONLY": "1"})
+    factory = ForkFactory(
+        hub, {"UIPATH_TEST_WORKER_ONLY": "1", "PYTHONIOENCODING": "cp1252"}
+    )
     try:
         await factory.start()
 
         env = spawns.calls[0][1]
         assert env is not None
         assert env["UIPATH_TEST_WORKER_ONLY"] == "1"
+        assert env["PYTHONIOENCODING"] == "utf-8"
     finally:
         await factory.aclose()
 
