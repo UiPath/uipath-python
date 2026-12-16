@@ -40,6 +40,7 @@ from ._token_renewal import token_renewal_running
 from ._url import UiPathUrl
 from ._user_agent import user_agent_value
 from .retry import (
+    _MAX_RETRY_AFTER_DELAY,
     MAX_RETRY_ATTEMPTS,
     is_retryable_platform_exception,
     is_retryable_response,
@@ -163,6 +164,8 @@ def _inject_trace_context(headers: dict[str, str]) -> None:
 
 
 class BaseService:
+    max_retry_after_delay: float = _MAX_RETRY_AFTER_DELAY
+
     def __init__(
         self, config: UiPathApiConfig, execution_context: UiPathExecutionContext
     ) -> None:

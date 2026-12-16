@@ -29,6 +29,7 @@ from ..common._config import UiPathApiConfig
 from ..common._endpoints_manager import EndpointManager
 from ..common._execution_context import UiPathExecutionContext
 from ..common._models import Endpoint
+from ..common.retry import LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 from ._model_capabilities import should_skip_temperature
 from .llm_gateway import (
     ChatCompletion,
@@ -169,6 +170,8 @@ class UiPathOpenAIService(BaseService):
     LLM Gateway, including chat completions and text embeddings. It uses the OpenAI-compatible
     API format and is suitable for applications that need direct OpenAI API compatibility.
     """
+
+    max_retry_after_delay = LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,
@@ -392,6 +395,8 @@ class UiPathLlmChatService(BaseService):
     The normalized API provides a consistent interface across different underlying model
     providers and includes enhanced features for enterprise use cases.
     """
+
+    max_retry_after_delay = LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,
