@@ -266,10 +266,7 @@ class WorkerPool:
         """
         await self._factory.start()
         self._starting = asyncio.get_running_loop().create_future()
-        if self._spares <= 0:
-            self._creating.add(asyncio.ensure_future(self._create()))
-        else:
-            self._balance()
+        self._balance()
         await self._starting
 
     async def acquire(self) -> Worker:
@@ -372,14 +369,6 @@ class WorkerPool:
         worker.ready_since = asyncio.get_running_loop().time()
         self._ready.append(worker)
 
-    def _check_started(self) -> None:
-        if (
-            self._starting is not None
-            and not self._starting.done()
-            and len(self._ready) >= max(self._spares, 1)
-        ):
-            self._starting.set_result(None)
-
     def _cancel_trim_timer(self) -> None:
         if self._trim_timer is not None:
             self._trim_timer.cancel()
@@ -414,11 +403,14 @@ class WorkerPool:
                 self._ready.append(worker)
             else:
                 self._retire(worker)
-        self._check_started()
+        # Even with no spares, startup needs a live worker to report capabilities.
+        target = self._spares
+        if self._starting is not None and not self._starting.done():
+            target = max(target, 1)
+            if len(self._ready) >= target:
+                self._starting.set_result(None)
         self._schedule_trim()
-        missing = (
-            self._spares + len(self._waiters) - len(self._ready) - len(self._creating)
-        )
+        missing = target + len(self._waiters) - len(self._ready) - len(self._creating)
         for _ in range(missing):
             task = asyncio.ensure_future(self._create())
             self._creating.add(task)

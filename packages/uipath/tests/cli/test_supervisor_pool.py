@@ -159,6 +159,32 @@ async def test_start_waits_for_the_spares(make_pool: Callable[..., WorkerPool]) 
     assert factory.created == 2
 
 
+@pytest.mark.parametrize("spares", [0, 1])
+async def test_start_replaces_a_worker_lost_between_readiness_checks(
+    make_pool: Callable[..., WorkerPool],
+    monkeypatch: pytest.MonkeyPatch,
+    spares: int,
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=spares)
+    alive = FakeTree.alive
+
+    def exit_after_check(tree: FakeTree) -> bool:
+        was_alive = alive(tree)
+        if len(factory.workers) == 1:
+            tree.exit(1)
+        return was_alive
+
+    monkeypatch.setattr(FakeTree, "alive", exit_after_check)
+    await asyncio.wait_for(pool.start(), timeout=1)
+    await settle()
+
+    assert factory.calls == 2
+    assert pool.ready_count == 1
+    assert cast(FakeTree, factory.workers[0].tree).closed
+    assert await pool.acquire() is factory.workers[1]
+
+
 async def test_start_raises_when_a_spare_cannot_be_created(
     make_pool: Callable[..., WorkerPool],
 ) -> None:
