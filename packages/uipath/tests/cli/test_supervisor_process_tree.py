@@ -16,6 +16,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     unique_pipe,
     wait_without_yielding,
 )
+from uipath._cli._supervisor import _process_tree
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
     interpreter_options,
@@ -336,6 +337,33 @@ def test_the_ipc_library_still_names_the_path_of_a_pipe() -> None:
 
     assert client == server
     assert client.endswith("CoreFxPipe_x")
+
+
+@pytest.mark.parametrize("setting", [None, "cp1252:backslashreplace"])
+@pytest.mark.parametrize("flags", [[], ["-E"], ["-I", "-X", "utf8=0"]])
+def test_worker_capture_keeps_the_job_environment_and_uses_utf8(
+    monkeypatch: pytest.MonkeyPatch, setting: str | None, flags: list[str]
+) -> None:
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    extra = {"PYTHONIOENCODING": setting} if setting is not None else {}
+    monkeypatch.setattr(
+        _process_tree,
+        "_CLI_ENTRY",
+        "import os, sys, json\n"
+        "print(json.dumps([os.getenv('PYTHONIOENCODING'), sys.flags.isolated]))\n"
+        "print(chr(233))\n"
+        "print(chr(233), file=sys.stderr)",
+    )
+    command, env = server_command("--worker", extra_environment=extra)
+    command[1:1] = flags
+
+    result = subprocess.run(
+        command, env=env, capture_output=True, check=True, timeout=30
+    )
+
+    header, out = result.stdout.decode("utf-8").splitlines()
+    assert json.loads(header) == [setting, int("-I" in flags)]
+    assert out == result.stderr.decode("utf-8").strip() == chr(233)
 
 
 def test_server_command_puts_the_extra_environment_over_the_inherited_one(

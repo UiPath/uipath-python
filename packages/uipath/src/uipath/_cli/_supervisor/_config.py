@@ -83,6 +83,9 @@ def take_worker_environment(
         name = key[len(WORKER_ENV_PREFIX) :]
         if name:
             taken[name] = value
+    if sys.platform != "win32" and worker_tmpdir is not None:
+        # A longer alias can exceed the Unix socket path limit even for the same directory.
+        taken["TMPDIR"] = env.get("TMPDIR", "")
     return taken
 
 

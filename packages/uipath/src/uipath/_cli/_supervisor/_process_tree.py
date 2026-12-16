@@ -10,6 +10,18 @@ from typing import Protocol, cast
 
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
 WORKER_OUTPUT_ENCODING = "utf-8"
+_SAVED_ENCODING = "_UIPATH_SERVER_SAVED_PYTHONIOENCODING"
+_WORKER_BOOTSTRAP = f"""
+import os, sys
+saved = os.environ.pop("{_SAVED_ENCODING}", None)
+if saved is None:
+    os.environ.pop("PYTHONIOENCODING", None)
+else:
+    os.environ["PYTHONIOENCODING"] = saved
+if sys.flags.ignore_environment:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="{WORKER_OUTPUT_ENCODING}", errors=stream.errors)
+"""
 _KILLED_EXIT_CODE = 137
 _START_TICKS_INDEX = 19
 
@@ -60,16 +72,27 @@ def server_command(
         env["__PYVENV_LAUNCHER__"] = sys.executable
     if extra_environment:
         env = {**(os.environ if env is None else env), **extra_environment}
+    entry = _CLI_ENTRY
     if "--worker" in server_args:
-        # OutputHub reads both streams as UTF-8, including during interpreter startup.
+        # OutputHub reads UTF-8 from interpreter startup. Restore the original
+        # environment before loading the CLI so jobs and their children inherit it.
         if env is None:
             env = dict(os.environ)
-        env["PYTHONIOENCODING"] = WORKER_OUTPUT_ENCODING
+        saved = env.get("PYTHONIOENCODING")
+        if saved is not None:
+            env[_SAVED_ENCODING] = saved
+        else:
+            env.pop(_SAVED_ENCODING, None)
+        errors = (saved or "").partition(":")[2]
+        env["PYTHONIOENCODING"] = WORKER_OUTPUT_ENCODING + (
+            ":" + errors if errors else ""
+        )
+        entry = _WORKER_BOOTSTRAP + entry
     return [
         executable,
         *interpreter_options(),
         "-c",
-        _CLI_ENTRY,
+        entry,
         "server",
         *server_args,
     ], env

@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import sys
+import tempfile
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -18,6 +19,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     until,
 )
 from uipath._cli._supervisor import _output, _spawn
+from uipath._cli._supervisor._config import take_worker_environment
 from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import Worker, WorkerPool, detach
 from uipath._cli._supervisor._process_tree import SpawnedTree, spawn_tree
@@ -199,6 +201,28 @@ async def test_a_spawned_worker_serves_and_retires(
     assert await worker.tree.wait(30) == 0
     worker.tree.close()
     await factory.aclose()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipe paths use TMPDIR")
+@pytest.mark.timeout(120)
+async def test_worker_binds_with_a_long_alias_for_the_same_tmpdir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hub: OutputHub
+) -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        alias = tmp_path / ("alias" * 24)
+        alias.symlink_to(directory, target_is_directory=True)
+        monkeypatch.setenv("TMPDIR", directory)
+        override = {"TMPDIR": directory, "UIPATH_SERVER_WORKER_ENV_TMPDIR": str(alias)}
+        factory = SpawnFactory(hub, take_worker_environment(override))
+
+        worker = await factory.create()
+        try:
+            assert await worker.proxy.Register() is True
+        finally:
+            await detach(worker)
+            await worker.tree.wait(30)
+            worker.tree.close()
+            await factory.aclose()
 
 
 @pytest.mark.timeout(120)

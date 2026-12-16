@@ -342,7 +342,8 @@ def test_the_worker_can_share_the_supervisors_tmpdir(calls: _Calls) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert calls.supervisor[0].worker_environment == {"TMPDIR": directory + os.sep}
+    expected = directory + os.sep if sys.platform == "win32" else directory
+    assert calls.supervisor[0].worker_environment == {"TMPDIR": expected}
 
 
 def test_the_supervisor_mode_does_not_preload(calls: _Calls) -> None:
