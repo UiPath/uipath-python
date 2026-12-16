@@ -46,6 +46,25 @@ def _parse_folder_key(folder_key: Optional[str]) -> str:
         raise ValueError(f"`folder_key` must be a GUID: {folder_key!r}") from None
 
 
+_DOCUMENT_TRACE_KEYS = ("documentId", "modelName", "folderKey", "operationId")
+
+
+def _document_trace_input(inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Records the response a digitization retrieve was given by its IDs only.
+
+    An extraction response carries the extracted values and a digitization response
+    the whole text: the span needs neither to say which document it read.
+    """
+    response = inputs.get("response")
+    if not isinstance(response, dict):
+        return {}
+    return {
+        "response": {
+            key: response[key] for key in _DOCUMENT_TRACE_KEYS if key in response
+        }
+    }
+
+
 def _digitization_trace_output(response: ModelDigitizationResponse) -> Dict[str, Any]:
     """Records a digitization in its trace span by its IDs and the size of its text.
 
@@ -493,6 +512,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
     @traced(
         name="documents_retrieve_model_digitization_result",
         run_type="uipath",
+        input_processor=_document_trace_input,
         output_processor=_digitization_trace_output,
     )
     def retrieve_model_digitization_result(
@@ -509,7 +529,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
 
         Returns:
             ModelDigitizationResponse: The text of the document, and its Markdown if the document was digitized with a layout engine.
-            Its trace span records only the IDs and the length of the text, not the text.
+            Its trace span records only the IDs and the length of the text: not the text, nor the extracted values of the response it was given.
 
         Raises:
             OperationNotCompleteException: If the digitization is not yet complete.
@@ -531,6 +551,7 @@ class DocumentsServiceV2(_DocumentsServiceBase):
     @traced(
         name="documents_retrieve_model_digitization_result_async",
         run_type="uipath",
+        input_processor=_document_trace_input,
         output_processor=_digitization_trace_output,
     )
     async def retrieve_model_digitization_result_async(

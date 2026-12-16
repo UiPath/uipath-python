@@ -17,6 +17,7 @@ from uipath.platform.documents import (
     DocumentsServiceV2,
     FieldType,
     ModelDigitizationResponse,
+    ModelDocumentResponse,
     ModelExtractionResponse,
     ProjectType,
     StartModelExtractionResponse,
@@ -648,6 +649,7 @@ class TestDocumentsServiceV2FolderModels:
         provider.shutdown()
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
+    @pytest.mark.parametrize("given", ["start", "extraction", "digitization"])
     @pytest.mark.asyncio
     async def test_retrieve_model_digitization_result_traces_no_text(
         self,
@@ -655,13 +657,27 @@ class TestDocumentsServiceV2FolderModels:
         make_service: Callable[..., DocumentsServiceV2],
         models_url: str,
         mode: str,
+        given: str,
         recorded_spans: InMemorySpanExporter,
+        model_extraction_result: dict,  # type: ignore
     ):
         # ARRANGE
         service = make_service()
-        start_response = StartModelExtractionResponse(
-            operation_id="op", document_id="doc", model_name="m", folder_key=FOLDER_KEY
-        )
+        ids = {"documentId": "doc", "modelName": "m", "folderKey": FOLDER_KEY}
+        response: ModelDocumentResponse
+        if given == "start":
+            response = StartModelExtractionResponse.model_validate(
+                {**ids, "operationId": "op"}
+            )
+        elif given == "extraction":
+            # The fixture's extraction holds the value "66.79 RON".
+            response = ModelExtractionResponse.model_validate(
+                {**ids, **model_extraction_result}
+            )
+        else:
+            response = ModelDigitizationResponse.model_validate(
+                {**ids, "documentText": "SSN 123-45-6789"}
+            )
         httpx_mock.add_response(
             url=f"{models_url}/m/digitization/result/doc?api-version=2.0",
             json={
@@ -678,7 +694,7 @@ class TestDocumentsServiceV2FolderModels:
             mode,
             service,
             "retrieve_model_digitization_result",
-            response=start_response,
+            response=response,
         )
 
         # ASSERT
@@ -689,7 +705,12 @@ class TestDocumentsServiceV2FolderModels:
             if span.name.startswith("documents_retrieve_model_digitization_result")
         ]
         attributes = span.attributes or {}
-        assert "123-45-6789" not in json.dumps(dict(attributes))
+        recorded = json.dumps(dict(attributes))
+        assert "123-45-6789" not in recorded
+        assert "66.79 RON" not in recorded
+        assert json.loads(str(attributes["input.value"])) == {
+            "response": {**ids, "operationId": "op"} if given == "start" else ids
+        }
         assert json.loads(str(attributes["output.value"])) == {
             "documentId": "doc",
             "modelName": "m",
