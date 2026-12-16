@@ -302,11 +302,35 @@ class TestStart:
             service.start(prompt="Summarize it.", folder_key=FOLDER_KEY, **arguments)
         assert httpx_mock.get_requests() == []
 
-    def test_needs_a_folder(
-        self, httpx_mock: HTTPXMock, service: SummarizationService
+    def test_runs_in_the_personal_workspace_without_a_folder(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
-        with pytest.raises(ValueError, match="Orchestrator folder"):
-            service.start(prompt="Summarize it.", attachment_id=ATTACHMENT_ID)
+        httpx_mock.add_response(
+            url=_summarize_url(api), status_code=202, json=_run("Queued")
+        )
+
+        service.start(prompt="Summarize it.", attachment_id=ATTACHMENT_ID)
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert HEADER_FOLDER_KEY not in request.headers
+
+    def test_refuses_a_folder_path_that_names_no_folder(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            service._folders_service, "retrieve_key", lambda folder_path: None
+        )
+
+        with pytest.raises(ValueError, match="'Missing' was not found"):
+            service.start(
+                prompt="Summarize it.",
+                attachment_id=ATTACHMENT_ID,
+                folder_path="Missing",
+            )
         assert httpx_mock.get_requests() == []
 
     def test_uses_the_folder_from_the_environment(
