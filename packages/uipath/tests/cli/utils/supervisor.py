@@ -610,10 +610,15 @@ def reach(pipe):
 def detach_and_call(pipe, method, seconds, path):
     if os.fork() == 0:
         os.setsid()
+        parent = os.getpid()
         if os.fork() == 0:
+            deadline = time.monotonic() + 10
+            while os.getppid() == parent and time.monotonic() < deadline:
+                time.sleep(0.01)
+            adopted_by = os.getppid()
             outcome = call_pipe(pipe, method, seconds)
             with open(path + ".tmp", "w") as f:
-                f.write(outcome)
+                json.dump({"outcome": outcome, "pid": os.getpid(), "parent": adopted_by}, f)
             os.replace(path + ".tmp", path)
         os._exit(0)
     os._exit(0)
@@ -684,7 +689,7 @@ def main(input: Input) -> dict:
                 raise RuntimeError("the detached process never answered")
             time.sleep(0.02)
         with open(path) as f:
-            return {"outcome": f.read()}
+            return json.load(f)
     if input.mode == "own_pipe":
         with open("/proc/self/cmdline", "rb") as f:
             words = f.read().decode().split(chr(0))

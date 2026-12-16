@@ -1862,12 +1862,15 @@ async def test_a_process_a_job_detached_cannot_use_the_supervisors_pipe_and_leav
     )
 
     assert result.reason == "completed"
+    assert outputs["parent"] == supervisor.process.pid
     assert outputs["outcome"] != "answered"
     await until(
         lambda: refusals(supervisor, INSIDE) > before,
         15,
         "the supervisor did not log the refusal of the detached process",
     )
+    child = Path("/proc") / str(outputs["pid"])
+    await until(lambda: not child.exists(), 15, "the adopted child was never reaped")
     await until(
         lambda: not zombie_children_of(supervisor.process.pid),
         15,
