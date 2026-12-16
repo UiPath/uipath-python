@@ -12,6 +12,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import _server_contract as _contract
 from ._execution_control import CURRENT_EXECUTION_CONTROL, ExecutionControl
 from .cli_debug import debug
 from .cli_eval import eval
@@ -24,15 +25,13 @@ COMMANDS = {
 }
 
 
-# Distinct from any click exit code, so a stop on request is not read as a failure.
-EXIT_CODE_STOPPED = 143
+EXIT_CODE_STOPPED = _contract.EXIT_CODE_STOPPED
 
-STOP_GRACE_SECONDS = 30.0
-STOP_ESCALATION_SECONDS = 10.0
+STOP_GRACE_SECONDS = _contract.STOP_GRACE_SECONDS
+STOP_ESCALATION_SECONDS = _contract.STOP_ESCALATION_SECONDS
 FORCE_STOP_GRACE_SECONDS = 5.0
 FORCE_STOP_ESCALATION_SECONDS = 5.0
-# How long a stop that arrives before its execution's start waits for that start.
-EARLY_STOP_TTL_SECONDS = 60.0
+EARLY_STOP_TTL_SECONDS = _contract.EARLY_STOP_TTL_SECONDS
 
 
 @dataclass
@@ -225,6 +224,7 @@ async def stop_execution(
     Its start can still be on its way, so the stop is kept for a while and a start of
     that attempt ends as stopped without running.
     """
+    job_key = _contract.canonical_job_key(job_key)
     execution = _find_execution(job_key, resume_version)
     if execution is None:
         logger.info(
@@ -351,6 +351,8 @@ async def _run_command_isolated(
     if _state.lock is None or _state.baseline_env is None:
         raise RuntimeError("Server state not initialized")
 
+    if job_key:
+        job_key = _contract.canonical_job_key(job_key)
     if job_key and _take_early_stop(job_key, resume_version):
         logger.info("Job %s was stopped before it started; not running it", job_key)
         return _stopped_outcome()

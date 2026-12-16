@@ -295,6 +295,7 @@ def sync_bindings(root: str) -> BindingsSync | None:
 
     Raises:
         DeclarationsSyntaxError: The declarations file is not valid Python.
+        DeclarationsLockedError: Access to the declarations file was denied.
         BindingsFileError: The existing bindings file cannot be read.
         BindingsDerivationError: A declaration cannot be read, or two collide.
     """
