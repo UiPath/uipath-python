@@ -1239,7 +1239,9 @@ async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
                 "alloc",
                 seconds=30,
                 mib=400,
-                job=PythonJobSettings(memoryLimitMb=start + 200),
+                job=PythonJobSettings(
+                    tenantId=SHARED_TENANT, memoryLimitMb=start + 200
+                ),
             )
         )
     )
@@ -1281,7 +1283,9 @@ async def test_a_job_over_its_memory_limit_in_a_child_process_is_ended(
                 "alloc_child",
                 seconds=30,
                 mib=400,
-                job=PythonJobSettings(memoryLimitMb=start + 200),
+                job=PythonJobSettings(
+                    tenantId=SHARED_TENANT, memoryLimitMb=start + 200
+                ),
             )
         )
     )
