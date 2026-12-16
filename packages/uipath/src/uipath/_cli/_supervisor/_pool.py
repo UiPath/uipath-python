@@ -371,7 +371,6 @@ class WorkerPool:
                 return
         worker.ready_since = asyncio.get_running_loop().time()
         self._ready.append(worker)
-        self._check_started()
 
     def _check_started(self) -> None:
         if (
@@ -407,6 +406,15 @@ class WorkerPool:
     def _balance(self) -> None:
         if self._closed:
             return
+        # _take_ready stops at the newest live worker. Older spares may have
+        # exited since we last checked, even if every acquisition succeeds.
+        for _ in range(len(self._ready)):
+            worker = self._ready.popleft()
+            if worker.tree.alive():
+                self._ready.append(worker)
+            else:
+                self._retire(worker)
+        self._check_started()
         self._schedule_trim()
         missing = (
             self._spares + len(self._waiters) - len(self._ready) - len(self._creating)

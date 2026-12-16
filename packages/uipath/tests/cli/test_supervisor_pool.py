@@ -310,6 +310,24 @@ async def test_a_ready_worker_that_died_is_skipped(
     assert fake(dead).closed is True
 
 
+async def test_an_exited_older_spare_is_replaced_even_when_a_newer_one_is_alive(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    pool = make_pool(factory, spares=2)
+    await pool.start()
+    older, newer = factory.workers
+    fake(older).exit(1)
+
+    worker = await pool.acquire()
+    await settle()
+
+    assert worker is newer
+    assert fake(older).closed
+    assert pool.ready_count == 2
+    pool.release(worker, clean=False)
+
+
 async def test_a_failed_creation_reaches_the_waiting_job(
     make_pool: Callable[..., WorkerPool],
 ) -> None:
