@@ -59,8 +59,9 @@ def extract_error_info(
 
     prefix = extract_service_prefix(url)
     # Before the content type: an RFC 7807 extractor would report the problem's
-    # `Type` URI as its code, and the Documents API's code is `Code`.
-    if prefix == "documents_":
+    # `Type` URI as its code, and the Documents API's code is `Code`. A body
+    # without one (a gateway's 401, 429, or 502) goes to the extractors below.
+    if prefix == "documents_" and isinstance(parsed.get("Code"), str):
         return extract_documents(parsed)
 
     if is_rfc7807_content_type(content_type):

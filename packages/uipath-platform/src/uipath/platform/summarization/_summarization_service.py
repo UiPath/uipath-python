@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Union
 
+from tenacity import retry_if_exception
 from typing_extensions import Unpack
 from uipath.core.tracing import traced
 
@@ -15,9 +16,11 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
+from ..common.retry import is_retryable_unless_read_timeout
 from ..errors import (
     DocumentsProblem,
     EnrichedException,
+    FolderNotFoundException,
     OperationFailedException,
     OperationNotCompleteException,
     SummarizationNotEnabledError,
@@ -45,6 +48,30 @@ DEFAULT_TIMEOUT = 600.0
 DEFAULT_POLL_INTERVAL = 5.0
 
 _RUN_NAME = "Summarize run"
+
+# Refusals that come before the API takes a run, so sending the request again
+# cannot start a second one. A 5xx may come after the run was accepted.
+_START_RETRYABLE_STATUS_CODES = frozenset({408, 429})
+
+
+def _is_retryable_start_error(exception: BaseException) -> bool:
+    """Retry a request that starts a run only when the API cannot have taken it.
+
+    A read timeout, or a 502, 503, 504, or 524 from a gateway, can follow a run
+    the API accepted; sending the request again would start a second run.
+    """
+    if isinstance(exception, EnrichedException):
+        return exception.status_code in _START_RETRYABLE_STATUS_CODES
+    return is_retryable_unless_read_timeout(exception)
+
+
+# The retries of `BaseService.request`, narrowed to the failures above.
+_request_starting_a_run = BaseService.request.retry_with(  # type: ignore[attr-defined]
+    retry=retry_if_exception(_is_retryable_start_error)
+)
+_request_starting_a_run_async = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
+    retry=retry_if_exception(_is_retryable_start_error)
+)
 
 
 def _documents_url(path: str) -> Endpoint:
@@ -160,9 +187,9 @@ class SummarizationService(FolderContext, BaseService):
     Runs go through the UiPath Documents API (`documents_`) in an
     Orchestrator folder, or, when no folder is given or set in the
     environment, in the signed-in user's Personal Workspace. A robot or an
-    app has no Personal Workspace, so it must name a folder. Give a local file and the service uploads it first,
-    or give a document you uploaded with `upload`, or an Orchestrator
-    attachment. Every call to `start` or `summarize` starts a new run. A run
+    app has no Personal Workspace, so it must name a folder. Give a local
+    file and the service uploads it first, or give a document you uploaded
+    with `upload`, or an Orchestrator attachment. Every call to `start` or `summarize` starts a new run. A run
     keeps going on the server after the SDK stops waiting for it, so read a
     run that is still running with `wait` or `retrieve_result`, never by
     starting it again.
@@ -189,9 +216,17 @@ class SummarizationService(FolderContext, BaseService):
 
     # --- Folder ---
 
+    @staticmethod
+    def _check_folder_arguments(
+        folder_key: Optional[str], folder_path: Optional[str]
+    ) -> None:
+        if folder_key is not None and folder_path is not None:
+            raise ValueError("Provide folder_key or folder_path, not both.")
+
     def _resolve_folder_key(
         self, folder_key: Optional[str], folder_path: Optional[str]
     ) -> Optional[str]:
+        self._check_folder_arguments(folder_key, folder_path)
         if folder_key is None:
             if folder_path is not None:
                 folder_key = self._folders_service.retrieve_key(folder_path=folder_path)
@@ -205,6 +240,7 @@ class SummarizationService(FolderContext, BaseService):
     async def _resolve_folder_key_async(
         self, folder_key: Optional[str], folder_path: Optional[str]
     ) -> Optional[str]:
+        self._check_folder_arguments(folder_key, folder_path)
         if folder_key is None:
             if folder_path is not None:
                 folder_key = await self._folders_service.retrieve_key_async(
@@ -228,7 +264,7 @@ class SummarizationService(FolderContext, BaseService):
         if folder_key:
             return folder_key
         if folder_path is not None:
-            raise ValueError(f"Folder {folder_path!r} was not found.")
+            raise FolderNotFoundException(folder_path)
         return None
 
     @staticmethod
@@ -277,9 +313,14 @@ class SummarizationService(FolderContext, BaseService):
         )
 
     def _start_run(self, spec: RequestSpec) -> SummarizationRun:
-        """Send a request that starts a run, reading a disabled capability as such."""
+        """Send a request that starts a run, reading a disabled capability as such.
+
+        Never sent again once the API may have taken it: see
+        `_is_retryable_start_error`.
+        """
         try:
-            response = self.request(
+            response = _request_starting_a_run(
+                self,
                 spec.method,
                 spec.endpoint,
                 params=spec.params,
@@ -295,7 +336,8 @@ class SummarizationService(FolderContext, BaseService):
 
     async def _start_run_async(self, spec: RequestSpec) -> SummarizationRun:
         try:
-            response = await self.request_async(
+            response = await _request_starting_a_run_async(
+                self,
                 spec.method,
                 spec.endpoint,
                 params=spec.params,
@@ -337,6 +379,10 @@ class SummarizationService(FolderContext, BaseService):
 
         Returns:
             UploadedDocument: The uploaded document and its `document_id`.
+
+        Raises:
+            ValueError: If both `folder_key` and `folder_path` are given.
+            FolderNotFoundException: If `folder_path` names no folder.
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         response = self.request(
@@ -413,7 +459,9 @@ class SummarizationService(FolderContext, BaseService):
             SummarizationRun: The run that was started.
 
         Raises:
-            ValueError: If the arguments do not make a valid run, or `folder_path` names no folder.
+            ValueError: If the arguments do not make a valid run, or give both
+                `folder_key` and `folder_path`.
+            FolderNotFoundException: If `folder_path` names no folder.
             SummarizationNotEnabledError: If Summarize is turned off for the tenant.
             EnrichedException: If the API refuses the run; read its code and
                 pointer with `DocumentsProblem.from_exception`.
@@ -542,6 +590,10 @@ class SummarizationService(FolderContext, BaseService):
 
         Returns:
             SummarizationRun: The run as the API reports it now.
+
+        Raises:
+            ValueError: If both `folder_key` and `folder_path` are given.
+            FolderNotFoundException: If `folder_path` names no folder.
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         return self._get_run(run_id, resolved_folder_key)
@@ -586,6 +638,8 @@ class SummarizationService(FolderContext, BaseService):
         Raises:
             OperationNotCompleteException: If the run is still running.
             OperationFailedException: If the run failed.
+            ValueError: If both `folder_key` and `folder_path` are given.
+            FolderNotFoundException: If `folder_path` names no folder.
         """
         run = self.retrieve(run_id, folder_key=folder_key, folder_path=folder_path)
         _require_successful(run)
@@ -665,6 +719,8 @@ class SummarizationService(FolderContext, BaseService):
             SummarizationTimeoutError: If the run is still running after `timeout`.
                 The run keeps going: wait for it again by its `run_id`.
             OperationFailedException: If the run failed.
+            ValueError: If both `folder_key` and `folder_path` are given.
+            FolderNotFoundException: If `folder_path` names no folder.
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         run = self._wait_for_run(run_id, resolved_folder_key, timeout)
@@ -726,7 +782,9 @@ class SummarizationService(FolderContext, BaseService):
             Summary: The summary and its citations.
 
         Raises:
-            ValueError: If the arguments do not make a valid run, or `folder_path` names no folder.
+            ValueError: If the arguments do not make a valid run, or give both
+                `folder_key` and `folder_path`.
+            FolderNotFoundException: If `folder_path` names no folder.
             SummarizationNotEnabledError: If Summarize is turned off for the tenant.
             SummarizationTimeoutError: If the run is still running after `timeout`.
             OperationFailedException: If the run failed.

@@ -3,6 +3,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -11,6 +12,7 @@ from uipath.platform.constants import HEADER_FOLDER_KEY, HEADER_USER_AGENT
 from uipath.platform.errors import (
     DocumentsProblem,
     EnrichedException,
+    FolderNotFoundException,
     OperationFailedException,
     OperationNotCompleteException,
     SummarizationNotEnabledError,
@@ -325,13 +327,84 @@ class TestStart:
             service._folders_service, "retrieve_key", lambda folder_path: None
         )
 
-        with pytest.raises(ValueError, match="'Missing' was not found"):
+        with pytest.raises(FolderNotFoundException, match="Folder Missing not found"):
             service.start(
                 prompt="Summarize it.",
                 attachment_id=ATTACHMENT_ID,
                 folder_path="Missing",
             )
         assert httpx_mock.get_requests() == []
+
+    def test_refuses_both_a_folder_key_and_a_folder_path(
+        self, httpx_mock: HTTPXMock, service: SummarizationService
+    ) -> None:
+        with pytest.raises(ValueError, match="folder_key or folder_path, not both"):
+            service.start(
+                prompt="Summarize it.",
+                attachment_id=ATTACHMENT_ID,
+                folder_key=FOLDER_KEY,
+                folder_path="Finance",
+            )
+        with pytest.raises(ValueError, match="folder_key or folder_path, not both"):
+            service.retrieve(RUN_ID, folder_key=FOLDER_KEY, folder_path="Finance")
+        assert httpx_mock.get_requests() == []
+
+    def test_does_not_resend_the_start_after_a_read_timeout(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        httpx_mock.add_exception(
+            httpx.ReadTimeout("The read operation timed out"), url=_summarize_url(api)
+        )
+
+        with pytest.raises(httpx.ReadTimeout):
+            service.start(prompt="Summarize it.", attachment_id=ATTACHMENT_ID)
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("status", [502, 503, 504, 524])
+    def test_does_not_resend_the_start_after_a_gateway_error(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        api: str,
+        status: int,
+    ) -> None:
+        httpx_mock.add_response(url=_summarize_url(api), status_code=status)
+
+        with pytest.raises(EnrichedException) as exc_info:
+            service.start(prompt="Summarize it.", attachment_id=ATTACHMENT_ID)
+        assert exc_info.value.status_code == status
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_does_not_resend_the_async_start_after_a_read_timeout(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        httpx_mock.add_exception(
+            httpx.ReadTimeout("The read operation timed out"), url=_summarize_url(api)
+        )
+
+        with pytest.raises(httpx.ReadTimeout):
+            await service.start_async(
+                prompt="Summarize it.", attachment_id=ATTACHMENT_ID
+            )
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_still_retries_a_start_the_api_refused_before_taking_it(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        api: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("time.sleep", lambda _seconds: None)
+        url = _summarize_url(api)
+        httpx_mock.add_exception(httpx.ConnectError("connection reset"), url=url)
+        httpx_mock.add_response(url=url, status_code=429, headers={"retry-after": "0"})
+        httpx_mock.add_response(url=url, json=_run("Queued"))
+
+        run = service.start(prompt="Summarize it.", attachment_id=ATTACHMENT_ID)
+
+        assert run.run_id == RUN_ID
+        assert len(httpx_mock.get_requests()) == 3
 
     def test_uses_the_folder_from_the_environment(
         self,
