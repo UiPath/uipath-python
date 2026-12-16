@@ -569,7 +569,7 @@ class BusinessRuleJobProgress(BaseModel):
 
 
 class BusinessRuleJobFile(BaseModel):
-    """The JSON Lines file a bucket job reads: a bucket and a path in it."""
+    """A bucket and a path in it: the JSON Lines file a bucket job reads."""
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -585,25 +585,13 @@ class BusinessRuleJobFile(BaseModel):
     path: Optional[str] = Field(default=None, alias="path")
 
 
-class BusinessRuleJobOutput(BaseModel):
-    """Where a bucket job writes its results, and in what shape."""
+class BusinessRuleJobOutput(BusinessRuleJobFile):
+    """Where a bucket job writes its results, and in what shape.
 
-    model_config = ConfigDict(
-        validate_by_name=True,
-        validate_by_alias=True,
-        extra="allow",
-    )
+    ``bucket_key`` defaults to the input's bucket and ``path``, a folder in
+    it, to ``business-rules/jobs/``.
+    """
 
-    bucket_key: Optional[str] = Field(
-        default=None,
-        alias="bucketKey",
-        description="Defaults to the input's bucket.",
-    )
-    path: Optional[str] = Field(
-        default=None,
-        alias="path",
-        description="The folder in the bucket; defaults to ``business-rules/jobs/``.",
-    )
     layout: Optional[str] = Field(
         default=None,
         alias="layout",
