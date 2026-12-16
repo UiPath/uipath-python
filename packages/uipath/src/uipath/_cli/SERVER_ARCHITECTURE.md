@@ -700,10 +700,12 @@ records elapsed time and increases in native thread count,
 open sockets, child processes and resident memory. When Python emits an audit event,
 the report includes the source location. A thread started in compiled code may only
 show up in the count. The check reports child processes without waiting for them or
-ending them. Standard input is the null device. The parent collects child output in a
-temporary file and forwards up to 1 MiB to stderr, including after a timeout of 300
-seconds. It takes the file size once, so a descendant still writing cannot prolong
-forwarding. This limit applies to forwarding. Provision temporary storage separately.
+ending them. Standard input is the null device. The parent drains a pipe as the probe
+runs and retains up to 1 MiB of diagnostics plus a truncation indicator. It forwards those
+diagnostics to stderr even on the 300-second timeout. The reader stops at child exit even
+when a helper still owns a writer. The measuring child closes its report before exiting so
+a leftover non-daemon thread cannot hide a completed verdict. The probe uses the runtime
+version resolved by the supervisor and names the stage that changed SIGCHLD when known.
 A separate inherited file descriptor carries the report. The caller's streams do not
 affect the socket count.
 
