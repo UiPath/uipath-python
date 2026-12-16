@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING, Any, Generator, Tuple
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
@@ -1320,6 +1323,37 @@ class TestBlobTransfers:
         assert not sync_destination.exists()
         assert not async_destination.exists()
 
+    async def test_upload_and_download_accept_null_blob_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        key = uuid.UUID(blob_uri_response["Id"])
+        blob_uri = blob_uri_response["BlobFileAccess"]["Uri"]
+        blob_uri_response["BlobFileAccess"]["Headers"] = {"Keys": None, "Values": None}
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=attachment_api, method="POST", json=blob_uri_response
+            )
+            httpx_mock.add_response(url=blob_uri, method="PUT", status_code=201)
+            httpx_mock.add_response(
+                url=f"{attachment_api}({key})", method="GET", json=blob_uri_response
+            )
+            httpx_mock.add_response(url=blob_uri, method="GET", content=b"body")
+
+        assert service.upload(name="a.txt", content="body") == key
+        assert await service.upload_async(name="a.txt", content="body") == key
+        service.download(key=key, destination_path=str(tmp_path / "sync.txt"))
+        await service.download_async(
+            key=key, destination_path=str(tmp_path / "async.txt")
+        )
+
+        assert (tmp_path / "sync.txt").read_bytes() == b"body"
+        assert (tmp_path / "async.txt").read_bytes() == b"body"
+
     async def test_a_failed_upload_does_not_reveal_the_blob_signature(
         self,
         httpx_mock: HTTPXMock,
@@ -1468,3 +1502,100 @@ class TestBlobTransfers:
         assert opened_on
         assert threading.current_thread() not in opened_on
         assert httpx_mock.get_requests()[-1].content == b"draft"
+
+
+@pytest.mark.parametrize(
+    ("requires_auth", "expected_auth"),
+    [(False, None), (True, "Bearer {secret}")],
+)
+async def test_blob_file_access_info_has_the_download_headers(
+    httpx_mock: HTTPXMock,
+    service: AttachmentsService,
+    base_url: str,
+    org: str,
+    tenant: str,
+    secret: str,
+    blob_uri_response: dict[str, Any],
+    requires_auth: bool,
+    expected_auth: str | None,
+) -> None:
+    attachment_key = uuid.UUID("12345678-1234-1234-1234-123456789012")
+    blob_uri_response["BlobFileAccess"]["RequiresAuth"] = requires_auth
+    for _ in range(2):
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments({attachment_key})",
+            method="GET",
+            json=blob_uri_response,
+        )
+
+    infos = [
+        service.get_blob_file_access_uri(key=attachment_key),
+        await service.get_blob_file_access_uri_async(key=attachment_key),
+    ]
+
+    for info in infos:
+        assert info.uri == blob_uri_response["BlobFileAccess"]["Uri"]
+        assert info.headers["x-ms-blob-type"] == "BlockBlob"
+        assert info.headers.get("Authorization") == (
+            expected_auth.format(secret=secret) if expected_auth else None
+        )
+
+
+async def test_blob_file_access_spans_do_not_expose_the_auth_headers(
+    httpx_mock: HTTPXMock,
+    recorded_spans: InMemorySpanExporter,
+    service: AttachmentsService,
+    base_url: str,
+    org: str,
+    tenant: str,
+    secret: str,
+    blob_uri_response: dict[str, Any],
+) -> None:
+    attachment_key = uuid.UUID("12345678-1234-1234-1234-123456789012")
+    blob_uri_response["BlobFileAccess"]["RequiresAuth"] = True
+    for _ in range(2):
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments({attachment_key})",
+            method="GET",
+            json=blob_uri_response,
+        )
+
+    service.get_blob_file_access_uri(key=attachment_key)
+    await service.get_blob_file_access_uri_async(key=attachment_key)
+
+    spans = [
+        span
+        for span in recorded_spans.get_finished_spans()
+        if span.name == "attachments_get_blob_uri"
+    ]
+    assert len(spans) == 2
+    for span in spans:
+        assert span.attributes is not None
+        output = span.attributes["output.value"]
+        assert isinstance(output, str)
+        assert secret not in output
+        assert json.loads(output) == {
+            "redacted": "Output data not logged for privacy/security"
+        }
+
+
+async def test_blob_file_access_info_without_headers(
+    httpx_mock: HTTPXMock,
+    service: AttachmentsService,
+    base_url: str,
+    org: str,
+    tenant: str,
+) -> None:
+    attachment_key = uuid.UUID("12345678-1234-1234-1234-123456789012")
+    httpx_mock.add_response(
+        url=f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments({attachment_key})",
+        method="GET",
+        json={
+            "Name": "scan.pdf",
+            "BlobFileAccess": {"Uri": "https://orchestrator.example/offload"},
+        },
+    )
+
+    info = await service.get_blob_file_access_uri_async(key=attachment_key)
+
+    assert info.headers == {}

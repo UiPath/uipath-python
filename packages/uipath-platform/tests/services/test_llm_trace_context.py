@@ -121,6 +121,44 @@ class TestBaggageHeader:
         baggage = headers["x-uipath-tracebaggage"]
         assert "folderKey=folder-only" in baggage
 
+    def test_agent_id_from_reference_context_when_no_project_id(self) -> None:
+        from uipath.platform.common._reference_context import (
+            ReferenceContext,
+            ReferenceContextAccessor,
+        )
+
+        agent = "11111111-1111-1111-1111-111111111111"
+        ctx = (
+            ReferenceContext()
+            .add("process", "22222222-2222-2222-2222-222222222222")
+            .add("agent", agent)
+        )
+        token = ReferenceContextAccessor.set(ctx)
+        try:
+            with patch.dict(os.environ, {}, clear=True):
+                headers = build_trace_context_headers()
+        finally:
+            ReferenceContextAccessor.reset(token)
+
+        assert f"agentId={agent}" in headers["x-uipath-tracebaggage"]
+
+    def test_project_id_wins_over_reference_context(self) -> None:
+        from uipath.platform.common._reference_context import (
+            ReferenceContext,
+            ReferenceContextAccessor,
+        )
+
+        ctx = ReferenceContext().add("agent", "11111111-1111-1111-1111-111111111111")
+        token = ReferenceContextAccessor.set(ctx)
+        try:
+            with patch.dict(os.environ, {ENV_PROJECT_KEY: "real-agent-id"}, clear=True):
+                headers = build_trace_context_headers()
+        finally:
+            ReferenceContextAccessor.reset(token)
+
+        assert "agentId=real-agent-id" in headers["x-uipath-tracebaggage"]
+        assert "11111111" not in headers["x-uipath-tracebaggage"]
+
     def test_agent_id_from_project_key_env(self) -> None:
         env = {ENV_PROJECT_KEY: "real-agent-id"}
         with patch.dict(os.environ, env, clear=True):
