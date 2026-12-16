@@ -51,9 +51,9 @@ class Admission:
     ) -> PythonServerRunJobResult | None:
         """Decide whether to refuse a request; nothing is recorded.
 
-        A typed job with a tenant is refused when a tenant is pinned and the job's tenant
-        differs, or when both the pin and the job name an organization and the two
-        differ. Identity overrides require both typed IDs and cannot contradict
+        While a tenant is reserved or bound, a typed job must name that tenant.
+        When both the reservation and the job name an organization, they must
+        agree. Identity overrides require both typed IDs and cannot contradict
         either one. ID comparisons ignore case.
 
         Args:
@@ -83,8 +83,6 @@ class Admission:
             return PythonServerRunJobResult(
                 EXIT_CODE_REFUSED, error, JobEndReason.TENANT_MISMATCH
             )
-        if not job.tenantId:
-            return None
         tenant, organization = self._tenant, self._organization
         if tenant is None or organization is None:
             # A pending job reserves its identity only while it is in the job table.
@@ -96,6 +94,12 @@ class Admission:
                         break
         if tenant is None:
             return None
+        if not job.tenantId:
+            return PythonServerRunJobResult(
+                EXIT_CODE_REFUSED,
+                "A typed job must specify tenantId when the server has a tenant",
+                JobEndReason.TENANT_MISMATCH,
+            )
         tenant_differs = job.tenantId.casefold() != tenant.casefold()
         organization_differs = bool(
             organization

@@ -236,17 +236,37 @@ def test_a_request_refused_for_its_runtime_does_not_pin_its_tenant() -> None:
     assert result is None
 
 
-def test_a_typed_request_without_a_tenant_neither_pins_nor_is_refused() -> None:
+def test_a_typed_request_without_a_tenant_does_not_bind_an_idle_server() -> None:
     admission = Admission("2.0.0")
+    for tenant in (None, ""):
+        unbound = typed(organizationId="o", tenantId=tenant)
+        assert admission.refusal(unbound) is None
+        admission.admit(unbound)
+    assert admission.refusal(typed(tenantId="t1")) is None
 
-    assert admission.refusal(typed(organizationId="o")) is None
-    admission.admit(typed(organizationId="o"))
-    assert admission.refusal(typed(organizationId="o", tenantId="")) is None
-    admission.admit(typed(organizationId="o", tenantId=""))
-    assert admission.refusal(typed(organizationId="o", tenantId="t1")) is None
-    admission.admit(typed(organizationId="o", tenantId="t1"))
-    assert admission.refusal(typed(organizationId="o")) is None
-    assert admission.refusal(typed(organizationId="o", tenantId="t2")) is not None
+
+@pytest.mark.parametrize("tenant", [None, ""])
+@pytest.mark.parametrize("pending", [False, True])
+def test_typed_jobs_must_name_a_reserved_or_bound_tenant(
+    tenant: str | None, pending: bool
+) -> None:
+    admission = Admission("2.0.0")
+    owner = typed(organizationId="o", tenantId="t1")
+    if not pending:
+        admission.admit(owner)
+    reservations = [owner] if pending else []
+
+    result = admission.refusal(typed(tenantId=tenant), pending=iter(reservations))
+
+    assert result is not None
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+    assert admission.refusal(owner, pending=reservations) is None
+    assert (
+        admission.refusal(PythonServerRunRequest(jobKey="k"), pending=reservations)
+        is None
+    )
+    if pending:
+        assert admission.refusal(typed(tenantId="t2")) is None
 
 
 def test_the_refusal_texts_name_both_sides() -> None:
