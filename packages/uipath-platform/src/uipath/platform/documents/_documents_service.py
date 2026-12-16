@@ -73,21 +73,6 @@ def _framework_url(*segments: Any) -> Endpoint:
     return Endpoint(f"/du_/api/framework/projects/{_url_path(segments)}")
 
 
-def _status_result(
-    outcome: Tuple[Any, Optional[Any], Optional[Any]],
-    wait_statuses: List[str],
-    success_status: str,
-) -> Any:
-    """Read one `(status, error, result)` check for `_wait_until_complete`."""
-    status, error, result = outcome
-    if status in wait_statuses:
-        # Only signals the poller to try again; it never reaches the caller.
-        raise OperationNotCompleteException(operation_id="", status=status)
-    if status != success_status:
-        raise RuntimeError(f"Operation failed with status: {status}, error: {error}")
-    return result
-
-
 def _operation_result(
     response: Dict[str, Any], operation_id: str, operation_name: str
 ) -> Dict[str, Any]:
@@ -107,6 +92,32 @@ def _operation_result(
             operation_name=operation_name,
         )
     return response.get("result")
+
+
+def _action_result(
+    result: Dict[str, Any], operation_id: str, operation_name: str
+) -> Dict[str, Any]:
+    """Read the validation task in a validation operation's result.
+
+    The operation succeeds once the task is created; the task is done once a
+    person completes it in Action Center.
+    """
+    status = result.get("actionStatus")
+    if status in ["Unassigned", "Pending"]:
+        raise OperationNotCompleteException(
+            operation_id=operation_id,
+            status=status,
+            operation_name=operation_name,
+        )
+
+    if status != "Completed":
+        raise OperationFailedException(
+            operation_id=operation_id,
+            status=status,
+            error=None,
+            operation_name=operation_name,
+        )
+    return result
 
 
 # The IXP retrieves are public: their exception messages keep the names they had.
@@ -914,28 +925,26 @@ class _DocumentsServiceBase(FolderContext, BaseService):
         )
         return _operation_result(response, operation_id, operation_name)
 
-    def _wait_for_operation(
-        self,
-        result_getter: Callable[[], Tuple[Any, Optional[Any], Optional[Any]]],
-        wait_statuses: List[str],
-        success_status: str,
-    ) -> Any:
-        return self._wait_until_complete(
-            lambda: _status_result(result_getter(), wait_statuses, success_status)
+    def _retrieve_action_result(
+        self, url: Endpoint, operation_id: str, operation_name: str
+    ) -> Dict:
+        """Check a validation task once: its result, once a person completed it.
+
+        Raises:
+            OperationNotCompleteException: If the task is not yet completed.
+            OperationFailedException: If the validation operation or its task failed.
+        """
+        result = self._retrieve_operation_result(url, operation_id, operation_name)
+        return _action_result(result, operation_id, operation_name)
+
+    async def _retrieve_action_result_async(
+        self, url: Endpoint, operation_id: str, operation_name: str
+    ) -> Dict:
+        """Asynchronous version of `_retrieve_action_result`."""
+        result = await self._retrieve_operation_result_async(
+            url, operation_id, operation_name
         )
-
-    async def _wait_for_operation_async(
-        self,
-        result_getter: Callable[
-            [], Awaitable[Tuple[Any, Optional[Any], Optional[Any]]]
-        ],
-        wait_statuses: List[str],
-        success_status: str,
-    ) -> Any:
-        async def retrieve() -> Any:
-            return _status_result(await result_getter(), wait_statuses, success_status)
-
-        return await self._wait_until_complete_async(retrieve)
+        return _action_result(result, operation_id, operation_name)
 
     def _extraction_response(
         self,
@@ -1970,90 +1979,100 @@ class _DocumentsServiceBase(FolderContext, BaseService):
             operation_id=operation_id,
         )
 
-    def _get_classification_validation_result(
-        self,
-        project_id: str,
-        classifier_id: Optional[str],
-        tag: Optional[str],
-        operation_id: str,
-    ) -> Dict:
-        url = self._classification_validation_url(
-            project_id, classifier_id, tag, "result", operation_id
+    def _retrieve_validated_classification_results(
+        self, validation_action: ValidateClassificationAction
+    ) -> List[ClassificationResult]:
+        result = self._retrieve_action_result(
+            url=self._classification_validation_url(
+                validation_action.project_id,
+                validation_action.classifier_id,
+                validation_action.tag,
+                "result",
+                validation_action.operation_id,
+            ),
+            operation_id=validation_action.operation_id,
+            operation_name="Validate Classification Action",
+        )
+        return self._classification_results(
+            result["validatedClassificationResults"],
+            validation_action.project_id,
+            validation_action.project_type,
+            validation_action.classifier_id,
+            validation_action.tag,
         )
 
-        return self._request_json(
-            method="GET",
-            url=url,
-            params={"api-version": self._api_version},
-            headers=self._get_common_headers(),
+    async def _retrieve_validated_classification_results_async(
+        self, validation_action: ValidateClassificationAction
+    ) -> List[ClassificationResult]:
+        result = await self._retrieve_action_result_async(
+            url=self._classification_validation_url(
+                validation_action.project_id,
+                validation_action.classifier_id,
+                validation_action.tag,
+                "result",
+                validation_action.operation_id,
+            ),
+            operation_id=validation_action.operation_id,
+            operation_name="Validate Classification Action",
+        )
+        return self._classification_results(
+            result["validatedClassificationResults"],
+            validation_action.project_id,
+            validation_action.project_type,
+            validation_action.classifier_id,
+            validation_action.tag,
         )
 
-    async def _get_classification_validation_result_async(
-        self,
-        project_id: str,
-        classifier_id: Optional[str],
-        tag: Optional[str],
-        operation_id: str,
-    ) -> Dict:
-        url = self._classification_validation_url(
-            project_id, classifier_id, tag, "result", operation_id
+    def _retrieve_validated_extraction_result(
+        self, validation_action: ValidateExtractionAction
+    ) -> Union[ExtractionResponse, ExtractionResponseIXP]:
+        result = self._retrieve_action_result(
+            url=self._extractor_url(
+                validation_action.project_id,
+                validation_action.extractor_id,
+                validation_action.tag,
+                validation_action.document_type_id,
+                "validation",
+                "result",
+                validation_action.operation_id,
+            ),
+            operation_id=validation_action.operation_id,
+            operation_name="Validate Extraction Action",
+        )
+        result["extractionResult"] = result.pop("validatedExtractionResults")
+        return self._extraction_response(
+            result,
+            validation_action.project_id,
+            validation_action.extractor_id,
+            validation_action.tag,
+            validation_action.document_type_id,
+            validation_action.project_type,
         )
 
-        return await self._request_json_async(
-            method="GET",
-            url=url,
-            params={"api-version": self._api_version},
-            headers=self._get_common_headers(),
+    async def _retrieve_validated_extraction_result_async(
+        self, validation_action: ValidateExtractionAction
+    ) -> Union[ExtractionResponse, ExtractionResponseIXP]:
+        result = await self._retrieve_action_result_async(
+            url=self._extractor_url(
+                validation_action.project_id,
+                validation_action.extractor_id,
+                validation_action.tag,
+                validation_action.document_type_id,
+                "validation",
+                "result",
+                validation_action.operation_id,
+            ),
+            operation_id=validation_action.operation_id,
+            operation_name="Validate Extraction Action",
         )
-
-    def _get_extraction_validation_result(
-        self,
-        project_id: str,
-        extractor_id: Optional[str],
-        tag: Optional[str],
-        document_type_id: str,
-        operation_id: str,
-    ) -> Dict:
-        url = self._extractor_url(
-            project_id,
-            extractor_id,
-            tag,
-            document_type_id,
-            "validation",
-            "result",
-            operation_id,
-        )
-
-        return self._request_json(
-            method="GET",
-            url=url,
-            params={"api-version": self._api_version},
-            headers=self._get_common_headers(),
-        )
-
-    async def _get_extraction_validation_result_async(
-        self,
-        project_id: str,
-        extractor_id: Optional[str],
-        tag: Optional[str],
-        document_type_id: str,
-        operation_id: str,
-    ) -> Dict:
-        url = self._extractor_url(
-            project_id,
-            extractor_id,
-            tag,
-            document_type_id,
-            "validation",
-            "result",
-            operation_id,
-        )
-
-        return await self._request_json_async(
-            method="GET",
-            url=url,
-            params={"api-version": self._api_version},
-            headers=self._get_common_headers(),
+        result["extractionResult"] = result.pop("validatedExtractionResults")
+        return self._extraction_response(
+            result,
+            validation_action.project_id,
+            validation_action.extractor_id,
+            validation_action.tag,
+            validation_action.document_type_id,
+            validation_action.project_type,
         )
 
     def _validate_classification_action(
@@ -2430,30 +2449,9 @@ class _DocumentsServiceBase(FolderContext, BaseService):
             validated_results = service.get_validate_classification_result(validate_classification_action)
             ```
         """
-
-        def result_getter() -> Tuple[str, None, Any]:
-            result = self._get_classification_validation_result(
-                project_id=validation_action.project_id,
-                classifier_id=validation_action.classifier_id,
-                tag=validation_action.tag,
-                operation_id=validation_action.operation_id,
-            )
-            return (result["result"]["actionStatus"], None, result["result"])
-
-        response = self._wait_for_operation(
-            result_getter=result_getter,
-            wait_statuses=["Unassigned", "Pending"],
-            success_status="Completed",
+        return self._wait_until_complete(
+            lambda: self._retrieve_validated_classification_results(validation_action)
         )
-        classification_results = []
-        for cr in response["validatedClassificationResults"]:
-            cr["ProjectId"] = validation_action.project_id
-            cr["ProjectType"] = validation_action.project_type
-            cr["ClassifierId"] = validation_action.classifier_id
-            cr["Tag"] = validation_action.tag
-            classification_results.append(ClassificationResult.model_validate(cr))
-
-        return classification_results
 
     @traced(
         name="documents_get_validate_classification_result_async", run_type="uipath"
@@ -2462,30 +2460,11 @@ class _DocumentsServiceBase(FolderContext, BaseService):
         self, validation_action: ValidateClassificationAction
     ) -> List[ClassificationResult]:
         """Asynchronous version of the [`get_validation_result`][uipath.platform.documents._documents_service.DocumentsService.get_validate_classification_result] method."""
-
-        async def result_getter() -> Tuple[str, None, Any]:
-            result = await self._get_classification_validation_result_async(
-                project_id=validation_action.project_id,
-                classifier_id=validation_action.classifier_id,
-                tag=validation_action.tag,
-                operation_id=validation_action.operation_id,
+        return await self._wait_until_complete_async(
+            lambda: self._retrieve_validated_classification_results_async(
+                validation_action
             )
-            return (result["result"]["actionStatus"], None, result["result"])
-
-        response = await self._wait_for_operation_async(
-            result_getter=result_getter,
-            wait_statuses=["Unassigned", "Pending"],
-            success_status="Completed",
         )
-        classification_results = []
-        for cr in response["validatedClassificationResults"]:
-            cr["ProjectId"] = validation_action.project_id
-            cr["ProjectType"] = validation_action.project_type
-            cr["ClassifierId"] = validation_action.classifier_id
-            cr["Tag"] = validation_action.tag
-            classification_results.append(ClassificationResult.model_validate(cr))
-
-        return classification_results
 
     @traced(name="documents_get_validate_extraction_result", run_type="uipath")
     def get_validate_extraction_result(
@@ -2507,68 +2486,18 @@ class _DocumentsServiceBase(FolderContext, BaseService):
             validated_result = service.get_validate_extraction_result(validate_extraction_action)
             ```
         """
-
-        def result_getter() -> Tuple[str, None, Any]:
-            result = self._get_extraction_validation_result(
-                project_id=validation_action.project_id,
-                extractor_id=validation_action.extractor_id,
-                tag=validation_action.tag,
-                document_type_id=validation_action.document_type_id,
-                operation_id=validation_action.operation_id,
-            )
-            return (result["result"]["actionStatus"], None, result["result"])
-
-        response = self._wait_for_operation(
-            result_getter=result_getter,
-            wait_statuses=["Unassigned", "Pending"],
-            success_status="Completed",
+        return self._wait_until_complete(
+            lambda: self._retrieve_validated_extraction_result(validation_action)
         )
-        response["extractionResult"] = response.pop("validatedExtractionResults")
-        response["projectId"] = validation_action.project_id
-        response["extractorId"] = validation_action.extractor_id
-        response["tag"] = validation_action.tag
-        response["documentTypeId"] = validation_action.document_type_id
-        response["projectType"] = validation_action.project_type
-        response["apiVersion"] = self._api_version
-
-        if validation_action.project_type == ProjectType.IXP:
-            return ExtractionResponseIXP.model_validate(response)
-
-        return ExtractionResponse.model_validate(response)
 
     @traced(name="documents_get_validate_extraction_result_async", run_type="uipath")
     async def get_validate_extraction_result_async(
         self, validation_action: ValidateExtractionAction
     ) -> Union[ExtractionResponse, ExtractionResponseIXP]:
         """Asynchronous version of the [`get_validation_result`][uipath.platform.documents._documents_service.DocumentsService.get_validate_extraction_result] method."""
-
-        async def result_getter() -> Tuple[str, None, Any]:
-            result = await self._get_extraction_validation_result_async(
-                project_id=validation_action.project_id,
-                extractor_id=validation_action.extractor_id,
-                tag=validation_action.tag,
-                document_type_id=validation_action.document_type_id,
-                operation_id=validation_action.operation_id,
-            )
-            return (result["result"]["actionStatus"], None, result["result"])
-
-        response = await self._wait_for_operation_async(
-            result_getter=result_getter,
-            wait_statuses=["Unassigned", "Pending"],
-            success_status="Completed",
+        return await self._wait_until_complete_async(
+            lambda: self._retrieve_validated_extraction_result_async(validation_action)
         )
-        response["extractionResult"] = response.pop("validatedExtractionResults")
-        response["projectId"] = validation_action.project_id
-        response["extractorId"] = validation_action.extractor_id
-        response["tag"] = validation_action.tag
-        response["documentTypeId"] = validation_action.document_type_id
-        response["projectType"] = validation_action.project_type
-        response["apiVersion"] = self._api_version
-
-        if validation_action.project_type == ProjectType.IXP:
-            return ExtractionResponseIXP.model_validate(response)
-
-        return ExtractionResponse.model_validate(response)
 
 
 class DocumentsService(_DocumentsServiceBase):
