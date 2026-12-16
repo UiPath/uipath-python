@@ -334,20 +334,24 @@ silently. If a caller requires a capability, use a server that advertises it.
    are fewer creations in progress than waiting callers, the oldest waiter gets a failure.
    A stop can cancel the wait.
 5. **Dispatch.** A worker eligible for reuse needs an initial process list. Recheck stops after
-   that read. Only when the supervisor schedules the worker's `RunJob` call does it commit the
-   tenant binding and start measuring duration and memory.
+   that read. Start measuring duration and memory when scheduling the worker's `RunJob` call.
+   The worker changes directory in its own process before starting the command.
 
 ### Tenant binding
 
 `Admission` compares nonempty tenant IDs without regard to case. If both sides specify an
-organization, those IDs must also agree. A job waiting for a worker reserves its identity so
-a competing request cannot claim another tenant. If acquisition fails or a stop prevents
-dispatch, removing the pending job releases that reservation.
+organization, those IDs must also agree. Each active attempt reserves its identity until it
+leaves the job table. Once a tenant is reserved or bound, a typed request must name that
+tenant. A missing, empty or different tenant ID returns `tenant_mismatch`.
 
-For example, tenant A requests the first worker. While it starts, tenant B receives
-`tenant_mismatch`. If A is stopped before dispatch, B can retry after A leaves the table.
-Once A is dispatched, the server stays bound to A for its lifetime, even if the job fails.
-A later job from A can supply an organization missing from the original binding.
+If acquisition fails, a stop prevents dispatch or the worker confirms a failure before the
+command starts, the supervisor releases only that attempt's reservation. For example, a
+worker that cannot enter the requested directory reports a private start failure. The
+supervisor retires the worker and returns `failed` to the client.
+
+On every other dispatched outcome, the supervisor binds the tenant for the server's lifetime
+before removing the reservation. This includes command errors, forced termination and lost
+replies. A later job from the same tenant can supply an organization missing from the binding.
 
 Inline IPC reserves the identity while the request waits for the execution lock. It commits
 the binding after successfully entering the working directory. A queued stop or a failed
@@ -435,10 +439,11 @@ S->>S: Validate request and check capacity
         S->>P: Reserve attempt and acquire worker
         P-->>S: Attached worker
         S->>S: Check pending stops
-        S->>W: Dispatch RunJob and bind tenant
+        S->>W: Dispatch RunJob
         W->>S: Job callbacks
         S->>C: Forward callbacks
         W-->>S: Worker result
+        S->>S: Settle the tenant reservation
         S->>P: Release after cleanup checks
         P->>P: Reuse or retire and refill spares
         S-->>C: Result with reason and usage
