@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -2547,7 +2548,7 @@ async def test_fallback_during_acquisition_refuses_before_dispatch_or_tenant_pin
     source.worker_capabilities = frozenset({"file-confinement"})
     source.acquire_gate = asyncio.Event()
     first = typed_request("a", "t1")
-    first.workingDirectory = "/work"
+    first.workingDirectory = os.getcwd()
     first.job.confineFileAccess = True
     pending = asyncio.ensure_future(service.RunJob(first))
     await asyncio.wait_for(source.acquire_started.wait(), WAIT)
