@@ -19,7 +19,7 @@ import threading
 import time
 import traceback
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.util import find_spec
 from types import FrameType
@@ -29,7 +29,7 @@ from uipath._cli._server_contract import RUNTIME_VERSION_ENV, runtime_version
 
 from ._config import take_worker_environment
 from ._linux_proc import read_stat, stat_fields
-from ._process_tree import interpreter_options
+from ._process_tree import interpreter_options, worker_entry
 from ._template import ForkBlocker, template_environment
 
 FORK_WAIT_SECONDS = 30.0
@@ -171,8 +171,11 @@ def _check_in_child(timeout: float) -> PreloadReport:
         command = [
             sys.executable,
             *interpreter_options(),
-            "-m",
-            __name__,
+            "-c",
+            worker_entry(
+                env,
+                f"import runpy; runpy.run_module({__name__!r}, run_name='__main__')",
+            ),
             str(fd),
             version,
         ]
@@ -195,21 +198,42 @@ def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float)
     # A descendant can inherit the pipe. Wait for the measuring child, not for
     # EOF, and keep only a bounded prefix plus one byte to detect truncation.
     captured = bytearray()
-    with subprocess.Popen(
-        command,
-        env=env,
-        pass_fds=(fd,),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-    ) as child:
+    read_fd, write_fd = os.pipe()
+    with (
+        os.fdopen(read_fd, "rb", buffering=0) as stages,
+        os.fdopen(write_fd, "wb", buffering=0),
+        subprocess.Popen(
+            [*command, str(write_fd)],
+            env=env,
+            pass_fds=(fd, write_fd),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        ) as child,
+    ):
         try:
             assert child.stdout is not None
             os.set_blocking(child.stdout.fileno(), False)
+            os.set_blocking(read_fd, False)
             deadline = time.monotonic() + timeout
+            trial_deadline = None
             while True:
                 status = child.poll()
+                # A before-fork or after-in-parent callback can block the
+                # interpreter inside os.fork. Time the trial here as well.
+                stage = stages.read(2)
+                if stage:
+                    trial_deadline = (
+                        time.monotonic() + FORK_WAIT_SECONDS
+                        if stage.endswith(b"B")
+                        else None
+                    )
+                if trial_deadline is not None and time.monotonic() >= trial_deadline:
+                    raise PreloadCheckError(
+                        f"the trial fork did not finish within {FORK_WAIT_SECONDS:g} seconds"
+                    )
                 chunk = child.stdout.read(_COPY_BYTES)
                 if chunk and len(captured) <= _MAX_DIAGNOSTIC_BYTES:
                     captured.extend(chunk[: _MAX_DIAGNOSTIC_BYTES + 1 - len(captured)])
@@ -225,8 +249,10 @@ def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float)
                 if not chunk:
                     time.sleep(min(remaining, _POLL_SECONDS))
         finally:
-            if child.poll() is None:
-                child.kill()
+            if child.poll() is None and sys.platform == "linux":
+                # Also end any trial child stuck inside its own fork callback.
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
             _forward(captured)
 
 
@@ -439,6 +465,7 @@ def _fork_works() -> bool:
         raise RuntimeError(_LINUX_ONLY)
     sys.stdout.flush()
     sys.stderr.flush()
+    deadline = time.monotonic() + FORK_WAIT_SECONDS
     try:
         pid = os.fork()
     except OSError:
@@ -454,11 +481,12 @@ def _fork_works() -> bool:
             code = 0
         finally:
             os._exit(code)
-    deadline = time.monotonic() + FORK_WAIT_SECONDS
     while True:
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
-            return os.waitstatus_to_exitcode(status) == 0
+            return (
+                time.monotonic() < deadline and os.waitstatus_to_exitcode(status) == 0
+            )
         if time.monotonic() >= deadline:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
@@ -495,7 +523,7 @@ def _problems(
     return problems
 
 
-def _measure() -> PreloadReport:
+def _measure(stage_fd: int) -> PreloadReport:
     from uipath._cli import _ensure_runtime_initialized
     from uipath._cli.cli_server import preload_module_names
 
@@ -532,7 +560,13 @@ def _measure() -> PreloadReport:
         threads, sockets, excluded_loaded, can_reap=can_reap_workers()
     )
     # Match the supervisor's decision before attempting a real fork.
-    fork_ok = None if blockers else _fork_works()
+    fork_ok = None
+    if not blockers:
+        os.write(stage_fd, b"B")
+        try:
+            fork_ok = _fork_works()
+        finally:
+            os.write(stage_fd, b"E")
     return PreloadReport(
         supported=True,
         fork_safe=fork_ok is True,
@@ -548,19 +582,21 @@ def _measure() -> PreloadReport:
     )
 
 
-def main(report_fd: int) -> int:
+def main(report_fd: int, stage_fd: int) -> int:
     """Measure the preload in this process and write the report as JSON.
 
     Args:
         report_fd: Temporary file descriptor inherited from the parent.
+        stage_fd: Pipe for the beginning and end of the trial fork.
 
     Returns:
         The exit status for the measuring child.
     """
     os.set_inheritable(report_fd, False)
+    os.set_inheritable(stage_fd, False)
     with os.fdopen(report_fd, "w", encoding="utf-8") as output:
         try:
-            report = _measure()
+            report = _measure(stage_fd)
         except Exception as raised:
             json.dump({"failure": str(raised)}, output)
             traceback.print_exception(raised)
@@ -572,7 +608,7 @@ def main(report_fd: int) -> int:
 if __name__ == "__main__":
     # The CLI reloads .env on import. Match --runtime-version on the template.
     os.environ[RUNTIME_VERSION_ENV] = sys.argv[2]
-    status = main(int(sys.argv[1]))
+    status = main(int(sys.argv[1]), int(sys.argv[3]))
     # The report is closed. A non-daemon thread left by a preload must not
     # keep the parent waiting for interpreter shutdown and hide that report.
     if any(

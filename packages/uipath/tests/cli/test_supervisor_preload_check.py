@@ -476,6 +476,55 @@ def test_a_module_that_cannot_be_imported_is_reported_and_does_not_fail_the_chec
 
 
 @linux_only
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("hook", ["before", "after_in_parent"])
+def test_trial_deadline_covers_parent_fork_hooks(
+    hook: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = module_directory(
+        tmp_path,
+        pc_slow_hook=(
+            f"import os, time\nos.register_at_fork({hook}=lambda: time.sleep(3))\n"
+        ),
+    )
+    preload(directory, "pc_slow_hook")
+    monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
+    monkeypatch.setattr(_preload_check, "FORK_WAIT_SECONDS", 0.5)
+
+    with pytest.raises(
+        PreloadCheckError, match="trial fork did not finish within 0.5 seconds"
+    ):
+        check_preload(timeout=20)
+
+
+@linux_only
+@pytest.mark.timeout(60)
+def test_probe_captures_utf8_with_a_worker_only_ascii_setting(tmp_path: Path) -> None:
+    directory = module_directory(
+        tmp_path,
+        pc_print=(
+            "import os\n"
+            "assert os.environ['PYTHONIOENCODING'] == 'ascii:strict'\n"
+            "print(chr(8364))\n"
+        ),
+    )
+    preload(directory, "pc_print")
+    done = run_check(
+        tmp_path,
+        {
+            "PYTHONPATH": python_path_with(directory),
+            "UIPATH_SERVER_WORKER_ENV_PYTHONIOENCODING": "ascii:strict",
+        },
+        "--json",
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["fork_ok"] is True
+    assert chr(8364) in done.stderr
+
+
+@linux_only
 @pytest.mark.timeout(300)
 def test_a_worker_only_variable_is_part_of_the_environment_that_is_checked(
     tmp_path: Path,
@@ -754,7 +803,7 @@ def test_probe_inherits_the_template_interpreter_options(
     with patch("subprocess.Popen", side_effect=OSError("mock launch")) as run:
         with pytest.raises(PreloadCheckError):
             check_preload()
-    assert run.call_args.args[0][:4] == [sys.executable, "-W", "error", "-m"]
+    assert run.call_args.args[0][:4] == [sys.executable, "-W", "error", "-c"]
 
 
 @pytest.mark.parametrize(

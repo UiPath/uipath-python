@@ -699,8 +699,9 @@ before the first named module was imported. For each stage and module, the repor
 records elapsed time and increases in native thread count,
 open sockets, child processes and resident memory. When Python emits an audit event,
 the report includes the source location. A thread started in compiled code may only
-show up in the count. The check reports child processes without waiting for them or
-ending them. Standard input is the null device. The parent drains a pipe as the probe
+show up in the count. On normal completion, the check reports child processes without
+waiting for them or ending them. The probe uses the template's UTF-8 output setup and
+worker environment. Standard input is the null device. The parent drains a pipe as the probe
 runs and retains up to 1 MiB of diagnostics plus a truncation indicator. It forwards those
 diagnostics to stderr even on the 300-second timeout. The reader stops at child exit even
 when a helper still owns a writer. The measuring child closes its report before exiting so
@@ -713,7 +714,10 @@ The supervisor and the check use the same `fork_blockers` rule. The template mus
 one native thread, zero open sockets and no loaded module marked as excluded. If any
 condition fails, the check skips the trial fork and reports `fork_ok: null`. Otherwise
 a forked child collects garbage, logs a message, starts and joins a thread, and must
-exit successfully within 30 seconds. The `fork_ok` field records the result.
+exit successfully within 30 seconds. The parent times the entire trial, including
+callbacks in the forking interpreter. If a callback blocks the probe, the parent ends
+the probe's process group and reports a timeout. The `fork_ok` field records the
+result of a completed trial.
 
 ## 8. Memory limit and usage
 
