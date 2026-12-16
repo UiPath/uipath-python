@@ -397,6 +397,26 @@ def test_a_user_variable_still_sets_the_project_id_the_description_leaves_out() 
     assert job_environment(request)["UIPATH_PROJECT_ID"] == "p"
 
 
+@pytest.mark.parametrize("configured", [True, False])
+def test_governance_endpoint_comes_from_the_host(configured: bool) -> None:
+    name = "UIPATH_SERVICE_URL_AGENTICGOVERNANCE"
+    settings = {name: "https://policy.example"} if configured else {}
+    request = PythonServerRunRequest(
+        environmentVariables=dict(settings),
+        job=PythonJobSettings(),
+        userVariables={
+            name: "job",
+            name.lower(): "job",
+            "UIPATH_SERVICE_URL_OTHER": "custom",
+        },
+    )
+
+    assert job_environment(request) == {
+        **settings,
+        "UIPATH_SERVICE_URL_OTHER": "custom",
+    }
+
+
 def test_a_user_variable_cannot_set_the_governance_checker_flag() -> None:
     request = PythonServerRunRequest(
         environmentVariables={"UIPATH_FEATURE_EnablePythonGovernanceChecker": "true"},

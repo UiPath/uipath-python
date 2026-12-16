@@ -73,6 +73,7 @@ _GOVERNANCE_VARIABLES = frozenset(
         "UIPATH_GOVERNANCE_DIR",
         "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces",
         "UIPATH_FEATURE_EnablePythonGovernanceChecker",
+        "UIPATH_SERVICE_URL_AGENTICGOVERNANCE",
     )
 )
 
