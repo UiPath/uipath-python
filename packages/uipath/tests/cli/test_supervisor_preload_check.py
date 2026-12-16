@@ -615,7 +615,7 @@ def test_nothing_is_checked_and_no_process_is_started_where_workers_are_not_fork
         raise AssertionError("a process was started")
 
     monkeypatch.setattr(_preload_check, "_supported", lambda: False)
-    monkeypatch.setattr(subprocess, "run", started)
+    monkeypatch.setattr(subprocess, "Popen", started)
 
     report = check_preload()
 
@@ -702,7 +702,7 @@ def test_the_command_exits_with_2_and_the_reason_when_there_is_no_report(
     assert "the child failed" in result.output
 
 
-@pytest.mark.parametrize("target", ["tempfile.TemporaryFile", "subprocess.run"])
+@pytest.mark.parametrize("target", ["tempfile.TemporaryFile", "subprocess.Popen"])
 def test_parent_setup_failure_exits_with_no_verdict(
     monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
@@ -715,31 +715,34 @@ def test_parent_setup_failure_exits_with_no_verdict(
     assert "cannot start probe" in result.stderr
 
 
-def test_diagnostics_only_forward_the_initial_snapshot(tmp_path: Path) -> None:
-    path = tmp_path / "output"
-    path.write_bytes(b"first")
-    seen = []
+@linux_only
+@pytest.mark.timeout(60)
+def test_diagnostics_above_the_cap_are_drained_without_a_growing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = (
+        "import os, stat, sys\n"
+        "assert stat.S_ISFIFO(os.fstat(1).st_mode)\n"
+        "sys.stdout.write('a' * (2 * 1024 * 1024))\n"
+        "sys.stdout.flush()\n"
+    )
+    directory = module_directory(tmp_path, pc_noisy=source)
+    preload(directory, "pc_noisy")
+    monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(_preload_check, "_MAX_DIAGNOSTIC_BYTES", 128)
 
-    def append_after_read(chunk: str) -> int:
-        seen.append(chunk)
-        if len(seen) == 1:
-            with path.open("ab") as writer:
-                writer.write(b"more")
-        return len(chunk)
+    report = check_preload(timeout=30)
 
-    with patch.object(sys, "stderr") as stream:
-        stream.write.side_effect = append_after_read
-        _preload_check._forward(str(path))
-    assert seen == ["first"]
+    assert report.fork_safe is True
+    assert capsys.readouterr().err == "a" * 128 + "\n[preload diagnostics truncated]\n"
 
 
 def test_diagnostic_limit_includes_a_truncation_notice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = tmp_path / "output"
-    path.write_bytes(b"1234567")
     monkeypatch.setattr(_preload_check, "_MAX_DIAGNOSTIC_BYTES", 4)
-    _preload_check._forward(str(path))
+    _preload_check._forward(bytearray(b"12345"))
     assert capsys.readouterr().err == "1234\n[preload diagnostics truncated]\n"
 
 
@@ -748,7 +751,7 @@ def test_probe_inherits_the_template_interpreter_options(
 ) -> None:
     monkeypatch.setattr(_preload_check, "_supported", lambda: True)
     monkeypatch.setattr(_preload_check, "interpreter_options", lambda: ["-W", "error"])
-    with patch("subprocess.run", side_effect=OSError("mock launch")) as run:
+    with patch("subprocess.Popen", side_effect=OSError("mock launch")) as run:
         with pytest.raises(PreloadCheckError):
             check_preload()
     assert run.call_args.args[0][:4] == [sys.executable, "-W", "error", "-m"]
@@ -779,14 +782,13 @@ def test_malformed_report_exits_with_no_verdict(
     monkeypatch: pytest.MonkeyPatch, payload: bytes
 ) -> None:
     def write_report(
-        command: list[str], *, pass_fds: tuple[int, ...], **kwargs: Any
-    ) -> subprocess.CompletedProcess[bytes]:
-        (fd,) = pass_fds
+        command: list[str], env: dict[str, str], fd: int, timeout: float
+    ) -> int:
         os.write(fd, payload)
-        return subprocess.CompletedProcess(command, 0)
+        return 0
 
     monkeypatch.setattr(_preload_check, "_supported", lambda: True)
-    monkeypatch.setattr(subprocess, "run", write_report)
+    monkeypatch.setattr(_preload_check, "_run_probe", write_report)
 
     result = CliRunner().invoke(cli_server.server, ["--check-preload", "--json"])
 

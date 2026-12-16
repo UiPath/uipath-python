@@ -125,7 +125,7 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
 
     The child gets the environment the fork template gets, worker-only settings
     included. Its standard input is the null device and its standard output and error
-    share a temporary file. The child writes its report to a separate file opened
+    share a pipe with a bounded reader. The child writes its report to a file opened
     by the parent. The caller's streams do not affect the open socket count.
     After the child has ended, or has been killed for running
     past `timeout`, up to 1 MiB is copied to this process's standard error. The check
@@ -166,36 +166,22 @@ def _check_in_child(timeout: float) -> PreloadReport:
     environ.update(take_worker_environment(environ))
     environ[RUNTIME_VERSION_ENV] = version
     env = template_environment(environ)
-    with tempfile.TemporaryFile() as report, tempfile.NamedTemporaryFile() as output:
-        report_fd = report.fileno()
-        try:
-            finished = subprocess.run(
-                [
-                    sys.executable,
-                    *interpreter_options(),
-                    "-m",
-                    __name__,
-                    str(report_fd),
-                    version,
-                ],
-                env=env,
-                pass_fds=(report_fd,),
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=output,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            raise PreloadCheckError(
-                f"the preload check did not finish within {timeout:g} seconds"
-            ) from None
-        finally:
-            _forward(output.name)
+    with tempfile.TemporaryFile() as report:
+        fd = report.fileno()
+        command = [
+            sys.executable,
+            *interpreter_options(),
+            "-m",
+            __name__,
+            str(fd),
+            version,
+        ]
+        status = _run_probe(command, env, fd, timeout)
         report.seek(0)
-        if finished.returncode != 0:
+        if status != 0:
             raise PreloadCheckError(
                 _failure_in(report.read())
-                or f"the preload check process exited with code {finished.returncode}"
+                or f"the preload check process exited with code {status}"
             )
         try:
             return _report_from_json(report.read())
@@ -205,20 +191,50 @@ def _check_in_child(timeout: float) -> PreloadReport:
             ) from None
 
 
-def _forward(output_path: str) -> None:
-    try:
-        with open(output_path, "rb") as output:
-            # A descendant may keep appending after the measuring child exits.
-            size = os.fstat(output.fileno()).st_size
-            remaining = min(size, _MAX_DIAGNOSTIC_BYTES)
-            while remaining:
-                chunk = output.read(min(_COPY_BYTES, remaining))
+def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float) -> int:
+    # A descendant can inherit the pipe. Wait for the measuring child, not for
+    # EOF, and keep only a bounded prefix plus one byte to detect truncation.
+    captured = bytearray()
+    with subprocess.Popen(
+        command,
+        env=env,
+        pass_fds=(fd,),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    ) as child:
+        try:
+            assert child.stdout is not None
+            os.set_blocking(child.stdout.fileno(), False)
+            deadline = time.monotonic() + timeout
+            while True:
+                status = child.poll()
+                chunk = child.stdout.read(_COPY_BYTES)
+                if chunk and len(captured) <= _MAX_DIAGNOSTIC_BYTES:
+                    captured.extend(chunk[: _MAX_DIAGNOSTIC_BYTES + 1 - len(captured)])
+                if status is not None and (
+                    not chunk or len(captured) > _MAX_DIAGNOSTIC_BYTES
+                ):
+                    return status
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PreloadCheckError(
+                        f"the preload check did not finish within {timeout:g} seconds"
+                    )
                 if not chunk:
-                    break
-                remaining -= len(chunk)
-                sys.stderr.write(chunk.decode(errors="replace"))
-            if size > _MAX_DIAGNOSTIC_BYTES:
-                sys.stderr.write("\n[preload diagnostics truncated]\n")
+                    time.sleep(min(remaining, _POLL_SECONDS))
+        finally:
+            if child.poll() is None:
+                child.kill()
+            _forward(captured)
+
+
+def _forward(captured: bytearray) -> None:
+    try:
+        sys.stderr.write(captured[:_MAX_DIAGNOSTIC_BYTES].decode(errors="replace"))
+        if len(captured) > _MAX_DIAGNOSTIC_BYTES:
+            sys.stderr.write("\n[preload diagnostics truncated]\n")
         sys.stderr.flush()
     except OSError:
         return
