@@ -1682,6 +1682,95 @@ async def test_a_stalled_sample_does_not_hold_a_completed_job_or_inflate_duratio
     assert await running_jobs(service) == 0
 
 
+def test_process_exits_even_when_a_memory_read_is_still_blocked() -> None:
+    script = """
+import asyncio
+import threading
+from tests.cli.test_supervisor_service import (
+    FakeSource, Probe, limited, sampled, start_request, until,
+)
+
+async def run():
+    source = FakeSource()
+    entered = threading.Event()
+    gate = threading.Event()
+    probe = Probe(1)
+
+    def stall():
+        entered.set()
+        gate.wait(60)
+
+    probe.after = stall
+    service = sampled(source, probe)
+    task, worker = await start_request(service, source, limited(256))
+    await until(entered.is_set, 10)
+    worker.proxy.finish()
+    assert (await task).reason == "completed"
+    await service.aclose()
+    print("closed", flush=True)
+
+asyncio.run(run())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "closed" in result.stdout.splitlines()
+
+
+async def test_timed_out_probes_hold_their_read_slots_until_the_os_read_returns(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = SupervisorService(source, max_jobs=1)
+    monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.1)
+    gate = threading.Event()
+    entered: list[int] = []
+
+    def read() -> bool:
+        entered.append(threading.get_ident())
+        return gate.wait(WAIT)
+
+    try:
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                await service._read_processes(read)
+        with pytest.raises(TimeoutError, match="still busy"):
+            await service._read_processes(read)
+        assert len(entered) == 2
+    finally:
+        gate.set()
+
+    await until(lambda: service._read_slots.acquire(blocking=False), WAIT)
+    service._read_slots.release()
+    assert await service._read_processes(lambda: 42) == 42
+
+
+async def test_sampling_recovers_while_an_earlier_read_is_still_stalled(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.1)
+    gate = threading.Event()
+    probe = Probe(300 * MIB)
+
+    def stall_once() -> None:
+        probe.after = None
+        gate.wait(WAIT)
+
+    probe.after = stall_once
+    service = sampled(source, probe)
+    run, _ = await start_request(service, source, limited(256))
+    try:
+        result = await asyncio.wait_for(run, timeout=2)
+        assert result.reason == "memory_limit"
+        assert len(probe.calls) == 2
+    finally:
+        gate.set()
+        await service.aclose()
+
+
 async def test_a_late_success_after_memory_cancellation_cannot_hide_the_limit(
     source: FakeSource, monkeypatch: pytest.MonkeyPatch
 ) -> None:
