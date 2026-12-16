@@ -16,7 +16,6 @@ from ._documents_service import (  # type: ignore[attr-defined]
     POLLING_TIMEOUT,
     _DocumentsServiceBase,
     _exactly_one_must_be_provided,
-    _operation_result,
     _url_path,
 )
 from .documents import (
@@ -322,11 +321,8 @@ class DocumentsServiceV2(_DocumentsServiceBase):
         )
 
     def _model_extraction_response(
-        self, response: Dict[str, Any], start_response: StartModelExtractionResponse
+        self, result: Dict[str, Any], start_response: StartModelExtractionResponse
     ) -> ModelExtractionResponse:
-        result = _operation_result(
-            response, start_response.operation_id, "Model extraction"
-        )
         return ModelExtractionResponse.model_validate(
             {
                 **result,
@@ -339,24 +335,24 @@ class DocumentsServiceV2(_DocumentsServiceBase):
     def _retrieve_model_extraction_result(
         self, start_response: StartModelExtractionResponse
     ) -> ModelExtractionResponse:
-        response = self._request_json(
-            "GET",
+        result = self._retrieve_operation_result(
             url=self._model_extraction_result_url(start_response),
-            params={"api-version": self._api_version},
+            operation_id=start_response.operation_id,
+            operation_name="Model extraction",
             headers=self._model_headers(start_response.folder_key),
         )
-        return self._model_extraction_response(response, start_response)
+        return self._model_extraction_response(result, start_response)
 
     async def _retrieve_model_extraction_result_async(
         self, start_response: StartModelExtractionResponse
     ) -> ModelExtractionResponse:
-        response = await self._request_json_async(
-            "GET",
+        result = await self._retrieve_operation_result_async(
             url=self._model_extraction_result_url(start_response),
-            params={"api-version": self._api_version},
+            operation_id=start_response.operation_id,
+            operation_name="Model extraction",
             headers=self._model_headers(start_response.folder_key),
         )
-        return self._model_extraction_response(response, start_response)
+        return self._model_extraction_response(result, start_response)
 
     @traced(name="documents_retrieve_model_extraction_result", run_type="uipath")
     def retrieve_model_extraction_result(
@@ -474,10 +470,9 @@ class DocumentsServiceV2(_DocumentsServiceBase):
 
     def _model_digitization_response(
         self,
-        body: Dict[str, Any],
+        result: Dict[str, Any],
         response: ModelDocumentResponse,
     ) -> ModelDigitizationResponse:
-        result = _operation_result(body, response.document_id, "Model digitization")
         return ModelDigitizationResponse.model_validate(
             {
                 **result,
@@ -490,24 +485,24 @@ class DocumentsServiceV2(_DocumentsServiceBase):
     def _retrieve_model_digitization_result(
         self, response: ModelDocumentResponse
     ) -> ModelDigitizationResponse:
-        body = self._request_json(
-            "GET",
+        result = self._retrieve_operation_result(
             url=self._model_digitization_result_url(response),
-            params={"api-version": self._api_version},
+            operation_id=response.document_id,
+            operation_name="Model digitization",
             headers=self._model_headers(response.folder_key),
         )
-        return self._model_digitization_response(body, response)
+        return self._model_digitization_response(result, response)
 
     async def _retrieve_model_digitization_result_async(
         self, response: ModelDocumentResponse
     ) -> ModelDigitizationResponse:
-        body = await self._request_json_async(
-            "GET",
+        result = await self._retrieve_operation_result_async(
             url=self._model_digitization_result_url(response),
-            params={"api-version": self._api_version},
+            operation_id=response.document_id,
+            operation_name="Model digitization",
             headers=self._model_headers(response.folder_key),
         )
-        return self._model_digitization_response(body, response)
+        return self._model_digitization_response(result, response)
 
     @traced(
         name="documents_retrieve_model_digitization_result",

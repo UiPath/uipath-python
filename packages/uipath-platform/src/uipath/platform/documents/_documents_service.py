@@ -880,8 +880,11 @@ class _DocumentsServiceBase(FolderContext, BaseService):
         url: Endpoint,
         operation_id: str,
         operation_name: str,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict:
         """Check an operation once: its result, or the exception for its status.
+
+        `headers` defaults to the common headers.
 
         Raises:
             OperationNotCompleteException: If the operation is not yet complete.
@@ -891,7 +894,7 @@ class _DocumentsServiceBase(FolderContext, BaseService):
             method="GET",
             url=url,
             params={"api-version": self._api_version},
-            headers=self._get_common_headers(),
+            headers=headers or self._get_common_headers(),
         )
         return _operation_result(response, operation_id, operation_name)
 
@@ -900,13 +903,14 @@ class _DocumentsServiceBase(FolderContext, BaseService):
         url: Endpoint,
         operation_id: str,
         operation_name: str,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Dict:
         """Asynchronous version of `_retrieve_operation_result`."""
         response = await self._request_json_async(
             method="GET",
             url=url,
             params={"api-version": self._api_version},
-            headers=self._get_common_headers(),
+            headers=headers or self._get_common_headers(),
         )
         return _operation_result(response, operation_id, operation_name)
 
