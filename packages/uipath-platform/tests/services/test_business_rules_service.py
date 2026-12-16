@@ -3435,10 +3435,12 @@ class TestCancelEvaluationJob:
         assert request is not None
         assert HEADER_FOLDER_KEY not in request.headers
 
-    def test_a_finished_job_is_not_cancellable(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_finished_job_is_not_cancellable(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
+        mode: str,
         jobs_url: str,
     ) -> None:
         httpx_mock.add_response(
@@ -3449,15 +3451,16 @@ class TestCancelEvaluationJob:
         )
 
         with pytest.raises(EnrichedException) as excinfo:
-            service.cancel_evaluation_job(JOB_ID)
+            await _call(mode, service, "cancel_evaluation_job", JOB_ID)
 
         assert excinfo.value.status_code == 409
 
-    def test_a_job_id_that_is_not_a_guid_sends_nothing(
-        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_job_id_that_is_not_a_guid_sends_nothing(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService, mode: str
     ) -> None:
         with pytest.raises(ValueError, match="GUID"):
-            service.cancel_evaluation_job("x/../y")
+            await _call(mode, service, "cancel_evaluation_job", "x/../y")
 
         assert httpx_mock.get_requests() == []
 
@@ -3525,10 +3528,12 @@ class TestListEvaluationJobResults:
         assert page.continuation_token is None
         assert page.has_more is False
 
-    def test_a_bucket_job_has_no_results_here(
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_bucket_job_has_no_results_here(
         self,
         httpx_mock: HTTPXMock,
         service: BusinessRulesService,
+        mode: str,
         jobs_url: str,
     ) -> None:
         httpx_mock.add_response(
@@ -3539,14 +3544,69 @@ class TestListEvaluationJobResults:
         )
 
         with pytest.raises(EnrichedException) as excinfo:
-            service.list_evaluation_job_results(JOB_ID)
+            await _call(mode, service, "list_evaluation_job_results", JOB_ID)
 
         assert excinfo.value.status_code == 409
 
-    def test_a_limit_below_one_sends_nothing(
-        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_limit_below_one_sends_nothing(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService, mode: str
     ) -> None:
         with pytest.raises(ValueError, match="limit"):
-            service.list_evaluation_job_results(JOB_ID, limit=0)
+            await _call(mode, service, "list_evaluation_job_results", JOB_ID, limit=0)
 
         assert httpx_mock.get_requests() == []
+
+    def test_a_blank_token_sends_no_cursor(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/{JOB_ID}/results",
+            method="GET",
+            json={"items": [], "next": None},
+        )
+
+        service.list_evaluation_job_results(JOB_ID, continuation_token="  ")
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert "cursor" not in request.url.params
+
+    def test_reads_the_cursor_from_an_absolute_next_link(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/{JOB_ID}/results",
+            method="GET",
+            json={
+                "items": [_result_line(0)],
+                "next": f"{jobs_url}/{JOB_ID}/results?limit=1&cursor=bzox",
+            },
+        )
+
+        page = service.list_evaluation_job_results(JOB_ID)
+
+        assert page.continuation_token == "bzox"
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_next_link_without_a_cursor_fails_loudly(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/{JOB_ID}/results",
+            method="GET",
+            json={"items": [_result_line(0)], "next": f"{JOB_ID}/results/page/2"},
+        )
+
+        with pytest.raises(ValueError, match="carries no cursor"):
+            await _call(mode, service, "list_evaluation_job_results", JOB_ID)

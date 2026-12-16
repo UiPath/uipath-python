@@ -1521,7 +1521,8 @@ class BusinessRulesService(FolderContext, BaseService):
             ``continuation_token`` set while another follows.
 
         Raises:
-            ValueError: If ``job_id`` is not a GUID or ``limit`` is below 1.
+            ValueError: If ``job_id`` is not a GUID, ``limit`` is below 1, or
+                the service's next-page link carries no cursor.
             EnrichedException: 404 ``JOB_NOT_FOUND``; 409
                 ``JOB_RESULTS_IN_BUCKET`` for a bucket job, whose results are
                 files in its output bucket; 400 ``INVALID_REQUEST`` for a
@@ -2189,10 +2190,15 @@ def _results_params(
 
 def _to_results_page(response_body: Any) -> PagedResult[BusinessRuleJobResultLine]:
     results_page = _WireResultsPage.model_validate(response_body)
-    # next is a relative link with an opaque cursor; the cursor alone is the token.
-    cursor = (
-        httpx.URL(results_page.next).params.get("cursor") if results_page.next else None
-    )
+    # next is a link with an opaque cursor; the cursor alone is the token.
+    cursor = None
+    if results_page.next:
+        cursor = httpx.URL(results_page.next).params.get("cursor")
+        # A next link means another page: ending here would drop its lines.
+        if not cursor:
+            raise ValueError(
+                "The service's next-page link carries no cursor; cannot read the next page"
+            )
     return PagedResult(
         items=results_page.items,
         continuation_token=cursor,
