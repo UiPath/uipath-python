@@ -280,8 +280,13 @@ class ClassificationResponse(BaseModel):
     )
 
 
-class _StartOperationBase(BaseModel):
-    """The fields that every started operation has, whatever addresses its model."""
+class _DocumentResponseBase(BaseModel):
+    """The root of the responses about one document: its ID and their alias configuration.
+
+    The start and the model-family bases both derive from it, so a response that
+    is both, like `StartModelExtractionResponse`, gets one configuration and one
+    `document_id`.
+    """
 
     model_config = ConfigDict(
         serialize_by_alias=True,
@@ -289,8 +294,13 @@ class _StartOperationBase(BaseModel):
         validate_by_name=True,
     )
 
-    operation_id: str = Field(alias="operationId")
     document_id: str = Field(alias="documentId")
+
+
+class _StartOperationBase(_DocumentResponseBase):
+    """The fields that every started operation has, whatever addresses its model."""
+
+    operation_id: str = Field(alias="operationId")
 
 
 class StartOperationResponse(_StartOperationBase):
@@ -313,7 +323,7 @@ class StartExtractionResponse(StartOperationResponse):
     """A model representing the response from starting an extraction operation."""
 
 
-class ModelDocumentResponse(BaseModel):
+class ModelDocumentResponse(_DocumentResponseBase):
     """The base of the responses about a document processed with a model deployed to a folder.
 
     Each one identifies the document, the model and the folder, which is all
@@ -325,13 +335,6 @@ class ModelDocumentResponse(BaseModel):
         folder_key (str): The key of the folder the model is deployed to.
     """
 
-    model_config = ConfigDict(
-        serialize_by_alias=True,
-        validate_by_alias=True,
-        validate_by_name=True,
-    )
-
-    document_id: str = Field(alias="documentId")
     model_name: str = Field(alias="modelName")
     folder_key: str = Field(alias="folderKey")
 
