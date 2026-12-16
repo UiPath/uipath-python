@@ -1107,6 +1107,9 @@ class AgentInternalAnalyzeFilesToolProperties(BaseResourceProperties):
     tool_type: Literal[AgentInternalToolType.ANALYZE_FILES] = Field(
         alias="toolType", default=AgentInternalToolType.ANALYZE_FILES, frozen=True
     )
+    pdf_rendering_mode: Literal["native", "pages", "strips"] | None = Field(
+        None, alias="pdfRenderingMode"
+    )
 
 
 class AgentInternalDeepRagToolProperties(BaseResourceProperties):
