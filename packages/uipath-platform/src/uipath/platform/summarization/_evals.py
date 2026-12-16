@@ -132,12 +132,22 @@ def checklist_problem(value: Any) -> Optional[str]:
 
 
 def checklist_body(checklist: Union[Checklist, Mapping[str, Any]]) -> Dict[str, Any]:
-    """The checklist as the judge reads it, or ValueError if it cannot."""
+    """The checklist as the judge reads it, or ValueError if it cannot.
+
+    Takes a drafting run's raw result, `{"Checklist": {...}}`, too, as the
+    CLI does.
+    """
     body: Any = (
         checklist.model_dump(by_alias=True, exclude_none=True)
         if isinstance(checklist, Checklist)
         else checklist
     )
+    if (
+        isinstance(body, Mapping)
+        and "keyFacts" not in body
+        and isinstance(body.get("Checklist"), Mapping)
+    ):
+        body = body["Checklist"]
     problem = checklist_problem(body)
     if problem is not None:
         raise ValueError(f"The checklist {problem}.")
@@ -164,7 +174,12 @@ def judge_schema(
 
 
 def drafting_run_ids(run_ids: List[str]) -> List[str]:
-    """The distinct run ids to draft from, in order, or ValueError."""
+    """The distinct run ids to draft from, in order, or ValueError.
+
+    TypeError for a single run id: a string would be read one character at a time.
+    """
+    if isinstance(run_ids, str):
+        raise TypeError("run_ids takes a list of run ids, such as [summary.run_id].")
     unique = list(dict.fromkeys(run_id.strip() for run_id in run_ids if run_id.strip()))
     if not unique:
         raise ValueError("Pass at least one Summarize run id to draft from.")

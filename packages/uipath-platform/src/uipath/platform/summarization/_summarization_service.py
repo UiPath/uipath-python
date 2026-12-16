@@ -158,14 +158,14 @@ def _not_enabled(error: EnrichedException) -> Optional[SummarizationNotEnabledEr
 def _to_summary(run: SummarizationRun) -> Summary:
     """Map a succeeded Summarize run's inline `Result` onto a `Summary`.
 
+    The run's kind is checked before its status, so a run of another kind is
+    refused as such, not reported as a failed or unfinished Summarize run.
     The result holds the summary as `Summary`, its `MimeType`, and
     `Citations`: markers in number order, then JSON Pointers in the summary's
     order, as the API sorts them.
     """
-    if run.capability is not None and run.capability != SUMMARIZE_CAPABILITY:
-        raise ValueError(
-            f"Run '{run.run_id}' is a {run.capability} run, not a Summarize run."
-        )
+    check_capability(run, SUMMARIZE_CAPABILITY, _RUN_NAME)
+    _require_successful(run)
     body = run.result if isinstance(run.result, dict) else {}
     raw = body.get("Citations")
     citations = (
@@ -664,7 +664,6 @@ class SummarizationService(FolderContext, BaseService):
             FolderNotFoundException: If `folder_path` names no folder.
         """
         run = self.retrieve(run_id, folder_key=folder_key, folder_path=folder_path)
-        _require_successful(run)
         return _to_summary(run)
 
     @traced(name="summarization_retrieve_result_async", run_type="uipath")
@@ -682,7 +681,6 @@ class SummarizationService(FolderContext, BaseService):
         run = await self.retrieve_async(
             run_id, folder_key=folder_key, folder_path=folder_path
         )
-        _require_successful(run)
         return _to_summary(run)
 
     # --- wait ---
@@ -693,11 +691,16 @@ class SummarizationService(FolderContext, BaseService):
         folder_key: Optional[str],
         timeout: float,
         run_name: str = _RUN_NAME,
+        capability: str = SUMMARIZE_CAPABILITY,
     ) -> SummarizationRun:
-        """Poll a run until it is final; raise if the wait runs out first."""
+        """Poll a run until it is final; raise if the wait runs out first.
+
+        A run of another kind is refused on the first read, not waited for.
+        """
         deadline = time.monotonic() + timeout
         while True:
             run = self._get_run(run_id, folder_key)
+            check_capability(run, capability, run_name)
             if run.is_finished:
                 return run
             remaining = deadline - time.monotonic()
@@ -714,10 +717,12 @@ class SummarizationService(FolderContext, BaseService):
         folder_key: Optional[str],
         timeout: float,
         run_name: str = _RUN_NAME,
+        capability: str = SUMMARIZE_CAPABILITY,
     ) -> SummarizationRun:
         deadline = time.monotonic() + timeout
         while True:
             run = await self._get_run_async(run_id, folder_key)
+            check_capability(run, capability, run_name)
             if run.is_finished:
                 return run
             remaining = deadline - time.monotonic()
@@ -758,7 +763,6 @@ class SummarizationService(FolderContext, BaseService):
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         run = self._wait_for_run(run_id, resolved_folder_key, timeout)
-        _require_successful(run)
         return _to_summary(run)
 
     @traced(name="summarization_wait_async", run_type="uipath")
@@ -778,7 +782,6 @@ class SummarizationService(FolderContext, BaseService):
             folder_key, folder_path
         )
         run = await self._wait_for_run_async(run_id, resolved_folder_key, timeout)
-        _require_successful(run)
         return _to_summary(run)
 
     # --- summarize ---
@@ -1034,8 +1037,8 @@ class SummarizationService(FolderContext, BaseService):
 
     @staticmethod
     def _judgement(run: SummarizationRun) -> Judgement:
-        _require_successful(run, _JUDGE_RUN_NAME)
         check_capability(run, JUDGE_CAPABILITY, _JUDGE_RUN_NAME)
+        _require_successful(run, _JUDGE_RUN_NAME)
         return to_judgement(run)
 
     @traced(name="summarization_retrieve_judgement", run_type="uipath")
@@ -1109,7 +1112,9 @@ class SummarizationService(FolderContext, BaseService):
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         return self._judgement(
-            self._wait_for_run(run_id, resolved_folder_key, timeout, _JUDGE_RUN_NAME)
+            self._wait_for_run(
+                run_id, resolved_folder_key, timeout, _JUDGE_RUN_NAME, JUDGE_CAPABILITY
+            )
         )
 
     @traced(name="summarization_wait_judgement_async", run_type="uipath")
@@ -1130,7 +1135,7 @@ class SummarizationService(FolderContext, BaseService):
         )
         return self._judgement(
             await self._wait_for_run_async(
-                run_id, resolved_folder_key, timeout, _JUDGE_RUN_NAME
+                run_id, resolved_folder_key, timeout, _JUDGE_RUN_NAME, JUDGE_CAPABILITY
             )
         )
 
@@ -1306,8 +1311,8 @@ class SummarizationService(FolderContext, BaseService):
 
     @staticmethod
     def _checklist_draft(run: SummarizationRun) -> ChecklistDraft:
-        _require_successful(run, _DRAFT_RUN_NAME)
         check_capability(run, DRAFT_CAPABILITY, _DRAFT_RUN_NAME)
+        _require_successful(run, _DRAFT_RUN_NAME)
         return to_checklist_draft(run)
 
     @traced(name="summarization_retrieve_checklist_draft", run_type="uipath")
@@ -1381,7 +1386,9 @@ class SummarizationService(FolderContext, BaseService):
         """
         resolved_folder_key = self._resolve_folder_key(folder_key, folder_path)
         return self._checklist_draft(
-            self._wait_for_run(run_id, resolved_folder_key, timeout, _DRAFT_RUN_NAME)
+            self._wait_for_run(
+                run_id, resolved_folder_key, timeout, _DRAFT_RUN_NAME, DRAFT_CAPABILITY
+            )
         )
 
     @traced(name="summarization_wait_checklist_draft_async", run_type="uipath")
@@ -1402,7 +1409,7 @@ class SummarizationService(FolderContext, BaseService):
         )
         return self._checklist_draft(
             await self._wait_for_run_async(
-                run_id, resolved_folder_key, timeout, _DRAFT_RUN_NAME
+                run_id, resolved_folder_key, timeout, _DRAFT_RUN_NAME, DRAFT_CAPABILITY
             )
         )
 

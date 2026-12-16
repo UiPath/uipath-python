@@ -458,6 +458,65 @@ class TestJudge:
         with pytest.raises(ValueError, match="is a Summarize run, not a Judge run"):
             service.retrieve_judgement(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
 
+    @pytest.mark.parametrize("status", ["Running", "Failed"])
+    def test_refuses_another_kind_of_run_before_reading_its_status(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        api: str,
+        status: str,
+    ) -> None:
+        _add_run(httpx_mock, api, _envelope(JUDGE_RUN_ID, "Summarize", status))
+
+        with pytest.raises(ValueError, match="is a Summarize run, not a Judge run"):
+            service.retrieve_judgement(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
+
+    def test_wait_judgement_does_not_wait_for_another_kind_of_run(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _envelope(JUDGE_RUN_ID, "Summarize", "Running"))
+
+        with pytest.raises(ValueError, match="is a Summarize run, not a Judge run"):
+            service.wait_judgement(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_wait_judgement_async_does_not_wait_for_another_kind_of_run(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _envelope(JUDGE_RUN_ID, "Summarize", "Running"))
+
+        with pytest.raises(ValueError, match="is a Summarize run, not a Judge run"):
+            await service.wait_judgement_async(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_wait_does_not_wait_for_a_judge_run(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _judge_run("Running"))
+
+        with pytest.raises(ValueError, match="is a JudgeSummary run, not a Summarize"):
+            service.wait(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_retrieve_result_refuses_an_unfinished_judge_run_as_such(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _judge_run("Running"))
+
+        with pytest.raises(ValueError, match="is a JudgeSummary run, not a Summarize"):
+            service.retrieve_result(JUDGE_RUN_ID, folder_key=FOLDER_KEY)
+
+    def test_takes_a_drafting_runs_raw_result_as_the_checklist(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_start(httpx_mock, api, "summarize/judge", _judge_run("Queued"))
+
+        service.start_judgement(
+            SUMMARY_RUN_ID, checklist={"Checklist": CHECKLIST}, folder_key=FOLDER_KEY
+        )
+
+        assert _start_body(httpx_mock)["Config"]["Checklist"] == CHECKLIST
+
     def test_wait_judgement_gives_up_with_the_run_id(
         self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
     ) -> None:
@@ -569,6 +628,15 @@ class TestDraftChecklist:
     ) -> None:
         with pytest.raises(ValueError, match=message):
             service.start_checklist_draft(run_ids, folder_key=FOLDER_KEY)
+        assert httpx_mock.get_requests() == []
+
+    def test_refuses_a_single_run_id_given_as_a_string(
+        self, httpx_mock: HTTPXMock, service: SummarizationService
+    ) -> None:
+        with pytest.raises(TypeError, match=r"such as \[summary.run_id\]"):
+            service.start_checklist_draft(SUMMARY_RUN_ID, folder_key=FOLDER_KEY)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="takes a list of run ids"):
+            service.draft_checklist(SUMMARY_RUN_ID, folder_key=FOLDER_KEY)  # type: ignore[arg-type]
         assert httpx_mock.get_requests() == []
 
     def test_a_run_that_did_not_succeed_carries_the_problem(
@@ -738,6 +806,23 @@ class TestDraftChecklist:
 
         with pytest.raises(SummarizationTimeoutError, match="Checklist drafting run"):
             service.wait_checklist_draft(DRAFT_RUN_ID, timeout=0, folder_key=FOLDER_KEY)
+
+    def test_wait_checklist_draft_does_not_wait_for_another_kind_of_run(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _envelope(DRAFT_RUN_ID, "Summarize", "Running"))
+
+        with pytest.raises(ValueError, match="is a Summarize run, not a"):
+            service.wait_checklist_draft(DRAFT_RUN_ID, folder_key=FOLDER_KEY)
+        assert len(httpx_mock.get_requests()) == 1
+
+    def test_retrieve_checklist_draft_refuses_a_failed_run_of_another_kind(
+        self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
+    ) -> None:
+        _add_run(httpx_mock, api, _envelope(DRAFT_RUN_ID, "Summarize", "Failed"))
+
+        with pytest.raises(ValueError, match="is a Summarize run, not a"):
+            service.retrieve_checklist_draft(DRAFT_RUN_ID, folder_key=FOLDER_KEY)
 
     async def test_draft_checklist_async(
         self, httpx_mock: HTTPXMock, service: SummarizationService, api: str
