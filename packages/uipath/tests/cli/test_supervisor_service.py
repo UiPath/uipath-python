@@ -463,17 +463,37 @@ async def test_a_key_that_is_not_a_guid_is_compared_as_text(
     await outcome(lower)
 
 
-async def test_a_graceful_stop_the_worker_honours_returns_the_workers_own_result(
-    service: SupervisorService, source: FakeSource
+@pytest.mark.parametrize(
+    ("exit_code", "reason"), [(143, "stopped"), (0, "completed"), (1, "failed")]
+)
+async def test_a_graceful_stop_waits_for_the_result_and_retires_the_worker(
+    service: SupervisorService, source: FakeSource, exit_code: int, reason: str
 ) -> None:
     run, worker = await start_job(service, source, "a", 4)
-    assert await service.StopJob(stop("a", resume=4)) is True
+    stopping = asyncio.ensure_future(service.StopJob(stop("a", resume=4)))
+    await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+    await settle()
+    assert not stopping.done()
     sent = worker.proxy.stop_requests[0]
     assert (sent.jobKey, sent.resumeVersion, sent.forceStop) == ("a", 4, False)
+    # A command can catch cancellation and return a normal result.
+    worker.proxy.finish(exit_code)
+    assert await asyncio.wait_for(stopping, WAIT) is True
     assert cast(FakeTree, worker.tree).killed is False
-    worker.proxy.finish(143, "Stopped on request")
     result = await outcome(run)
-    assert (result.exitCode, result.reason) == (143, "stopped")
+    assert (result.exitCode, result.reason) == (exit_code, reason)
+    assert source.released == [(worker, False)]
+
+
+async def test_a_graceful_stop_escalates_when_job_teardown_never_finishes(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source)
+    # StopJob acknowledges cancellation, but RunJob never leaves its scope.
+    assert await asyncio.wait_for(service.StopJob(stop("a")), WAIT) is True
+    assert cast(FakeTree, worker.tree).killed is True
+    assert (await outcome(run)).reason == "killed"
+    assert await running_jobs(service) == 0
     assert source.released == [(worker, False)]
 
 
@@ -852,7 +872,7 @@ async def test_a_graceful_stop_that_fails_after_the_job_ended_kills_nothing(
     await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
     worker.proxy.finish()
     assert (await outcome(run)).reason == "completed"
-    assert source.released == [(worker, True)]
+    assert source.released == [(worker, False)]
     worker.proxy.stop_gate.set()
     assert await asyncio.wait_for(stopping, WAIT) is True
     assert cast(FakeTree, worker.tree).killed is False

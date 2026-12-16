@@ -417,6 +417,10 @@ class SupervisorService(IPythonRuntimeServer):
             job.released = True
             worker.relay.target = None
             worker.label = f"worker {worker.worker_id}"
+            # A dispatched command may catch cancellation and return normally.
+            # An acquired worker that never received the job is still clean.
+            if job.stop_requested and job.call is not None:
+                clean = False
             self._source.release(worker, clean)
         job.ending.set()
         job.finished.set()
@@ -429,8 +433,19 @@ class SupervisorService(IPythonRuntimeServer):
             resumeVersion=job.request.resumeVersion,
             forceStop=False,
         )
+
+        async def stop_and_wait() -> bool:
+            if not await worker.proxy.StopJob(stop):
+                return False
+            # The worker acknowledges cancellation before its job scope exits.
+            # Share the stop deadline with teardown, without cancelling RunJob
+            # if this wait is interrupted by a concurrent stop.
+            if job.call is not None:
+                await asyncio.wait({job.call})
+            return True
+
         answer = asyncio.ensure_future(
-            asyncio.wait_for(worker.proxy.StopJob(stop), self._stop_timeout)
+            asyncio.wait_for(stop_and_wait(), self._stop_timeout)
         )
         ended = asyncio.ensure_future(job.ending.wait())
         try:
