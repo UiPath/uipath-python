@@ -5,6 +5,8 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from os import X_OK, access
+from os.path import isdir
 from typing import Any, Protocol
 
 from uipath._cli._job_api import IPythonJobApi, is_wire_job_key
@@ -66,6 +68,10 @@ class WorkerSource(Protocol):
     def release(self, worker: Worker, clean: bool) -> None:
         """Take a worker back."""
         ...
+
+
+def _can_enter(directory: str) -> bool:
+    return isdir(directory) and access(directory, X_OK)
 
 
 def _table_key(request: PythonServerRunRequest | PythonServerStopJobRequest) -> _JobKey:
@@ -304,8 +310,22 @@ class SupervisorService(IPythonRuntimeServer):
         expiry = self._early_stops.pop(key, None)
         return expiry is not None and expiry > time.monotonic()
 
+    async def _prepare_worker(self, request: PythonServerRunRequest) -> Worker:
+        # Check while the reservation is still cancellable. Never change the
+        # supervisor's cwd or undo a tenant pin based on a worker's error text.
+        directory = request.workingDirectory
+        if (
+            request.job is not None
+            and request.job.tenantId
+            and isinstance(directory, str)
+            and directory
+            and not await asyncio.to_thread(_can_enter, directory)
+        ):
+            raise ValueError("Cannot change to working directory")
+        return await self._source.acquire()
+
     async def _acquire(self, job: _Job, name: str) -> Worker | PythonServerRunJobResult:
-        pending = asyncio.ensure_future(self._source.acquire())
+        pending = asyncio.ensure_future(self._prepare_worker(job.request))
         job.acquiring = pending
         try:
             await asyncio.wait({pending})

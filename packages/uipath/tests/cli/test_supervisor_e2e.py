@@ -630,6 +630,11 @@ async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             info = await client.proxy.GetServerInfo()
+            invalid = run_request(
+                project, job_key(150), "sleep", job=PythonJobSettings(tenantId="t2")
+            )
+            invalid.workingDirectory = str(project / "missing")
+            rejected = await client.proxy.RunJob(invalid)
             first = await client.proxy.RunJob(
                 run_request(
                     project,
@@ -671,6 +676,8 @@ async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime
             )
             after = await client.proxy.GetServerInfo()
     assert info.runtimeVersion == "9.9.9"
+    assert rejected.exitCode == 1
+    assert rejected.error and "working directory" in rejected.error
     assert (first.exitCode, first.reason) == (0, "completed")
     assert (other_tenant.exitCode, other_tenant.reason) == (78, "tenant_mismatch")
     assert (other_runtime.exitCode, other_runtime.reason) == (78, "runtime_mismatch")
