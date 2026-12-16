@@ -135,6 +135,14 @@ def _exit_worker(code: int, template_pid: int) -> None:
     os._exit(code)
 
 
+def _reset_exit_handlers() -> None:
+    # The template owns callbacks installed during preload. Only run worker
+    # callbacks, including shutdown for logging handlers created after fork.
+    atexit._clear()
+    logging._handlerList.clear()  # type: ignore[attr-defined]
+    atexit.register(logging.shutdown)
+
+
 def _fork_worker(
     control: socket.socket,
     children: set[int],
@@ -157,14 +165,7 @@ def _fork_worker(
     if pid == 0:
         code = 1
         try:
-            # Only run cleanup registered by this job. The template owns the
-            # resources and exit callbacks created during preload.
-            atexit._clear()
-            # logging.shutdown was registered on import and cleared above.
-            # Its weakref list is process-local after fork. Flush only the
-            # handlers this worker creates, never the template's buffers.
-            logging._handlerList.clear()  # type: ignore[attr-defined]
-            atexit.register(logging.shutdown)
+            _reset_exit_handlers()
             control.close()
             os.setsid()
             if output_socket is not None:
