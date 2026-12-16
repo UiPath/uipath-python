@@ -4,6 +4,7 @@ import re
 import sys
 import threading
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -198,6 +199,24 @@ async def test_a_spawned_worker_serves_and_retires(
     assert await worker.tree.wait(30) == 0
     worker.tree.close()
     await factory.aclose()
+
+
+@pytest.mark.timeout(120)
+async def test_worker_startup_output_uses_utf8_even_with_a_code_page_override(
+    hub: OutputHub, emitted: list[str], tmp_path: Path
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text('print("caf" + chr(233), flush=True)\n')
+    env = {"PYTHONIOENCODING": "cp1252", "PYTHONPATH": str(tmp_path)}
+    factory = SpawnFactory(hub, env)
+    worker = await factory.create()
+    try:
+        await until(lambda: any("caf" in line for line in emitted))
+        assert f"[worker {worker.worker_id}] caf\u00e9" in emitted
+    finally:
+        await detach(worker)
+        await worker.tree.wait(30)
+        worker.tree.close()
+        await factory.aclose()
 
 
 def patch_command(monkeypatch: pytest.MonkeyPatch, code: str) -> None:

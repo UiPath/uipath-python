@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Protocol, cast
 
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
+WORKER_OUTPUT_ENCODING = "utf-8"
 _KILLED_EXIT_CODE = 137
 _START_TICKS_INDEX = 19
 
@@ -59,6 +60,11 @@ def server_command(
         env["__PYVENV_LAUNCHER__"] = sys.executable
     if extra_environment:
         env = {**(os.environ if env is None else env), **extra_environment}
+    if "--worker" in server_args:
+        # OutputHub reads both streams as UTF-8, including during interpreter startup.
+        if env is None:
+            env = dict(os.environ)
+        env["PYTHONIOENCODING"] = WORKER_OUTPUT_ENCODING
     return [
         executable,
         *interpreter_options(),

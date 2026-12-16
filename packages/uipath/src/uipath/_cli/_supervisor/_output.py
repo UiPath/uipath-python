@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable
 
 from ._pool import Worker
+from ._process_tree import WORKER_OUTPUT_ENCODING
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +149,7 @@ class OutputHub:
             return True
 
     async def _pump(self, worker: Worker, output: asyncio.StreamReader) -> None:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder = codecs.getincrementaldecoder(WORKER_OUTPUT_ENCODING)(errors="replace")
         pending = ""
         pending_label: str | None = None
         while True:
