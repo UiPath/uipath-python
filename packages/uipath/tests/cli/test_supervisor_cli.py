@@ -304,6 +304,28 @@ def test_the_supervisor_command_takes_the_worker_environment(
     assert present_at_start == [False]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes live under TMPDIR")
+def test_a_conflicting_worker_tmpdir_is_rejected_before_startup(calls: _Calls) -> None:
+    result = invoke(
+        ["--supervisor", "--ipc-pipe", "p"],
+        env={"TMPDIR": "/tmp", "UIPATH_SERVER_WORKER_ENV_TMPDIR": "/tmp/worker"},
+    )
+
+    assert result.exit_code == 2
+    assert "UIPATH_SERVER_WORKER_ENV_TMPDIR" in result.output
+    assert calls.supervisor == []
+
+
+def test_the_worker_can_share_the_supervisors_tmpdir(calls: _Calls) -> None:
+    result = invoke(
+        ["--supervisor", "--ipc-pipe", "p"],
+        env={"TMPDIR": "/tmp", "UIPATH_SERVER_WORKER_ENV_TMPDIR": "/tmp/"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls.supervisor[0].worker_environment == {"TMPDIR": "/tmp/"}
+
+
 def test_the_supervisor_mode_does_not_preload(calls: _Calls) -> None:
     result = invoke(["--supervisor", "--ipc-pipe", "p"])
 

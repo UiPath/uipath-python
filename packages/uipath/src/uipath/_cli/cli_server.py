@@ -303,9 +303,9 @@ def _run_supervisor(ipc_pipe: str, max_jobs: int | None, spares: int | None) -> 
 
     try:
         config = SupervisorConfig.resolve(ipc_pipe, max_jobs, spares)
+        worker_environment = take_worker_environment()
     except ValueError as error:
         raise click.UsageError(str(error)) from None
-    worker_environment = take_worker_environment()
     if worker_environment:
         config = dataclasses.replace(config, worker_environment=worker_environment)
     try:

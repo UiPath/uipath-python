@@ -2,6 +2,7 @@
 
 import math
 import os
+import sys
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 
@@ -55,8 +56,23 @@ def take_worker_environment(
     Returns:
         The settings by ``<NAME>``. A variable that is exactly the prefix is
         removed and not returned.
+
+    Raises:
+        ValueError: When worker and supervisor would use different pipe directories.
     """
     env = os.environ if environ is None else environ
+    # On POSIX both ends of a named pipe use TMPDIR (or /tmp). The supervisor
+    # also uses it to remove the socket after a worker exits.
+    worker_tmpdir = env.get(f"{WORKER_ENV_PREFIX}TMPDIR")
+    if sys.platform != "win32" and worker_tmpdir is not None:
+        supervisor_tmpdir = env.get("TMPDIR") or "/tmp"
+        if os.path.realpath(worker_tmpdir or "/tmp") != os.path.realpath(
+            supervisor_tmpdir
+        ):
+            raise ValueError(
+                f"{WORKER_ENV_PREFIX}TMPDIR must match TMPDIR on POSIX. "
+                "Set TMPDIR on the supervisor so both ends use the same pipe directory."
+            )
     taken: dict[str, str] = {}
     for key in [key for key in env if key.startswith(WORKER_ENV_PREFIX)]:
         value = env.pop(key)
