@@ -385,8 +385,9 @@ A mismatch or missing ID returns `tenant_mismatch` before dispatch. URL and toke
 their precedence. Admission does not authenticate the credentials used for later API calls.
 
 The worker filters `UIPATH_GOVERNANCE_ENABLED`, `UIPATH_GOVERNANCE_DIR`,
-`UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces` and
-`UIPATH_FEATURE_EnablePythonGovernanceChecker` from `userVariables` regardless of case, even if
+`UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces`,
+`UIPATH_FEATURE_EnablePythonGovernanceChecker` and `UIPATH_SERVICE_URL_AGENTICGOVERNANCE`
+from `userVariables` regardless of case, even if
 the typed settings omit them. On Windows all environment names are case-insensitive and the
 last spelling wins. After the job, the worker restores its environment and working directory.
 
@@ -402,6 +403,12 @@ or template and preserves the label of a partial line across job changes. The qu
 most 10,000 lines and 16,777,216 characters. The hub drops excess output and reports the count
 when space permits. At shutdown it waits up to five seconds for readers and up to five more
 for the queue to drain.
+
+The supervisor limits the displayed job key to 128 characters and replaces brackets and
+nonprinting characters. The original key identifies the attempt. The worker captures UTF-8
+output and restores the job's `PYTHONIOENCODING` setting before loading the CLI. A forked
+worker flushes its own log handlers on normal exit. At retirement the pool allows up to one
+second for output to drain before closing the stream, even if a helper still has it open.
 
 The supervisor uses the worker's exit code, error and reason and adds usage (section 8).
 If the worker connection breaks, the supervisor waits up to five seconds for the exit code,
@@ -476,6 +483,11 @@ until the job thread exits, even when the caller disconnects.
 | Running, graceful request | Forward `StopJob` to the worker. Wait up to `UIPATH_SERVER_STOP_TIMEOUT_SECONDS` (42 seconds by default). Preserve a result that wins the race. Escalate if the worker refuses, fails or times out while the job remains active. |
 | Forced stop or escalation | Detach the callback relay, signal the worker tree and cancel the outstanding worker call. Wait up to `KILL_CONFIRM_SECONDS` (10 seconds) for confirmation and cleanup. |
 | Exit unconfirmed | Return false to a further stop. Keep the attempt and its capacity slot until exit is confirmed. |
+
+A fork template normally reports worker exits to the supervisor. After a kill, the supervisor
+allows two seconds for that report. If the template stays connected and silent, the
+supervisor retires it, confirms the exit independently and creates a new template on demand.
+Unrelated workers run in their own process groups and can finish.
 
 **An unconfirmed exit pauses admission.** A failed kill or an overdue exit sets `healthy`
 to false and `readyWorkers` to zero. Other running jobs continue. New submissions that pass
@@ -593,8 +605,11 @@ a kill. If the platform ends the worker first, the supervisor can instead report
 with the template. Using `RssAnon` as a fallback would charge those pages to each forked worker.
 Exited processes count as zero. Unreadable processes are skipped, and an exception in the
 probe logs one warning per job and sampling retries. If no reading is available, the sample
-contributes no peak. A persistently unreadable process can exceed its limit. A stalled read
-can delay later samples and shutdown of the thread pool. Use an external shutdown deadline.
+contributes no peak. A persistently unreadable process can exceed its limit. A process read has
+a two-second deadline. Sampling can retry while the original OS read is still blocked.
+The supervisor allows up to twice the configured job count in simultaneous reads. Each
+outstanding read holds its place until it returns, including after a timeout. When all
+readers are occupied a sample is skipped. Reader threads do not hold up interpreter exit.
 
 Sampling can also miss short peaks, Linux descendants outside the group and memory shared
 only among members of the same job. A deployment requiring a hard per-job bound needs
@@ -650,6 +665,7 @@ logs setting names only. A job that sets a prefixed name later cannot change the
 environment.
 
 The pool starts at least one worker to discover capabilities, even with `--spares 0`.
+If the warmup worker exits before the pool reports ready, the pool replaces it.
 Once the initial workers are attached the supervisor starts serving and prints
 `Supervisor listening on pipe '<name>' (<model> workers, up to <n> jobs at once)`.
 
