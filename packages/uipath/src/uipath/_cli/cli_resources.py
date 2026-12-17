@@ -415,8 +415,8 @@ def add(
         )
         if value is not None
     )
-    file = read_declarations_file(root)
     try:
+        file = read_declarations_file(root)
         _check_saved_declaration(file, declaration, explicit)
         result = insert_declaration(file.content, declaration, file.relative_path)
         if result.added:
@@ -480,11 +480,15 @@ def list_declarations(
         uipath --format json resources list
     """  # noqa: D301
     from ._declarations._parser import DeclarationsSyntaxError, parse_declarations
-    from ._declarations._project import read_declarations_file
+    from ._declarations._project import DeclarationsLockedError, read_declarations_file
 
     root = _resolve_root(project_path)
     wanted = _resolved_kind(kind) if kind else None
-    file = read_declarations_file(root)
+    try:
+        file = read_declarations_file(root)
+    except DeclarationsLockedError as error:
+        _fail(str(error))
+        return
     rows: list[Any] = []
     if file.exists:
         try:
@@ -580,12 +584,12 @@ def remove(
         normalize_folder_path(folder_path) or "" if folder_path is not None else None
     )
 
-    file = read_declarations_file(root)
-    if not file.exists:
-        _fail(f"No {file.relative_path} in the project; nothing to remove.")
     try:
+        file = read_declarations_file(root)
+        if not file.exists:
+            _fail(f"No {file.relative_path} in the project; nothing to remove.")
         parsed = parse_declarations(file.content, file.relative_path)
-    except DeclarationsSyntaxError as error:
+    except (DeclarationsSyntaxError, DeclarationsLockedError) as error:
         _fail(str(error))
         return
     for diagnostic in parsed.diagnostics:
@@ -707,8 +711,9 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
         BindingsFileError,
         sync_bindings,
     )
+    from ._declarations._model import DECLARATIONS_FILE_NAME
     from ._declarations._parser import DeclarationsSyntaxError
-    from ._declarations._project import UnsafePathError, read_declarations_file
+    from ._declarations._project import DeclarationsLockedError, UnsafePathError
 
     root = _resolve_root(project_path)
     try:
@@ -719,13 +724,17 @@ def generate_bindings(format: str | None, project_path: str | None) -> None:
             + "\n  ".join(error.problems)
         )
         return
-    except (DeclarationsSyntaxError, BindingsFileError, UnsafePathError) as error:
+    except (
+        DeclarationsSyntaxError,
+        BindingsFileError,
+        DeclarationsLockedError,
+        UnsafePathError,
+    ) as error:
         _fail(str(error))
         return
     if sync is None or (sync.declarations_file is None and not sync.changed):
-        file = read_declarations_file(root)
         _fail(
-            f"No {file.relative_path} in the project; "
+            f"No {DECLARATIONS_FILE_NAME} in the project; "
             f"run `uipath resources add` to declare a resource first."
         )
         return
@@ -767,7 +776,7 @@ def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
         sync_bindings,
     )
     from ._declarations._parser import DeclarationsSyntaxError
-    from ._declarations._project import UnsafePathError
+    from ._declarations._project import DeclarationsLockedError, UnsafePathError
 
     try:
         sync = sync_bindings(root)
@@ -779,7 +788,12 @@ def regenerate_bindings(root: str, *, via_logger: bool = False) -> None:
         if via_logger:
             raise click.ClickException(message) from error
         console.error(message)
-    except (DeclarationsSyntaxError, BindingsFileError, UnsafePathError) as error:
+    except (
+        DeclarationsSyntaxError,
+        BindingsFileError,
+        DeclarationsLockedError,
+        UnsafePathError,
+    ) as error:
         if via_logger:
             raise click.ClickException(str(error)) from error
         console.error(str(error))

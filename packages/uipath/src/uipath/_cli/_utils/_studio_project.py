@@ -1,10 +1,12 @@
+import asyncio
 import json
 import logging
 import os
+from contextlib import asynccontextmanager, suppress
 from enum import Enum
 from functools import wraps
 from pathlib import PurePath
-from typing import Any, Callable, List, Optional, Union
+from typing import Any, AsyncIterator, Callable, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -24,6 +26,15 @@ from uipath.platform.constants import (
 )
 from uipath.platform.errors import EnrichedException
 from uipath.tracing import traced
+
+from ._studio_lock import (
+    EMPTY_GUID,
+    LockInfo,
+    ProjectLockUnavailableError,
+    create_lock_provider,
+    raise_if_lock_conflict,
+    renew_lock_until_cancelled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -226,18 +237,6 @@ class ProjectStructure(ProjectFolder):
         files: List of files at the root level
         folder_type: The type of the root folder (optional)
     """
-
-
-class LockInfo(BaseModel):
-    model_config = ConfigDict(
-        validate_by_name=True,
-        validate_by_alias=True,
-        use_enum_values=True,
-        arbitrary_types_allowed=True,
-        extra="allow",
-    )
-    project_lock_key: Optional[str] = Field(alias="projectLockKey")
-    solution_lock_key: Optional[str] = Field(alias="solutionLockKey")
 
 
 class ResourceBuilderMetadataVersion(BaseModel):
@@ -456,12 +455,6 @@ class StructuralMigration(BaseModel):
     modified_resources: List[ModifiedResource]
 
 
-class ProjectLockUnavailableError(RuntimeError):
-    """Raised when a project lock prevents execution."""
-
-    pass
-
-
 class ReferencedResourceResponse(BaseModel):
     """Response from creating a referenced resource.
 
@@ -498,21 +491,31 @@ class ReferencedResourceResponse(BaseModel):
 
 
 def with_lock_retry(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Send the project lock key with a Studio Web write.
+
+    Inside ``StudioClient.lock_session()`` the key held for the whole push is
+    used. Outside one, the legacy per-call lookup forwards the project key the
+    project already reports, as before; a solution key alone does not cover a
+    file write.
+    """
+
     @wraps(func)
     async def wrapper(self: "StudioClient", *args, **kwargs):
         try:
-            lock_info: LockInfo = await self._retrieve_lock()
-            if lock_info is not None and lock_info.project_lock_key is not None:
+            lock_key = self._session_lock_key()
+            if lock_key is None:
+                lock_info: LockInfo = await self._retrieve_lock()
+                lock_key = lock_info.project_lock_key
+            else:
+                self._ensure_session_lock_held()
+            if lock_key is not None:
                 headers = kwargs.get("headers", {}) or {}
-                headers[HEADER_SW_LOCK_KEY] = lock_info.project_lock_key
+                headers[HEADER_SW_LOCK_KEY] = lock_key
                 kwargs["headers"] = headers
 
             return await func(self, *args, **kwargs)
         except EnrichedException as e:
-            if e.status_code == 423:
-                raise ProjectLockUnavailableError(
-                    "Project is locked by another operation. Please try again later."
-                ) from e
+            raise_if_lock_conflict(e)
             raise
 
     return wrapper
@@ -575,8 +578,39 @@ class StudioProjectMetadata(BaseModel):
     code_version: str = Field(alias="codeVersion")
 
 
+PROJECT_ID_FORBIDDEN_CHARACTERS = frozenset("/\\?#")
+
+
+class StudioSolutionMissingError(RuntimeError):
+    """Raised when a solution-scoped request is made for a project that has no solution."""
+
+    pass
+
+
+def validate_project_id(project_id: str) -> str:
+    """Reject a project id that would not stay a single path segment.
+
+    The id comes from ``UIPATH_PROJECT_ID`` and is interpolated into
+    authenticated Studio Web URLs. A dot segment or a path, query or fragment
+    delimiter would re-route those requests, so they are refused up front.
+    Ordinary non-GUID ids are accepted.
+    """
+    if (
+        not project_id
+        or project_id in (".", "..")
+        or any(character.isspace() for character in project_id)
+        or PROJECT_ID_FORBIDDEN_CHARACTERS.intersection(project_id)
+    ):
+        raise ValueError(
+            f"Invalid Studio Web project id {project_id!r}: it must be a single "
+            "path segment without '/', '\\', '?', '#', whitespace or dot segments."
+        )
+    return project_id
+
+
 class StudioClient:
     def __init__(self, project_id: str, uipath: Optional[UiPath] = None):
+        project_id = validate_project_id(project_id)
         self.uipath: UiPath = uipath or UiPath()
         self.file_operations_base_url: str = (
             f"/studio_/backend/api/Project/{project_id}/FileOperations"
@@ -588,6 +622,86 @@ class StudioClient:
         self._resources_cache: Optional[List[dict[str, Any]]] = None
         self._project_structure_cache: Optional[ProjectStructure] = None
         self._project_details_cache: Optional[dict[str, Any]] = None
+        self._session_lock: Optional[LockInfo] = None
+        self._session_lock_renewal: Optional[asyncio.Task[None]] = None
+
+    def _session_lock_key(self) -> Optional[str]:
+        return self._session_lock.header_key if self._session_lock else None
+
+    def _ensure_session_lock_held(self) -> None:
+        """Refuse a write once the session's lease renewal has ended with an error."""
+        renewal = self._session_lock_renewal
+        if renewal is None or not renewal.done() or renewal.cancelled():
+            return
+        error = renewal.exception()
+        if error is None:
+            return
+        if isinstance(error, ProjectLockUnavailableError):
+            raise error
+        raise ProjectLockUnavailableError(
+            "The Studio Web project lock could not be renewed; the push stops "
+            "rather than write without it."
+        ) from error
+
+    def _lock_headers(self) -> dict[str, str]:
+        lock_key = self._session_lock_key()
+        return {HEADER_SW_LOCK_KEY: lock_key} if lock_key else {}
+
+    async def _request_resource_write(self, method: str, **kwargs: Any) -> Any:
+        """A resource-builder write; a lock conflict aborts the push instead of counting as a failed resource."""
+        self._ensure_session_lock_held()
+        try:
+            return await self.uipath.api_client.request_async(
+                method, scoped="org", **kwargs
+            )
+        except EnrichedException as e:
+            raise_if_lock_conflict(e)
+            raise
+
+    @asynccontextmanager
+    async def lock_session(self) -> AsyncIterator[LockInfo]:
+        """Hold the project lock for every write made inside the block.
+
+        Picks server-driven or client-driven locking from the tenant's
+        configuration, acquires once, renews the lease in the background for
+        as long as the block runs, and releases in ``finally`` unless the lock
+        was borrowed from another session of the same user. A release failure
+        is logged, never raised: the push itself already succeeded.
+
+        Raises:
+            ProjectLockUnavailableError: another user or session holds the lock.
+        """
+        provider = await create_lock_provider(
+            self.uipath, self._project_id, self._get_solution_id
+        )
+        lock_info = await provider.acquire()
+        if lock_info.header_key is None:
+            raise ProjectLockUnavailableError(
+                "Studio Web did not return a lock key for the project."
+            )
+        self._session_lock = lock_info
+        self._session_lock_renewal = asyncio.create_task(
+            renew_lock_until_cancelled(provider, lock_info)
+        )
+        try:
+            yield lock_info
+        finally:
+            self._session_lock = None
+            renewal, self._session_lock_renewal = self._session_lock_renewal, None
+            if renewal is not None:
+                renewal.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await renewal
+            try:
+                await provider.release(lock_info)
+            except Exception as e:
+                # The exception text carries the DELETE URL and with it a lock
+                # key that stays valid until expiry: report only what failed.
+                status = getattr(e, "status_code", None)
+                logger.warning(
+                    "Could not release the Studio Web project lock (%s); it expires on its own.",
+                    f"HTTP {status}" if status else type(e).__name__,
+                )
 
     async def _get_project_details(self) -> dict[str, Any]:
         if self._project_details_cache is None:
@@ -599,13 +713,29 @@ class StudioClient:
             self._project_details_cache = response.json()
         return self._project_details_cache
 
-    async def _get_solution_id(self) -> str:
+    async def _get_solution_id(self) -> Optional[str]:
         # implement property cache logic as coroutines are not supported
         if (solution_id := UiPathConfig.studio_solution_id) is not None:
             return solution_id
         details = await self._get_project_details()
-        UiPathConfig.studio_solution_id = details["solutionId"]
+        # A standalone project's details may carry no solutionId at all.
+        UiPathConfig.studio_solution_id = details.get("solutionId")
         return UiPathConfig.studio_solution_id
+
+    async def _require_solution_id(self) -> str:
+        """The solution id for a solution-scoped resource-builder request.
+
+        Locking tolerates a standalone project; a resource import does not,
+        so the request is refused here rather than sent to ``/solutions/None``.
+        """
+        solution_id = await self._get_solution_id()
+        if not solution_id or solution_id == EMPTY_GUID:
+            # Shared by push, debug and eval: the caller adds any command-specific advice.
+            raise StudioSolutionMissingError(
+                f"Studio Web project {self._project_id} is not part of a solution, "
+                "so its solution-scoped resources are unavailable."
+            )
+        return solution_id
 
     async def get_project_type_async(self) -> Optional[str]:
         return (await self._get_project_details()).get("projectType")
@@ -668,7 +798,7 @@ class StudioClient:
         if self._resources_cache is not None:
             return self._resources_cache
 
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         response = await self.uipath.api_client.request_async(
             "GET",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/entities",
@@ -688,14 +818,17 @@ class StudioClient:
         of a known kind still raises.
 
         A debug job that carries the overwrites of this project's bindings is not
-        asked of Studio at all: those are what Studio would answer with.
+        asked of Studio at all: those are what Studio would answer with. That
+        holds too for a job that names the bindings it answers and carries no
+        overwrite for some, or for any, of them.
 
         Returns:
             dict[str, ResourceOverwrite]: Dict of resource overwrites
         """
         carried = UiPathConfig.debug_resource_overwrites
-        if carried is not None:
-            of_bindings = self._carried_of_bindings(carried)
+        binding_keys = UiPathConfig.debug_resource_overwrites_binding_keys
+        if carried is not None or binding_keys is not None:
+            of_bindings = self._carried_of_bindings(carried or {}, binding_keys)
             if of_bindings is not None:
                 logger.info(
                     "Resource overwrites carried by the debug job (%d entries):\n%s",
@@ -726,7 +859,7 @@ class StudioClient:
             file_content.decode(),
         )
 
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
         files = [
@@ -759,7 +892,9 @@ class StudioClient:
         return self._parse_resource_overwrites(data, origin="Studio")
 
     @staticmethod
-    def _carried_of_bindings(carried: dict[str, Any]) -> dict[str, Any] | None:
+    def _carried_of_bindings(
+        carried: dict[str, Any], binding_keys: list[str] | None = None
+    ) -> dict[str, Any] | None:
         """The carried overwrites of the bindings Studio resolves for this project.
 
         That is what Studio would answer for the bindings file: entries for
@@ -767,6 +902,12 @@ class StudioClient:
         out, as Studio leaves them out. None when the file cannot be read as a
         bindings file, or when one of those bindings has no complete entry, so
         Studio is asked. A project with no bindings file binds nothing.
+
+        A binding with no entry at all is not asked for when ``binding_keys``,
+        the bindings the job says it answers, names it: Studio resolved it and
+        found no overwrite. A binding that the job does not name is still asked
+        for, for example when the project's bindings file is not the one Studio
+        resolved.
         """
         if not os.path.exists(UiPathConfig.bindings_file_path):
             return {}
@@ -796,7 +937,10 @@ class StudioClient:
             and _is_complete_overwrite(resource_of[_in_one_type_case(key)], overwrite)
         }
         covered = {_in_one_type_case(key) for key in of_bindings}
-        return of_bindings if covered == set(resource_of) else None
+        without_overwrite = {_in_one_type_case(key) for key in binding_keys or []} - {
+            _in_one_type_case(key) for key in carried
+        }
+        return of_bindings if covered | without_overwrite >= set(resource_of) else None
 
     @staticmethod
     def _in_this_sdks_spelling(carried: dict[str, Any]) -> dict[str, Any]:
@@ -856,12 +1000,12 @@ class StudioClient:
         if any(r["name"] == name and r["kind"] == kind for r in existing_resources):
             return VirtualResourceResult(status=Status.UNCHANGED)
 
-        solution_id = await self._get_solution_id()
-        response = await self.uipath.api_client.request_async(
+        solution_id = await self._require_solution_id()
+        response = await self._request_resource_write(
             "POST",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/virtual",
-            scoped="org",
             json=virtual_resource_request.model_dump(exclude_none=True),
+            headers=self._lock_headers(),
         )
         resource_key = response.json()["key"]
         await self._update_resource_specs(resource_key, new_specs={"name": name})
@@ -884,15 +1028,14 @@ class StudioClient:
         """
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
-        solution_id = await self._get_solution_id()
-        response = await self.uipath.api_client.request_async(
+        solution_id = await self._require_solution_id()
+        response = await self._request_resource_write(
             "POST",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/reference",
-            scoped="org",
             json=referenced_resource_request.model_dump(
                 by_alias=True, exclude_none=True
             ),
-            headers={HEADER_TENANT_ID: tenant_id},
+            headers={HEADER_TENANT_ID: tenant_id, **self._lock_headers()},
         )
 
         return ReferencedResourceResponse.model_validate(response.json())
@@ -900,15 +1043,14 @@ class StudioClient:
     async def _update_resource_specs(
         self, resource_key: str, new_specs: dict[str, Any]
     ):
-        solution_id = await self._get_solution_id()
+        solution_id = await self._require_solution_id()
         tenant_id = os.getenv(ENV_TENANT_ID, None)
 
-        await self.uipath.api_client.request_async(
+        await self._request_resource_write(
             "PATCH",
             url=f"/studio_/backend/api/resourcebuilder/solutions/{solution_id}/resources/{resource_key}/configuration",
-            scoped="org",
             json=new_specs,
-            headers={HEADER_TENANT_ID: tenant_id},
+            headers={HEADER_TENANT_ID: tenant_id, **self._lock_headers()},
         )
 
     @traced(name="get_project_structure", run_type="uipath")
@@ -1166,10 +1308,3 @@ class StudioClient:
             scoped="org",
         )
         return LockInfo.model_validate(response.json())
-
-    async def _put_lock(self):
-        await self.uipath.api_client.request_async(
-            "PUT",
-            url=f"{self._lock_operations_base_url}/dummy-uuid-Shared?api-version=2",
-            scoped="org",
-        )

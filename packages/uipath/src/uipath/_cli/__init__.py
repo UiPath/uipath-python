@@ -53,7 +53,7 @@ _LAZY_COMMANDS = {
     "context-grounding": "services.cli_context_grounding",
 }
 
-_RUNTIME_COMMANDS = {"init", "dev", "run", "eval", "debug", "server"}
+_RUNTIME_COMMANDS = {"init", "dev", "run", "eval", "debug"}
 
 _runtime_initialized = False
 
