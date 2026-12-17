@@ -1,5 +1,8 @@
 import importlib
 import json
+import threading
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
@@ -12,7 +15,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
-from uipath.platform.common import _user_agent
+from uipath.platform.common import _job_access_token, _user_agent
+from uipath.platform.common._job_access_token import install_job_access_token
+from uipath.platform.constants import ENV_JOB_KEY
 
 
 @pytest.fixture
@@ -38,6 +43,31 @@ def secret() -> str:
 @pytest.fixture
 def config(base_url: str, org: str, tenant: str, secret: str) -> UiPathApiConfig:
     return UiPathApiConfig(base_url=f"{base_url}{org}{tenant}", secret=secret)
+
+
+@dataclass
+class JobHost:
+    """A job's host: answers its n-th token request with ``host-token-n`` and records the asking thread."""
+
+    asking_threads: list[int] = field(default_factory=list)
+
+    def request(self, scopes: str | None) -> "Future[str]":
+        self.asking_threads.append(threading.get_ident())
+        future: Future[str] = Future()
+        future.set_result(f"host-token-{len(self.asking_threads)}")
+        return future
+
+
+@pytest.fixture
+def job_host(config: UiPathApiConfig, monkeypatch: pytest.MonkeyPatch) -> JobHost:
+    """Run in job ``job-a`` with its host installed; ``config`` took its token from that job's environment."""
+    monkeypatch.setattr(_job_access_token, "_source", None)
+    monkeypatch.setenv(ENV_JOB_KEY, "job-a")
+    config.secret_from_environment = True
+    config.environment_job_key = "job-a"
+    host = JobHost()
+    install_job_access_token("job-a", host.request)
+    return host
 
 
 @pytest.fixture
