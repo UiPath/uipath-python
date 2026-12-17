@@ -306,6 +306,10 @@ class BaseService:
         header = f"Bearer {self._current_secret()}"
         return {"Authorization": header}
 
+    async def _auth_headers_async(self) -> dict[str, str]:
+        """``auth_headers`` for async callers."""
+        return {"Authorization": f"Bearer {await self._current_secret_async()}"}
+
     def _current_secret(self) -> str:
         """The bearer token to send now; one from the environment follows the job's token.
 

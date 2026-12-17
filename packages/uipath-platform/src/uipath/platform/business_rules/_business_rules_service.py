@@ -1604,7 +1604,7 @@ class BusinessRulesService(FolderContext, BaseService):
         uri = _download_uri(link)
         with suppress_http_instrumentation():
             if link.requires_auth:
-                headers = self._platform_auth_headers(uri)
+                headers = await self._platform_auth_headers_async(uri)
                 response = await self._client_async.get(
                     uri, headers=headers, follow_redirects=False
                 )
@@ -1615,7 +1615,21 @@ class BusinessRulesService(FolderContext, BaseService):
         return response.content
 
     def _platform_auth_headers(self, uri: str) -> Dict[str, str]:
-        """Return the token headers for a link, refusing one off the platform.
+        """Return the token headers for a link, refusing one off the platform."""
+        self._check_platform_origin(uri)
+        headers: Dict[str, str] = {}
+        self._add_authorization(headers)
+        return headers
+
+    async def _platform_auth_headers_async(self, uri: str) -> Dict[str, str]:
+        """``_platform_auth_headers`` for async callers."""
+        self._check_platform_origin(uri)
+        headers: Dict[str, str] = {}
+        await self._add_authorization_async(headers)
+        return headers
+
+    def _check_platform_origin(self, uri: str) -> None:
+        """Refuse a link off the platform.
 
         The link comes from a response, so the token goes only to the origin
         the client was configured with.
@@ -1629,9 +1643,6 @@ class BusinessRulesService(FolderContext, BaseService):
             raise RuntimeError(
                 "The authenticated download link does not point at the platform"
             )
-        headers: Dict[str, str] = {}
-        self._add_authorization(headers)
-        return headers
 
     def _management_folder_key(
         self, folder_key: Optional[str], folder_path: Optional[str]
