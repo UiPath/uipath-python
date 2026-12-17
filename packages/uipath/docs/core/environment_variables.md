@@ -136,3 +136,5 @@ token = get_access_token()
 ```
 
 In a job connected to its host, each call asks the host for a token with `scopes`, one space-separated string, or with the job's default scopes, and raises `TimeoutError` when the host does not answer within 30 seconds. Elsewhere it returns the token in the environment.
+
+`get_access_token()` and `get_access_token_async()` need `uipath` 2.16.7 or later.
