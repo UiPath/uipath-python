@@ -1,7 +1,9 @@
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -307,6 +309,46 @@ async def test_one_scan_serves_every_tree_within_the_interval(
     forget_process_scan()
     trees[0].pids()
     assert len(scans) == 3
+
+
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_a_stalled_group_scan_cannot_delay_or_replace_a_newer_scan(
+    invalidate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    scans: list[int] = []
+
+    def scan() -> _process_tree._ProcessGroups:
+        scans.append(1)
+        if len(scans) == 1:
+            started.set()
+            assert release.wait(10)
+            return {}
+        return {20: [(21, 100)]}
+
+    def sample() -> list[int]:
+        if invalidate:
+            forget_process_scan()
+        return process_group_members(20)
+
+    monkeypatch.setattr(_process_tree, "_monotonic", ScanClock())
+    monkeypatch.setattr(_process_tree, "_scan_process_groups", scan)
+    monkeypatch.setattr(_process_tree, "read_state_and_start", lambda pid: ("S", 100))
+    forget_process_scan()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            first = readers.submit(process_group_members, 10)
+            try:
+                assert started.wait(5)
+                assert readers.submit(sample).result(timeout=2) == [20, 21]
+            finally:
+                release.set()
+            assert first.result(timeout=5) == [10]
+        assert process_group_members(20) == [20, 21]
+        assert len(scans) == 2
+    finally:
+        forget_process_scan()
 
 
 def test_cached_child_pids_are_checked_before_the_next_measurement(

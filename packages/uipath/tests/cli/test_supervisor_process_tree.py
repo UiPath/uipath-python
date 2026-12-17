@@ -84,6 +84,28 @@ async def test_kill_ends_the_process_and_its_child(tmp_path: Path) -> None:
         await _end(tree)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker identity")
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("without_pidfd", [False, True])
+async def test_spawned_worker_kill_survives_an_unreadable_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_pidfd: bool
+) -> None:
+    if without_pidfd:
+        monkeypatch.setattr(_process_tree, "_open_pidfd", lambda pid: None)
+    pid_file = tmp_path / "child.pid"
+    tree = await _start(pid_file, "stay")
+    try:
+        child = await read_pid(pid_file)
+        assert tree.alive()
+        with monkeypatch.context() as during_stop:
+            during_stop.setattr(_process_tree, "read_state_and_start", lambda pid: None)
+            tree.kill()
+            assert await tree.wait(5) == 137
+            assert await gone(child, 5)
+    finally:
+        await _end(tree)
+
+
 @pytest.mark.timeout(120)
 async def test_wait_reports_the_exit_code(tmp_path: Path) -> None:
     tree = await _start(tmp_path / "child.pid", "7")
@@ -386,6 +408,47 @@ async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as
     finally:
         process.kill()
         process.wait()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker identity")
+@pytest.mark.parametrize("without_pidfd", [False, True])
+async def test_unreadable_stat_after_exit_does_not_signal_a_recycled_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_pidfd: bool
+) -> None:
+    if without_pidfd:
+        monkeypatch.setattr(_process_tree, "_open_pidfd", lambda pid: None)
+    tree = await _start(tmp_path / "child.pid", "stay")
+    try:
+        await read_pid(tmp_path / "child.pid")
+        helpers.kill_process(tree.pid)
+        wait_without_yielding(lambda: not pid_alive(tree.pid))
+        # asyncio has not delivered the exit notification yet.
+        with monkeypatch.context() as during_stop:
+            during_stop.setattr(_process_tree, "read_state_and_start", lambda pid: None)
+            during_stop.setattr(os, "killpg", lambda *_: pytest.fail("late group kill"))
+            assert not tree.alive()
+            tree.kill()
+    finally:
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker identity")
+async def test_start_time_mismatch_prevents_a_group_kill_without_pidfd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_process_tree, "_open_pidfd", lambda pid: None)
+    tree = await _start(tmp_path / "child.pid", "stay")
+    try:
+        await read_pid(tmp_path / "child.pid")
+        with monkeypatch.context() as during_stop:
+            during_stop.setattr(
+                _process_tree, "read_state_and_start", lambda pid: ("S", -1)
+            )
+            during_stop.setattr(os, "killpg", lambda *_: pytest.fail("wrong process"))
+            assert not tree.alive()
+            tree.kill()
+    finally:
+        await _end(tree)
 
 
 @pytest.mark.skipif(

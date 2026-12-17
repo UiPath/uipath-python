@@ -149,7 +149,8 @@ def normalize_exit_code(code: int | None) -> int:
 
 
 _monotonic = time.monotonic
-_scan_lock = threading.Lock()
+_scan_lock = threading.Condition()
+_refresh: object | None = None
 _ProcessGroups = dict[int, list[tuple[int, int]]]
 _scan: tuple[float, _ProcessGroups] | None = None
 
@@ -179,9 +180,35 @@ def _scan_process_groups() -> _ProcessGroups:
 
 def forget_process_scan() -> None:
     """Drop the kept scan of `/proc`, so the next `pids()` reads it afresh."""
-    global _scan
+    global _scan, _refresh
     with _scan_lock:
         _scan = None
+        _refresh = None
+        _scan_lock.notify_all()
+
+
+def _process_groups() -> _ProcessGroups:
+    global _scan, _refresh
+    with _scan_lock:
+        # Share a healthy scan, but let a retry take over from a stuck reader.
+        if _refresh is not None:
+            _scan_lock.wait(timeout=_SCAN_MAX_AGE_SECONDS)
+        if _scan is not None and _monotonic() - _scan[0] < _SCAN_MAX_AGE_SECONDS:
+            return _scan[1]
+        ticket = _refresh = object()
+
+    groups: _ProcessGroups | None = None
+    try:
+        groups = _scan_process_groups()
+        return groups
+    finally:
+        with _scan_lock:
+            # A forced refresh or a newer reader supersedes this scan.
+            if _refresh is ticket:
+                if groups is not None:
+                    _scan = (_monotonic(), groups)
+                _refresh = None
+                _scan_lock.notify_all()
 
 
 def process_group_members(leader: int) -> list[int]:
@@ -197,12 +224,7 @@ def process_group_members(leader: int) -> list[int]:
     Returns:
         The pids, leader first.
     """
-    global _scan
-    with _scan_lock:
-        if _scan is None or _monotonic() - _scan[0] >= _SCAN_MAX_AGE_SECONDS:
-            groups = _scan_process_groups()
-            _scan = (_monotonic(), groups)
-        children = _scan[1].get(leader, [])
+    children = _process_groups().get(leader, [])
     # A cached PID can have been reassigned to a different job.
     members = [leader]
     for pid, start in children:
@@ -545,27 +567,48 @@ if sys.platform == "win32":  # pragma: no cover
         return tree
 
 else:
+    import select
     import signal
+
+    def _open_pidfd(pid: int) -> int | None:
+        if sys.platform == "linux":
+            with contextlib.suppress(AttributeError, OSError):
+                return os.pidfd_open(pid)
+        return None
 
     class _PosixTree(_BaseTree):
         def __init__(
             self, transport: asyncio.SubprocessTransport, protocol: _Protocol
         ) -> None:
             super().__init__(transport, protocol)
-            seen = read_state_and_start(self.pid)
+            self._pidfd = _open_pidfd(self.pid)
+            seen = read_state_and_start(self.pid) if self._pidfd is None else None
             self._start_ticks = seen[1] if seen else None
 
         def alive(self) -> bool:
             if self._transport.get_returncode() is not None:
                 return False
-            if self._start_ticks is None:
-                return True
-            seen = read_state_and_start(self.pid)
-            return (
-                seen is not None
-                and seen[1] == self._start_ticks
-                and seen[0] not in ENDED_STATES
-            )
+            # A pidfd stays bound to this process even if asyncio's child
+            # watcher has already reaped it and the PID has been reused.
+            pidfd = self._pidfd
+            if pidfd is not None:
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                return not poller.poll(0) and self._transport.get_returncode() is None
+
+            if self._start_ticks is not None:
+                seen = read_state_and_start(self.pid)
+                if seen is not None:
+                    return seen[1] == self._start_ticks and seen[0] not in ENDED_STATES
+            if sys.platform != "linux":
+                return self._start_ticks is None
+            # An unreadable stat is not proof of exit. Check direct parenthood
+            # without consuming the exit status that belongs to asyncio.
+            try:
+                flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                return os.waitid(os.P_PID, self.pid, flags) is None
+            except OSError:
+                return False
 
         def _signal_group(self) -> None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -573,6 +616,9 @@ else:
 
         def _on_exit(self) -> None:
             self._signal_group()
+            if self._pidfd is not None:
+                os.close(self._pidfd)
+                self._pidfd = None
 
         def pids(self) -> list[int]:
             if not self.alive():
