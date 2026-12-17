@@ -330,6 +330,29 @@ async def test_a_reconnect_sends_the_jobs_current_token(
     ]
 
 
+def _host_fails(scopes: str | None) -> str:
+    raise RuntimeError("host gone")
+
+
+async def test_a_reconnect_while_the_host_fails_keeps_the_last_token(
+    serve: Callable[[_TokenHub], Awaitable[str]],
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token=START_TOKEN)
+    await bridge.connect()
+    try:
+        job_token_host.answer = _host_fails
+        await state.drop_connection()
+        await _eventually(
+            lambda: len(state.upgrade_bearers) == 2 and bridge._connected_event.is_set()
+        )
+    finally:
+        await bridge.disconnect()
+
+    assert state.upgrade_bearers == [f"Bearer {host_token(1)}"] * 2
+
+
 async def test_each_command_carries_the_jobs_current_token(
     serve: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,

@@ -1,10 +1,12 @@
 """The job's access token: asked from the job's host on every call; the environment's without a host."""
 
 import asyncio
+import logging
 import os
 import sys
+import time
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -185,7 +187,7 @@ class TestAHost:
         "error",
         [HostError("System.UnauthorizedAccessException"), ConnectionError("gone")],
     )
-    def test_a_host_error_raises_and_the_next_call_asks_again(
+    def test_a_host_error_raises_as_it_is(
         self, ask: Ask, host: FakeHost, error: Exception
     ) -> None:
         host.answer = _raise(error)
@@ -194,8 +196,16 @@ class TestAHost:
             ask()
 
         assert raised.value is error
-        host.answer = None
-        assert ask() == "host-token-2"
+
+    def test_answers_log_nothing(
+        self, ask: Ask, host: FakeHost, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger=_job_access_token.__name__)
+
+        ask()
+        ask()
+
+        assert caplog.records == []
 
     @pytest.mark.parametrize("answer", ["", None, 42])
     def test_an_answer_without_a_token_raises_runtime_error(
@@ -221,6 +231,187 @@ class TestAHostThatDoesNotAnswerInTime:
 
         assert host.pending[0].cancelled()
 
+    def test_the_next_call_without_scopes_raises_at_once(
+        self, ask: Ask, job_env: None
+    ) -> None:
+        host = FakeHost(silent=True)
+        install_job_access_token(JOB_KEY, host.request)
+        with pytest.raises(TimeoutError):
+            ask()
+
+        with pytest.raises(RuntimeError, match="raise for up to"):
+            ask()
+
+        assert host.requests == [None]
+
+
+def _fail_once(ask: Ask, host: FakeHost) -> None:
+    host.answer = _raise(HostError("System.UnauthorizedAccessException"))
+    with pytest.raises(HostError):
+        ask()
+    host.answer = None
+
+
+def _refuse(scopes: str | None) -> "Future[Any]":
+    raise RuntimeError("refused on the IPC thread")
+
+
+@dataclass
+class FakeClock:
+    """Stands in for the ``time`` module the getter reads ``monotonic()`` from."""
+
+    now: float = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    clock = FakeClock()
+    monkeypatch.setattr(_job_access_token, "time", clock)
+    return clock
+
+
+WARNING = (
+    "WARNING",
+    "Could not get the job's current access token (HostError: "
+    "System.UnauthorizedAccessException); calls without scopes raise for 30 seconds, "
+    "then the next one asks the host again.",
+)
+
+
+class TestAPauseAfterAFailedRequest:
+    @pytest.mark.parametrize(
+        ("answer", "error"),
+        [
+            (_raise(HostError("System.UnauthorizedAccessException")), HostError),
+            (lambda scopes: "", RuntimeError),
+        ],
+    )
+    def test_calls_without_scopes_raise_at_once_without_asking(
+        self,
+        ask: Ask,
+        host: FakeHost,
+        clock: FakeClock,
+        answer: Callable[[str | None], Any],
+        error: type[Exception],
+    ) -> None:
+        host.answer = answer
+        with pytest.raises(error):
+            ask()
+        host.answer = None
+
+        with pytest.raises(RuntimeError, match=r"raise for up to 30 s\.$"):
+            ask()
+        clock.now += 29.5
+        with pytest.raises(RuntimeError, match=r"raise for up to 1 s\.$"):
+            ask("")
+
+        assert host.requests == [None]
+
+    def test_a_refused_request_pauses_too(
+        self, ask: Ask, job_env: None, clock: FakeClock
+    ) -> None:
+        install_job_access_token(JOB_KEY, _refuse)
+        with pytest.raises(RuntimeError, match="IPC thread"):
+            ask()
+
+        with pytest.raises(RuntimeError, match="raise for up to"):
+            ask()
+
+    def test_calls_with_scopes_still_ask_and_leave_it_as_it_is(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(ask, host)
+
+        assert ask("OR.Jobs") == "host-token-2"
+        with pytest.raises(RuntimeError, match="raise for up to"):
+            ask()
+        assert host.requests == [None, "OR.Jobs"]
+
+    def test_a_failed_request_with_scopes_does_not_pause(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        host.answer = _raise(HostError("System.UnauthorizedAccessException"))
+        with pytest.raises(HostError):
+            ask("OR.Jobs")
+        host.answer = None
+
+        assert ask() == "host-token-2"
+
+    def test_once_it_is_over_one_call_asks_and_an_answer_ends_it(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(ask, host)
+        clock.now += 30
+
+        assert [ask(), ask()] == ["host-token-2", "host-token-3"]
+        assert host.requests == [None] * 3
+
+    def test_a_failure_after_it_pauses_again_from_that_failure(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(ask, host)
+        clock.now += 31
+
+        def time_out_after_45_s(scopes: str | None) -> str:
+            clock.now += 45
+            raise TimeoutError
+
+        host.answer = time_out_after_45_s
+        with pytest.raises(TimeoutError):
+            ask()
+
+        with pytest.raises(RuntimeError, match=r"raise for up to 30 s\.$"):
+            ask()
+        assert host.requests == [None, None]
+
+    def test_while_one_call_asks_the_others_raise_at_once(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(get_access_token, host)
+        clock.now += 30
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            asking = pool.submit(get_access_token)
+            deadline = time.monotonic() + 5
+            while len(host.requests) < 2 and not asking.done():
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            clock.now += 31
+
+            with pytest.raises(RuntimeError, match="raise for up to"):
+                get_access_token()
+
+            host.pending[0].set_result("host-token-2")
+            assert asking.result(timeout=5) == "host-token-2"
+        assert host.requests == [None, None]
+
+    def test_a_streak_logs_one_warning_and_its_end_one_info(
+        self,
+        ask: Ask,
+        host: FakeHost,
+        clock: FakeClock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=_job_access_token.__name__)
+        _fail_once(ask, host)
+        with pytest.raises(RuntimeError):
+            ask()
+        clock.now += 30
+        _fail_once(ask, host)
+        clock.now += 30
+
+        ask()
+        _fail_once(ask, host)
+
+        assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+            WARNING,
+            ("INFO", "The host answered the job's access token request again."),
+            WARNING,
+        ]
+
 
 class TestAHostThatCannotIssueTokens:
     @pytest.mark.parametrize("type_name", HOST_CANNOT_ISSUE)
@@ -229,16 +420,28 @@ class TestAHostThatCannotIssueTokens:
     ) -> None:
         host.answer = _raise(HostError(type_name))
 
-        assert [ask(), ask("OR.Jobs")] == [START_TOKEN] * 2
-        assert host.requests == [None, "OR.Jobs"]
-
-    def test_the_next_call_asks_it_again(self, ask: Ask, host: FakeHost) -> None:
-        host.answer = _raise(HostError("UiPath.Ipc.MethodNotFoundException"))
         assert ask() == START_TOKEN
+
+    @pytest.mark.parametrize("first_scopes", [None, "OR.Jobs"])
+    def test_it_is_not_asked_again_in_this_job(
+        self, ask: Ask, host: FakeHost, first_scopes: str | None
+    ) -> None:
+        host.answer = _raise(HostError("UiPath.Ipc.MethodNotFoundException"))
+        assert ask(first_scopes) == START_TOKEN
 
         host.answer = None
 
-        assert ask() == "host-token-2"
+        assert [ask(), ask("OR.Jobs")] == [START_TOKEN] * 2
+        assert host.requests == [first_scopes]
+
+    def test_the_next_job_asks_its_host(self, ask: Ask, host: FakeHost) -> None:
+        host.answer = _raise(HostError("UiPath.Ipc.MethodNotFoundException"))
+        ask()
+        next_host = FakeHost()
+
+        install_job_access_token(JOB_KEY, next_host.request)
+
+        assert ask() == "host-token-1"
 
 
 class TestWhichHostIsAsked:
@@ -309,6 +512,16 @@ class TestFollowJobAccessToken:
 
         assert follow(START_TOKEN) == START_TOKEN
 
+    def test_during_a_pause_the_token_is_kept_without_asking_or_logging(
+        self, follow: Follow, host: FakeHost, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _fail_once(get_access_token, host)
+        caplog.clear()
+
+        assert follow(START_TOKEN) == START_TOKEN
+        assert host.requests == [None]
+        assert caplog.records == []
+
 
 @pytest.fixture
 def url(base_url: str, org: str, tenant: str) -> str:
@@ -367,6 +580,7 @@ class TestClientFromTheJobsEnvironment:
         await service.request_async("GET", "/endpoint")
 
         assert _sent_auth(httpx_mock) == ["Bearer host-token-1"] * 3
+        assert host.requests == [None, None]
 
     @pytest.mark.anyio
     async def test_a_client_kept_from_an_earlier_run_of_the_job_sends_the_hosts_answer(
