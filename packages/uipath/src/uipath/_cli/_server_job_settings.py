@@ -73,17 +73,18 @@ _GOVERNANCE_VARIABLES = frozenset(
         "UIPATH_GOVERNANCE_DIR",
         "UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces",
         "UIPATH_FEATURE_EnablePythonGovernanceChecker",
-        "UIPATH_SERVICE_URL_AGENTICGOVERNANCE",
     )
 )
 
 
 def _user_variables(request: PythonServerRunRequest) -> dict[str, str]:
-    return {
-        name: value
-        for name, value in (request.userVariables or {}).items()
-        if name.upper() not in _GOVERNANCE_VARIABLES
-    }
+    variables = {}
+    for name, value in (request.userVariables or {}).items():
+        key = name.upper()
+        if key in _GOVERNANCE_VARIABLES or key.startswith("UIPATH_SERVICE_URL_"):
+            continue
+        variables[name] = value
+    return variables
 
 
 def _late(job: PythonJobSettings) -> dict[str, str]:
@@ -170,12 +171,11 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
 
     Without a typed description this is the request's ``environmentVariables``. With one it
     is a new dict: ``environmentVariables``, then the description's settings, then
-    ``userVariables``, then the settings a user variable may not override. A user variable
-    named like a governance setting (``UIPATH_GOVERNANCE_ENABLED``,
-    ``UIPATH_GOVERNANCE_DIR``, ``UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces``
-    or ``UIPATH_FEATURE_EnablePythonGovernanceChecker``, compared without regard to
-    case) is never applied, so a job's own variable cannot decide governance. On
-    Windows, where names ignore case, a later layer's entry replaces an earlier entry
+    ``userVariables``, then the settings a user variable may not override. Governance
+    settings and per-service routes (``UIPATH_SERVICE_URL_*``) come from the host.
+    Ignore these names in ``userVariables`` regardless of case, even if the host
+    supplies no value. The separate ``UIPATH_URL`` override still requires both IDs.
+    On Windows, where names ignore case, a later layer's entry replaces an earlier entry
     whose name differs only in case. A map that arrives as null counts as empty.
     """
     job = request.job

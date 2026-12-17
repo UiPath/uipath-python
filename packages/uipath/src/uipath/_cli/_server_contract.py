@@ -147,6 +147,8 @@ class PythonServerRunRequest:
     A typed request overriding a tenant ID, organization ID, UiPath URL or access
     token through ``userVariables`` must include both ``job.tenantId`` and
     ``job.organizationId``. The ID overrides must agree with the typed fields.
+    Per-service routes (``UIPATH_SERVICE_URL_*``) are host settings. The server
+    ignores them in ``userVariables``, even when both IDs are present.
     """
 
     jobKey: str = ""

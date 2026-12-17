@@ -398,23 +398,45 @@ def test_a_user_variable_still_sets_the_project_id_the_description_leaves_out() 
 
 
 @pytest.mark.parametrize("configured", [True, False])
-def test_governance_endpoint_comes_from_the_host(configured: bool) -> None:
-    name = "UIPATH_SERVICE_URL_AGENTICGOVERNANCE"
-    settings = {name: "https://policy.example"} if configured else {}
+@pytest.mark.parametrize("service", ["AGENTICGOVERNANCE", "ORCHESTRATOR", "OTHER"])
+def test_per_service_urls_come_from_the_host(service: str, configured: bool) -> None:
+    name = f"UIPATH_SERVICE_URL_{service}"
+    settings = {name: "host"} if configured else {}
     request = PythonServerRunRequest(
         environmentVariables=dict(settings),
         job=PythonJobSettings(),
         userVariables={
             name: "job",
             name.lower(): "job",
-            "UIPATH_SERVICE_URL_OTHER": "custom",
+            "CUSTOM_SERVICE_URL": "custom",
         },
     )
 
-    assert job_environment(request) == {
-        **settings,
-        "UIPATH_SERVICE_URL_OTHER": "custom",
-    }
+    assert job_environment(request) == {**settings, "CUSTOM_SERVICE_URL": "custom"}
+
+
+def test_typed_url_override_is_separate_from_host_service_routes() -> None:
+    route = "UIPATH_SERVICE_URL_ORCHESTRATOR"
+    request = PythonServerRunRequest(
+        job=PythonJobSettings(tenantId="tenant", organizationId="org", url="platform"),
+        environmentVariables={route: "host"},
+        userVariables={"UIPATH_URL": "job", "UiPath_Service_Url_Orchestrator": "job"},
+    )
+
+    assert job_settings.identity_variable_error(request) is None
+    env = job_environment(request)
+    assert env["UIPATH_URL"] == "job"
+    assert env[route] == "host"
+    assert "UiPath_Service_Url_Orchestrator" not in env
+
+
+def test_untyped_service_routes_still_use_the_executor_environment() -> None:
+    route = "UIPATH_SERVICE_URL_ORCHESTRATOR"
+    request = PythonServerRunRequest(
+        environmentVariables={route: "host"}, userVariables={route: "job"}
+    )
+
+    assert job_environment(request) == {route: "host"}
 
 
 def test_a_user_variable_cannot_set_the_governance_checker_flag() -> None:
