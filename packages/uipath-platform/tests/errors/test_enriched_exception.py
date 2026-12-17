@@ -2,7 +2,7 @@ import json
 
 import httpx
 
-from uipath.platform.errors import EnrichedException
+from uipath.platform.errors import DocumentsProblem, EnrichedException
 
 # URL patterns that route to specific extractors
 _ORCHESTRATOR_URL = "https://cloud.uipath.com/org/tenant/orchestrator_/api/v1"
@@ -14,6 +14,7 @@ _BUSINESS_RULES_URL = (
 )
 _ELEMENTS_URL = "https://cloud.uipath.com/org/tenant/elements_/api/v1"
 _LLMOPS_URL = "https://cloud.uipath.com/org/tenant/llmopstenant_/api/v1"
+_DOCUMENTS_URL = "https://cloud.uipath.com/org/tenant/documents_/summarize"
 _GENERIC_URL = "https://cloud.uipath.com/api/test"
 
 
@@ -308,6 +309,61 @@ class TestLlmOpsExtraction:
         assert exc.error_info.message == "Quota exceeded"
         assert exc.error_info.error_code == "QUOTA_001"
         assert exc.error_info.trace_id == "req-789"
+
+
+class TestDocumentsExtraction:
+    """The Documents API answers PascalCase RFC 9457 problems with a stable `Code`."""
+
+    _BODY = json.dumps(
+        {
+            "Type": "https://docs.uipath.com/documents/errors/settings-invalid",
+            "Title": "Request settings are invalid",
+            "Status": 400,
+            "Detail": "Format must be Json.",
+            "Code": "settings-invalid",
+            "Retry": "FixInput",
+            "Pointer": "/Config/Format",
+        }
+    )
+
+    def test_documents_fields(self):
+        exc = EnrichedException(_make_error(400, body=self._BODY, url=_DOCUMENTS_URL))
+        assert exc.error_info is not None
+        assert exc.error_info.message == "Format must be Json."
+        assert exc.error_info.error_code == "settings-invalid"
+
+    def test_documents_code_beats_the_problem_content_type(self):
+        exc = EnrichedException(
+            _make_error(
+                400,
+                body=self._BODY,
+                url=_DOCUMENTS_URL,
+                content_type="application/problem+json",
+            )
+        )
+        assert exc.error_info is not None
+        assert exc.error_info.error_code == "settings-invalid"
+
+    def test_documents_problem_reads_retry_and_pointer(self):
+        exc = EnrichedException(_make_error(400, body=self._BODY, url=_DOCUMENTS_URL))
+        problem = DocumentsProblem.from_exception(exc)
+        assert problem is not None
+        assert problem.retry == "FixInput"
+        assert problem.pointer == "/Config/Format"
+        assert problem.message == "settings-invalid: Format must be Json."
+
+    def test_a_gateway_body_on_a_documents_url_keeps_its_message(self):
+        body = json.dumps({"message": "Rate limit exceeded", "code": "429"})
+        exc = EnrichedException(_make_error(429, body=body, url=_DOCUMENTS_URL))
+        assert exc.error_info is not None
+        assert exc.error_info.message == "Rate limit exceeded"
+        assert exc.error_info.error_code == "429"
+        assert DocumentsProblem.from_exception(exc) is None
+
+    def test_documents_problem_ignores_other_services(self):
+        exc = EnrichedException(_make_error(400, body=self._BODY, url=_APPS_URL))
+        assert DocumentsProblem.from_exception(exc) is None
+        assert DocumentsProblem.from_exception(ValueError("no")) is None
 
 
 class TestRouterPriority:
