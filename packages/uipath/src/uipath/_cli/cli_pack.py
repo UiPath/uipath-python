@@ -102,6 +102,9 @@ def generate_operate_file(
     if dependencies:
         operate_json_data["dependencies"] = dependencies
 
+    if config.internal_attributes:
+        operate_json_data["internalAttributes"] = config.internal_attributes
+
     return operate_json_data
 
 
