@@ -7,23 +7,29 @@ console = ConsoleLogger()
 
 
 def handle_uv_operations(directory: str) -> None:
-    """Handle UV package manager operations for the project.
+    """Keep the project's uv.lock in step with pyproject.toml before packaging.
 
-    This function checks if UV is available and if the project uses UV,
-    then ensures the lock file is up to date by running 'uv lock'.
+    Runs 'uv lock' for every project that has a pyproject.toml: this creates
+    uv.lock on the first pack and refreshes it afterwards. Shipping the lock
+    lets the robot install with 'uv sync --locked' instead of resolving every
+    dependency version from the package index on its first run.
 
     Args:
         directory: The project root directory where UV operations should be performed
 
     Note:
-        This function will silently return if UV is not available or if the project
-        doesn't use UV (no uv.lock file present).
+        Returns without a lock file, after a warning, when uv is not installed.
+        Returns silently when the directory has no pyproject.toml.
     """
-    if not is_uv_available():
-        return
     if not is_uv_project(directory):
         return
-    # Always run uv lock to ensure lock file is up to date
+    if not is_uv_available():
+        console.warning(
+            "uv not found: the package will ship without uv.lock, so each robot "
+            "resolves the dependency versions on its first run. Install uv to lock "
+            "them at pack time, or pass --nolock to skip this step on purpose."
+        )
+        return
     run_uv_lock(directory)
 
 
@@ -54,24 +60,20 @@ def is_uv_available() -> bool:
 
 
 def is_uv_project(directory: str) -> bool:
-    """Check if the project uses UV package manager.
+    """Check whether uv can lock the project.
 
-    Determines if this is a UV project by checking for the presence
-    of a uv.lock file in the project directory.
+    Any project with a pyproject.toml can be locked: 'uv lock' reads the
+    standard [project] table, whatever tool the developer uses day to day.
+    The lock file itself is what handle_uv_operations produces, so its
+    absence is not a reason to skip.
 
     Args:
         directory: The project root directory to check
 
     Returns:
-        bool: True if uv.lock exists, indicating a UV project, False otherwise
+        bool: True if pyproject.toml exists in the directory, False otherwise
     """
-    uv_lock_path = os.path.join(directory, "uv.lock")
-
-    # If uv.lock exists, it's definitely a uv project
-    if os.path.exists(uv_lock_path):
-        return True
-
-    return False
+    return os.path.exists(os.path.join(directory, "pyproject.toml"))
 
 
 def run_uv_lock(directory: str) -> bool:

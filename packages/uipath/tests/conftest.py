@@ -119,3 +119,17 @@ def mock_project(temp_dir: str) -> str:
         f.write("def main(input): return input")
 
     return temp_dir
+
+
+@pytest.fixture(autouse=True)
+def no_real_uv_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep 'uv lock' off the network and off the disk.
+
+    pack and push lock every project that has a pyproject.toml, so without
+    this every CLI test would resolve dependencies against PyPI. Tests that
+    check the locking behaviour patch these two names themselves.
+    """
+    from uipath._cli._utils import _uv_helpers
+
+    monkeypatch.setattr(_uv_helpers, "is_uv_available", lambda: True)
+    monkeypatch.setattr(_uv_helpers, "run_uv_lock", lambda directory: True)
