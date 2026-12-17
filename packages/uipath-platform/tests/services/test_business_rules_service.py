@@ -16,6 +16,9 @@ from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.business_rules import (
     BusinessRuleCaller,
     BusinessRuleChange,
+    BusinessRuleJobFile,
+    BusinessRuleJobInput,
+    BusinessRuleJobOutput,
     BusinessRulesService,
     BusinessRuleStatus,
     BusinessRuleTraceContext,
@@ -3094,3 +3097,317 @@ class TestListExecutions:
 
         assert page.items == []
         assert page.continuation_token is None
+
+
+JOB_ID = "0bcaea57-0f93-4163-81c7-e0cdadabd2a0"
+BUCKET_KEY = "8f14e45f-ceea-4e7a-9b1f-2c3d4e5f6a70"
+
+
+@pytest.fixture
+def jobs_url(base_url: str, org: str, tenant: str) -> str:
+    return f"{base_url}{org}{tenant}/businessrules_/v1/business-rules/evaluation/jobs"
+
+
+def _accepted(**extra: Any) -> dict[str, Any]:
+    return {
+        "jobId": JOB_ID,
+        "status": "accepted",
+        "createdAt": "2026-12-14T10:00:00Z",
+        **extra,
+    }
+
+
+class TestSubmitEvaluationJob:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_sends_the_bucket_job(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=jobs_url, method="POST", status_code=202, json=_accepted()
+        )
+
+        job = await _call(
+            mode,
+            service,
+            "submit_evaluation_job",
+            RULE,
+            BusinessRuleJobFile(bucket_key=BUCKET_KEY, path="in/loans.jsonl"),
+            output_location=BusinessRuleJobOutput(path="results/", layout="single"),
+            version="1.0.1",
+            decision_names=["approval"],
+            caller=BusinessRuleCaller(resource_key="p-1", run_key=JOB_KEY),
+            idempotency_key="submit-1",
+            folder_key=FOLDER_KEY,
+        )
+
+        assert (job.job_id, job.status) == (JOB_ID, "accepted")
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+        assert request.headers["idempotency-key"] == "submit-1"
+        assert json.loads(request.content) == {
+            "businessRuleName": RULE,
+            "version": "1.0.1",
+            "decisionNames": ["approval"],
+            "caller": {"resourceKey": "p-1", "runKey": JOB_KEY},
+            "input": {"bucketKey": BUCKET_KEY, "path": "in/loans.jsonl"},
+            "output": {"path": "results/", "layout": "single"},
+        }
+
+    def test_sends_a_new_idempotency_key_per_call(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=jobs_url, method="POST", json=_accepted(), is_reusable=True
+        )
+
+        for _ in range(2):
+            service.submit_evaluation_job(
+                RULE,
+                BusinessRuleJobFile(bucket_key=BUCKET_KEY, path="in.jsonl"),
+                folder_key=FOLDER_KEY,
+            )
+
+        first, second = httpx_mock.get_requests()
+        assert first.headers["idempotency-key"]
+        assert first.headers["idempotency-key"] != second.headers["idempotency-key"]
+        assert "output" not in json.loads(first.content)
+
+    @pytest.mark.parametrize(
+        "input_file",
+        [
+            BusinessRuleJobFile(bucket_key=" ", path="in.jsonl"),
+            BusinessRuleJobFile(bucket_key=BUCKET_KEY, path=""),
+            BusinessRuleJobFile(bucket_key=BUCKET_KEY),
+        ],
+    )
+    def test_rejects_a_missing_input_before_sending(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        input_file: BusinessRuleJobFile,
+    ) -> None:
+        with pytest.raises(ValueError, match="bucket_key and a path"):
+            service.submit_evaluation_job(RULE, input_file, folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+
+class TestSubmitInlineEvaluationJob:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_sends_dicts_and_inputs_with_ids(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/inline",
+            method="POST",
+            status_code=202,
+            json=_accepted(inputsTotal=2),
+        )
+
+        job = await _call(
+            mode,
+            service,
+            "submit_inline_evaluation_job",
+            RULE,
+            [
+                {"amount": 500},
+                BusinessRuleJobInput(id="loan-2", input={"amount": 5000}),
+            ],
+            folder_key=FOLDER_KEY,
+        )
+
+        assert job.inputs_total == 2
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers[HEADER_FOLDER_KEY] == FOLDER_KEY
+        assert json.loads(request.content)["inputs"] == [
+            {"input": {"amount": 500}},
+            {"input": {"amount": 5000}, "id": "loan-2"},
+        ]
+
+    def test_a_job_caller_carries_no_debug_flag(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/inline", method="POST", json=_accepted()
+        )
+
+        service.submit_inline_evaluation_job(
+            RULE,
+            [{"amount": 1}],
+            caller=BusinessRuleCaller(resource_key="p-1", is_debug_run=True),
+            folder_key=FOLDER_KEY,
+        )
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert json.loads(request.content)["caller"] == {"resourceKey": "p-1"}
+
+    @pytest.mark.parametrize(
+        "name, inputs, message",
+        [(RULE, [], "at least one"), ("  ", [{"amount": 1}], "name")],
+    )
+    def test_rejects_bad_arguments_before_sending(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        name: str,
+        inputs: list[Any],
+        message: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            service.submit_inline_evaluation_job(name, inputs, folder_key=FOLDER_KEY)
+
+        assert httpx_mock.get_requests() == []
+
+
+class TestEvaluationJobBinding:
+    @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize("inline", [False, True])
+    async def test_submits_apply_the_binding(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        folders_service: Mock,
+        jobs_url: str,
+        rule_override: None,
+        mode: str,
+        inline: bool,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/inline" if inline else jobs_url,
+            method="POST",
+            json=_accepted(),
+        )
+        data: Any = (
+            [{"amount": 1}]
+            if inline
+            else BusinessRuleJobFile(bucket_key=BUCKET_KEY, path="in.jsonl")
+        )
+        method = "submit_inline_evaluation_job" if inline else "submit_evaluation_job"
+
+        await _call(mode, service, method, RULE, data, folder_path="Finance")
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert json.loads(request.content)["businessRuleName"] == "Loan Pricing EU"
+        lookup = (
+            folders_service.retrieve_folder_key_async
+            if mode == "async"
+            else folders_service.retrieve_folder_key
+        )
+        lookup.assert_called_once_with("Finance/EU")
+
+
+class TestRetrieveEvaluationJob:
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_reads_a_finished_inline_job(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/{JOB_ID}",
+            method="GET",
+            json={
+                **_accepted(status="completedWithFailures"),
+                "businessRuleName": RULE,
+                "completedAt": "2026-12-14T10:00:05Z",
+                "durationMs": 5000,
+                "stats": {
+                    "submitted": 2,
+                    "succeeded": 1,
+                    "failed": 1,
+                    "notEvaluated": 0,
+                },
+                "results": {
+                    "kind": "inline",
+                    "url": f"{JOB_ID}/results",
+                    "items": [
+                        {
+                            "index": 0,
+                            "status": "evaluated",
+                            "output": {
+                                "decisions": [
+                                    {
+                                        "decisionName": "approval",
+                                        "outputs": {"approver": "Auto-approve"},
+                                    }
+                                ]
+                            },
+                        },
+                        {
+                            "index": 1,
+                            "id": "loan-2",
+                            "status": "error",
+                            "error": {"code": "INPUT_LINE_INVALID", "message": "m"},
+                        },
+                    ],
+                },
+            },
+        )
+
+        job = await _call(mode, service, "retrieve_evaluation_job", JOB_ID)
+
+        assert job.stats is not None and job.stats.failed == 1
+        assert job.results is not None and job.results.items is not None
+        first, second = job.results.items
+        assert first.output is not None
+        assert first.output.decisions[0].outputs == {"approver": "Auto-approve"}
+        assert second.error is not None and second.error.code == "INPUT_LINE_INVALID"
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert HEADER_FOLDER_KEY not in request.headers
+
+    def test_reads_a_running_bucket_job(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        jobs_url: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{jobs_url}/{JOB_ID}",
+            method="GET",
+            headers={"Retry-After": "5"},
+            json={
+                **_accepted(status="running"),
+                "progress": {"phase": "executing", "percent": 42.5, "inputsDone": 425},
+                "input": {"bucketKey": BUCKET_KEY, "path": "in.jsonl"},
+                "output": {
+                    "bucketKey": BUCKET_KEY,
+                    "path": "results/",
+                    "layout": "perChunk",
+                },
+            },
+        )
+
+        job = service.retrieve_evaluation_job(JOB_ID)
+
+        assert job.completed_at is None
+        assert job.progress is not None and job.progress.inputs_done == 425
+        assert job.output is not None and job.output.layout == "perChunk"
+
+    def test_a_job_id_that_is_not_a_guid_sends_nothing(
+        self, httpx_mock: HTTPXMock, service: BusinessRulesService
+    ) -> None:
+        with pytest.raises(ValueError, match="GUID"):
+            service.retrieve_evaluation_job("../rules")
+
+        assert httpx_mock.get_requests() == []
