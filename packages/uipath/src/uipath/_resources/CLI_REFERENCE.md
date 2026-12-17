@@ -123,7 +123,7 @@ uv run uipath run --resume
 | `--workers` | value | `1` | Number of parallel workers for running evaluations (default: 1) |
 | `--output-file` | value | `Sentinel.UNSET` | File path where the output will be written |
 | `--enable-mocker-cache` | flag | false | Enable caching for LLM mocker responses |
-| `--report-coverage` | flag | false | Report evaluation coverage |
+| `--report-coverage` | flag | false | Report evaluation coverage (requires the optional 'coverage' package: pip install 'uipath[eval]') |
 | `--model-settings-id` | value | `"default"` | Model settings ID from evaluation set to override agent settings (default: 'default') |
 | `--trace-file` | value | `Sentinel.UNSET` | File path where traces will be written in JSONL format |
 | `--max-llm-concurrency` | value | `20` | Maximum concurrent LLM requests (default: 20) |

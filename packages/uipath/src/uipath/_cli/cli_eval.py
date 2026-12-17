@@ -258,7 +258,7 @@ def _discover_eval_sets() -> list[Path]:
     "--report-coverage",
     is_flag=True,
     default=False,
-    help="Report evaluation coverage",
+    help="Report evaluation coverage (requires the optional 'coverage' package: pip install 'uipath[eval]')",
 )
 @click.option(
     "--model-settings-id",

@@ -15,7 +15,6 @@ from typing import (
     Tuple,
 )
 
-import coverage
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import (
     NonRecordingSpan,
@@ -322,6 +321,31 @@ def compute_dataset_evaluator_results(
     return dataset_results
 
 
+COVERAGE_MISSING_MESSAGE = (
+    "Evaluation coverage reporting requires the optional 'coverage' package, "
+    "which is not part of the base uipath install. Install it with "
+    "`pip install 'uipath[eval]'` (or `uv add 'uipath[eval]'`), "
+    "or run without --report-coverage."
+)
+
+
+def _create_coverage() -> Any:
+    """Create a ``coverage.Coverage`` instance, importing ``coverage`` lazily.
+
+    ``coverage`` is an optional dependency (``uipath[eval]``) so that it is not
+    installed on every robot; it is only imported when coverage reporting is
+    actually requested.
+
+    Raises:
+        ImportError: If the ``coverage`` package is not installed.
+    """
+    try:
+        import coverage
+    except ImportError as e:
+        raise ImportError(COVERAGE_MISSING_MESSAGE) from e
+    return coverage.Coverage(branch=True)
+
+
 class UiPathEvalRuntime:
     """Specialized runtime for evaluation runs, with access to the factory."""
 
@@ -352,7 +376,9 @@ class UiPathEvalRuntime:
         )
         self.execution_id = context.execution_id
         logger.debug(f"EVAL RUNTIME: execution_id set to: {self.execution_id}")
-        self.coverage = coverage.Coverage(branch=True)
+        self.coverage: Any | None = (
+            _create_coverage() if context.report_coverage else None
+        )
 
         self._storage: UiPathRuntimeStorageProtocol | None = None
         self._factory_settings: UiPathRuntimeFactorySettings | None = None
@@ -360,7 +386,7 @@ class UiPathEvalRuntime:
 
     async def __aenter__(self) -> UiPathEvalRuntime:
         """Async context manager entry - initialize storage and start coverage if enabled."""
-        if self.context.report_coverage:
+        if self.coverage is not None:
             self.coverage.start()
         self._storage = await self.factory.get_storage()
 
@@ -368,7 +394,7 @@ class UiPathEvalRuntime:
 
     async def __aexit__(self, *args: Any) -> None:
         """Async context manager exit - stop coverage and clean up execution context."""
-        if self.context.report_coverage:
+        if self.coverage is not None:
             self.coverage.stop()
             self.coverage.report(include=["./*"], show_missing=True)
 

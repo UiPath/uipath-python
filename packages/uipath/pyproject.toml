@@ -1,6 +1,6 @@
 [project]
 name = "uipath"
-version = "2.16.6"
+version = "2.16.7"
 description = "Python SDK and CLI for UiPath Platform, enabling programmatic interaction with automation services, process management, and deployment tools."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -13,15 +13,12 @@ dependencies = [
   "httpx>=0.28.1",
   "pyjwt>=2.15.0, <3.0.0",
   "python-dotenv>=1.2.2, <2.0.0",
-  "tenacity>=9.0.0",
-  "pathlib>=1.0.1",
   "rich>=14.2.0",
   "truststore>=0.10.1",
   "mockito>=1.5.4",
   "pydantic-function-models>=0.1.11",
   "pysignalr==1.3.3",
   "python-socketio>=5.16.2, <6.0.0",
-  "coverage>=7.8.2",
   "mermaid-builder==0.0.3",
   "graphtty==0.1.8",
   "opentelemetry-instrumentation-logging>=0.66b2, <1.0.0",
@@ -48,9 +45,11 @@ Documentation = "https://uipath.github.io/uipath-python/"
 [project.scripts]
 uipath = "uipath._cli:cli"
 
-# Kept so an existing `uipath[ipc]` requirement still resolves; uipath-ipc is a base dependency now.
 [project.optional-dependencies]
+# Kept so an existing `uipath[ipc]` requirement still resolves; uipath-ipc is a base dependency now.
 ipc = ["uipath-ipc>=2.5.1,<2.6.0"]
+# Only needed for `uipath eval --report-coverage`; kept out of the base install so robots do not ship it.
+eval = ["coverage>=7.8.2"]
 
 [build-system]
 requires = ["hatchling"]
