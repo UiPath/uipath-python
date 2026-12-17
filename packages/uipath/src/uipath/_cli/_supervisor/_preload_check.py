@@ -33,6 +33,8 @@ from ._process_tree import interpreter_options, worker_entry
 from ._template import ForkBlocker, template_environment
 
 FORK_WAIT_SECONDS = 30.0
+# Allow the probe to kill and reap a timed-out trial before its own watchdog fires.
+_FORK_CLEANUP_SECONDS = 2.0
 WORKER_MODULES_ENTRY = "(worker modules)"
 _LINUX_ONLY = "The preload check runs on Linux only"
 
@@ -47,6 +49,17 @@ _EVENT_LABELS = {
 _POLL_SECONDS = 0.05
 _COPY_BYTES = 65536
 _MAX_DIAGNOSTIC_BYTES = 1024 * 1024
+_HELPER_DRAIN_SECONDS = 10
+# A fresh interpreter can outlive the CLI without inheriting its streams or
+# waiting for a long-running helper. Discard output after the verdict.
+_DRAIN = """
+import os, signal, sys
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.alarm(int(sys.argv[1]))
+os.set_blocking(0, True)
+while os.read(0, 65536):
+    pass
+"""
 _SITE_DIRECTORIES = ("site-packages", "dist-packages")
 
 
@@ -129,8 +142,8 @@ def check_preload(timeout: float = 300.0) -> PreloadReport:
     by the parent. The caller's streams do not affect the open socket count.
     After the child has ended, or has been killed for running
     past `timeout`, up to 1 MiB is copied to this process's standard error. The check
-    waits for the child itself: a process a preload module leaves behind is counted in
-    the report and neither delays it nor is ended by the check.
+    waits for the child itself. A preload helper is counted in the report. If
+    one inherits the output pipe, late writes are drained for up to ten seconds.
 
     Args:
         timeout: Seconds the child may take.
@@ -218,6 +231,7 @@ def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float)
             os.set_blocking(child.stdout.fileno(), False)
             os.set_blocking(read_fd, False)
             deadline = time.monotonic() + timeout
+            watchdog = FORK_WAIT_SECONDS + _FORK_CLEANUP_SECONDS
             trial_deadline = None
             while True:
                 status = child.poll()
@@ -226,13 +240,11 @@ def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float)
                 stage = stages.read(2)
                 if stage:
                     trial_deadline = (
-                        time.monotonic() + FORK_WAIT_SECONDS
-                        if stage.endswith(b"B")
-                        else None
+                        time.monotonic() + watchdog if stage.endswith(b"B") else None
                     )
                 if trial_deadline is not None and time.monotonic() >= trial_deadline:
                     raise PreloadCheckError(
-                        f"the trial fork did not finish within {FORK_WAIT_SECONDS:g} seconds"
+                        f"the trial fork did not finish within {watchdog:g} seconds"
                     )
                 chunk = child.stdout.read(_COPY_BYTES)
                 if chunk and len(captured) <= _MAX_DIAGNOSTIC_BYTES:
@@ -240,6 +252,8 @@ def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float)
                 if status is not None and (
                     not chunk or len(captured) > _MAX_DIAGNOSTIC_BYTES
                 ):
+                    if status == 0 and chunk != b"":
+                        _drain_inherited_output(child.stdout.fileno())
                     return status
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -254,6 +268,31 @@ def _run_probe(command: list[str], env: dict[str, str], fd: int, timeout: float)
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
             _forward(captured)
+
+
+def _drain_inherited_output(fd: int) -> None:
+    # None from a non-blocking read means a writer is still open. At the
+    # diagnostic cap there can also be unread bytes but no remaining writers.
+    if sys.platform != "linux":
+        return
+    import select
+
+    poller = select.poll()
+    poller.register(fd, select.POLLHUP)
+    if poller.poll(0):
+        return
+    try:
+        drain = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _DRAIN, str(_HELPER_DRAIN_SECONDS)],
+            stdin=fd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        # Reap the reader for a long-lived caller without delaying CLI exit.
+        threading.Thread(target=drain.wait, daemon=True).start()
+    except (OSError, RuntimeError) as error:
+        logging.getLogger(__name__).warning("Cannot drain helper output: %s", error)
 
 
 def _forward(captured: bytearray) -> None:
@@ -465,6 +504,19 @@ def _fork_works() -> bool:
         raise RuntimeError(_LINUX_ONLY)
     sys.stdout.flush()
     sys.stderr.flush()
+    # A fork callback can exit with status zero before running the smoke test.
+    read_fd, write_fd = os.pipe()
+    with (
+        os.fdopen(read_fd, "rb", buffering=0) as completed,
+        os.fdopen(write_fd, "wb", buffering=0),
+    ):
+        os.set_blocking(read_fd, False)
+        return _trial_succeeded(write_fd) and completed.read(1) == b"Y"
+
+
+def _trial_succeeded(write_fd: int) -> bool:
+    if sys.platform != "linux":
+        raise RuntimeError(_LINUX_ONLY)
     deadline = time.monotonic() + FORK_WAIT_SECONDS
     try:
         pid = os.fork()
@@ -478,6 +530,7 @@ def _fork_works() -> bool:
             thread = threading.Thread(target=lambda: None)
             thread.start()
             thread.join()
+            os.write(write_fd, b"Y")
             code = 0
         finally:
             os._exit(code)
@@ -621,13 +674,10 @@ if __name__ == "__main__":
     # The CLI reloads .env on import. Match --runtime-version on the template.
     os.environ[RUNTIME_VERSION_ENV] = sys.argv[2]
     status = main(int(sys.argv[1]), int(sys.argv[3]))
-    # The report is closed. A non-daemon thread left by a preload must not
-    # keep the parent waiting for interpreter shutdown and hide that report.
-    if any(
-        t is not threading.current_thread() and not t.daemon
-        for t in threading.enumerate()
-    ):
+    # The report is closed. Interpreter shutdown would join non-daemon
+    # threads and multiprocessing helpers that the preload left behind.
+    try:
         sys.stdout.flush()
         sys.stderr.flush()
+    finally:
         os._exit(status)
-    sys.exit(status)

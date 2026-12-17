@@ -699,25 +699,28 @@ before the first named module was imported. For each stage and module, the repor
 records elapsed time and increases in native thread count,
 open sockets, child processes and resident memory. When Python emits an audit event,
 the report includes the source location. A thread started in compiled code may only
-show up in the count. On normal completion, the check reports child processes without
-waiting for them or ending them. The probe uses the template's UTF-8 output setup and
-worker environment. Standard input is the null device. The parent drains a pipe as the probe
-runs and retains up to 1 MiB of diagnostics plus a truncation indicator. It forwards those
-diagnostics to stderr even on the 300-second timeout. The reader stops at child exit even
-when a helper still owns a writer. The measuring child closes its report before exiting so
-a leftover non-daemon thread cannot hide a completed verdict. The probe uses the runtime
-version resolved by the supervisor and names the stage that changed SIGCHLD when known.
-A separate inherited file descriptor carries the report. The caller's streams do not
-affect the socket count.
+show up in the count. The check reports child processes without waiting for them. The
+probe writes its report to a separate inherited file descriptor, flushes diagnostics
+and exits directly. A non-daemon thread or multiprocessing helper cannot hold up normal
+interpreter shutdown and hide the verdict.
+
+The probe uses the template's UTF-8 output setup and worker environment. Standard input
+is the null device. The parent drains a pipe, keeps the first 1 MiB plus a truncation
+indicator and forwards it to stderr even on the 300-second timeout. The caller's streams
+do not affect the socket count. If a helper still owns a writer when the report completes,
+a separate reader discards late output until the last writer closes or ten seconds elapse.
+Long-lived helpers should redirect their output. The CLI does not wait for this reader.
 
 The supervisor and the check use the same `fork_blockers` rule. The template must have
 one native thread, zero open sockets and no loaded module marked as excluded. If any
 condition fails, the check skips the trial fork and reports `fork_ok: null`. Otherwise
-a forked child collects garbage, logs a message, starts and joins a thread, and must
-exit successfully within 30 seconds. The parent times the entire trial, including
-callbacks in the forking interpreter. If a callback blocks the probe, the parent ends
-the probe's process group and reports a timeout. The `fork_ok` field records the
-result of a completed trial.
+a forked child collects garbage, logs a message, starts and joins a thread, writes a
+completion marker and must exit successfully within 30 seconds. A callback that exits
+before the marker fails the trial even with exit code zero. The probe kills and reaps a
+stalled trial child and reports `fork_ok: false` (exit 1). The parent's watchdog allows
+two more seconds for that cleanup. If a callback blocks the probe itself, the parent
+ends its process group and reports a timeout without a verdict (exit 2). The overall
+check timeout continues to apply.
 
 ## 8. Memory limit and usage
 

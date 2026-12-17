@@ -424,7 +424,7 @@ def test_a_timed_out_trial_fork_is_stopped_and_reaped(
         system.fork.return_value = 123
         system.waitpid.side_effect = [(0, 0), (123, signal.SIGKILL)]
 
-        assert _preload_check._fork_works() is False
+        assert _preload_check._trial_succeeded(1234) is False
 
         system.kill.assert_called_once_with(123, signal.SIGKILL)
         assert system.waitpid.call_args_list == [
@@ -435,12 +435,14 @@ def test_a_timed_out_trial_fork_is_stopped_and_reaped(
 
 @linux_only
 @pytest.mark.timeout(300)
+@pytest.mark.parametrize("exit_code", [0, 3])
 def test_an_unsuccessful_trial_fork_fails_an_otherwise_clean_check(
     tmp_path: Path,
+    exit_code: int,
 ) -> None:
     directory = module_directory(
         tmp_path,
-        pc_bad_fork="import os\nos.register_at_fork(after_in_child=lambda: os._exit(3))",
+        pc_bad_fork=f"import os\nos.register_at_fork(after_in_child=lambda: os._exit({exit_code}))",
     )
     preload(directory, "pc_bad_fork")
 
@@ -476,6 +478,27 @@ def test_a_module_that_cannot_be_imported_is_reported_and_does_not_fail_the_chec
 
 
 @linux_only
+@pytest.mark.timeout(30)
+def test_trial_watchdog_allows_time_to_reap_a_timed_out_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_preload_check, "FORK_WAIT_SECONDS", 0.1)
+    # The probe timed out the trial. Its end signal follows child cleanup.
+    script = (
+        "import os, sys, time\n"
+        "stage = int(sys.argv[1])\n"
+        "os.write(stage, b'B')\n"
+        "time.sleep(0.35)\n"
+        "os.write(stage, b'E')\n"
+    )
+    with (tmp_path / "report").open("wb") as report:
+        status = _preload_check._run_probe(
+            [sys.executable, "-c", script], dict(os.environ), report.fileno(), 10
+        )
+    assert status == 0
+
+
+@linux_only
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("hook", ["before", "after_in_parent"])
 def test_trial_deadline_covers_parent_fork_hooks(
@@ -486,7 +509,7 @@ def test_trial_deadline_covers_parent_fork_hooks(
     directory = module_directory(
         tmp_path,
         pc_slow_hook=(
-            f"import os, time\nos.register_at_fork({hook}=lambda: time.sleep(3))\n"
+            f"import os, time\nos.register_at_fork({hook}=lambda: time.sleep(15))\n"
         ),
     )
     preload(directory, "pc_slow_hook")
@@ -494,7 +517,7 @@ def test_trial_deadline_covers_parent_fork_hooks(
     monkeypatch.setattr(_preload_check, "FORK_WAIT_SECONDS", 0.5)
 
     with pytest.raises(
-        PreloadCheckError, match="trial fork did not finish within 0.5 seconds"
+        PreloadCheckError, match="trial fork did not finish within 2.5 seconds"
     ):
         check_preload(timeout=20)
 
@@ -622,6 +645,108 @@ def test_a_process_a_preload_module_leaves_behind_does_not_delay_the_report(
     assert finding_of(report, "pc_leftover_module")["children_added"] >= 1
     assert code == 0
     assert elapsed < LEFTOVER_BOUND_SECONDS
+
+
+@linux_only
+@pytest.mark.timeout(45)
+def test_probe_returns_without_joining_a_multiprocessing_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid_file = tmp_path / "helper.pid"
+    source = (
+        "import multiprocessing, time\n"
+        "from pathlib import Path\n"
+        "process = multiprocessing.get_context('fork').Process(target=time.sleep, args=(60,))\n"
+        "process.start()\n"
+        f"Path({str(pid_file)!r}).write_text(str(process.pid))\n"
+    )
+    directory = module_directory(tmp_path, pc_mp_helper=source)
+    preload(directory, "pc_mp_helper")
+    monkeypatch.setenv("PYTHONPATH", python_path_with(directory))
+    try:
+        report = check_preload(timeout=15)
+        assert report.fork_safe is True
+        assert report.children >= 1
+        os.kill(int(pid_file.read_text()), 0)
+    finally:
+        if pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), SIGKILL)
+
+
+@linux_only
+@pytest.mark.timeout(45)
+def test_helper_can_finish_writing_after_the_cli_returns(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    result = tmp_path / "result"
+    helper = f"""
+import os, time
+from pathlib import Path
+for _ in range(3000):
+    if Path({str(release)!r}).exists():
+        break
+    time.sleep(0.01)
+try:
+    os.write(1, b'late stdout')
+    os.write(2, b'late stderr')
+except BrokenPipeError:
+    message = 'broken'
+else:
+    message = 'ok'
+path = Path({str(result)!r})
+path.with_suffix(".tmp").write_text(message)
+path.with_suffix(".tmp").replace(path)
+"""
+    source = (
+        "import subprocess, sys\n"
+        f"helper = subprocess.Popen([sys.executable, '-c', {helper!r}])\n"
+    )
+    directory = module_directory(tmp_path, pc_late_writer=source)
+    preload(directory, "pc_late_writer")
+    try:
+        code, report, _ = run_json(
+            tmp_path, {"PYTHONPATH": python_path_with(directory)}
+        )
+    finally:
+        release.touch()
+    assert code == 0
+    assert report["children"] >= 1
+    deadline = time.monotonic() + 5
+    while not result.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert result.read_text() == "ok"
+
+
+@linux_only
+@pytest.mark.timeout(15)
+def test_inherited_output_drain_ends_even_when_a_helper_keeps_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux pipe polling")
+    import select
+
+    monkeypatch.setattr(_preload_check, "_HELPER_DRAIN_SECONDS", 1)
+    reader, writer = os.pipe()
+    with os.fdopen(writer, "wb", buffering=0):
+        with os.fdopen(reader, "rb", buffering=0):
+            _preload_check._drain_inherited_output(reader)
+        os.write(writer, b"still open")
+        poller = select.poll()
+        poller.register(writer, select.POLLERR)
+        assert poller.poll(5000)
+
+
+@linux_only
+def test_capped_output_without_a_live_writer_needs_no_drain() -> None:
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0):
+        with os.fdopen(writer, "wb", buffering=0):
+            os.write(writer, b"unread")
+        with patch("subprocess.Popen") as launch:
+            _preload_check._drain_inherited_output(reader)
+        launch.assert_not_called()
 
 
 @linux_only
