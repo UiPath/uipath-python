@@ -12,7 +12,7 @@ from uipath.platform.common.retry import (
     parse_retry_after,
     platform_wait_strategy,
 )
-from uipath.platform.errors import EnrichedException
+from uipath.platform.errors import BucketFileReadError, EnrichedException
 
 
 class TestParseRetryAfter:
@@ -153,6 +153,17 @@ class TestIsRetryablePlatformException:
     def test_connect_error(self):
         err = httpx.ConnectError("[Errno 104] Connection reset by peer")
         assert is_retryable_platform_exception(err) is True
+
+    def test_bucket_file_read_error(self):
+        """The request sending the file was cut short, so it can be sent again."""
+        err = BucketFileReadError("loan-123.pdf")
+        err.__cause__ = httpx.ReadError("connection reset")
+        assert is_retryable_platform_exception(err) is True
+
+    def test_read_error_not_retryable(self):
+        """The service may have the request: only a source read failure retries."""
+        err = httpx.ReadError("connection reset")
+        assert is_retryable_platform_exception(err) is False
 
     def test_enriched_408(self):
         http_err = _make_http_status_error(408)

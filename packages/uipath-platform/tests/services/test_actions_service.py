@@ -15,6 +15,7 @@ from uipath.platform.action_center._tasks_service import (
 )
 from uipath.platform.action_center.tasks import TaskRecipient, TaskRecipientType
 from uipath.platform.constants import HEADER_USER_AGENT
+from uipath.platform.errors import AppNotFoundError
 
 
 @pytest.fixture
@@ -633,7 +634,7 @@ class TestCreateFiltersByFolder:
         )
 
         with pytest.raises(
-            Exception, match="'my-app' was not found in the current tenant"
+            AppNotFoundError, match="'my-app' was not found in the current tenant"
         ):
             tasks_service.create(title="Test", app_name="my-app")
 
@@ -658,7 +659,7 @@ class TestCreateFiltersByFolder:
         )
 
         with pytest.raises(
-            Exception,
+            AppNotFoundError,
             match="'my-app' was not found in folder with fully qualified name 'folder-b'",
         ):
             tasks_service.create(
@@ -686,7 +687,7 @@ class TestCreateFiltersByFolder:
         )
 
         with pytest.raises(
-            Exception,
+            AppNotFoundError,
             match="'my-app' was not found in folder with identifier 'wrong-key'",
         ):
             tasks_service.create(
@@ -1131,6 +1132,31 @@ def test_apply_task_source_without_a_valid_span_omits_parent_span_id(
     assert "ParentSpanId" not in task_source_metadata
 
 
+def test_apply_task_source_without_a_project_id_still_sends_the_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("UIPATH_PROJECT_ID", raising=False)
+    monkeypatch.setenv("UIPATH_TRACE_ID", "trace-1")
+    payload: dict[str, Any] = {}
+
+    _apply_task_source(payload, "Agent")
+
+    assert payload["taskSource"]["sourceId"] is None
+    assert payload["taskSource"]["taskSourceMetadata"]["InstanceId"] == "trace-1"
+
+
+def test_apply_task_source_without_a_trace_id_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UIPATH_PROJECT_ID", "project-1")
+    monkeypatch.delenv("UIPATH_TRACE_ID", raising=False)
+    payload: dict[str, Any] = {}
+
+    _apply_task_source(payload, "Agent")
+
+    assert "taskSource" not in payload
+
+
 def test_create_omits_extra_task_source_metadata_when_unset(
     httpx_mock: HTTPXMock,
     service: TasksService,
@@ -1146,6 +1172,45 @@ def test_create_omits_extra_task_source_metadata_when_unset(
     ]
     assert "ConversationalAgentId" not in task_source_metadata
     assert task_source_metadata["InstanceId"] == "trace-1"
+
+
+def test_create_sends_task_source_without_a_project_id(
+    httpx_mock: HTTPXMock,
+    service: TasksService,
+    create_task_url: str,
+    jit_debug_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("UIPATH_PROJECT_ID")
+    _mock_create_task(httpx_mock, create_task_url)
+
+    service.create(title="Test Action", app_key="test-app-key", data={"test": "data"})
+
+    task_source = _posted_body(httpx_mock, create_task_url)["taskSource"]
+    assert task_source["sourceId"] is None
+    assert task_source["taskSourceMetadata"]["InstanceId"] == "trace-1"
+
+
+def test_create_quickform_sends_task_source_without_a_project_id(
+    qf_runner: Any, jit_debug_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_PROJECT_ID")
+
+    _, body = qf_runner()
+
+    assert body["taskSource"]["sourceId"] is None
+    assert body["taskSource"]["taskSourceMetadata"]["InstanceId"] == "trace-1"
+
+
+async def test_create_quickform_async_sends_task_source_without_a_project_id(
+    qf_runner_async: Any, jit_debug_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("UIPATH_PROJECT_ID")
+
+    _, body = await qf_runner_async()
+
+    assert body["taskSource"]["sourceId"] is None
+    assert body["taskSource"]["taskSourceMetadata"]["InstanceId"] == "trace-1"
 
 
 def test_create_task_source_metadata_overrides_a_built_in_key_on_collision(

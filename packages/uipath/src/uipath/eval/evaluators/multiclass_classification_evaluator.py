@@ -125,6 +125,8 @@ class MulticlassClassificationEvaluator(
                 continue
             pred = details.actual
             exp = details.expected
+            if not isinstance(pred, str) or not isinstance(exp, str):
+                continue
             if pred in classes and exp in classes:
                 confusion[classes.index(pred)][classes.index(exp)] += 1
 

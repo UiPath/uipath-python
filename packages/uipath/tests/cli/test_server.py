@@ -42,9 +42,11 @@ def create_uipath_json(script_path: str, entrypoint_name: str = "main"):
 
 
 def read_process_output(process: subprocess.Popen[str]) -> str:
-    if process.stdout is None:
+    # Startup failures can collect the output before the test's final cleanup.
+    if process.stdout is None or process.stdout.closed:
         return ""
-    return process.stdout.read()
+    with process.stdout as stdout:
+        return stdout.read()
 
 
 def stop_process(process: subprocess.Popen[str]) -> str:

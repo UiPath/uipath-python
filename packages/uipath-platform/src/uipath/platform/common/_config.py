@@ -1,9 +1,12 @@
 import os
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from ._span_utils import ExecutionType
 
 
 class UiPathApiConfig(BaseModel):
@@ -216,6 +219,58 @@ class ConfigurationManager:
         )
 
     @property
+    def debug_resource_overwrites(self) -> dict[str, Any] | None:
+        """The resource overwrites a debug job carries, or None when it carries none.
+
+        Studio Web resolves them before it starts a debug and can put them in the
+        job, so the run has no need to ask Studio for them. They are read from the
+        ``fpsProperties`` of the config file: the job's own ``debug.executor`` when
+        that has them, which is how a job started by another job of the debug gets
+        them, otherwise the entry of this project in ``debug.master``.
+        """
+        return _resource_overwrites_of(self._debug_overwrites_executor_info)
+
+    @property
+    def debug_resource_overwrites_binding_keys(self) -> list[str] | None:
+        """The bindings the resource overwrites of a debug job answer, or None when it names none.
+
+        Studio Web names, as ``<resource>.<key>``, each binding of the project's
+        bindings file it resolved the overwrites for. One named here with no
+        entry among the overwrites has no overwrite. They are read from where
+        ``debug_resource_overwrites`` reads the overwrites, so the two always
+        belong together; a job can name bindings and carry no overwrites.
+        """
+        return _binding_keys_of(self._debug_overwrites_executor_info)
+
+    @property
+    def _debug_overwrites_executor_info(self) -> dict[str, Any] | None:
+        """The executor info of the debug job that says what its resource overwrites are."""
+        fps_properties = self._config_data.get("fpsProperties")
+        if not isinstance(fps_properties, dict):
+            return None
+
+        own = _json_object(fps_properties.get("debug.executor"))
+        if (
+            _resource_overwrites_of(own) is not None
+            or _binding_keys_of(own) is not None
+        ):
+            return own
+
+        project_id = self.project_id
+        master = _json_object(fps_properties.get("debug.master"))
+        processes = master.get("processes") if master else None
+        if not project_id or not isinstance(processes, list):
+            return None
+
+        for process in processes:
+            if not isinstance(process, dict):
+                continue
+            executor_info = _json_object(process.get("executorInfo"))
+            if executor_info and _same_id(executor_info.get("projectId"), project_id):
+                return executor_info
+        return None
+
+    @property
     def is_tracing_enabled(self) -> bool:
         from uipath.platform.constants import ENV_TRACING_ENABLED
 
@@ -247,6 +302,42 @@ class ConfigurationManager:
         return data if isinstance(data, dict) else {}
 
 
+def _json_object(value: Any) -> dict[str, Any] | None:
+    """The JSON object a job property holds, which a job keeps as text."""
+    import json
+
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _resource_overwrites_of(
+    executor_info: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    overwrites = executor_info.get("resourceOverwrites") if executor_info else None
+    return overwrites if isinstance(overwrites, dict) and overwrites else None
+
+
+def _binding_keys_of(executor_info: dict[str, Any] | None) -> list[str] | None:
+    if not executor_info:
+        return None
+    # Beside overwrites that are not an object, which binding has an overwrite is unknown.
+    overwrites = executor_info.get("resourceOverwrites")
+    if overwrites is not None and not isinstance(overwrites, dict):
+        return None
+    keys = executor_info.get("resourceOverwritesBindingKeys")
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        return None
+    return keys
+
+
+def _same_id(value: Any, project_id: str) -> bool:
+    return isinstance(value, str) and value.lower() == project_id.lower()
+
+
 UiPathConfig = ConfigurationManager()
 
 
@@ -267,3 +358,35 @@ def resolve_coded_agenthub_config() -> str | None:
         and not UiPathConfig.is_rooted_to_debug_job
     )
     return None if deployed else AGENTHUB_CONFIG_CODED_AGENTS_PLAYGROUND
+
+
+_DEBUG_EXECUTION_SOURCES = frozenset({"playground", "eval"})
+
+
+def resolve_execution_type() -> "ExecutionType":
+    """Whether the current run is a debug run or a deployed run.
+
+    This is the value agent spans report as ``executionType`` and memory search
+    sends to LLMOps, so both describe a run the same way. The run is ``Debug``
+    when any of these says so, and ``Runtime`` otherwise:
+
+    - ``UIPATH_IS_DEBUG=true``, set in the environment of debug and eval jobs.
+    - Orchestrator's ``isDebug`` internal argument, which marks a debug job and
+      every job started from it. A Maestro solution debug runs a deployed
+      process with ``uipath run`` under one, so the command alone says runtime.
+    - The CLI command: ``uipath debug`` / ``dev`` (playground) or ``eval``.
+
+    Each signal can only turn a run into ``Debug``; none turns a debug run into
+    ``Runtime``.
+    """
+    from uipath.platform.constants import ENV_IS_DEBUG
+
+    from ._execution_context import UiPathExecutionContext
+    from ._span_utils import ExecutionType
+
+    is_debug = (
+        os.getenv(ENV_IS_DEBUG, "").lower() == "true"
+        or UiPathConfig.is_rooted_to_debug_job
+        or UiPathExecutionContext().execution_source in _DEBUG_EXECUTION_SOURCES
+    )
+    return ExecutionType.DEBUG if is_debug else ExecutionType.RUNTIME

@@ -15,7 +15,7 @@ from httpx import (
 )
 from tenacity import RetryCallState
 
-from ..errors import EnrichedException
+from ..errors import BucketFileReadError, EnrichedException
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 502, 503, 504, 524})
 NON_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 413, 422})
@@ -76,6 +76,11 @@ def is_retryable_platform_exception(exception: BaseException) -> bool:
     # A failed connect never sent the request, so any method is safe to retry.
     if isinstance(exception, (ConnectError, TimeoutException)):
         return True
+    # Reading the bucket file the request was sending failed, so the request
+    # was not sent in full: sending it again is safe, and sends the whole file
+    # from a new download.
+    if isinstance(exception, BucketFileReadError):
+        return True
     if isinstance(exception, EnrichedException):
         return exception.status_code in RETRYABLE_STATUS_CODES
     return False
@@ -98,14 +103,23 @@ def is_retryable_response(response: Response) -> bool:
     return 500 <= response.status_code < 600
 
 
+def _retry_after_cap(retry_state: RetryCallState) -> float:
+    service = retry_state.args[0] if retry_state.args else None
+    return getattr(service, "_max_retry_after_delay", _MAX_RETRY_AFTER_DELAY)
+
+
 def platform_wait_strategy(retry_state: RetryCallState) -> float:
-    """Wait strategy that honors Retry-After, falling back to exponential backoff."""
+    """Wait strategy that honors Retry-After, falling back to exponential backoff.
+
+    Retry-After is capped by the calling service's `_max_retry_after_delay`,
+    or by the default cap when the call has no service.
+    """
     if retry_state.outcome is not None:
         exception = retry_state.outcome.exception()
         if exception is not None:
             retry_after = extract_retry_after_from_chain(exception)
             if retry_after is not None:
-                return min(retry_after, _MAX_RETRY_AFTER_DELAY)
+                return min(retry_after, _retry_after_cap(retry_state))
 
     backoff = exponential_backoff_with_jitter(
         retry_state.attempt_number, _INITIAL_BACKOFF

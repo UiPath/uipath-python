@@ -47,12 +47,13 @@ _LAZY_COMMANDS = {
     "register": "cli_register",
     "debug": "cli_debug",
     "list-models": "cli_list_models",
+    "resources": "cli_resources",
     "assets": "services.cli_assets",
     "buckets": "services.cli_buckets",
     "context-grounding": "services.cli_context_grounding",
 }
 
-_RUNTIME_COMMANDS = {"init", "dev", "run", "eval", "debug", "server"}
+_RUNTIME_COMMANDS = {"init", "dev", "run", "eval", "debug"}
 
 _runtime_initialized = False
 

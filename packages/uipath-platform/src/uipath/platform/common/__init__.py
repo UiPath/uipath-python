@@ -18,7 +18,12 @@ from ._bindings import (
     VersionMode,
     resource_override,
 )
-from ._config import UiPathApiConfig, UiPathConfig, resolve_coded_agenthub_config
+from ._config import (
+    UiPathApiConfig,
+    UiPathConfig,
+    resolve_coded_agenthub_config,
+    resolve_execution_type,
+)
 from ._endpoints_manager import EndpointManager
 from ._execution_context import ExecutionSourceContext, UiPathExecutionContext
 from ._folder_context import FolderContext, header_folder
@@ -89,6 +94,7 @@ __all__ = [
     "TokenData",
     "UiPathConfig",
     "resolve_coded_agenthub_config",
+    "resolve_execution_type",
     "CreateTask",
     "CreateEscalation",
     "WaitEscalation",

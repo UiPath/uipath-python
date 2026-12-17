@@ -99,15 +99,16 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `action_center/` | Task management for human-in-the-loop workflows |
 | `agenthub/` | System agents and LLM model discovery |
 | `automation_tracker/` | Business Transaction Service (BTS) for Process Mining |
-| `business_rules/` | Business rule runs: rules deployed to Orchestrator, or undeployed rules in a debug job's Studio project, behind one `run()` |
+| `business_rules/` | Business rule runs (`run()`: deployed rules, or undeployed rules in a debug job's Studio project) and rule management (`create_or_upgrade()`, `list()`, `retrieve()`, `retrieve_by_name()`, `update()`, `delete()`), version history and downloads (`list_versions()`, `download()`, `download_by_name()`), DMN validation before upload (`validate()`), the execution audit (`list_execution_summary()`, `list_executions()`), and bulk evaluation jobs (`submit_evaluation_job()`, `submit_inline_evaluation_job()`, `retrieve_evaluation_job()`, `cancel_evaluation_job()`, `inline_evaluation_job_results()`) |
 | `chat/` | LLM gateway, conversations, throttling |
-| `connections/` | External connection management |
+| `connections/` | External connection management, plus running calls through a connection: `execute_activity()` on a connector object and `execute_http()` to the vendor, neither raising on a non-2xx (`_execution_service.py`, pure request/response helpers in the private `_execution/`) |
 | `context_grounding/` | RAG services (DeepRAG, batch RAG, ephemeral indexes) |
 | `documents/` | Document Understanding (IXP) |
 | `entities/` | Data Service entity management |
 | `ontology/` | Ontology service: an ontology by id, its artifact files, its graph, SQL over its objects |
 | `guardrails/` | LLM output guardrails |
 | `resource_catalog/` | Resource discovery and metadata |
+| `resources/` (`uipath.resources`, outside `uipath.platform`) | Typed handles for the resources a coded project declares in `uipath_resources.py` (`resource.asset(...)`, `resource.queue(...)`, one method per overridable kind); plain data the code passes to the SDK's methods. The `uipath` CLI reads that file as text and derives `bindings.json` from it |
 | `resume_triggers/` | HITL trigger creation/reading protocols |
 | `common/` | Shared base classes, config, auth, retry, paging, validation |
 | `errors/` | Custom exceptions (`EnrichedException`, `FolderNotFoundException`, `BaseUrlMissingError`, etc.) |

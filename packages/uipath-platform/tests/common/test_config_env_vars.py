@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -316,3 +317,238 @@ class TestConversationId:
         assert UiPathConfig.licensing_context == "ctx"
         assert UiPathConfig.is_rooted_to_debug_job is True
         assert UiPathConfig.conversation_id == "conv-1"
+
+
+class TestDebugResourceOverwrites:
+    _PROJECT_ID = "11111111-1111-1111-1111-111111111111"
+    _OVERWRITES = {"asset.A": {"name": "B", "folderPath": "F"}}
+
+    @pytest.fixture(autouse=True)
+    def _isolated_config(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv(ENV_UIPATH_PROJECT_ID, self._PROJECT_ID)
+        UiPathConfig.reset()
+        yield
+        UiPathConfig.reset()
+
+    @staticmethod
+    def _write_fps_properties(tmp_path: Path, fps_properties: object) -> None:
+        (tmp_path / UIPATH_CONFIG_FILE).write_text(
+            json.dumps({"fpsProperties": fps_properties})
+        )
+        UiPathConfig.reset()
+
+    @staticmethod
+    def _master(*executor_infos: dict[str, object]) -> str:
+        return json.dumps(
+            {
+                "processes": [
+                    {"name": "P", "executorInfo": json.dumps(executor_info)}
+                    for executor_info in executor_infos
+                ]
+            }
+        )
+
+    def test_reads_them_from_the_debug_executor_of_the_job(self, tmp_path):
+        self._write_fps_properties(
+            tmp_path,
+            {"debug.executor": json.dumps({"resourceOverwrites": self._OVERWRITES})},
+        )
+        assert UiPathConfig.debug_resource_overwrites == self._OVERWRITES
+
+    def test_reads_them_from_the_entry_of_this_project_in_the_debug_master(
+        self, tmp_path
+    ):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                # The job a debug starts itself has an executor info of its own.
+                "debug.executor": json.dumps(
+                    {"projectId": self._PROJECT_ID, "command": "debug"}
+                ),
+                "debug.master": self._master(
+                    {
+                        "projectId": "another-project",
+                        "resourceOverwrites": {"asset.Other": {"name": "Other"}},
+                    },
+                    {
+                        "projectId": self._PROJECT_ID.upper(),
+                        "resourceOverwrites": self._OVERWRITES,
+                    },
+                ),
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites == self._OVERWRITES
+
+    def test_returns_none_without_config_file(self):
+        assert UiPathConfig.debug_resource_overwrites is None
+
+    @pytest.mark.parametrize(
+        "fps_properties",
+        [
+            [],
+            {},
+            {"debug.executor": "not json"},
+            {"debug.executor": "[]"},
+            {"debug.executor": '{"resourceOverwrites": {}}'},
+            {"debug.executor": '{"resourceOverwrites": []}'},
+            {"debug.master": "not json"},
+            {"debug.master": '{"processes": {}}'},
+            {"debug.master": '{"processes": ["x", {"executorInfo": "not json"}]}'},
+        ],
+    )
+    def test_returns_none_when_the_job_carries_none(self, tmp_path, fps_properties):
+        self._write_fps_properties(tmp_path, fps_properties)
+        assert UiPathConfig.debug_resource_overwrites is None
+
+    def test_ignores_the_entries_of_other_projects_in_the_debug_master(self, tmp_path):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.master": self._master(
+                    {
+                        "projectId": "another-project",
+                        "resourceOverwrites": self._OVERWRITES,
+                    }
+                )
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites is None
+
+    def test_ignores_the_debug_master_without_a_project_id(self, monkeypatch, tmp_path):
+        monkeypatch.delenv(ENV_UIPATH_PROJECT_ID)
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.master": self._master(
+                    {
+                        "projectId": self._PROJECT_ID,
+                        "resourceOverwrites": self._OVERWRITES,
+                    }
+                )
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites is None
+
+    def test_reads_the_binding_keys_from_beside_the_overwrites(self, tmp_path):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.executor": json.dumps(
+                    {"projectId": self._PROJECT_ID, "command": "debug"}
+                ),
+                "debug.master": self._master(
+                    {
+                        "projectId": self._PROJECT_ID,
+                        "resourceOverwrites": self._OVERWRITES,
+                        "resourceOverwritesBindingKeys": ["asset.A", "process.B"],
+                    }
+                ),
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites == self._OVERWRITES
+        assert UiPathConfig.debug_resource_overwrites_binding_keys == [
+            "asset.A",
+            "process.B",
+        ]
+
+    @pytest.mark.parametrize("binding_keys", [[], ["process.B"]])
+    def test_reads_the_binding_keys_of_a_job_that_carries_no_overwrites(
+        self, tmp_path, binding_keys
+    ):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.master": self._master(
+                    {
+                        "projectId": self._PROJECT_ID,
+                        "resourceOverwritesBindingKeys": binding_keys,
+                    }
+                )
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites is None
+        assert UiPathConfig.debug_resource_overwrites_binding_keys == binding_keys
+
+    def test_does_not_pair_the_overwrites_of_the_job_with_the_binding_keys_of_the_master(
+        self, tmp_path
+    ):
+        # A job another job of the debug started: its list is not the one Studio named keys for.
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.executor": json.dumps({"resourceOverwrites": self._OVERWRITES}),
+                "debug.master": self._master(
+                    {
+                        "projectId": self._PROJECT_ID,
+                        "resourceOverwritesBindingKeys": ["process.B"],
+                    }
+                ),
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites == self._OVERWRITES
+        assert UiPathConfig.debug_resource_overwrites_binding_keys is None
+
+    def test_prefers_the_binding_keys_of_the_job_to_the_entry_in_the_master(
+        self, tmp_path
+    ):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.executor": json.dumps({"resourceOverwritesBindingKeys": []}),
+                "debug.master": self._master(
+                    {
+                        "projectId": self._PROJECT_ID,
+                        "resourceOverwrites": self._OVERWRITES,
+                    }
+                ),
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites is None
+        assert UiPathConfig.debug_resource_overwrites_binding_keys == []
+
+    @pytest.mark.parametrize(
+        "executor_info",
+        [
+            {"resourceOverwrites": {"asset.A": {"name": "B"}}},
+            {
+                "resourceOverwrites": ["asset.A"],
+                "resourceOverwritesBindingKeys": ["asset.A"],
+            },
+            {
+                "resourceOverwrites": "asset.A",
+                "resourceOverwritesBindingKeys": ["asset.A"],
+            },
+            {"resourceOverwritesBindingKeys": "asset.A"},
+            {"resourceOverwritesBindingKeys": {"asset.A": True}},
+            {"resourceOverwritesBindingKeys": ["asset.A", 7]},
+            {"resourceOverwritesBindingKeys": None},
+        ],
+    )
+    def test_returns_no_binding_keys_when_the_job_names_none(
+        self, tmp_path, executor_info
+    ):
+        self._write_fps_properties(
+            tmp_path, {"debug.executor": json.dumps(executor_info)}
+        )
+        assert UiPathConfig.debug_resource_overwrites_binding_keys is None
+
+    @pytest.mark.parametrize("overwrites", [{}, None])
+    def test_reads_the_binding_keys_from_beside_an_empty_list_of_overwrites(
+        self, tmp_path, overwrites
+    ):
+        self._write_fps_properties(
+            tmp_path,
+            {
+                "debug.executor": json.dumps(
+                    {
+                        "resourceOverwrites": overwrites,
+                        "resourceOverwritesBindingKeys": ["asset.A"],
+                    }
+                )
+            },
+        )
+        assert UiPathConfig.debug_resource_overwrites_binding_keys == ["asset.A"]
+
+    def test_returns_no_binding_keys_without_config_file(self):
+        assert UiPathConfig.debug_resource_overwrites_binding_keys is None
