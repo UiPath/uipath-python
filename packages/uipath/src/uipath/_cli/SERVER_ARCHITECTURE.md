@@ -386,10 +386,14 @@ their precedence. Admission does not authenticate the credentials used for later
 
 The worker filters `UIPATH_GOVERNANCE_ENABLED`, `UIPATH_GOVERNANCE_DIR`,
 `UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces`,
-`UIPATH_FEATURE_EnablePythonGovernanceChecker` and `UIPATH_SERVICE_URL_AGENTICGOVERNANCE`
-from `userVariables` regardless of case, even if
-the typed settings omit them. On Windows all environment names are case-insensitive and the
-last spelling wins. After the job, the worker restores its environment and working directory.
+`UIPATH_FEATURE_EnablePythonGovernanceChecker` and every `UIPATH_SERVICE_URL_*` name
+from `userVariables` regardless of case. Only the host can supply these settings, even
+when the request includes both IDs. For local development, set a per-service route in
+the host environment or the executor's `environmentVariables`. The separate `UIPATH_URL`
+override still follows the ID checks above.
+
+On Windows all environment names are case-insensitive and the last spelling wins.
+After the job, the worker restores its environment and working directory.
 
 ### Output and completion
 
