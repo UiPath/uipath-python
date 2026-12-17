@@ -31,3 +31,19 @@ async def test_headers_on_connect_add_no_token_to_headers_without_one(
     sent = await _sent_on_connect(headers_on_connect({"X-Other": "kept"}))
 
     assert sent == {"X-Other": "kept"}
+
+
+def _host_fails(scopes: str | None) -> str:
+    raise RuntimeError("host gone")
+
+
+async def test_headers_on_connect_keep_the_last_answer_while_the_host_fails(
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    on_connect = headers_on_connect({"Authorization": f"Bearer {START_TOKEN}"})
+    first = await _sent_on_connect(on_connect)
+    job_token_host.answer = _host_fails
+
+    reconnect = await _sent_on_connect(on_connect)
+
+    assert first == reconnect == {"Authorization": f"Bearer {host_token(1)}"}

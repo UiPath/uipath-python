@@ -1,9 +1,11 @@
-"""The job's access token: the host's answer on every call, else the environment's token."""
+"""The job's access token: the host's answer, else the environment's token."""
 
 from __future__ import annotations
 
 import logging
+import math
 import os
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from ..errors import SecretMissingError
 logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT_S = 30.0
+_PAUSE_AFTER_FAILURE_S = 30.0
 # Errors meaning the host cannot issue tokens: it predates the call, or it does not offer it.
 _HOST_CANNOT_ISSUE = frozenset(
     {
@@ -40,6 +43,10 @@ class _JobTokenSource:
     job_key: str
     start_token: str | None
     request: TokenRequest
+    cannot_issue: bool = False
+    # None while the host answers. After a failed request without scopes, the
+    # ``time.monotonic()`` time before which calls without scopes do not ask.
+    retry_at: float | None = None
 
 
 _source: _JobTokenSource | None = None
@@ -59,8 +66,11 @@ def install_job_access_token(job_key: str, request: TokenRequest) -> Callable[[]
 def get_access_token(scopes: str | None = None) -> str:
     """Return a current access token for the job.
 
-    In a job connected to its host, each call asks the host for a token. Elsewhere, and
-    on a host that does not issue tokens, it returns the token in the environment.
+    In a job connected to its host, each call asks the host for a token. After a failed
+    request without scopes, calls without scopes raise at once for 30 seconds. Then one
+    of them asks again while the others keep raising, until an answer ends the pause.
+    Elsewhere, and on a host that does not issue tokens, it returns the token in the
+    environment.
 
     Args:
         scopes: Space-separated scopes. Without them, the token carries the job's
@@ -69,28 +79,29 @@ def get_access_token(scopes: str | None = None) -> str:
     Raises:
         TypeError: ``scopes`` is not a string.
         TimeoutError: The host did not answer within 30 seconds.
-        RuntimeError: The host answered with no token.
+        RuntimeError: The host answered with no token, or a call without scopes came
+            during a pause.
         SecretMissingError: There is no host to ask and no token in the environment.
         Exception: Any other error the host reports.
     """
     wire_scopes = _wire_scopes(scopes)
     source = _current_source()
-    if source is None:
+    if source is None or source.cannot_issue:
         return _environment_token_or_raise()
-    future = source.request(wire_scopes)
+    default_scopes = wire_scopes is None
+    if default_scopes:
+        _take_turn(source)
     try:
-        answer = future.result(timeout=_REQUEST_TIMEOUT_S)
-    except TimeoutError:
-        future.cancel()
-        raise TimeoutError(
-            f"The host did not answer within {_REQUEST_TIMEOUT_S:g} seconds."
-        ) from None
+        answer = _ask(source, wire_scopes)
     except Exception as e:
         if getattr(e, "type_name", None) in _HOST_CANNOT_ISSUE:
+            source.cannot_issue = True
             return _environment_token_or_raise()
+        if default_scopes:
+            _pause(source, e)
         raise
-    if not isinstance(answer, str) or not answer:
-        raise RuntimeError("The host answered the access token request with no token.")
+    if default_scopes:
+        _resume(source)
     return answer
 
 
@@ -110,8 +121,8 @@ def follow_job_access_token(token: str, *, from_job_environment: bool = False) -
         return token
     try:
         return get_access_token()
-    except Exception as e:
-        return _keep(token, e)
+    except Exception:
+        return token
 
 
 async def follow_job_access_token_async(
@@ -122,8 +133,8 @@ async def follow_job_access_token_async(
         return token
     try:
         return await get_access_token_async()
-    except Exception as e:
-        return _keep(token, e)
+    except Exception:
+        return token
 
 
 def _forget() -> None:
@@ -150,14 +161,51 @@ def _should_follow(token: str, from_job_environment: bool) -> bool:
     return from_job_environment or token == source.start_token
 
 
-def _keep(token: str, error: Exception) -> str:
-    logger.warning(
-        "Could not get the job's current access token (%s: %s); sending the token "
-        "it had.",
-        type(error).__name__,
-        error,
-    )
-    return token
+def _ask(source: _JobTokenSource, wire_scopes: str | None) -> str:
+    future = source.request(wire_scopes)
+    try:
+        answer = future.result(timeout=_REQUEST_TIMEOUT_S)
+    except TimeoutError:
+        future.cancel()
+        raise TimeoutError(
+            f"The host did not answer within {_REQUEST_TIMEOUT_S:g} seconds."
+        ) from None
+    if not isinstance(answer, str) or not answer:
+        raise RuntimeError("The host answered the access token request with no token.")
+    return answer
+
+
+def _take_turn(source: _JobTokenSource) -> None:
+    """Raise during a pause. Once it is over, this call asks and the others keep raising."""
+    retry_at = source.retry_at
+    if retry_at is None:
+        return
+    now = time.monotonic()
+    if now < retry_at:
+        raise RuntimeError(
+            "A recent access token request failed; calls without scopes raise for up "
+            f"to {math.ceil(retry_at - now)} s."
+        )
+    # Outlasts this call's request; its answer or failure sets the next state.
+    source.retry_at = now + _REQUEST_TIMEOUT_S + _PAUSE_AFTER_FAILURE_S
+
+
+def _pause(source: _JobTokenSource, error: Exception) -> None:
+    if source.retry_at is None:
+        logger.warning(
+            "Could not get the job's current access token (%s: %s); calls without "
+            "scopes raise for %g seconds, then the next one asks the host again.",
+            type(error).__name__,
+            error,
+            _PAUSE_AFTER_FAILURE_S,
+        )
+    source.retry_at = time.monotonic() + _PAUSE_AFTER_FAILURE_S
+
+
+def _resume(source: _JobTokenSource) -> None:
+    if source.retry_at is not None:
+        source.retry_at = None
+        logger.info("The host answered the job's access token request again.")
 
 
 def _wire_scopes(scopes: str | None) -> str | None:
