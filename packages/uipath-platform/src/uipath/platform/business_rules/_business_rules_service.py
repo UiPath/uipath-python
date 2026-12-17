@@ -39,6 +39,7 @@ from .business_rules import (
     BusinessRuleJobFile,
     BusinessRuleJobInput,
     BusinessRuleJobOutput,
+    BusinessRuleJobResultLine,
     BusinessRuleRunResult,
     BusinessRuleStatus,
     BusinessRuleTraceContext,
@@ -47,6 +48,7 @@ from .business_rules import (
     _WireExecutionPage,
     _WireExecutionSummary,
     _WireResponse,
+    _WireResultsPage,
     _WireRuleList,
     _WireVersionList,
 )
@@ -1459,6 +1461,122 @@ class BusinessRulesService(FolderContext, BaseService):
         )
         return BusinessRuleEvaluationJob.model_validate(response.json())
 
+    def cancel_evaluation_job(self, job_id: str) -> BusinessRuleEvaluationJob:
+        """Stop a bulk evaluation job.
+
+        The service answers at once with the job still ``running``; it stops
+        shortly after, and its status then reads ``cancelled``. Cancelling a
+        cancelled job again returns it unchanged.
+
+        Args:
+            job_id: The job's id, as the submit returned it.
+
+        Returns:
+            BusinessRuleEvaluationJob: The job's status as the cancel left it.
+
+        Raises:
+            ValueError: If ``job_id`` is not a GUID.
+            EnrichedException: 404 ``JOB_NOT_FOUND`` for a job the caller may
+                not see; 409 ``JOB_NOT_CANCELLABLE`` once it has completed or failed; 403
+                ``FOLDER_FORBIDDEN`` when the caller may see it but neither
+                submitted it nor may edit business rules in its folder.
+        """
+        response = self.request(
+            "POST", url=Endpoint(_job_endpoint(job_id) + "/cancel"), scoped="tenant"
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    async def cancel_evaluation_job_async(
+        self, job_id: str
+    ) -> BusinessRuleEvaluationJob:
+        """Asynchronously stop a bulk evaluation job.
+
+        See ``cancel_evaluation_job()`` for the arguments.
+        """
+        response = await self.request_async(
+            "POST", url=Endpoint(_job_endpoint(job_id) + "/cancel"), scoped="tenant"
+        )
+        return BusinessRuleEvaluationJob.model_validate(response.json())
+
+    def inline_evaluation_job_results(
+        self,
+        job_id: str,
+        *,
+        limit: Optional[int] = None,
+        continuation_token: Optional[str] = None,
+    ) -> PagedResult[BusinessRuleJobResultLine]:
+        """List one page of an inline job's result lines, in input order.
+
+        Use it when the job's status carries no ``results.items``: too many
+        lines to embed, or not read in time. Results can be read for 7 days
+        after the job was accepted (the service's default).
+
+        Args:
+            job_id: The job's id, as the submit returned it.
+            limit: Lines per page; the service defaults to 1000, at most 5000.
+            continuation_token: The previous page's ``continuation_token``, for
+                the page after it; omit for the first page.
+
+        Returns:
+            PagedResult[BusinessRuleJobResultLine]: The page, with
+            ``continuation_token`` set while another follows.
+
+        Raises:
+            ValueError: If ``job_id`` is not a GUID, ``limit`` is below 1, or
+                the service's next-page link carries no cursor.
+            EnrichedException: 404 ``JOB_NOT_FOUND``; 409
+                ``JOB_RESULTS_IN_BUCKET`` for a bucket job, whose results are
+                files in its output bucket; 400 ``INVALID_REQUEST`` for a
+                ``limit`` over the service's maximum; 410
+                ``JOB_RESULTS_EXPIRED`` past retention.
+
+        Examples:
+            ```python
+            from uipath.platform import UiPath
+
+            client = UiPath()
+
+            token = None
+            while True:
+                page = client.business_rules.inline_evaluation_job_results(
+                    job.job_id, continuation_token=token
+                )
+                for line in page.items:
+                    print(line.index, line.status)
+                token = page.continuation_token
+                if not token:
+                    break
+            ```
+        """
+        response = self.request(
+            "GET",
+            url=Endpoint(_job_endpoint(job_id) + "/results"),
+            params=_results_params(limit, continuation_token),
+            headers={"Accept": "application/json"},
+            scoped="tenant",
+        )
+        return _to_results_page(response.json())
+
+    async def inline_evaluation_job_results_async(
+        self,
+        job_id: str,
+        *,
+        limit: Optional[int] = None,
+        continuation_token: Optional[str] = None,
+    ) -> PagedResult[BusinessRuleJobResultLine]:
+        """Asynchronously list one page of an inline job's result lines.
+
+        See ``inline_evaluation_job_results()`` for the arguments.
+        """
+        response = await self.request_async(
+            "GET",
+            url=Endpoint(_job_endpoint(job_id) + "/results"),
+            params=_results_params(limit, continuation_token),
+            headers={"Accept": "application/json"},
+            scoped="tenant",
+        )
+        return _to_results_page(response.json())
+
     def _fetch_artefact(self, link: BusinessRuleDownload) -> bytes:
         """Fetch the archive a download link points at.
 
@@ -2056,6 +2174,37 @@ def _job_submit_headers(
         HEADER_FOLDER_KEY: folder_key,
         "Idempotency-Key": idempotency_key or str(uuid4()),
     }
+
+
+def _results_params(
+    limit: Optional[int], continuation_token: Optional[str]
+) -> Dict[str, Any]:
+    params: Dict[str, Any] = {}
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        params["limit"] = limit
+    if continuation_token and _has_value(continuation_token):
+        params["cursor"] = continuation_token
+    return params
+
+
+def _to_results_page(response_body: Any) -> PagedResult[BusinessRuleJobResultLine]:
+    results_page = _WireResultsPage.model_validate(response_body)
+    # next is a link with an opaque cursor; the cursor alone is the token.
+    cursor = None
+    if results_page.next:
+        cursor = httpx.URL(results_page.next).params.get("cursor")
+        # A next link means another page: ending here would drop its lines.
+        if not cursor:
+            raise ValueError(
+                "The service's next-page link carries no cursor; cannot read the next page"
+            )
+    return PagedResult(
+        items=results_page.items,
+        continuation_token=cursor,
+        has_more=cursor is not None,
+    )
 
 
 def _job_endpoint(job_id: str) -> Endpoint:
