@@ -2570,6 +2570,30 @@ async def test_fallback_during_acquisition_refuses_before_dispatch_or_tenant_pin
     assert (await outcome(other)).reason == "completed"
 
 
+async def test_worker_confinement_refusal_releases_the_pending_tenant(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    source.worker_capabilities = frozenset({"file-confinement"})
+    request = typed_request("a", "t1")
+    request.workingDirectory = os.getcwd()
+    request.job.confineFileAccess = True
+    run = asyncio.create_task(service.RunJob(request))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    worker.proxy.finish(78, "cannot apply rules", "confinement_unavailable")
+    result = await outcome(run)
+    assert (result.exitCode, result.reason, result.error) == (
+        78,
+        "confinement_unavailable",
+        "cannot apply rules",
+    )
+    assert source.released == [(worker, False)]
+
+    retry = asyncio.create_task(service.RunJob(typed_request("b", "t2")))
+    other = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    other.proxy.finish()
+    assert (await outcome(retry)).reason == "completed"
+
+
 async def test_a_job_that_is_not_confined_runs_where_no_worker_can_confine(
     source: FakeSource, service: SupervisorService
 ) -> None:

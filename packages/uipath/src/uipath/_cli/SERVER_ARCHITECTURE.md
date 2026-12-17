@@ -356,8 +356,9 @@ A confined worker cannot take another assignment. The supervisor retires it even
   an absolute `job.configPath` and `job.readablePaths`. The runtime builds these rules before
   applying job variables. A variable cannot add a grant.
 - **Temporary files** default to `<jobWorkingDirectory>/__uipath/tmp` when the executor
-  supplies a job directory. Otherwise the worker uses `<workingDirectory>/__uipath/tmp`.
-  A supplied `TMPDIR` takes precedence and still needs write access.
+  supplies a job directory. A relative directory is resolved from `workingDirectory` and
+  adds no grant. Otherwise the worker uses `<workingDirectory>/__uipath/tmp`. A supplied
+  `TMPDIR` takes precedence and still needs write access.
   Using a shared cache as `workingDirectory` grants it write access even if it is also
   listed as the package directory. The executor must supply private writable paths.
   If the worker cannot create the default directory, it returns `failed` (exit code 1).
@@ -414,9 +415,10 @@ leaves the job table. Once a tenant is reserved or bound, a typed request must n
 tenant. A missing, empty or different tenant ID returns `tenant_mismatch`.
 
 If acquisition fails, a stop prevents dispatch or the worker confirms a failure before the
-command starts, the supervisor releases only that attempt's reservation. For example, a
-worker that cannot enter the requested directory reports a private start failure. The
-supervisor retires the worker and returns `failed` to the client.
+command starts, the supervisor releases only that attempt's reservation. Failure to apply
+the requested rules returns `confinement_unavailable`. Failure to prepare the temporary
+directory or enter the working directory returns `failed`. In both cases the supervisor
+retires the worker. A command that started and returned the same exit code binds the tenant.
 
 On every other dispatched outcome, the supervisor binds the tenant for the server's lifetime
 before removing the reservation. This includes command errors, forced termination and lost

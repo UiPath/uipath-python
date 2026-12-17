@@ -1556,6 +1556,27 @@ async def test_a_confined_job_gets_a_temp_directory_in_its_working_directory(
     assert tempfile.tempdir is None
 
 
+async def test_relative_job_directory_resolves_from_the_attempt_before_chdir(
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = tmp_path / "launch"
+    attempt = tmp_path / "attempt"
+    for parent in (launch, attempt):
+        (parent / "work").mkdir(parents=True)
+    monkeypatch.chdir(launch)
+    request = _confined_request(attempt)
+    request.job.jobWorkingDirectory = "work"
+
+    result = await PythonRuntimeService(single_use=True).RunJob(request)
+
+    assert result.exitCode == 0
+    assert recorder.calls[0][2]["TMPDIR"] == str(attempt / "work" / "__uipath" / "tmp")
+    assert not (launch / "work" / "__uipath").exists()
+
+
 async def test_confined_jobs_sharing_a_package_get_private_temp_directories(
     tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
 ) -> None:

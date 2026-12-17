@@ -608,6 +608,13 @@ class SupervisorService(IPythonRuntimeServer):
             )
         if error is None:
             reported = call.result()
+            if (
+                _confines(job.request)
+                and reported.exitCode == EXIT_CODE_REFUSED
+                and reported.reason == JobEndReason.CONFINEMENT_UNAVAILABLE
+            ):
+                job.refused_before_start = True
+                return reported, False
             if reported.reason == WORKER_START_FAILED and reported.exitCode == 1:
                 job.refused_before_start = True
                 return PythonServerRunJobResult(

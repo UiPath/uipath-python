@@ -1470,16 +1470,42 @@ def two_directories(folder: Folders) -> tuple[Path, Path]:
 
 @needs_landlock
 @pytest.mark.timeout(120)
-async def test_a_bad_job_directory_fails_after_confinement_without_running_job_code(
-    confining: RecordingClient, folder: Folders
+async def test_a_bad_job_directory_fails_after_confinement_without_pinning_the_tenant(
+    folder: Folders,
 ) -> None:
     directory = folder("bad-temp")
     (directory / "__uipath").write_text("not a directory")
-    result, outputs = await run_in(confining, directory, 398, "env")
+    with running_supervisor(max_jobs=1, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            if (await client.proxy.GetServerInfo()).workerModel != "fork":
+                pytest.skip("the fork template is not safe to use here")
+            result, outputs = await run_in(
+                client, directory, 398, "env", confined_job(tenantId="t1")
+            )
+            retry, _ = await run_in(
+                client, folder("next"), 399, "env", confined_job(tenantId="t2")
+            )
 
     assert (result.exitCode, result.reason) == (1, "failed")
     assert "Cannot create job temporary directory" in str(result.error)
     assert outputs == {}
+    assert (retry.exitCode, retry.reason) == (0, "completed")
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_confined_relative_job_directory_uses_the_attempt_for_temporary_files(
+    confining: RecordingClient, folder: Folders
+) -> None:
+    directory = folder("relative-temp")
+    work = directory / "work"
+    work.mkdir()
+    result, outputs = await run_in(
+        confining, directory, 400, "tempfile", confined_job(jobWorkingDirectory="work")
+    )
+
+    assert (result.exitCode, result.reason) == (0, "completed")
+    assert Path(outputs["path"]).parent == work / "__uipath" / "tmp"
 
 
 @needs_landlock

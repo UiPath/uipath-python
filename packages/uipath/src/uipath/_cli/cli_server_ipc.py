@@ -123,7 +123,10 @@ class PythonRuntimeService(IPythonRuntimeServer):
         tempfile.tempdir = None
         if "TMPDIR" not in environment:
             job_dir = request.job.jobWorkingDirectory if request.job else None
-            base = job_dir or request.workingDirectory
+            # This runs before the worker enters the attempt's working directory.
+            base = request.workingDirectory
+            if job_dir:
+                base = os.path.join(base, job_dir) if base else job_dir
             if not base or not os.path.isdir(base):
                 if not job_dir:
                     # Preserve the normal working-directory error from the core.
@@ -269,7 +272,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         except ConfinementUnavailable as error:
             return _confinement_refused(str(error))
         except _JobSetupError as error:
-            return _job_result(1, str(error))
+            result = {"ExitCode": 1, "Error": str(error)}
         finally:
             self._pending.pop(reservation, None)
 
