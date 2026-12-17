@@ -393,8 +393,12 @@ before it creates a worker pool or opens the client pipe. If the kernel refuses,
 command reports an error and exits. The executor should treat this as a startup failure.
 Inline operation and other platforms do not require this setting.
 
-Start the supervisor as a child of the executor. Run the executor and the server in a
-PID namespace where the supervisor can identify and trace the executor. A supervisor
+Start the supervisor as a child of the executor. Give both processes the same PID
+namespace and mount `/proc` for it. Before starting the pool, the supervisor checks
+that [`NStgid`](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html) in
+`/proc/self/status` contains exactly its own PID. A list of IDs means the mount
+belongs to an ancestor namespace. Missing or inconsistent data stops startup so
+the supervisor never uses a socket PID to read an unrelated process. A supervisor
 running as PID 1 is the ancestor of other processes it starts in that namespace.
 File confinement alone does not determine who may connect to a Unix socket.
 
@@ -404,6 +408,12 @@ File confinement alone does not determine who may connect to a Unix socket.
   incomplete walk up to three times in total. The limit is 64 steps per walk. It closes
   connections from descendants, peers without a usable PID and peers whose ancestry
   cannot be determined. The client receives no RPC result on such a connection.
+- **Connection lifetime.** On Linux with `SO_PEERPIDFD` support, the checked pipes
+  ask the socket for a handle to the original connector after the PID check. They
+  [poll the handle](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) without
+  waiting and close it before dispatch. If the connector has exited or the check
+  fails, the connection is refused. Older systems keep the PID checks, which cannot
+  establish that a PID was never recycled. This check runs at admission only.
 - **Worker pipe.** Each supervised worker accepts only its supervisor's PID. A spawned
   worker receives that PID through `--parent-pid`. A forked worker receives it from
   the template. The check needs no `/proc` access in a confined worker.

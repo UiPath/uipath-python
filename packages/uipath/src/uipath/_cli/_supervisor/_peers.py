@@ -6,18 +6,20 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Literal
 
 from uipath_ipc.transport.base import ConnectionHandler, ServerHandle, ServerTransport
 
 from ._linux_proc import read_stat, stat_fields
-from ._peer_credentials import peer_pid
+from ._peer_credentials import peer_is_live_if_supported, peer_pid
 
 logger = logging.getLogger(__name__)
 
 Ancestry = Literal["inside", "outside", "unknown"]
 
 _PR_SET_CHILD_SUBREAPER = 36
+_SELF_STATUS = Path("/proc/self/status")
 _MAX_PARENT_STEPS = 64
 _MAX_WALKS = 3
 _PARENT_FIELD = 1
@@ -70,6 +72,22 @@ def trace_ancestry(
         if verdict is not None:
             return verdict
     return "unknown"
+
+
+def procfs_matches_pid_namespace() -> bool:
+    """Check that socket PIDs and /proc paths use the same namespace.
+
+    Returns:
+        True when NStgid lists just our own process ID. The list starts at
+        the namespace of the procfs mount and ends at the calling process.
+    """
+    try:
+        for line in _SELF_STATUS.read_bytes().splitlines():
+            if line.startswith(b"NStgid:"):
+                return line.split() == [b"NStgid:", str(os.getpid()).encode("ascii")]
+    except OSError:
+        return False
+    return False
 
 
 def become_subreaper() -> bool:
@@ -203,6 +221,8 @@ class PeerCheckedTransport(ServerTransport):
             try:
                 pid = peer_pid(writer)
                 reason = self._refusal(pid)
+                if reason is None and not peer_is_live_if_supported(writer):
+                    reason = "the connecting process exited or could not be verified"
             except Exception:
                 writer.close()
                 raise

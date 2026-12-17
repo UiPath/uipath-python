@@ -1,12 +1,15 @@
 import asyncio
+import errno
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from uipath_ipc import NamedPipeServerTransport
@@ -21,7 +24,10 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 )
 from uipath._cli._supervisor import _app, _peers, _process_tree, _worker
 from uipath._cli._supervisor._linux_proc import read_state_and_start
-from uipath._cli._supervisor._peer_credentials import peer_pid
+from uipath._cli._supervisor._peer_credentials import (
+    peer_is_live_if_supported,
+    peer_pid,
+)
 from uipath._cli._supervisor._peers import PeerCheckedTransport
 
 on_linux = sys.platform == "linux"
@@ -29,11 +35,12 @@ linux_only = pytest.mark.skipif(not on_linux, reason="peer processes are read on
 
 
 class _FakeWriter:
-    def __init__(self) -> None:
+    def __init__(self, sock: socket.socket | None = None) -> None:
         self.closed = False
+        self._socket = sock
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
-        return default
+        return self._socket if name == "socket" else default
 
     def close(self) -> None:
         self.closed = True
@@ -54,11 +61,17 @@ def children() -> Iterator[list[subprocess.Popen[bytes]]]:
     started: list[subprocess.Popen[bytes]] = []
     yield started
     for child in started:
-        child.kill()
-        child.wait()
-        for pipe in (child.stdin, child.stdout):
-            if pipe is not None:
-                pipe.close()
+        # EOF lets the ancestry helper kill and wait for its own child.
+        if child.stdin is not None:
+            child.stdin.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        finally:
+            if child.stdout is not None:
+                child.stdout.close()
 
 
 def _start(
@@ -81,10 +94,10 @@ def test_peer_pid_is_none_for_a_writer_without_a_socket() -> None:
 async def test_peer_pid_is_the_connecting_process(
     tmp_path: Path, children: list[subprocess.Popen[bytes]]
 ) -> None:
-    seen: list[int | None] = []
+    seen: list[tuple[int | None, bool]] = []
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        seen.append(peer_pid(writer))
+        seen.append((peer_pid(writer), peer_is_live_if_supported(writer)))
         writer.close()
 
     path = str(tmp_path / "peer.sock")
@@ -103,7 +116,7 @@ async def test_peer_pid_is_the_connecting_process(
         server.close()
         await server.wait_closed()
 
-    assert seen == [os.getpid(), child.pid]
+    assert seen == [(os.getpid(), True), (child.pid, True)]
 
 
 _GRANDCHILD_CODE = (
@@ -209,6 +222,7 @@ async def test_an_allowed_peer_reaches_the_connection_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_peers, "peer_pid", lambda writer: 41)
+    monkeypatch.setattr(_peers, "peer_is_live_if_supported", lambda writer: True)
     inner = _FakeInner()
     asked: list[int | None] = []
     reached: list[tuple[Any, Any]] = []
@@ -275,6 +289,66 @@ async def test_an_unexpected_peer_check_error_closes_the_connection() -> None:
     with pytest.raises(RuntimeError, match="cannot decide"):
         inner.handler("reader", writer)
     assert writer.closed
+
+
+@linux_only
+async def test_an_outside_verdict_requires_a_live_connecting_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Model the kernel's exit notification with a pipe. The numeric PID still
+    # has a valid (outside) ancestry, but the original connector has exited.
+    sock = Mock(spec=socket.socket)
+    reader, end = os.pipe()
+    writer = _FakeWriter(sock)
+    verdicts: list[int] = []
+    pid = os.getpid() + 1
+
+    def outside(pid: int, server: int) -> str:
+        verdicts.append(pid)
+        os.close(end)
+        return "outside"
+
+    monkeypatch.setattr(_peers, "peer_pid", lambda writer: pid)
+    monkeypatch.setattr(_app, "trace_ancestry", outside)
+    sock.getsockopt.return_value = reader
+    inner = _FakeInner()
+    transport = PeerCheckedTransport(inner, _app._supervisor_pipe_refusal)  # type: ignore[arg-type]
+    dispatch = Mock()
+    await transport.serve(dispatch)
+    try:
+        inner.handler("reader", writer)
+        assert verdicts == [pid]
+        assert writer.closed
+        dispatch.assert_not_called()
+        with pytest.raises(OSError) as exc:
+            os.fstat(reader)
+        assert exc.value.errno == errno.EBADF
+    finally:
+        if not verdicts:
+            os.close(end)
+        if not sock.getsockopt.called:
+            os.close(reader)
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("error", "accepted"),
+    [(errno.ENOPROTOOPT, True), (errno.ESRCH, False), (errno.EPERM, False)],
+)
+async def test_only_unsupported_peer_pidfds_keep_the_pid_only_verdict(
+    monkeypatch: pytest.MonkeyPatch, error: int, accepted: bool
+) -> None:
+    sock = Mock(spec=socket.socket)
+    sock.getsockopt.side_effect = OSError(error, "peer pidfd")
+    monkeypatch.setattr(_peers, "peer_pid", lambda writer: 41)
+    inner = _FakeInner()
+    transport = PeerCheckedTransport(inner, lambda pid: None)  # type: ignore[arg-type]
+    dispatch = Mock()
+    await transport.serve(dispatch)
+    writer = _FakeWriter(sock)
+    inner.handler("reader", writer)
+    assert dispatch.called is accepted
+    assert writer.closed is not accepted
 
 
 class _Clock:
@@ -459,6 +533,29 @@ def test_the_supervisors_pipe_checks_every_connection(
     assert type(transport) is PeerCheckedTransport
     assert transport._refusal(child.pid) is not None
     assert transport._refusal(os.getpid()) is None
+
+
+@linux_only
+@pytest.mark.parametrize("ids", ["{me} {me}", "0", "", None])
+async def test_supervisor_requires_procfs_in_its_pid_namespace_before_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    ipc_servers: list[dict[str, Any]],
+    tmp_path: Path,
+    ids: str | None,
+) -> None:
+    from uipath._cli._supervisor._config import SupervisorConfig
+
+    status = tmp_path / "status"
+    if ids is not None:
+        # A parent namespace can even have assigned the same number.
+        status.write_text(f"NStgid:\t{ids.format(me=os.getpid())}\n")
+    monkeypatch.setattr(_peers, "_SELF_STATUS", status)
+    monkeypatch.setattr(
+        _app, "become_subreaper", lambda: pytest.fail("namespace was not checked")
+    )
+    with pytest.raises(_app.PipeUnavailable, match="PID namespace"):
+        await _app.start_supervisor(SupervisorConfig("other-namespace"))
+    assert ipc_servers == []
 
 
 @linux_only

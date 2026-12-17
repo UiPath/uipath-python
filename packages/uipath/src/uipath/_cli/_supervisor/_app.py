@@ -27,6 +27,7 @@ from ._output import OutputHub
 from ._peers import (
     PeerCheckedTransport,
     become_subreaper,
+    procfs_matches_pid_namespace,
     reap_adopted,
     trace_ancestry,
 )
@@ -147,6 +148,11 @@ def _supervisor_pipe_refusal(pid: int | None) -> str | None:
 def _adopt_orphans() -> "asyncio.Task[None] | None":
     if sys.platform != "linux":
         return None
+    if not procfs_matches_pid_namespace():
+        raise PipeUnavailable(
+            "Cannot start the Linux supervisor: /proc must expose the "
+            "supervisor's PID namespace"
+        )
     if not become_subreaper():
         raise PipeUnavailable(
             "Cannot start the Linux supervisor: child subreaper mode is required "
