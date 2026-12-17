@@ -505,6 +505,8 @@ received a cancellation.
 ### Process lifetime
 
 - **Linux.** Spawned workers start a new session and forked workers call `os.setsid()`.
+  The supervisor checks a spawned worker's process file descriptor (pidfd) for exit. Without
+  a pidfd it checks the start time, or uses `waitid` without reaping if that time is unreadable.
   Termination signals the process group with `SIGKILL`. The template kills the group before
   reaping a forked worker, while the group ID still belongs to that worker. A process that
   leaves the group can outlive the worker. The same group boundary applies on other POSIX
@@ -592,9 +594,10 @@ on reported measurements. Inline mode does not enforce a limit or report usage.
 
 **Sampling.** Start a read at dispatch. Target one read every 0.5 seconds
 (`MEMORY_POLL_SECONDS`), measured from the beginning of each read. A slow read can delay the
-next one. Reads run off the event loop and do not overlap for a job. Linux shares a process
-scan for 250 ms after it completes. The sampler rechecks a cached child's start time before
-charging it to the job.
+next one. Reads run off the event loop. Linux shares a process scan for 250 ms after it
+completes. Concurrent readers wait at most 250 ms for an in-progress scan before starting
+their own. A forced refresh skips that wait. A superseded scan cannot replace the cache.
+The sampler rechecks a cached child's start time before charging it to the job.
 
 **Enforcement.** Sum readable processes in bytes. When that total exceeds the limit of a
 running job, kill its worker tree and report `memory_limit` with exit code 137. A job can cross
