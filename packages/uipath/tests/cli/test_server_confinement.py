@@ -412,13 +412,52 @@ def test_the_working_directories_are_writable(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not on_linux, reason="the system directories are Linux paths")
-def test_the_system_paths_are_readable_and_dev_null_is_writable(
+def test_default_config_grants_leave_system_directories_out(
     tmp_path: Path,
 ) -> None:
     readable, writable = confinement_paths(request_in(tmp_path))
 
-    assert {"/usr", "/etc"} <= set(readable)
+    assert "/usr" in readable
+    assert not {"/etc", "/etc/ssl", "/etc/pki"}.intersection(readable)
+    for path in (
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/etc/localtime",
+        "/etc/ld.so.cache",
+    ):
+        if os.path.isfile(path):
+            assert path in readable
     assert "/dev/null" in writable
+
+
+@needs_landlock
+def test_local_resolution_and_tls_work_without_reading_the_etc_directory(
+    tmp_path: Path,
+) -> None:
+    result = run_child(
+        """
+import socket
+import ssl
+
+def trusted_roots():
+    return ssl.create_default_context().cert_store_stats()["x509_ca"]
+
+before = trusted_roots()
+confine(baseline_readable(), [args["writable"], "/dev/null", *args["coverage"]])
+print(json.dumps({
+    "directory": attempt(lambda: os.close(os.open("/etc", os.O_RDONLY | os.O_DIRECTORY))),
+    "localhost": bool(socket.getaddrinfo("localhost", 443, type=socket.SOCK_STREAM)),
+    "same_roots": trusted_roots() == before,
+}))
+""",
+        writable=str(tmp_path),
+    )
+
+    assert result == {
+        "directory": "PermissionError",
+        "localhost": True,
+        "same_roots": True,
+    }
 
 
 def test_a_path_that_does_not_exist_is_left_out(tmp_path: Path) -> None:

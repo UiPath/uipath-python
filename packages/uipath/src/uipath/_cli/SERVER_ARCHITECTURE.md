@@ -351,10 +351,16 @@ A confined worker cannot take another assignment. The supervisor retires it even
 - **Writable paths** include `workingDirectory`, `job.jobWorkingDirectory`, `job.writablePaths`
   and `/dev/null`. The job can also read these paths.
 - **Readable paths** include the interpreter directories, executable and absolute `sys.path`
-  entries, the certificate store, system paths such as `/usr`, `/lib`, `/bin` and `/etc`,
+  entries, the certificate store, system paths such as `/usr`, `/lib` and `/bin`,
   `job.packageDirectory`, `job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`,
   an absolute `job.configPath` and `job.readablePaths`. The runtime builds these rules before
   applying job variables. A variable cannot add a grant.
+- **System configuration.** The default rules grant individual files for the loader, name
+  resolution, time zone, MIME types, OS version and TLS. They omit the `/etc` directory.
+  Certificate roots still come from the interpreter and the host. A directory grant covers
+  its entire subtree, so check the interpreter search path and explicit directory grants
+  as well. If a package needs another configuration file, grant that file in
+  `job.readablePaths`.
 - **Temporary files** default to `<jobWorkingDirectory>/__uipath/tmp` when the executor
   supplies a job directory. A relative directory is resolved from `workingDirectory` and
   adds no grant. Otherwise the worker uses `<workingDirectory>/__uipath/tmp`. A supplied

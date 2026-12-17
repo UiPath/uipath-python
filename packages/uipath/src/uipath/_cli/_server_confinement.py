@@ -47,7 +47,8 @@ _SCOPE_ABI = 6
 _SCOPE_ATTRIBUTE_BYTES = 24
 _FILE_SYSTEM_ATTRIBUTE_BYTES = 8
 
-# A path rule covers the whole subtree. Keep /proc outside all job grants.
+# Directory rules cover the whole subtree. Grant individual system configuration
+# files and let _certificate_paths select the interpreter's trust store.
 _SYSTEM_READABLE = (
     "/usr",
     "/lib",
@@ -55,7 +56,20 @@ _SYSTEM_READABLE = (
     "/lib64",
     "/bin",
     "/sbin",
-    "/etc",
+    "/etc/ld.so.cache",
+    "/etc/nsswitch.conf",
+    "/etc/host.conf",
+    "/etc/gai.conf",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/services",
+    "/etc/protocols",
+    "/etc/localtime",
+    "/etc/timezone",
+    "/etc/mime.types",
+    "/etc/os-release",
+    "/etc/ssl/openssl.cnf",
+    "/etc/pki/tls/openssl.cnf",
     "/sys/fs/cgroup",
     "/sys/devices/system/cpu",
     "/dev/urandom",
