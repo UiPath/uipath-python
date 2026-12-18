@@ -5,7 +5,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -571,6 +571,24 @@ async def test_a_graceful_stop_that_gets_no_answer_in_time_ends_in_a_kill(
     assert source.released == [(worker, False)]
 
 
+async def test_stop_escalates_after_the_stop_caller_disconnects(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source)
+    worker.proxy.stop_hangs = True
+    caller = asyncio.create_task(service.StopJob(stop("a")))
+    await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    try:
+        await until(run.done, WAIT)
+        assert (await outcome(run)).reason == "killed"
+        assert cast(FakeTree, worker.tree).killed
+    finally:
+        await service.aclose()
+
+
 async def test_a_dropped_client_stops_its_job_before_the_key_is_free(
     source: FakeSource,
 ) -> None:
@@ -587,7 +605,10 @@ async def test_a_dropped_client_stops_its_job_before_the_key_is_free(
     assert second.error is not None and "already running" in second.error
     worker.proxy.stop_gate.set()
     await settle()
-    assert tree.killed is True
+    # StopJob acknowledged cancellation, but the worker is still in scope exit.
+    assert not tree.killed
+    worker.proxy.finish(143)
+    await until(lambda: tree.killed, WAIT)
     assert await running_jobs(service) == 1
     assert source.released == []
     tree.exit(137)
@@ -628,8 +649,8 @@ async def test_a_second_cancellation_does_not_cut_the_stop_sequence_short(
         await run
     assert source.released == []
     worker.proxy.stop_gate.set()
-    await settle()
-    assert tree.killed is True
+    worker.proxy.finish(143)
+    await until(lambda: tree.killed, WAIT)
     assert source.released == []
     tree.exit(137)
     await settle()
@@ -752,6 +773,8 @@ async def test_cleanup_without_a_stop_request_waits_for_confirmed_exit(
     run, worker = await start_job(service, source)
     if disconnect:
         run.cancel()
+        await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+        worker.proxy.finish(143)
     else:
         worker.proxy.run_error = ValueError("worker failed")
         worker.proxy.run_gate.set()
@@ -1170,8 +1193,15 @@ async def test_pending_acquisition_reserves_the_tenant_only_until_it_ends(
     assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
 
 
-async def test_only_a_confirmed_start_failure_releases_the_tenant(
-    service: SupervisorService, source: FakeSource
+@pytest.mark.parametrize(
+    ("code", "error", "reason"),
+    [
+        (1, "Cannot change to working directory", "failed"),
+        (143, "Stopped on request", "stopped"),
+    ],
+)
+async def test_only_a_confirmed_non_start_releases_the_tenant(
+    service: SupervisorService, source: FakeSource, code: int, error: str, reason: str
 ) -> None:
     first = typed_request("a", "t1")
     first.workingDirectory = "relative"
@@ -1180,17 +1210,16 @@ async def test_only_a_confirmed_start_failure_releases_the_tenant(
     await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
     assert (await service.RunJob(typed_request("b", "t2"))).reason == "tenant_mismatch"
 
-    error = "Cannot change to working directory"
-    worker.proxy.finish(1, error, WORKER_START_FAILED)
+    worker.proxy.finish(code, error, WORKER_START_FAILED)
     result = await outcome(run)
-    assert (result.exitCode, result.error, result.reason) == (1, error, "failed")
+    assert (result.exitCode, result.error, result.reason) == (code, error, reason)
     assert source.released == [(worker, False)]
 
     retry = asyncio.create_task(service.RunJob(typed_request("b", "t2")))
     second = await asyncio.wait_for(source.handed_out.get(), WAIT)
-    # A command that actually ran can fail with the same message.
-    second.proxy.finish(1, error)
-    assert (await outcome(retry)).reason == "failed"
+    # A command that actually ran can return the same public outcome.
+    second.proxy.finish(code, error, reason)
+    assert (await outcome(retry)).reason == reason
     assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
 
 
@@ -1399,15 +1428,22 @@ class _Collector(logging.Handler):
         self.records.append(record)
 
 
+@pytest.mark.parametrize(
+    ("key", "label"),
+    [("b", "b"), ("b\n[]" + "x" * 200, "b???" + "x" * 124)],
+    ids=["ordinary", "long-multiline"],
+)
 async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
     source: FakeSource,
+    key: str,
+    label: str,
 ) -> None:
     admission = Admission("1")
     admission.admit(typed_request("seed", "t1"))
     service = SupervisorService(
         source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
     )
-    secret = typed_request("b", "t2", resume=4)
+    secret = typed_request(key, "t2", resume=4)
     assert secret.job is not None
     secret.job.userAccessToken = "TOKEN-VALUE"
     collector = _Collector()
@@ -1422,7 +1458,7 @@ async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
 
     assert len(collector.records) == 1
     text = collector.records[0].getMessage()
-    assert "b-4" in text and "tenant_mismatch" in text
+    assert text == f"Refused job {label}-4: tenant_mismatch"
     assert "TOKEN-VALUE" not in text
 
 
@@ -1732,6 +1768,7 @@ async def test_timed_out_probes_hold_their_read_slots_until_the_os_read_returns(
     source: FakeSource, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SupervisorService(source, max_jobs=1)
+    worker = Worker("w", "pipe", FakeTree())
     monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.1)
     gate = threading.Event()
     entered: list[int] = []
@@ -1743,16 +1780,62 @@ async def test_timed_out_probes_hold_their_read_slots_until_the_os_read_returns(
     try:
         for _ in range(2):
             with pytest.raises(TimeoutError):
-                await service._read_processes(read)
+                await service._read_processes(worker, read)
         with pytest.raises(TimeoutError, match="still busy"):
-            await service._read_processes(read)
+            await service._read_processes(Worker("other", "pipe2", FakeTree()), read)
         assert len(entered) == 2
     finally:
         gate.set()
 
     await until(lambda: service._read_slots.acquire(blocking=False), WAIT)
     service._read_slots.release()
-    assert await service._read_processes(lambda: 42) == 42
+    assert await service._read_processes(worker, lambda: 42) == 42
+
+
+async def test_stalled_reads_leave_capacity_for_a_neighbours_memory_limit(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.05)
+    source.single_use = True
+    pids = iter([1, 2])
+    source.make_tree = lambda: FakeTree(pid=next(pids))
+    gate = threading.Event()
+    stalled: list[int] = []
+
+    def probe(members: Iterable[int]) -> int:
+        if list(members) == [1]:
+            stalled.append(threading.get_ident())
+            gate.wait(WAIT)
+            return 0
+        return 300 * MIB
+
+    service = SupervisorService(
+        source, max_jobs=2, memory=probe, memory_poll_seconds=0.01
+    )
+    # Observe enough polling attempts to exhaust the entire service if every
+    # timeout started another OS read. Keep all the old reads blocked.
+    read = service._read_processes
+    attempts = 0
+
+    async def count_attempts(*args: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        return await read(*args)
+
+    monkeypatch.setattr(service, "_read_processes", count_attempts)
+    try:
+        first, worker = await start_request(service, source, limited(256, "a"))
+        await until(lambda: attempts >= 5, WAIT)
+        second, _ = await start_request(service, source, limited(100, "b"))
+        await until(second.done, 2)
+        assert (await second).reason == "memory_limit"
+        assert len(stalled) == 2
+        assert not first.done()
+        worker.proxy.finish()
+        assert (await outcome(first)).reason == "completed"
+    finally:
+        gate.set()
+        await service.aclose()
 
 
 async def test_sampling_recovers_while_an_earlier_read_is_still_stalled(
