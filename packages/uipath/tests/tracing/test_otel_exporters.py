@@ -8,7 +8,7 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult
 
-from tests.conftest import FakeJobTokenHost, host_token
+from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.platform.common._span_utils import SpanSource, SpanStatus
 from uipath.platform.constants import (
@@ -225,6 +225,31 @@ def test_send_keeps_the_last_token_when_the_host_fails(
 
     assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(1)}"]
     assert exporter.auth_token == host_token(1)
+
+
+def test_send_follows_the_access_token_when_the_unattended_one_differs(
+    split_token_host: FakeJobTokenHost,
+) -> None:
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert seen == [f"Bearer {host_token(1)}"]
+
+
+def test_send_uses_an_answer_equal_to_the_starting_token(
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+    exporter._send_with_retries(_SPANS_URL, [])
+    job_token_host.answer = lambda scopes: START_TOKEN
+
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {START_TOKEN}"]
+    assert exporter.auth_token == START_TOKEN
 
 
 def test_a_retry_sends_the_hosts_answer_of_that_moment(

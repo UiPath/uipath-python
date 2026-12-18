@@ -353,6 +353,51 @@ async def test_a_reconnect_while_the_host_fails_keeps_the_last_token(
     assert state.upgrade_bearers == [f"Bearer {host_token(1)}"] * 2
 
 
+async def test_a_reconnect_sends_an_answer_equal_to_the_starting_token(
+    serve: Callable[[_TokenHub], Awaitable[str]],
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token=START_TOKEN)
+    await bridge.connect()
+    try:
+        job_token_host.answer = lambda scopes: START_TOKEN
+        await state.drop_connection()
+        await _eventually(
+            lambda: len(state.upgrade_bearers) == 2 and bridge._connected_event.is_set()
+        )
+    finally:
+        await bridge.disconnect()
+
+    assert state.upgrade_bearers == [
+        f"Bearer {host_token(1)}",
+        f"Bearer {START_TOKEN}",
+    ]
+
+
+async def test_connect_follows_the_access_token_when_the_unattended_one_differs(
+    serve: Callable[[_TokenHub], Awaitable[str]],
+    split_token_host: FakeJobTokenHost,
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token=START_TOKEN)
+    await bridge.connect()
+    await bridge.disconnect()
+
+    assert state.negotiate_bearers == [f"Bearer {host_token(1)}"]
+
+
+async def test_connect_outside_a_job_sends_the_token_given(
+    serve: Callable[[_TokenHub], Awaitable[str]],
+) -> None:
+    state = _TokenHub()
+    bridge = SignalRDebugBridge(hub_url=await serve(state), access_token="cli-token")
+    await bridge.connect()
+    await bridge.disconnect()
+
+    assert state.negotiate_bearers == ["Bearer cli-token"]
+
+
 async def test_each_command_carries_the_jobs_current_token(
     serve: Callable[[_TokenHub], Awaitable[str]],
     job_token_host: FakeJobTokenHost,
