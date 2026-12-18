@@ -18,6 +18,21 @@ class UiPathConversationToolCallResult(BaseModel):
     model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
 
 
+class UiPathConversationLocalExecution(BaseModel):
+    """Details for running a process tool locally on the user's UiPath Assistant.
+
+    Set on a client-side tool call start when the agent asks the client to try
+    the process on the user's local robot before falling back to a server job.
+    """
+
+    release_key: str = Field(..., alias="releaseKey")
+    process_name: str = Field(..., alias="processName")
+    folder_key: str | None = Field(None, alias="folderKey")
+    folder_path: str | None = Field(None, alias="folderPath")
+
+    model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
+
+
 class UiPathConversationToolCallStartEvent(BaseModel):
     """Signals the start of a tool call."""
 
@@ -29,6 +44,10 @@ class UiPathConversationToolCallStartEvent(BaseModel):
     input_schema: Any | None = Field(None, alias="inputSchema")
     is_client_side_tool: bool | None = Field(None, alias="isClientSideTool")
     output_schema: Any | None = Field(None, alias="outputSchema")
+    # Present when the client should first try the process on the local robot.
+    local_execution: UiPathConversationLocalExecution | None = Field(
+        None, alias="localExecution"
+    )
 
     model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
 
@@ -41,6 +60,11 @@ class UiPathConversationToolCallEndEvent(BaseModel):
     is_error: bool | None = Field(None, alias="isError")
     cancelled: bool | None = None
     metadata: dict[str, Any] | None = Field(None, alias="metaData")
+    # Set by the client when a local execution attempt could not start (e.g. the
+    # local robot is unavailable), so the agent runs the tool on the server instead.
+    local_execution_unavailable: bool | None = Field(
+        None, alias="localExecutionUnavailable"
+    )
 
     model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
 

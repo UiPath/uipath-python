@@ -2858,7 +2858,7 @@ dev = [
 
 [[package]]
 name = "uipath-core"
-version = "0.6.1"
+version = "0.6.2"
 source = { editable = "../uipath-core" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
