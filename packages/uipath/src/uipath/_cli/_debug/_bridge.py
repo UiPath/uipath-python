@@ -949,10 +949,10 @@ class SignalRDebugBridge:
         if not self.access_token or headers.get("Authorization") != self._bearer:
             return
         token = await follow_job_access_token_async(self.access_token)
-        # The starting token back means the host gave none: keep the last bearer.
-        if token == self.access_token and self._bearer:
+        # Without an answer, keep the last bearer.
+        if token is None and self._bearer:
             return
-        self._bearer = f"Bearer {token}"
+        self._bearer = f"Bearer {token or self.access_token}"
         headers["Authorization"] = self._bearer
 
     async def _handle_error(self, error: Any) -> None:

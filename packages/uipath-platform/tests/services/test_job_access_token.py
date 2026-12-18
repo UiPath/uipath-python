@@ -146,7 +146,7 @@ def ask_host(request: pytest.FixtureRequest) -> AskHost:
     return ask_host_async
 
 
-Follow = Callable[[str], str]
+Follow = Callable[[str], str | None]
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -155,7 +155,7 @@ def follow(request: pytest.FixtureRequest) -> Follow:
     if request.param == "sync":
         return follow_job_access_token
 
-    def follow_async(token: str) -> str:
+    def follow_async(token: str) -> str | None:
         return asyncio.run(follow_job_access_token_async(token))
 
     return follow_async
@@ -553,31 +553,55 @@ class TestFollowJobAccessToken:
         ]
         assert host.requests == [None, None]
 
-    def test_any_other_token_is_kept_without_asking(
+    def test_a_token_from_either_variable_is_exchanged(
+        self, follow: Follow, job_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(ENV_UNATTENDED_USER_ACCESS_TOKEN, "unattended")
+        host = FakeHost()
+        install_job_access_token(JOB_KEY, host.request)
+
+        assert [follow(START_TOKEN), follow("unattended")] == [
+            "host-token-1",
+            "host-token-2",
+        ]
+
+    def test_an_answer_equal_to_the_starting_token_is_returned(
         self, follow: Follow, host: FakeHost
     ) -> None:
-        assert follow("someone-elses-token") == "someone-elses-token"
+        host.answer = lambda scopes: START_TOKEN
+
+        assert follow(START_TOKEN) == START_TOKEN
+
+    def test_any_other_token_gets_none_without_asking(
+        self, follow: Follow, host: FakeHost
+    ) -> None:
+        assert follow("someone-elses-token") is None
         assert host.requests == []
 
-    def test_without_a_host_the_token_is_kept(
-        self, follow: Follow, job_env: None
+    def test_without_a_host_it_gives_none(self, follow: Follow, job_env: None) -> None:
+        assert follow(START_TOKEN) is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            HostError("System.UnauthorizedAccessException"),
+            HostError("UiPath.Ipc.MethodNotFoundException"),
+        ],
+    )
+    def test_a_failed_request_or_a_host_that_cannot_issue_gives_none(
+        self, follow: Follow, host: FakeHost, error: HostError
     ) -> None:
-        assert follow(START_TOKEN) == START_TOKEN
+        host.answer = _raise(error)
 
-    def test_a_failed_request_keeps_the_token(
-        self, follow: Follow, host: FakeHost
-    ) -> None:
-        host.answer = _raise(HostError("System.UnauthorizedAccessException"))
+        assert follow(START_TOKEN) is None
 
-        assert follow(START_TOKEN) == START_TOKEN
-
-    def test_during_a_pause_the_token_is_kept_without_asking_or_logging(
+    def test_during_a_pause_it_gives_none_without_asking_or_logging(
         self, follow: Follow, host: FakeHost, caplog: pytest.LogCaptureFixture
     ) -> None:
         _fail_once(get_access_token, host)
         caplog.clear()
 
-        assert follow(START_TOKEN) == START_TOKEN
+        assert follow(START_TOKEN) is None
         assert host.requests == [None]
         assert caplog.records == []
 
@@ -658,6 +682,30 @@ class TestClientFromTheJobsEnvironment:
         await service.request_async("GET", "/endpoint")
 
         assert _sent_auth(httpx_mock) == ["Bearer host-token-1", "Bearer host-token-2"]
+
+    @pytest.mark.anyio
+    async def test_a_client_kept_from_an_earlier_run_sends_the_environments_token_when_the_host_cannot_issue(
+        self,
+        httpx_mock: HTTPXMock,
+        host: FakeHost,
+        job_config: UiPathApiConfig,
+        execution_context: UiPathExecutionContext,
+        url: str,
+    ) -> None:
+        httpx_mock.add_response(url=url, json={}, is_reusable=True)
+        host.answer = _raise(HostError("UiPath.Ipc.MethodNotFoundException"))
+        job_config.secret = "earlier-run-token"
+        sync_service, async_service = (
+            BaseService(
+                config=job_config.model_copy(), execution_context=execution_context
+            )
+            for _ in range(2)
+        )
+
+        sync_service.request("GET", "/endpoint")
+        await async_service.request_async("GET", "/endpoint")
+
+        assert _sent_auth(httpx_mock) == [f"Bearer {START_TOKEN}"] * 2
 
     @pytest.mark.anyio
     async def test_a_client_built_for_another_job_never_asks(

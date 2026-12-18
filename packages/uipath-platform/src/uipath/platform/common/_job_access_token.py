@@ -41,7 +41,7 @@ TokenRequest = Callable[[str | None], "Future[Any]"]
 @dataclass
 class _JobTokenSource:
     job_key: str
-    start_token: str | None
+    start_tokens: frozenset[str]
     request: TokenRequest
     cannot_issue: bool = False
     # None while the host answers. After a failed request without scopes, the
@@ -55,11 +55,11 @@ _source: _JobTokenSource | None = None
 def install_job_access_token(job_key: str, request: TokenRequest) -> Callable[[], None]:
     """Answer the job's token requests through ``request`` until the returned function is called.
 
-    The job's starting token is the one in the environment now. ``request`` returns at
-    once, with a future that another thread settles.
+    The job's starting tokens are the ones in the environment now. ``request`` returns
+    at once, with a future that another thread settles.
     """
     global _source
-    _source = _JobTokenSource(job_key, _environment_token(), request)
+    _source = _JobTokenSource(job_key, _environment_tokens(), request)
     return _forget
 
 
@@ -127,30 +127,37 @@ async def get_host_access_token_async(scopes: str | None = None) -> str | None:
     )
 
 
-def follow_job_access_token(token: str, *, from_job_environment: bool = False) -> str:
-    """The job's current token in place of ``token``, or ``token`` itself.
+def follow_job_access_token(
+    token: str, *, from_job_environment: bool = False
+) -> str | None:
+    """The host's current token in place of ``token``, or None when it gives none.
 
-    The job's token replaces ``token`` when it is the job's starting token, or when the
-    caller took it from this job's environment. A failure keeps ``token``.
+    The host is asked when ``token`` is one of the job's starting tokens, or when the
+    caller took it from this job's environment. Such a caller gets the environment's
+    token from a host that cannot issue tokens.
     """
     if not _should_follow(token, from_job_environment):
-        return token
+        return None
+    get = get_access_token if from_job_environment else get_host_access_token
     try:
-        return get_access_token()
+        return get()
     except Exception:
-        return token
+        return None
 
 
 async def follow_job_access_token_async(
     token: str, *, from_job_environment: bool = False
-) -> str:
-    """The job's current token in place of ``token``, as ``follow_job_access_token`` gives it."""
+) -> str | None:
+    """The host's current token in place of ``token``, as ``follow_job_access_token`` gives it."""
     if not _should_follow(token, from_job_environment):
-        return token
+        return None
+    get = (
+        get_access_token_async if from_job_environment else get_host_access_token_async
+    )
     try:
-        return await get_access_token_async()
+        return await get()
     except Exception:
-        return token
+        return None
 
 
 def _forget() -> None:
@@ -174,7 +181,7 @@ def _should_follow(token: str, from_job_environment: bool) -> bool:
     source = _current_source()
     if source is None or not token:
         return False
-    return from_job_environment or token == source.start_token
+    return from_job_environment or token in source.start_tokens
 
 
 def _ask(source: _JobTokenSource, wire_scopes: str | None) -> str:
@@ -236,6 +243,11 @@ def _environment_token() -> str | None:
         or os.environ.get(ENV_UIPATH_ACCESS_TOKEN)
         or None
     )
+
+
+def _environment_tokens() -> frozenset[str]:
+    names = (ENV_UNATTENDED_USER_ACCESS_TOKEN, ENV_UIPATH_ACCESS_TOKEN)
+    return frozenset(token for name in names if (token := os.environ.get(name)))
 
 
 def _environment_token_or_raise() -> str:

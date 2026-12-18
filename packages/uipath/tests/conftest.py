@@ -86,6 +86,18 @@ def job_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost
 
 
 @pytest.fixture
+def split_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost]:
+    """``job_token_host``, with another token in UNATTENDED_USER_ACCESS_TOKEN."""
+    monkeypatch.setenv("UIPATH_JOB_KEY", JOB_KEY)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
+    monkeypatch.setenv("UNATTENDED_USER_ACCESS_TOKEN", "unattended-token")
+    host = FakeJobTokenHost()
+    uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
+    yield host
+    uninstall()
+
+
+@pytest.fixture
 def execution_context(monkeypatch: pytest.MonkeyPatch) -> UiPathExecutionContext:
     """Provide an execution context for testing."""
     monkeypatch.setenv("UIPATH_ROBOT_KEY", "test-robot-key")

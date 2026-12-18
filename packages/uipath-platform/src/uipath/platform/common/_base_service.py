@@ -317,16 +317,20 @@ class BaseService:
         ``_config.secret`` right after a request.
         """
         if self._follows_job_token():
-            self._config.secret = follow_job_access_token(
-                self._config.secret, from_job_environment=True
+            self._config.secret = (
+                follow_job_access_token(self._config.secret, from_job_environment=True)
+                or self._config.secret
             )
         return self._config.secret
 
     async def _current_secret_async(self) -> str:
         """The bearer token to send now; one from the environment follows the job's token."""
         if self._follows_job_token():
-            self._config.secret = await follow_job_access_token_async(
-                self._config.secret, from_job_environment=True
+            self._config.secret = (
+                await follow_job_access_token_async(
+                    self._config.secret, from_job_environment=True
+                )
+                or self._config.secret
             )
         return self._config.secret
 
