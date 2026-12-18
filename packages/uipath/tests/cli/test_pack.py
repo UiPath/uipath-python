@@ -949,6 +949,7 @@ class TestPack:
             ):
                 result = runner.invoke(cli, ["pack", "./"], env={})
             assert result.exit_code == 0, result.output
+            assert "Packaging uv.toml" in result.output
 
             nupkg_path = (
                 f".uipath/{project_details.name}.{project_details.version}.nupkg"
@@ -964,6 +965,35 @@ class TestPack:
                 names = z.namelist()
                 assert "content/uv.lock" not in names
                 assert "content/uv.toml" not in names
+
+    def test_pack_refuses_a_uv_toml_that_carries_credentials(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+    ) -> None:
+        """Credentials in an index URL must not leave the machine inside the package."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            self._write_project_without_lock(project_details)
+            with open("uv.toml", "w") as f:
+                f.write(
+                    "[[index]]\n"
+                    'name = "private"\n'
+                    'url = "https://svc:s3cret-token@feed.example.com/simple"\n'
+                )
+            self._init_project(runner)
+
+            with patch("uipath._cli._utils._uv_helpers.run_uv_lock", return_value=True):
+                result = runner.invoke(cli, ["pack", "./"], env={})
+
+            assert result.exit_code == 1
+            assert "uv.toml carries credentials" in result.output
+            assert "https://***@feed.example.com/simple" in result.output
+            assert "s3cret-token" not in result.output
+            assert "packOptions.filesExcluded" in result.output
+            assert not os.path.exists(
+                f".uipath/{project_details.name}.{project_details.version}.nupkg"
+            )
 
     def test_files_excluded(
         self,

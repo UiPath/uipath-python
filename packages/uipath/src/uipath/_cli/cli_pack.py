@@ -344,6 +344,11 @@ def pack_fn(
 
     raise_on_metadata_conflicts(metadata_files, files)
 
+    if any(file.relative_path.replace("\\", "/") == "uv.toml" for file in files):
+        console.log(
+            "Packaging uv.toml so the robot validates uv.lock against the same settings."
+        )
+
     # Create .uipath directory if it doesn't exist
     os.makedirs(".uipath", exist_ok=True)
 
