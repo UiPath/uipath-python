@@ -375,6 +375,37 @@ def pack_fn(
                             z.writestr(archive_path, f.read())
 
 
+def ships_uv_lock(directory: str, nolock: bool) -> bool:
+    """Decide whether the package carries a uv.lock at all.
+
+    Three opt-outs, checked before any lock is generated so that a project
+    without a local uv.lock is packaged the same way as one with it:
+    ``--nolock``, ``packOptions.includeUvLock: false`` and ``uv.lock`` listed
+    in ``packOptions.filesExcluded``.
+
+    Args:
+        directory: The project root directory
+        nolock: Whether --nolock was passed
+
+    Returns:
+        bool: True if a uv.lock should be refreshed or generated and packaged
+    """
+    if nolock:
+        return False
+    config_path = os.path.join(directory, UIPATH_CONFIG_FILE)
+    if not os.path.exists(config_path):
+        return True
+    with open(config_path, "r") as f:
+        config_data = TypeAdapter(UiPathJsonConfig).validate_python(json.load(f))
+    options = config_data.pack_options
+    if not options.include_uv_lock:
+        return False
+    excluded = {
+        path.replace("\\", "/").removeprefix("./") for path in options.files_excluded
+    }
+    return "uv.lock" not in excluded
+
+
 def display_project_info(config):
     max_label_length = max(
         len(label) for label in ["Name", "Version", "Description", "Authors"]
@@ -416,8 +447,9 @@ def pack(root, nolock):
 
     with console.spinner("Packaging project ..."):
         try:
-            # Lock the dependencies before packaging, unless nolock is specified
-            lock = nullcontext(None) if nolock else uv_lock_for_package(root)
+            # Lock the dependencies before packaging, unless the project opts out
+            include_uv_lock = ships_uv_lock(root, nolock)
+            lock = uv_lock_for_package(root) if include_uv_lock else nullcontext(None)
             with lock as generated_uv_lock:
                 pack_fn(
                     config["project_name"],
@@ -426,7 +458,7 @@ def pack(root, nolock):
                     config["authors"],
                     root,
                     config.get("dependencies"),
-                    include_uv_lock=not nolock,
+                    include_uv_lock=include_uv_lock,
                     generated_uv_lock=generated_uv_lock,
                 )
             display_project_info(config)
