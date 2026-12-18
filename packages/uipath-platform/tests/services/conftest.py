@@ -66,7 +66,7 @@ def job_host(config: UiPathApiConfig, monkeypatch: pytest.MonkeyPatch) -> JobHos
     config.secret_from_environment = True
     config.environment_job_key = "job-a"
     host = JobHost()
-    install_job_access_token("job-a", host.request)
+    install_job_access_token(host.request)
     return host
 
 

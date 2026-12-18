@@ -107,7 +107,7 @@ def job_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def host(job_env: None) -> FakeHost:
     """The host of job ``JOB_KEY``, installed."""
     host = FakeHost()
-    install_job_access_token(JOB_KEY, host.request)
+    install_job_access_token(host.request)
     return host
 
 
@@ -241,7 +241,7 @@ class TestAHostThatDoesNotAnswerInTime:
         self, ask: Ask, job_env: None, scopes: str | None
     ) -> None:
         host = FakeHost(silent=True)
-        install_job_access_token(JOB_KEY, host.request)
+        install_job_access_token(host.request)
 
         with pytest.raises(TimeoutError):
             ask(scopes)
@@ -252,7 +252,7 @@ class TestAHostThatDoesNotAnswerInTime:
         self, ask: Ask, job_env: None
     ) -> None:
         host = FakeHost(silent=True)
-        install_job_access_token(JOB_KEY, host.request)
+        install_job_access_token(host.request)
         with pytest.raises(TimeoutError):
             ask()
 
@@ -330,7 +330,7 @@ class TestAPauseAfterAFailedRequest:
     def test_a_refused_request_pauses_too(
         self, ask: Ask, job_env: None, clock: FakeClock
     ) -> None:
-        install_job_access_token(JOB_KEY, _refuse)
+        install_job_access_token(_refuse)
         with pytest.raises(RuntimeError, match="IPC thread"):
             ask()
 
@@ -456,7 +456,7 @@ class TestAHostThatCannotIssueTokens:
         ask()
         next_host = FakeHost()
 
-        install_job_access_token(JOB_KEY, next_host.request)
+        install_job_access_token(next_host.request)
 
         assert ask() == "host-token-1"
 
@@ -513,9 +513,18 @@ class TestWhichHostIsAsked:
         assert ask() == "job-b-token"
         assert host.requests == []
 
+    def test_the_host_of_a_job_without_a_key_in_the_environment_is_asked(
+        self, ask: Ask, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(ENV_UIPATH_ACCESS_TOKEN, START_TOKEN)
+        host = FakeHost()
+        install_job_access_token(host.request)
+
+        assert ask() == "host-token-1"
+
     def test_an_uninstalled_host_is_not_asked(self, ask: Ask, job_env: None) -> None:
         host = FakeHost()
-        uninstall = install_job_access_token(JOB_KEY, host.request)
+        uninstall = install_job_access_token(host.request)
 
         uninstall()
 
@@ -558,7 +567,7 @@ class TestFollowJobAccessToken:
     ) -> None:
         monkeypatch.setenv(ENV_UNATTENDED_USER_ACCESS_TOKEN, "unattended")
         host = FakeHost()
-        install_job_access_token(JOB_KEY, host.request)
+        install_job_access_token(host.request)
 
         assert [follow(START_TOKEN), follow("unattended")] == [
             "host-token-1",
@@ -722,7 +731,7 @@ class TestClientFromTheJobsEnvironment:
         monkeypatch.setenv(ENV_JOB_KEY, "job-b")
         monkeypatch.setenv(ENV_UIPATH_ACCESS_TOKEN, "job-b-token")
         other = FakeHost()
-        install_job_access_token("job-b", other.request)
+        install_job_access_token(other.request)
 
         service.request("GET", "/endpoint")
         await service.request_async("GET", "/endpoint")

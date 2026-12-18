@@ -40,7 +40,7 @@ TokenRequest = Callable[[str | None], "Future[Any]"]
 
 @dataclass
 class _JobTokenSource:
-    job_key: str
+    job_key: str | None
     start_tokens: frozenset[str]
     request: TokenRequest
     cannot_issue: bool = False
@@ -52,14 +52,16 @@ class _JobTokenSource:
 _source: _JobTokenSource | None = None
 
 
-def install_job_access_token(job_key: str, request: TokenRequest) -> Callable[[], None]:
+def install_job_access_token(request: TokenRequest) -> Callable[[], None]:
     """Answer the job's token requests through ``request`` until the returned function is called.
 
-    The job's starting tokens are the ones in the environment now. ``request`` returns
-    at once, with a future that another thread settles.
+    The job's key and starting tokens are the ones in the environment now. ``request``
+    returns at once, with a future that another thread settles.
     """
     global _source
-    _source = _JobTokenSource(job_key, _environment_tokens(), request)
+    _source = _JobTokenSource(
+        os.environ.get(ENV_JOB_KEY), _environment_tokens(), request
+    )
     return _forget
 
 

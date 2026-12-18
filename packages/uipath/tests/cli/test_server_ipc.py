@@ -1015,6 +1015,59 @@ class TestPooledTokenRefresh:
         ]
 
     @pytest.mark.parametrize(
+        "job_key_variable",
+        [{}, {"UIPATH_JOB_KEY": JOB_ID.upper()}],
+        ids=["none", "upper"],
+    )
+    def test_a_job_gets_its_token_from_the_host_whatever_its_job_key_variable(
+        self, monkeypatch: pytest.MonkeyPatch, job_key_variable: dict[str, str]
+    ) -> None:
+        from uipath.platform.common import get_access_token
+
+        environment = {"UIPATH_ACCESS_TOKEN": "start-token", **job_key_variable}
+        tokens: list[str] = []
+
+        @click.command()
+        def token_cmd() -> None:
+            tokens.append(get_access_token())
+
+        monkeypatch.setitem(_server_core.COMMANDS, "token", token_cmd)
+        asked: list[str] = []
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                asked.append(request.jobKey)
+                return "fresh"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> Any:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return await proxy.RunJob(
+                    cast(
+                        Any,
+                        {
+                            "jobKey": JOB_ID,
+                            "command": "token",
+                            "args": [],
+                            "environmentVariables": environment,
+                        },
+                    )
+                )
+            finally:
+                await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert result.error is None, result.error
+        assert (tokens, asked) == (["fresh"], [JOB_ID])
+
+    @pytest.mark.parametrize(
         "job_key", ["", "job-9", "00000000-0000-0000-0000-000000000000"]
     )
     def test_a_bad_job_key_runs_the_job_without_renewal(
