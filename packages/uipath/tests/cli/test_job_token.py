@@ -65,6 +65,25 @@ class TestCallsOnTheIpcLoopThread:
             asyncio.run_coroutine_threadsafe(on_the_ipc_loop(), ipc_loop).result(5)
         assert api.requests == []
 
+    def test_an_async_call_after_a_refused_one_gets_the_hosts_token(
+        self, ipc_loop: asyncio.AbstractEventLoop
+    ) -> None:
+        api = FakeJobApi()
+        _job_api.install_access_token_requests(JOB_ID, None, api, ipc_loop)
+
+        async def refused() -> str:
+            return get_access_token()
+
+        async def awaited() -> str:
+            return await get_access_token_async()
+
+        with pytest.raises(RuntimeError, match="thread that runs the job's IPC"):
+            asyncio.run_coroutine_threadsafe(refused(), ipc_loop).result(5)
+        token = asyncio.run_coroutine_threadsafe(awaited(), ipc_loop).result(5)
+
+        assert token == "fresh"
+        assert len(api.requests) == 1
+
     def test_an_async_call_gets_the_hosts_token(
         self, ipc_loop: asyncio.AbstractEventLoop
     ) -> None:
