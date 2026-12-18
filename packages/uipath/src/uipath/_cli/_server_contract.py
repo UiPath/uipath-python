@@ -79,6 +79,7 @@ class JobEndReason:
     RUNTIME_MISMATCH = "runtime_mismatch"
     TENANT_MISMATCH = "tenant_mismatch"
     MEMORY_LIMIT = "memory_limit"
+    CONFINEMENT_UNAVAILABLE = "confinement_unavailable"
 
 
 class Capability:
@@ -98,6 +99,7 @@ class Capability:
     # A scope provider is registered in the processes that run jobs. A provider that
     # fails on entry is logged as a warning and that job runs without its scope.
     JOB_SCOPE = "job-scope"
+    FILE_CONFINEMENT = "file-confinement"
 
 
 @dataclass
@@ -132,6 +134,9 @@ class PythonJobSettings:
     governanceCondensedTraces: bool | None = None
     runtimeVersion: str | None = None
     memoryLimitMb: int | None = None
+    confineFileAccess: bool | None = None
+    readablePaths: list[str] | None = None
+    writablePaths: list[str] | None = None
 
 
 @dataclass
@@ -150,6 +155,11 @@ class PythonServerRunRequest:
     ``job.organizationId``. The ID overrides must agree with the typed fields.
     Per-service routes (``UIPATH_SERVICE_URL_*``) are host settings. The server
     ignores them in ``userVariables``, even when both IDs are present.
+
+    A request with ``job.confineFileAccess`` requires ``Capability.FILE_CONFINEMENT``.
+    A server that understands this request but cannot confine it refuses with
+    ``EXIT_CODE_REFUSED`` and reason ``confinement_unavailable``. Check the capability
+    before sending a request to an older server.
     """
 
     jobKey: str = ""

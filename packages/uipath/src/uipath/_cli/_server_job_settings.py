@@ -1,8 +1,10 @@
 """Turns a typed job description into the environment a job runs with."""
 
+import os
+import posixpath
 import sys
 from dataclasses import fields
-from typing import get_args, get_type_hints
+from typing import Any, get_args, get_type_hints
 
 from ._server_contract import (
     JobEndReason,
@@ -100,10 +102,11 @@ def _late(job: PythonJobSettings) -> dict[str, str]:
     return env
 
 
-_KIND_WORDS: dict[type, str] = {
+_KIND_WORDS: dict[Any, str] = {
     str: "a string",
     bool: "a boolean",
     int: "an integer",
+    list[str]: "a list of strings",
 }
 
 
@@ -111,18 +114,20 @@ def _failed(error: str) -> PythonServerRunJobResult:
     return PythonServerRunJobResult(1, error, JobEndReason.FAILED)
 
 
-def _field_kinds() -> list[tuple[str, type]]:
+def _field_kinds() -> list[tuple[str, Any]]:
     hints = get_type_hints(PythonJobSettings)
-    kinds: list[tuple[str, type]] = []
+    kinds: list[tuple[str, Any]] = []
     for field in fields(PythonJobSettings):
         kind = next(a for a in get_args(hints[field.name]) if a is not type(None))
         kinds.append((field.name, kind))
     return kinds
 
 
-def _is_of_kind(value: object, kind: type) -> bool:
+def _is_of_kind(value: object, kind: Any) -> bool:
     if kind is int:
         return isinstance(value, int) and not isinstance(value, bool)
+    if kind == list[str]:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
     return isinstance(value, kind)
 
 
@@ -190,13 +195,80 @@ def job_environment(request: PythonServerRunRequest) -> dict[str, str]:
     )
 
 
+def _is_absolute(path: str | None) -> bool:
+    return bool(path) and (os.path.isabs(str(path)) or posixpath.isabs(str(path)))
+
+
+def _normalized(path: str) -> str:
+    return "/" + posixpath.normpath(path).lstrip("/")
+
+
+def _spellings(path: str) -> tuple[str, str]:
+    return _normalized(path), _normalized(os.path.realpath(path))
+
+
+def _grant_problem(name: str, path: str) -> str | None:
+    listed = name in ("job.readablePaths", "job.writablePaths")
+    label = f"The entry {path!r} of '{name}'" if listed else f"The '{name}' field"
+    if "\x00" in path:
+        return f"{label} contains a NUL character"
+    if not _is_absolute(path):
+        # Relative settings such as configPath do not grant any access.
+        return f"Every entry of '{name}' must be an absolute path" if listed else None
+    spellings = _spellings(path)
+    if "/" in spellings:
+        return f"{label} would grant the filesystem root"
+    if any(p == "/proc" or p.startswith("/proc/") for p in spellings):
+        return f"{label} cannot grant /proc or any path below it"
+    return None
+
+
+def _listed_path_problem(job: PythonJobSettings) -> str | None:
+    for name in ("readablePaths", "writablePaths"):
+        for path in getattr(job, name) or []:
+            if problem := _grant_problem(f"job.{name}", path):
+                return problem
+    return None
+
+
+def _confinement_problem(
+    request: PythonServerRunRequest, job: PythonJobSettings
+) -> str | None:
+    if job.confineFileAccess:
+        directory = request.workingDirectory
+        if not isinstance(directory, str) or not _is_absolute(directory):
+            return (
+                "The 'job.confineFileAccess' field needs a 'workingDirectory' that is "
+                "an absolute path"
+            )
+        # The typed directories and files also become Landlock rules.
+        for field, value in (
+            ("workingDirectory", directory),
+            ("job.jobWorkingDirectory", job.jobWorkingDirectory),
+            ("job.packageDirectory", job.packageDirectory),
+            ("job.governanceDirectory", job.governanceDirectory),
+            ("job.sslCertFile", job.sslCertFile),
+            ("job.sslCertDir", job.sslCertDir),
+            ("job.configPath", job.configPath),
+        ):
+            if value and (problem := _grant_problem(field, value)):
+                return problem
+    # Validate explicit path lists even when the job does not request confinement.
+    return _listed_path_problem(job)
+
+
 def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult | None:
     """Answer for a request whose ``job`` is present but unusable.
 
     A job is unusable when it is not a job description, when a field of the description
     is not of its declared type, or when ``environmentVariables`` or ``userVariables``
-    is not a map of strings to strings. Nothing is checked when ``job`` is absent. The
-    text names fields and type names only, never a value.
+    is not a map of strings to strings. It is also unusable when ``confineFileAccess`` is
+    set without an absolute working directory, or when a typed path used for
+    confinement contains NUL or points at or below ``/proc``. Entries in the path
+    lists must be absolute, free of NUL characters and outside ``/proc``. These
+    checks cover paths and their symlink targets. Nothing is checked when
+    ``job`` is absent. Errors name fields and types. Errors for explicit path
+    entries also include a printable representation of the path.
 
     Args:
         request: The request to check.
@@ -218,6 +290,9 @@ def malformed_job(request: PythonServerRunRequest) -> PythonServerRunJobResult |
                 f"The 'job.{name}' field must be {_KIND_WORDS[kind]} "
                 f"(got {type(value).__name__})"
             )
+    problem = _confinement_problem(request, job)
+    if problem is not None:
+        return _failed(problem)
     for map_name in ("environmentVariables", "userVariables"):
         value = getattr(request, map_name)
         if value is None:

@@ -19,7 +19,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     with_proxy,
 )
 from uipath._cli._server_contract import EXIT_CODE_STOPPED
-from uipath._cli._supervisor import _template, _worker
+from uipath._cli._supervisor import _process_tree, _template, _worker
 from uipath._cli._supervisor._process_tree import remove_stale_pipe, server_command
 
 pytestmark = pytest.mark.usefixtures("fresh_server_state")
@@ -247,6 +247,24 @@ async def test_a_worker_reports_the_detach_of_its_supervisor(pipe: str) -> None:
     assert detached.is_set() is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket files")
+def test_a_pipes_socket_path_is_the_file_its_listener_binds(pipe: str) -> None:
+    assert _process_tree.pipe_socket_path(pipe) == str(_pipe_file(pipe))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX socket files")
+def test_a_worker_removes_its_socket_file_once_and_ignores_a_missing_one(
+    tmp_path: Path,
+) -> None:
+    socket_file = tmp_path / "socket"
+    socket_file.write_text("")
+
+    _worker._unlink(str(socket_file))
+    _worker._unlink(str(socket_file))
+
+    assert socket_file.exists() is False
+
+
 async def _detach_while_the_parent_is(
     monkeypatch: pytest.MonkeyPatch, pipe: str, gone: bool, single_use: bool
 ) -> list[str]:
@@ -402,3 +420,64 @@ def test_every_module_a_worker_imports_when_it_starts_is_named_by_the_preload(
 
     assert imported
     assert imported <= set(_worker.WORKER_MODULES)
+
+
+async def test_a_worker_serves_a_service_that_confines_only_when_it_is_single_use(
+    pipe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+    thread = _serve_in_background(pipe, single_use=True)
+
+    info = await with_proxy(pipe, lambda proxy: proxy.GetServerInfo())
+    await asyncio.to_thread(thread.join, 10)
+
+    assert "file-confinement" in info.capabilities
+
+
+async def test_a_worker_is_not_single_use_by_default(
+    pipe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+    thread = _serve_in_background(pipe)
+
+    info = await with_proxy(pipe, lambda proxy: proxy.GetServerInfo())
+    await asyncio.to_thread(thread.join, 10)
+
+    assert "file-confinement" not in info.capabilities
+
+
+@pytest.mark.parametrize("single_use", [True, False])
+async def test_run_worker_passes_single_use_on(
+    monkeypatch: pytest.MonkeyPatch, single_use: bool
+) -> None:
+    received: dict[str, Any] = {}
+
+    async def serve(pipe_name: str, **kwargs: Any) -> None:
+        received.update(kwargs)
+
+    monkeypatch.setattr(_worker, "serve_worker", serve)
+
+    await asyncio.to_thread(_worker.run_worker, "p", single_use=single_use)
+
+    assert received["single_use"] is single_use
+
+
+async def test_run_worker_is_not_single_use_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    received: dict[str, Any] = {}
+
+    async def serve(pipe_name: str, **kwargs: Any) -> None:
+        received.update(kwargs)
+
+    monkeypatch.setattr(_worker, "serve_worker", serve)
+
+    await asyncio.to_thread(_worker.run_worker, "p")
+
+    assert received["single_use"] is False

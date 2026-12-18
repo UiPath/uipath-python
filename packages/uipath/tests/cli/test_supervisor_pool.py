@@ -591,6 +591,20 @@ async def test_the_worker_created_at_start_without_spares_is_retired_when_idle(
     assert factory.created == 1
 
 
+async def test_switch_to_spawn_immediately_drops_the_fork_confinement_capability(
+    make_pool: Callable[..., WorkerPool],
+) -> None:
+    factory = FakeFactory()
+    factory.model = "fork"
+    factory.capabilities = frozenset({"job-scope", "file-confinement"})
+    pool = make_pool(factory, spares=1)
+    await pool.start()
+    assert pool.worker_capabilities == factory.capabilities
+
+    factory.model = "spawn"
+    assert pool.worker_capabilities == frozenset({"job-scope"})
+
+
 async def test_the_pool_reports_the_capabilities_of_its_newest_worker(
     make_pool: Callable[..., WorkerPool],
 ) -> None:

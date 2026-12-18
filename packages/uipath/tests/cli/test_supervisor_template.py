@@ -1015,3 +1015,43 @@ async def test_closing_the_hub_does_not_wait_for_a_connection_that_never_ends(
     writer.close()
 
     assert emitted == ["[worker a1] hello"]
+
+
+FORK_ONE_WORKER_SCRIPT = """
+import json
+import os
+import socket
+import sys
+
+from uipath._cli._supervisor import _template
+
+seen = sys.argv[1]
+
+
+def record(pipe, **options):
+    with open(seen, "w") as stream:
+        json.dump({"pipe": pipe, **options}, stream)
+
+
+_template.run_worker = record
+control, _ = socket.socketpair()
+children = set()
+_template._fork_worker(control, children, {"workerId": "w", "pipe": "p"}, None)
+for pid in children:
+    os.waitpid(pid, 0)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the fork template is Linux-only")
+def test_a_forked_worker_is_single_use(tmp_path: Path) -> None:
+    seen = tmp_path / "seen.json"
+
+    result = subprocess.run(
+        [sys.executable, "-c", FORK_ONE_WORKER_SCRIPT, str(seen)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(seen.read_text())["single_use"] is True

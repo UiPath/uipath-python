@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -151,6 +152,7 @@ class FakeSource:
             proxy=FakeWorkerProxy(),
             label=f"worker w{len(self.workers) + 1}",
             single_use=self.single_use,
+            capabilities=self.worker_capabilities,
         )
         self.workers.append(worker)
         self.handed_out.put_nowait(worker)
@@ -224,7 +226,12 @@ async def test_a_workers_exit_code_decides_the_reason_and_its_error_is_kept(
 
 @pytest.mark.parametrize(
     ("exit_code", "reason"),
-    [(78, "runtime_mismatch"), (75, "busy"), (137, "memory_limit")],
+    [
+        (78, "runtime_mismatch"),
+        (75, "busy"),
+        (137, "memory_limit"),
+        (78, "confinement_unavailable"),
+    ],
 )
 async def test_a_workers_own_reason_is_passed_on(
     service: SupervisorService, source: FakeSource, exit_code: int, reason: str
@@ -2567,3 +2574,149 @@ class Infos(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.messages.append(record.getMessage())
+
+
+def confined_request(key: str = "a") -> PythonServerRunRequest:
+    return PythonServerRunRequest(
+        jobKey=key,
+        command="run",
+        workingDirectory="/work",
+        job=PythonJobSettings(confineFileAccess=True),
+    )
+
+
+async def test_the_service_lists_file_confinement_when_its_workers_can_confine(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    without = await service.GetServerInfo()
+    source.worker_capabilities = frozenset({"file-confinement"})
+    with_workers = await service.GetServerInfo()
+
+    assert "file-confinement" not in without.capabilities
+    assert with_workers.capabilities[-1] == "file-confinement"
+
+
+async def test_a_confined_job_is_refused_without_a_worker_when_none_can_confine(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    result = await service.RunJob(confined_request())
+
+    assert (result.exitCode, result.reason, result.error) == (
+        78,
+        "confinement_unavailable",
+        "File confinement is not available on this server",
+    )
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+async def test_a_refused_confined_job_does_not_use_up_capacity(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=1, stop_timeout=0.2, kill_confirm=0.2)
+    first, worker = await start_job(service, source, "a")
+
+    refused = await service.RunJob(confined_request("b"))
+
+    assert refused.reason == "confinement_unavailable"
+    assert await running_jobs(service) == 1
+    worker.proxy.finish()
+    await outcome(first)
+
+
+async def test_fallback_during_acquisition_refuses_before_dispatch_or_tenant_pin(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    source.model = "fork"
+    source.worker_capabilities = frozenset({"file-confinement"})
+    source.acquire_gate = asyncio.Event()
+    first = typed_request("a", "t1")
+    first.workingDirectory = os.getcwd()
+    first.job.confineFileAccess = True
+    pending = asyncio.ensure_future(service.RunJob(first))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+
+    source.model = "spawn"
+    source.worker_capabilities = frozenset()
+    source.acquire_gate.set()
+    refused = await outcome(pending)
+    assert (refused.exitCode, refused.reason) == (78, "confinement_unavailable")
+    unused = source.handed_out.get_nowait()
+    assert unused.proxy.run_requests == []
+    assert source.released == [(unused, True)]
+    assert await running_jobs(service) == 0
+
+    other = asyncio.ensure_future(service.RunJob(typed_request("b", "t2")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+    assert (await outcome(other)).reason == "completed"
+
+
+async def test_worker_confinement_refusal_releases_the_pending_tenant(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    source.worker_capabilities = frozenset({"file-confinement"})
+    request = typed_request("a", "t1")
+    request.workingDirectory = os.getcwd()
+    request.job.confineFileAccess = True
+    run = asyncio.create_task(service.RunJob(request))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    worker.proxy.finish(78, "cannot apply rules", "confinement_unavailable")
+    result = await outcome(run)
+    assert (result.exitCode, result.reason, result.error) == (
+        78,
+        "confinement_unavailable",
+        "cannot apply rules",
+    )
+    assert source.released == [(worker, False)]
+
+    retry = asyncio.create_task(service.RunJob(typed_request("b", "t2")))
+    other = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    other.proxy.finish()
+    assert (await outcome(retry)).reason == "completed"
+
+
+async def test_a_job_that_is_not_confined_runs_where_no_worker_can_confine(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    unconfined = PythonServerRunRequest(
+        jobKey="a", command="run", job=PythonJobSettings(confineFileAccess=False)
+    )
+    run = asyncio.ensure_future(service.RunJob(unconfined))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+
+    assert (await outcome(run)).reason == "completed"
+    assert source.released == [(worker, True)]
+
+
+async def test_a_confined_job_runs_where_workers_can_confine(
+    source: FakeSource, service: SupervisorService
+) -> None:
+    source.worker_capabilities = frozenset({"file-confinement"})
+    run = asyncio.ensure_future(service.RunJob(confined_request()))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+
+    result = await outcome(run)
+
+    assert result.reason == "completed"
+    assert worker.proxy.run_requests[0].job == PythonJobSettings(confineFileAccess=True)
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_a_worker_that_ran_a_confined_job_is_never_reused(
+    source: FakeSource, service: SupervisorService, exit_code: int
+) -> None:
+    source.worker_capabilities = frozenset({"file-confinement"})
+    run = asyncio.ensure_future(service.RunJob(confined_request()))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish(exit_code)
+
+    await outcome(run)
+
+    assert source.released == [(worker, False)]

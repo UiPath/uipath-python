@@ -85,6 +85,7 @@ def test_exact_contract_values() -> None:
     assert JobEndReason.RUNTIME_MISMATCH == "runtime_mismatch"
     assert JobEndReason.TENANT_MISMATCH == "tenant_mismatch"
     assert JobEndReason.MEMORY_LIMIT == "memory_limit"
+    assert JobEndReason.CONFINEMENT_UNAVAILABLE == "confinement_unavailable"
     assert Capability.COMPLETION_REASON == "completion-reason"
     assert Capability.CONCURRENT_JOBS == "concurrent-jobs"
     assert Capability.FORCE_STOP == "force-stop"
@@ -92,6 +93,7 @@ def test_exact_contract_values() -> None:
     assert Capability.MEMORY_LIMIT == "memory-limit"
     assert Capability.USAGE == "usage"
     assert Capability.JOB_SCOPE == "job-scope"
+    assert Capability.FILE_CONFINEMENT == "file-confinement"
 
 
 @pytest.mark.parametrize(

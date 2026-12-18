@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -30,7 +31,10 @@ from uipath_ipc import (
     NamedPipeServerTransport,
 )
 
-from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
+from tests.cli.utils.supervisor import (  # noqa: F401
+    fresh_server_state,
+    no_default_event_loop,
+)
 from uipath._cli import _server_core
 from uipath._cli._job_api import IPythonJobApi
 from uipath._cli._server_contract import runtime_version
@@ -1312,3 +1316,438 @@ async def test_todays_server_answers_a_job_that_is_not_a_description(
 
     assert (result.exitCode, result.reason) == (1, "failed")
     assert result.error is not None and "'job'" in result.error
+
+
+class _RunRecorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["on_admit"]()
+        kwargs["on_run_start"]()
+        self.calls.append(args)
+        return {"ExitCode": 0, "Error": None}
+
+
+def _confined_request(directory: Any, **fields: Any) -> Any:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    return _server_core_request(
+        workingDirectory=str(directory),
+        job=PythonJobSettings(confineFileAccess=True),
+        **fields,
+    )
+
+
+@pytest.fixture
+def recorder(monkeypatch: pytest.MonkeyPatch) -> _RunRecorder:
+    from uipath._cli import cli_server_ipc
+
+    recording = _RunRecorder()
+    monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", recording)
+    return recording
+
+
+@pytest.fixture
+def confined(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, Any]]:
+    from uipath._cli import cli_server_ipc
+
+    calls: list[tuple[Any, Any]] = []
+    monkeypatch.setattr(
+        cli_server_ipc, "confine", lambda read, write: calls.append((read, write))
+    )
+    return calls
+
+
+async def test_a_classic_service_refuses_a_confined_job_without_running_it(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    service = PythonRuntimeService()
+
+    result = await service.RunJob(_confined_request(tmp_path))
+
+    assert (result.exitCode, result.reason) == (78, "confinement_unavailable")
+    assert result.error
+    assert recorder.calls == []
+    assert confined == []
+
+
+async def test_a_classic_service_does_not_list_file_confinement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+
+    info = await PythonRuntimeService().GetServerInfo()
+
+    assert "file-confinement" not in info.capabilities
+
+
+@pytest.mark.parametrize(
+    ("abi", "threads", "listed"),
+    [
+        (7, 1, True),
+        (3, 1, True),
+        (2, 1, False),
+        (1, 1, False),
+        (0, 1, False),
+        (7, 2, False),
+    ],
+)
+async def test_a_single_use_service_lists_file_confinement_where_it_can_confine(
+    monkeypatch: pytest.MonkeyPatch, abi: int, threads: int, listed: bool
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: abi)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: threads)
+
+    info = await PythonRuntimeService(single_use=True).GetServerInfo()
+
+    assert ("file-confinement" in info.capabilities) is listed
+
+
+async def test_an_unreadable_thread_count_disables_only_confinement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    def unavailable() -> int:
+        raise PermissionError("cannot count threads")
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 3)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", unavailable)
+    info = await PythonRuntimeService(single_use=True).GetServerInfo()
+    assert "file-confinement" not in info.capabilities
+    assert "typed-job" in info.capabilities
+
+
+async def test_a_single_use_service_refuses_a_job_it_cannot_confine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, recorder: _RunRecorder
+) -> None:
+    from uipath._cli import cli_server_ipc
+    from uipath._cli._server_confinement import ConfinementUnavailable
+
+    def refuse(read: Any, write: Any) -> None:
+        raise ConfinementUnavailable("3 threads")
+
+    monkeypatch.setattr(cli_server_ipc, "confine", refuse)
+
+    result = await PythonRuntimeService(single_use=True).RunJob(
+        _confined_request(tmp_path)
+    )
+
+    assert (result.exitCode, result.reason, result.error) == (
+        78,
+        "confinement_unavailable",
+        "3 threads",
+    )
+    assert recorder.calls == []
+
+
+async def test_a_single_use_service_runs_its_step_before_it_confines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, recorder: _RunRecorder
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        cli_server_ipc, "confine", lambda read, write: events.append("confine")
+    )
+    service = PythonRuntimeService(
+        single_use=True, before_confine=lambda: events.append("step")
+    )
+
+    result = await service.RunJob(_confined_request(tmp_path))
+
+    assert result.reason == "completed"
+    assert events == ["step", "confine"]
+
+
+async def test_a_job_is_refused_without_confinement_when_the_step_fails(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    def fail() -> None:
+        raise PermissionError("no removal here")
+
+    service = PythonRuntimeService(single_use=True, before_confine=fail)
+
+    result = await service.RunJob(_confined_request(tmp_path))
+
+    assert (result.exitCode, result.reason) == (78, "confinement_unavailable")
+    assert "no removal here" in str(result.error)
+    assert confined == []
+    assert recorder.calls == []
+
+
+async def test_a_job_that_does_not_ask_for_confinement_skips_the_step(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    steps: list[str] = []
+    service = PythonRuntimeService(
+        single_use=True, before_confine=lambda: steps.append("step")
+    )
+
+    result = await service.RunJob(_server_core_request(workingDirectory=str(tmp_path)))
+
+    assert result.reason == "completed"
+    assert steps == []
+
+
+async def test_a_single_use_service_confines_with_the_paths_of_the_request(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    request = _confined_request(tmp_path)
+
+    result = await PythonRuntimeService(single_use=True).RunJob(request)
+
+    assert result.reason == "completed"
+    ((readable, writable),) = confined
+    assert str(tmp_path) in writable
+    assert sys.prefix in readable
+    assert len(recorder.calls) == 1
+
+
+async def test_confined_worker_creates_temporary_directory_only_after_confinement(
+    tmp_path: Any, recorder: _RunRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    temporary = tmp_path / "__uipath" / "tmp"
+
+    def apply_rules(read: Any, write: Any) -> None:
+        assert not temporary.exists()
+
+    monkeypatch.setattr(cli_server_ipc, "confine", apply_rules)
+    service = PythonRuntimeService(single_use=True)
+    result = await service.RunJob(_confined_request(tmp_path))
+    assert result.reason == "completed"
+    assert temporary.is_dir()
+
+
+async def test_temp_setup_failure_fails_the_job_and_retires_the_confined_worker(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    (tmp_path / "__uipath").write_text("not a directory")
+    service = PythonRuntimeService(single_use=True)
+    result = await service.RunJob(_confined_request(tmp_path))
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert "Cannot create job temporary directory" in str(result.error)
+    assert len(confined) == 1
+    assert "file-confinement" not in (await service.GetServerInfo()).capabilities
+    second = await service.RunJob(_server_core_request(jobKey="job-2"))
+    assert second.reason == "confinement_unavailable"
+    assert recorder.calls == []
+
+
+async def test_a_confined_job_gets_a_temp_directory_in_its_working_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+) -> None:
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", "/previously/cached")
+
+    await PythonRuntimeService(single_use=True).RunJob(_confined_request(tmp_path))
+
+    expected = os.path.join(str(tmp_path), "__uipath", "tmp")
+    assert recorder.calls[0][2]["TMPDIR"] == expected
+    assert os.path.isdir(expected)
+    assert tempfile.tempdir is None
+
+
+async def test_relative_job_directory_resolves_from_the_attempt_before_chdir(
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch = tmp_path / "launch"
+    attempt = tmp_path / "attempt"
+    for parent in (launch, attempt):
+        (parent / "work").mkdir(parents=True)
+    monkeypatch.chdir(launch)
+    request = _confined_request(attempt)
+    request.job.jobWorkingDirectory = "work"
+
+    result = await PythonRuntimeService(single_use=True).RunJob(request)
+
+    assert result.exitCode == 0
+    assert recorder.calls[0][2]["TMPDIR"] == str(attempt / "work" / "__uipath" / "tmp")
+    assert not (launch / "work" / "__uipath").exists()
+
+
+async def test_confined_jobs_sharing_a_package_get_private_temp_directories(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    package = tmp_path / "package"
+    package.mkdir()
+    for index in range(2):
+        work = tmp_path / str(index)
+        work.mkdir()
+        request = _confined_request(package)
+        request.job.jobWorkingDirectory = str(work)
+        result = await PythonRuntimeService(single_use=True).RunJob(request)
+        assert result.exitCode == 0
+        assert recorder.calls[index][2]["TMPDIR"] == str(work / "__uipath" / "tmp")
+    assert not (package / "__uipath").exists()
+
+
+async def test_a_confined_job_keeps_its_own_temp_directory(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    own = str(tmp_path / "own")
+    request = _confined_request(tmp_path, environmentVariables={"TMPDIR": own})
+
+    await PythonRuntimeService(single_use=True).RunJob(request)
+
+    assert recorder.calls[0][2]["TMPDIR"] == own
+    assert not (tmp_path / "__uipath").exists()
+
+
+async def test_a_confined_job_keeps_the_temp_directory_of_its_user_variables(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    own = str(tmp_path / "own")
+    request = _confined_request(tmp_path, userVariables={"TMPDIR": own})
+
+    await PythonRuntimeService(single_use=True).RunJob(request)
+
+    assert recorder.calls[0][2]["TMPDIR"] == own
+
+
+@pytest.mark.usefixtures("fresh_server_state")
+async def test_early_stop_precedes_irreversible_worker_setup(
+    tmp_path: Any, confined: list[tuple[Any, Any]]
+) -> None:
+    _server_core._state.init()
+    steps: list[str] = []
+    service = PythonRuntimeService(
+        single_use=True, before_confine=lambda: steps.append("prepare")
+    )
+    await _server_core.stop_execution("job-1", resume_version=2)
+    result = await service.RunJob(_confined_request(tmp_path, resumeVersion=2))
+
+    assert result.reason == "stopped"
+    assert steps == []
+    assert confined == []
+    assert not (tmp_path / "__uipath").exists()
+
+
+@pytest.mark.parametrize("confine_second", [True, False])
+async def test_a_single_use_service_confines_one_job_only(
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+    confine_second: bool,
+) -> None:
+    service = PythonRuntimeService(single_use=True)
+
+    first = await service.RunJob(_confined_request(tmp_path))
+    next_request = (
+        _confined_request(tmp_path, jobKey="job-2")
+        if confine_second
+        else _server_core_request(jobKey="job-2")
+    )
+    second = await service.RunJob(next_request)
+
+    assert first.reason == "completed"
+    assert (second.exitCode, second.reason) == (78, "confinement_unavailable")
+    assert len(confined) == 1
+    assert len(recorder.calls) == 1
+
+
+async def test_a_refused_confinement_does_not_pin_the_tenant(
+    tmp_path: Any, recorder: _RunRecorder
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    service = PythonRuntimeService()
+    refused = _server_core_request(
+        workingDirectory=str(tmp_path),
+        job=PythonJobSettings(tenantId="t1", confineFileAccess=True),
+    )
+    other = _server_core_request(job=PythonJobSettings(tenantId="t2"))
+
+    await service.RunJob(refused)
+    result = await service.RunJob(other)
+
+    assert result.reason == "completed"
+
+
+async def test_a_request_without_confinement_runs_as_before_on_a_single_use_service(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    request = _server_core_request(
+        workingDirectory=str(tmp_path), job=PythonJobSettings(confineFileAccess=False)
+    )
+
+    result = await PythonRuntimeService(single_use=True).RunJob(request)
+
+    assert result.reason == "completed"
+    assert confined == []
+    assert "TMPDIR" not in recorder.calls[0][2]
+    assert not (tmp_path / "__uipath").exists()
+
+
+async def test_a_service_that_confined_a_job_does_not_offer_confinement_again(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    recorder: _RunRecorder,
+    confined: list[tuple[Any, Any]],
+) -> None:
+    from uipath._cli import cli_server_ipc
+
+    monkeypatch.setattr(cli_server_ipc, "landlock_abi", lambda: 7)
+    monkeypatch.setattr(cli_server_ipc, "thread_count", lambda: 1)
+    service = PythonRuntimeService(single_use=True)
+    await service.RunJob(_confined_request(tmp_path))
+
+    def forbidden() -> int:
+        raise PermissionError("/proc is out of reach")
+
+    monkeypatch.setattr(cli_server_ipc, "thread_count", forbidden)
+    info = await service.GetServerInfo()
+
+    assert "file-confinement" not in info.capabilities
+
+
+async def test_a_confined_job_with_a_missing_working_directory_makes_no_directory(
+    tmp_path: Any, recorder: _RunRecorder, confined: list[tuple[Any, Any]]
+) -> None:
+    missing = tmp_path / "missing"
+
+    await PythonRuntimeService(single_use=True).RunJob(_confined_request(missing))
+
+    assert not missing.exists()
+    assert "TMPDIR" not in recorder.calls[0][2]
+
+
+@pytest.mark.usefixtures("fresh_server_state")
+async def test_a_confined_job_with_a_missing_working_directory_fails_like_an_unconfined_one(
+    tmp_path: Any, confined: list[tuple[Any, Any]]
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    _server_core._state.init()
+    missing = tmp_path / "missing"
+    unconfined = _server_core_request(
+        workingDirectory=str(missing), job=PythonJobSettings()
+    )
+
+    expected = await PythonRuntimeService(single_use=True).RunJob(unconfined)
+    result = await PythonRuntimeService(single_use=True).RunJob(
+        _confined_request(missing, jobKey="job-2")
+    )
+
+    assert (result.exitCode, result.reason) == (expected.exitCode, expected.reason)
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None
+    assert "Cannot change to working directory" in result.error
+    assert not missing.exists()
