@@ -128,6 +128,8 @@ class PythonServerInfo:
     runningJobs: int = 0
     readyWorkers: int = 0
     capabilities: list[str] = field(default_factory=list)
+    # False while shutting down or waiting for an overdue worker exit.
+    healthy: bool = True
 
 
 class IPythonRuntimeServer(ABC):

@@ -30,6 +30,7 @@ from uipath_ipc import (
     NamedPipeServerTransport,
 )
 
+from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
 from uipath._cli import _server_core
 from uipath._cli._job_api import IPythonJobApi
 from uipath._cli._server_contract import runtime_version

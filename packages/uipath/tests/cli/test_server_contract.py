@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import pytest
 from uipath_ipc.wire.serialization import from_wire, to_wire
 
+from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
 from uipath._cli import _server_contract, _server_core, cli_server_ipc
 from uipath._cli._server_contract import (
     Capability,
@@ -153,6 +154,14 @@ def test_server_info_defaults() -> None:
     assert info.runningJobs == 0
     assert info.readyWorkers == 0
     assert info.capabilities == []
+    assert info.healthy is True
+
+
+def test_server_health_is_additive_on_the_wire() -> None:
+    assert from_wire({"workerModel": "spawn"}, PythonServerInfo).healthy is True
+    wire = to_wire(PythonServerInfo(healthy=False))
+    assert wire["healthy"] is False
+    assert from_wire(wire, PythonServerInfo).healthy is False
 
 
 def test_job_environment_is_sent_on_the_wire_but_omitted_from_repr() -> None:

@@ -15,6 +15,7 @@ import pytest
 from aiohttp import ClientSession, UnixConnector, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
+from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
 from uipath._cli import _server_http, cli_server
 from uipath._cli._server_core import _ServerState
 
