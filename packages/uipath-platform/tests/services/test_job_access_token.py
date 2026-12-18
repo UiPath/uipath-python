@@ -18,6 +18,8 @@ from uipath.platform.common import (
     _job_access_token,
     get_access_token,
     get_access_token_async,
+    get_host_access_token,
+    get_host_access_token_async,
 )
 from uipath.platform.common._base_service import BaseService
 from uipath.platform.common._job_access_token import (
@@ -127,6 +129,21 @@ def ask(request: pytest.FixtureRequest) -> Ask:
         return asyncio.run(get_access_token_async(*args))
 
     return ask_async
+
+
+AskHost = Callable[..., str | None]
+
+
+@pytest.fixture(params=["sync", "async"])
+def ask_host(request: pytest.FixtureRequest) -> AskHost:
+    """get_host_access_token, or its async twin run to completion."""
+    if request.param == "sync":
+        return get_host_access_token
+
+    def ask_host_async(*args: Any) -> str | None:
+        return asyncio.run(get_host_access_token_async(*args))
+
+    return ask_host_async
 
 
 Follow = Callable[[str], str]
@@ -442,6 +459,48 @@ class TestAHostThatCannotIssueTokens:
         install_job_access_token(JOB_KEY, next_host.request)
 
         assert ask() == "host-token-1"
+
+
+class TestGetHostAccessToken:
+    def test_without_a_host_it_returns_none(
+        self, ask_host: AskHost, job_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(ENV_UNATTENDED_USER_ACCESS_TOKEN, "unattended")
+
+        assert ask_host() is None
+
+    def test_without_a_host_or_a_token_in_the_environment_it_returns_none(
+        self, ask_host: AskHost
+    ) -> None:
+        assert ask_host() is None
+
+    def test_the_hosts_answer_is_returned_when_the_environment_holds_it_too(
+        self, ask_host: AskHost, host: FakeHost, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(ENV_UNATTENDED_USER_ACCESS_TOKEN, "unattended")
+        host.answer = lambda scopes: "unattended"
+
+        assert ask_host() == "unattended"
+
+    def test_a_host_that_cannot_issue_tokens_gives_none_for_the_rest_of_the_job(
+        self, ask_host: AskHost, host: FakeHost
+    ) -> None:
+        host.answer = _raise(HostError("UiPath.Ipc.MethodNotFoundException"))
+
+        assert [ask_host(), ask_host("OR.Jobs")] == [None, None]
+        assert host.requests == [None]
+
+    def test_a_failure_raises_and_pauses_as_it_does_for_get_access_token(
+        self, ask_host: AskHost, host: FakeHost
+    ) -> None:
+        host.answer = _raise(HostError("System.UnauthorizedAccessException"))
+        with pytest.raises(HostError):
+            ask_host()
+
+        with pytest.raises(RuntimeError, match="raise for up to"):
+            get_access_token()
+
+        assert host.requests == [None]
 
 
 class TestWhichHostIsAsked:
