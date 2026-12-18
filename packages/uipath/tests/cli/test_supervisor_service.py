@@ -533,6 +533,24 @@ async def test_a_graceful_stop_that_gets_no_answer_in_time_ends_in_a_kill(
     assert source.released == [(worker, False)]
 
 
+async def test_stop_escalates_after_the_stop_caller_disconnects(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run, worker = await start_job(service, source)
+    worker.proxy.stop_hangs = True
+    caller = asyncio.create_task(service.StopJob(stop("a")))
+    await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    try:
+        await until(run.done, WAIT)
+        assert (await outcome(run)).reason == "killed"
+        assert cast(FakeTree, worker.tree).killed
+    finally:
+        await service.aclose()
+
+
 async def test_a_dropped_client_stops_its_job_before_the_key_is_free(
     source: FakeSource,
 ) -> None:
@@ -549,7 +567,10 @@ async def test_a_dropped_client_stops_its_job_before_the_key_is_free(
     assert second.error is not None and "already running" in second.error
     worker.proxy.stop_gate.set()
     await settle()
-    assert tree.killed is True
+    # StopJob acknowledged cancellation, but the worker is still in scope exit.
+    assert not tree.killed
+    worker.proxy.finish(143)
+    await until(lambda: tree.killed, WAIT)
     assert await running_jobs(service) == 1
     assert source.released == []
     tree.exit(137)
@@ -590,8 +611,8 @@ async def test_a_second_cancellation_does_not_cut_the_stop_sequence_short(
         await run
     assert source.released == []
     worker.proxy.stop_gate.set()
-    await settle()
-    assert tree.killed is True
+    worker.proxy.finish(143)
+    await until(lambda: tree.killed, WAIT)
     assert source.released == []
     tree.exit(137)
     await settle()
@@ -714,6 +735,8 @@ async def test_cleanup_without_a_stop_request_waits_for_confirmed_exit(
     run, worker = await start_job(service, source)
     if disconnect:
         run.cancel()
+        await asyncio.wait_for(worker.proxy.stop_entered.wait(), WAIT)
+        worker.proxy.finish(143)
     else:
         worker.proxy.run_error = ValueError("worker failed")
         worker.proxy.run_gate.set()
