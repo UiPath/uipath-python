@@ -2,6 +2,7 @@ import json
 import os
 import uuid
 import zipfile
+from contextlib import nullcontext
 from string import Template
 
 import click
@@ -30,7 +31,7 @@ from ._utils._project_files import (
     resolve_existing_project_id,
     validate_config,
 )
-from ._utils._uv_helpers import handle_uv_operations
+from ._utils._uv_helpers import uv_lock_for_package
 
 console = ConsoleLogger()
 
@@ -261,6 +262,7 @@ def pack_fn(
     directory,
     dependencies=None,
     include_uv_lock=True,
+    generated_uv_lock: str | None = None,
 ):
     entry_points_file_path = os.path.join(
         directory, str(UiPathConfig.entry_points_file_path)
@@ -327,6 +329,18 @@ def pack_fn(
         include_uv_lock,
         directories_to_ignore=[LEGACY_EVAL_FOLDER, EVALS_FOLDER],
     )
+
+    # A lock produced for this package alone lives outside the project tree,
+    # so the directory walk cannot find it; package it under the usual name.
+    if include_uv_lock and generated_uv_lock is not None:
+        files.append(
+            FileInfo(
+                file_name="uv.lock",
+                file_path=generated_uv_lock,
+                relative_path="uv.lock",
+                is_binary=False,
+            )
+        )
 
     raise_on_metadata_conflicts(metadata_files, files)
 
@@ -402,19 +416,19 @@ def pack(root, nolock):
 
     with console.spinner("Packaging project ..."):
         try:
-            # Handle uv operations before packaging, unless nolock is specified
-            if not nolock:
-                handle_uv_operations(root)
-
-            pack_fn(
-                config["project_name"],
-                config["description"],
-                version or config["version"],
-                config["authors"],
-                root,
-                config.get("dependencies"),
-                include_uv_lock=not nolock,
-            )
+            # Lock the dependencies before packaging, unless nolock is specified
+            lock = nullcontext(None) if nolock else uv_lock_for_package(root)
+            with lock as generated_uv_lock:
+                pack_fn(
+                    config["project_name"],
+                    config["description"],
+                    version or config["version"],
+                    config["authors"],
+                    root,
+                    config.get("dependencies"),
+                    include_uv_lock=not nolock,
+                    generated_uv_lock=generated_uv_lock,
+                )
             display_project_info(config)
             console.success("Project successfully packaged.")
 
