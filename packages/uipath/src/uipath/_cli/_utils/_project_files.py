@@ -438,7 +438,10 @@ def files_to_include(
     if directories_to_ignore is None:
         directories_to_ignore = []
     if include_uv_lock:
-        files_included += ["uv.lock"]
+        # uv.toml shapes the lock (resolution mode, exclude-newer, indexes) and
+        # the robot validates uv.lock against it on `uv sync --locked`, so the
+        # two travel together. A project without the file is unaffected.
+        files_included += ["uv.lock", "uv.toml"]
     if pack_options is not None:
         if pack_options.file_extensions_included:
             file_extensions_included.extend(pack_options.file_extensions_included)
