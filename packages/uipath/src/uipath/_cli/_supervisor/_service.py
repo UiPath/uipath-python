@@ -38,7 +38,7 @@ from uipath._cli._server_contract import (
 from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
-from ._pool import Worker
+from ._pool import PROCESS_READS_PER_WORKER, Worker
 from ._process_tree import forget_process_scan
 from ._resources import MEMORY_POLL_SECONDS
 
@@ -100,6 +100,7 @@ class _Job:
     acquiring: "asyncio.Future[Worker] | None" = None
     call: "asyncio.Future[PythonServerRunJobResult] | None" = None
     refused_before_start: bool = False
+    stopping: asyncio.Task[None] | None = None
     stop_requested: bool = False
     killed: bool = False
     exit_unconfirmed: bool = False
@@ -176,7 +177,9 @@ class SupervisorService(IPythonRuntimeServer):
         self._memory_poll_seconds = memory_poll_seconds
         # A timed-out OS read cannot be cancelled. Allow one spare read per
         # job slot, with a hard cap even when every subsequent read stalls.
-        self._read_slots = threading.BoundedSemaphore(2 * max_jobs)
+        self._read_slots = threading.BoundedSemaphore(
+            PROCESS_READS_PER_WORKER * max_jobs
+        )
         self._admission = (
             admission if admission is not None else Admission(runtime_version())
         )
@@ -246,7 +249,7 @@ class SupervisorService(IPythonRuntimeServer):
         if refusal is not None:
             logger.warning(
                 "Refused job %s: %s",
-                run_id(request.jobKey, request.resumeVersion),
+                _display_name(request),
                 refusal.reason,
             )
             return refusal
@@ -338,11 +341,13 @@ class SupervisorService(IPythonRuntimeServer):
             if job.acquiring is not None:
                 job.acquiring.cancel()
             return True
-        if not request.forceStop and await self._stop_gracefully(job, worker):
-            return True
-        if job.finished.is_set():
+        if request.forceStop:
+            self._kill_now(job, worker)
+        else:
+            await self._request_stop(job, worker)
+        if not job.killed or job.finished.is_set():
             return not job.exit_unconfirmed
-        return await self._kill(job, worker)
+        return await self._wait_for_kill(job, worker)
 
     async def aclose(self) -> None:
         """Close admission permanently and hand all workers back for retirement."""
@@ -459,12 +464,17 @@ class SupervisorService(IPythonRuntimeServer):
                     )
         return await self._outcome(job, worker, call, name)
 
-    async def _read_processes(self, read: Callable[[], _Read]) -> _Read:
+    async def _read_processes(self, worker: Worker, read: Callable[[], _Read]) -> _Read:
         # The default executor joins all its threads at process exit. Do not
         # put an uninterruptible process read on the supervisor shutdown path.
         slots = self._read_slots
         if not slots.acquire(blocking=False):
             raise TimeoutError("All process readers are still busy")
+        # Permit a retry after one timeout, without letting a single worker
+        # fill the service-wide budget. Both slots belong to the OS read.
+        if not worker.read_slots.acquire(blocking=False):
+            slots.release()
+            raise TimeoutError("This worker's process readers are still busy")
         result: Future[_Read] = Future()
 
         def run() -> None:
@@ -475,6 +485,7 @@ class SupervisorService(IPythonRuntimeServer):
                     except BaseException as error:
                         result.set_exception(error)
             finally:
+                worker.read_slots.release()
                 slots.release()
 
         try:
@@ -482,6 +493,7 @@ class SupervisorService(IPythonRuntimeServer):
                 target=run, name="uipath-process-read", daemon=True
             ).start()
         except BaseException:
+            worker.read_slots.release()
             slots.release()
             raise
         return await asyncio.wait_for(
@@ -497,7 +509,7 @@ class SupervisorService(IPythonRuntimeServer):
             return frozenset(worker.tree.pids())
 
         try:
-            pids = await self._read_processes(read)
+            pids = await self._read_processes(worker, read)
             return pids or None
         except Exception:
             logger.warning(
@@ -556,7 +568,7 @@ class SupervisorService(IPythonRuntimeServer):
         while not ended.is_set():
             next_poll = time.monotonic() + self._memory_poll_seconds
             try:
-                used = await self._read_processes(read)
+                used = await self._read_processes(worker, read)
             except Exception:
                 used = None
                 if not warned:
@@ -620,6 +632,12 @@ class SupervisorService(IPythonRuntimeServer):
                 return PythonServerRunJobResult(
                     1, reported.error, JobEndReason.FAILED
                 ), False
+            if (
+                reported.reason == WORKER_START_FAILED
+                and reported.exitCode == EXIT_CODE_STOPPED
+            ):
+                job.refused_before_start = True
+                return _stopped(), False
             reason = reported.reason or reason_for_exit_code(
                 reported.exitCode, stopped=None
             )
@@ -720,6 +738,22 @@ class SupervisorService(IPythonRuntimeServer):
         job.ending.set()
         job.finished.set()
 
+    async def _request_stop(self, job: _Job, worker: Worker) -> None:
+        # The job owns the deadline. Losing a StopJob caller must neither cancel
+        # escalation nor restart the timer if the RunJob client also leaves.
+        if job.stopping is None:
+            task = asyncio.create_task(self._stop_or_escalate(job, worker))
+            job.stopping = task
+            self._sequences.add(task)
+            task.add_done_callback(self._sequences.discard)
+        await asyncio.shield(job.stopping)
+
+    async def _stop_or_escalate(self, job: _Job, worker: Worker) -> None:
+        if job.ending.is_set():
+            return
+        if not await self._stop_gracefully(job, worker) and not job.ending.is_set():
+            self._kill_now(job, worker)
+
     async def _stop_gracefully(self, job: _Job, worker: Worker) -> bool:
         if not job.request.jobKey:
             return False
@@ -775,8 +809,7 @@ class SupervisorService(IPythonRuntimeServer):
         if job.call is not None:
             job.call.cancel()
 
-    async def _kill(self, job: _Job, worker: Worker) -> bool:
-        self._kill_now(job, worker)
+    async def _wait_for_kill(self, job: _Job, worker: Worker) -> bool:
         try:
             await asyncio.wait_for(job.finished.wait(), self._kill_confirm)
         except asyncio.TimeoutError:
@@ -788,8 +821,7 @@ class SupervisorService(IPythonRuntimeServer):
         worker = job.worker
         assert worker is not None
         worker.relay.target = None
-        if job.call is not None:
-            job.call.cancel()
+        # Keep the worker RPC alive so the stop can wait for job-scope teardown.
         task = asyncio.ensure_future(self._end_vanished(job, worker))
         self._sequences.add(task)
         task.add_done_callback(self._sequences.discard)
@@ -800,9 +832,10 @@ class SupervisorService(IPythonRuntimeServer):
         try:
             job.stop_requested = True
             if not job.killed:
-                await self._stop_gracefully(job, worker)
+                await self._request_stop(job, worker)
         except Exception:
             logger.exception("Ending job %s after its client left failed", name)
-        self._kill_now(job, worker)
+        if not job.killed:
+            self._kill_now(job, worker)
         await self._confirm_exit(job, worker, name)
         self._finish(job, clean=False)

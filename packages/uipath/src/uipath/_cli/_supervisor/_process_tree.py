@@ -80,12 +80,12 @@ def server_command(
         executable = base
         env = dict(os.environ)
         env["__PYVENV_LAUNCHER__"] = sys.executable
-    if extra_environment:
+    if extra_environment is not None:
         from uipath._cli._server_contract import RUNTIME_VERSION_ENV
 
         env = {**(os.environ if env is None else env), **extra_environment}
-        # Child CLI startup reloads the launch directory's .env with override
-        # enabled. Give the supervisor's resolved runtime command-line priority.
+        env["_UIPATH_SERVER_ENV_RESOLVED"] = "1"
+        # Give the supervisor's resolved runtime command-line priority.
         version = extra_environment.get(RUNTIME_VERSION_ENV)
         if version and "--runtime-version" not in server_args:
             server_args += ("--runtime-version", version)
