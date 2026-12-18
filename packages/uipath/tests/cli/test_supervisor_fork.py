@@ -54,6 +54,7 @@ from uipath._cli._supervisor._output import OutputHub
 from uipath._cli._supervisor._pool import (
     Worker,
     WorkerUnavailable,
+    attach,
     detach,
     read_output_to_end,
 )
@@ -783,6 +784,28 @@ async def test_template_lost_before_output_verification_is_retried(
 
 @linux_only
 @pytest.mark.timeout(120)
+async def test_template_lost_during_registration_is_retried(
+    factory: ForkFactory, workers: list[Worker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await factory.start()
+    original = factory._control
+    assert original is not None
+
+    async def lose_first_template(worker: Worker) -> None:
+        if not original.gone:
+            # Output has been verified, but the worker still watches its parent.
+            original.terminate()
+            await until(lambda: not worker.tree.alive(), 10)
+        await attach(worker)
+
+    monkeypatch.setattr(_fork, "attach", lose_first_template)
+    worker = await new_worker(factory, workers)
+    assert factory.template_pid != original.process.pid
+    assert await worker.proxy.Register() is True
+
+
+@linux_only
+@pytest.mark.timeout(120)
 async def test_unverified_output_fails_within_the_fork_deadline_and_leaves_no_worker(
     factory: ForkFactory,
     hub: RecordingHub,
@@ -973,6 +996,22 @@ async def test_a_worker_whose_template_is_gone_can_still_be_killed(
 
     assert await worker.tree.wait(30) == 1
     assert await gone(worker.tree.pid, 10)
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_a_transient_first_fork_failure_does_not_abort_warmup(
+    hub: RecordingHub, preload_in_template: Any
+) -> None:
+    preload_in_template("fork_fail_one", FAIL_ONE_FORK_MODULE)
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "fork", 1), hub)
+    try:
+        await pool.start()
+        assert pool.model == "fork"
+        assert pool.ready_count == 1
+        assert len(hub.forgotten) == 1
+    finally:
+        await pool.aclose()
 
 
 @linux_only
@@ -1611,6 +1650,20 @@ async def test_an_unsafe_template_falls_back_to_spares(
     assert str(error) in warnings[0]
     assert fakes.fork.closed >= 1
     assert fakes.spawn.closed == 1
+
+
+async def test_a_persistent_warmup_fork_failure_is_retried_only_once(
+    fakes: Any, hub: OutputHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serving_on(monkeypatch, True)
+    monkeypatch.setattr(FakeFork, "create_error", _fork.ForkFailed("no resources"))
+    pool = await _app.create_source(SupervisorConfig("p", 4, 0, "fork", 1), hub)
+    try:
+        with pytest.raises(WorkerUnavailable, match="no resources"):
+            await pool.start()
+        assert fakes.fork.created == 2
+    finally:
+        await pool.aclose()
 
 
 async def test_a_template_that_cannot_come_back_switches_to_spares(

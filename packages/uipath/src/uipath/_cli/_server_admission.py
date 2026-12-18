@@ -12,7 +12,7 @@ from ._server_job_settings import identity_variable_error
 
 __all__ = ["Admission", "WORKER_START_FAILED"]
 
-# Only on the private worker connection. The supervisor returns "failed" to clients.
+# Private proof that the command never started. Clients see failed or stopped.
 WORKER_START_FAILED = "worker_start_failed"
 
 

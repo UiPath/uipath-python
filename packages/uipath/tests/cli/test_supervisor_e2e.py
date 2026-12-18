@@ -487,15 +487,18 @@ async def test_spawn_reuse_is_opt_in_and_each_job_gets_a_clean_environment(
 
 
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("model", ["spawn", "fork"] if on_linux else ["spawn"])
 async def test_a_worker_only_setting_reaches_the_job_and_not_under_its_prefixed_name(
-    project: Path,
+    project: Path, monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
+    monkeypatch.chdir(project.parent)
+    (project.parent / ".env").write_text("PROBE_WORKER_ONLY=base\n", encoding="utf-8")
     first_key, second_key = job_key(93), job_key(94)
     prefixed = "UIPATH_SERVER_WORKER_ENV_PROBE_WORKER_ONLY"
     with running_supervisor(
         max_jobs=1,
         spares=1,
-        env={"UIPATH_SERVER_WORKER_MODEL": "spawn", prefixed: "yes"},
+        env={"UIPATH_SERVER_WORKER_MODEL": model, prefixed: "yes"},
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             await client.proxy.RunJob(
@@ -688,6 +691,29 @@ async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime
     assert (other_runtime.exitCode, other_runtime.reason) == (78, "runtime_mismatch")
     assert (same_tenant.exitCode, same_tenant.reason) == (0, "completed")
     assert after.runningJobs == 0
+
+
+@pytest.mark.timeout(120)
+async def test_malformed_args_do_not_pin_the_supervisor(
+    project: Path, worker_model: str
+) -> None:
+    with running_supervisor(
+        max_jobs=1, spares=0, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            invalid = run_request(
+                project, job_key(156), "sleep", job=PythonJobSettings(tenantId="t1")
+            )
+            invalid.args = '"unclosed'
+            rejected = await client.proxy.RunJob(invalid)
+            valid = await client.proxy.RunJob(
+                run_request(
+                    project, job_key(157), "sleep", job=PythonJobSettings(tenantId="t2")
+                )
+            )
+    assert (rejected.exitCode, rejected.reason) == (1, "failed")
+    assert rejected.error and "args" in rejected.error
+    assert (valid.exitCode, valid.reason) == (0, "completed")
 
 
 @pytest.mark.timeout(120)
