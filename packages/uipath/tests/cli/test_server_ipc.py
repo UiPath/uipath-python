@@ -1211,16 +1211,18 @@ async def test_the_inline_service_admits_by_the_version_it_reports(
     assert service._admission.refusal(same) is None
 
 
-async def test_inline_queued_stop_releases_only_the_pending_reservation(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("private", [False, True])
+async def test_queued_stop_releases_only_the_pending_reservation(
+    monkeypatch: pytest.MonkeyPatch, private: bool
 ) -> None:
+    from uipath._cli._server_admission import WORKER_START_FAILED
     from uipath._cli._server_contract import PythonJobSettings
 
     state = _server_core._ServerState()
     monkeypatch.setattr(_server_core, "_state", state)
     state.init()
     assert state.lock is not None
-    service = PythonRuntimeService()
+    service = PythonRuntimeService(report_start_failure=private)
     first = _server_core_request(job=PythonJobSettings(tenantId="a"))
     other = _server_core_request(jobKey="other", job=PythonJobSettings(tenantId="b"))
     async with state.lock:
@@ -1230,7 +1232,9 @@ async def test_inline_queued_stop_releases_only_the_pending_reservation(
                 await asyncio.sleep(0)
             assert (await service.RunJob(other)).reason == "tenant_mismatch"
             assert await _server_core.stop_execution(first.jobKey)
-            assert (await task).reason == "stopped"
+            result = await task
+            assert result.exitCode == 143
+            assert result.reason == (WORKER_START_FAILED if private else "stopped")
     assert not service._pending
     assert service._admission.refusal(other) is None
 

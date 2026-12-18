@@ -35,6 +35,10 @@ _EVENT_LIMIT_BYTES = 65536
 _POLL_SECONDS = 0.05
 
 
+class ForkFailed(WorkerUnavailable):
+    """The template reported that fork failed before it created a child."""
+
+
 class TemplateNotForkSafe(RuntimeError):
     """The fork template holds more than one thread, an open socket or an excluded module."""
 
@@ -557,7 +561,14 @@ class ForkFactory:
                 if control.gone:
                     raise _ControlLost("template lost during output verification")
                 raise WorkerUnavailable("could not verify the forked worker's output")
-            await attach(worker)
+            try:
+                await attach(worker)
+            except (RuntimeError, TimeoutError) as error:
+                # An unattached worker exits when its parent disappears. The
+                # control reader may not have processed EOF yet.
+                if control.gone or not control.process.alive():
+                    raise _ControlLost("template lost during registration") from error
+                raise
         except BaseException:
             answer.cancel()
             self._output.forget(worker)
@@ -586,4 +597,4 @@ class ForkFactory:
         if event is None:
             raise _ControlLost("the fork template is gone")
         if event["event"] == "forkFailed":
-            raise WorkerUnavailable(f"the fork failed: {event.get('error')}")
+            raise ForkFailed(f"the fork failed: {event.get('error')}")
