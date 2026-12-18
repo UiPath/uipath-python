@@ -84,10 +84,24 @@ def get_access_token(scopes: str | None = None) -> str:
         SecretMissingError: There is no host to ask and no token in the environment.
         Exception: Any other error the host reports.
     """
+    return get_host_access_token(scopes) or _environment_token_or_raise()
+
+
+async def get_access_token_async(scopes: str | None = None) -> str:
+    """Return a current access token for the job, as ``get_access_token`` does."""
+    return await get_host_access_token_async(scopes) or _environment_token_or_raise()
+
+
+def get_host_access_token(scopes: str | None = None) -> str | None:
+    """Return the token the job's host gives now, or None without a host that issues tokens.
+
+    It asks, pauses and raises as ``get_access_token`` does, and returns None where
+    ``get_access_token`` falls back to the environment.
+    """
     wire_scopes = _wire_scopes(scopes)
     source = _current_source()
     if source is None or source.cannot_issue:
-        return _environment_token_or_raise()
+        return None
     default_scopes = wire_scopes is None
     if default_scopes:
         _take_turn(source)
@@ -96,7 +110,7 @@ def get_access_token(scopes: str | None = None) -> str:
     except Exception as e:
         if getattr(e, "type_name", None) in _HOST_CANNOT_ISSUE:
             source.cannot_issue = True
-            return _environment_token_or_raise()
+            return None
         if default_scopes:
             _pause(source, e)
         raise
@@ -105,10 +119,12 @@ def get_access_token(scopes: str | None = None) -> str:
     return answer
 
 
-async def get_access_token_async(scopes: str | None = None) -> str:
-    """Return a current access token for the job, as ``get_access_token`` does."""
+async def get_host_access_token_async(scopes: str | None = None) -> str | None:
+    """Return the token the job's host gives now, as ``get_host_access_token`` does."""
     # A worker thread: ``request`` may refuse to run on an event loop's thread.
-    return await to_thread.run_sync(get_access_token, scopes, abandon_on_cancel=True)
+    return await to_thread.run_sync(
+        get_host_access_token, scopes, abandon_on_cancel=True
+    )
 
 
 def follow_job_access_token(token: str, *, from_job_environment: bool = False) -> str:

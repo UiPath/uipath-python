@@ -379,9 +379,9 @@ def install_access_token_requests(
     def request(scopes: str | None) -> "Future[Any]":
         if _runs_on(loop):
             raise RuntimeError(
-                "get_access_token() was called on the thread that runs the job's IPC "
-                "connection, where it would block the host's answer. Call it from "
-                "another thread, or await get_access_token_async()."
+                "An access token was requested on the thread that runs the job's IPC "
+                "connection, where it would block the host's answer. Request it from "
+                "another thread, or await the async version of the call."
             )
         dto = PythonUserAccessTokenRequestDto(
             jobKey=job_key, resumeVersion=resume_version, scopes=scopes
