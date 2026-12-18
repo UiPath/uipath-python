@@ -9,9 +9,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tests.cli.chat.conftest import SocketIOEndpoint
-from tests.conftest import FakeJobTokenHost, host_token
+from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
 from uipath._cli._chat._bridge import SocketIOChatBridge, get_chat_bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
+from uipath._cli._utils import _auth_header
 from uipath.core.chat import UiPathConversationMessageEvent
 from uipath.core.triggers import UiPathApiTrigger, UiPathResumeTrigger
 from uipath.platform.constants import (
@@ -1236,3 +1237,25 @@ class TestConnectFollowsTheJobsToken:
         assert reconnect["Authorization"] == f"Bearer {host_token(2)}"
         assert reconnect["X-UiPath-ConversationId"] == "test-conversation-id"
         assert job_token_host.requests == [None, None]
+
+    async def test_a_host_that_does_not_answer_leaves_time_to_connect(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_token_host: FakeJobTokenHost,
+        socketio_endpoint: SocketIOEndpoint,
+    ) -> None:
+        monkeypatch.setattr(_auth_header, "_FIRST_LOOKUP_S", 0.1)
+        job_token_host.silent = True
+        monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
+        monkeypatch.setenv("CAS_WEBSOCKET_HOST", socketio_endpoint.host)
+        monkeypatch.delenv("CAS_WEBSOCKET_DISABLED", raising=False)
+        bridge = cast(
+            SocketIOChatBridge, get_chat_bridge(cast(Any, MockRuntimeContext()))
+        )
+
+        await bridge.connect(timeout=2)
+        await bridge._require_client().disconnect()
+
+        [handshake] = socketio_endpoint.handshakes
+        assert handshake["Authorization"] == f"Bearer {START_TOKEN}"
+        assert job_token_host.requests == [None]
