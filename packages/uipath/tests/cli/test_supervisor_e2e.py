@@ -482,15 +482,18 @@ async def test_spawn_reuse_is_opt_in_and_each_job_gets_a_clean_environment(
 
 
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("model", ["spawn", "fork"] if on_linux else ["spawn"])
 async def test_a_worker_only_setting_reaches_the_job_and_not_under_its_prefixed_name(
-    project: Path,
+    project: Path, monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
+    monkeypatch.chdir(project.parent)
+    (project.parent / ".env").write_text("PROBE_WORKER_ONLY=base\n", encoding="utf-8")
     first_key, second_key = job_key(93), job_key(94)
     prefixed = "UIPATH_SERVER_WORKER_ENV_PROBE_WORKER_ONLY"
     with running_supervisor(
         max_jobs=1,
         spares=1,
-        env={"UIPATH_SERVER_WORKER_MODEL": "spawn", prefixed: "yes"},
+        env={"UIPATH_SERVER_WORKER_MODEL": model, prefixed: "yes"},
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             await client.proxy.RunJob(
