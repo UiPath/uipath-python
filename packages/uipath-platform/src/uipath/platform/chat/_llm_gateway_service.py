@@ -49,6 +49,8 @@ NORMALIZED_API_VERSION = (
 DEFAULT_REQUESTING_PRODUCT = "uipath-python-sdk"
 DEFAULT_REQUESTING_FEATURE = "llm-call"
 
+_LLM_GATEWAY_MAX_RETRY_AFTER_DELAY: float = 600.0
+
 # Models that only accept function tools with a specific reasoning effort (keyed by
 # lowercase model name). gpt-5.6-terra requires reasoning_effort "none" when tools
 # are present; see SRE-636507 / SRE-639489.
@@ -169,6 +171,8 @@ class UiPathOpenAIService(BaseService):
     LLM Gateway, including chat completions and text embeddings. It uses the OpenAI-compatible
     API format and is suitable for applications that need direct OpenAI API compatibility.
     """
+
+    _max_retry_after_delay = _LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,
@@ -392,6 +396,8 @@ class UiPathLlmChatService(BaseService):
     The normalized API provides a consistent interface across different underlying model
     providers and includes enhanced features for enterprise use cases.
     """
+
+    _max_retry_after_delay = _LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,

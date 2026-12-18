@@ -5,8 +5,9 @@ either deployed to Orchestrator or, in a debug session, read undeployed from
 the project being debugged; for managing a folder's rules — create, read,
 update, delete, upload new versions, list version history and download a
 version's archive; for validating a DMN before it is uploaded; for reading
-the execution audit; and the Pydantic models for its caller, results, rules,
-validation results, executions and trace context.
+the execution audit; for bulk evaluation jobs; and the Pydantic models for
+its caller, results, rules, validation results, executions, jobs and trace
+context.
 """
 
 from ._business_rules_service import BusinessRulesService
@@ -17,10 +18,20 @@ from .business_rules import (
     BusinessRuleDecision,
     BusinessRuleDownload,
     BusinessRuleError,
+    BusinessRuleEvaluationJob,
     BusinessRuleExecution,
     BusinessRuleExecutionCaller,
     BusinessRuleExecutionIdentity,
     BusinessRuleExecutionSummary,
+    BusinessRuleJobFile,
+    BusinessRuleJobInput,
+    BusinessRuleJobOutput,
+    BusinessRuleJobProgress,
+    BusinessRuleJobResultFile,
+    BusinessRuleJobResultLine,
+    BusinessRuleJobResultOutput,
+    BusinessRuleJobResults,
+    BusinessRuleJobStats,
     BusinessRuleRunResult,
     BusinessRuleSolutionContext,
     BusinessRuleStatus,
@@ -38,10 +49,20 @@ __all__ = [
     "BusinessRuleDecision",
     "BusinessRuleDownload",
     "BusinessRuleError",
+    "BusinessRuleEvaluationJob",
     "BusinessRuleExecution",
     "BusinessRuleExecutionCaller",
     "BusinessRuleExecutionIdentity",
     "BusinessRuleExecutionSummary",
+    "BusinessRuleJobFile",
+    "BusinessRuleJobInput",
+    "BusinessRuleJobOutput",
+    "BusinessRuleJobProgress",
+    "BusinessRuleJobResultFile",
+    "BusinessRuleJobResultLine",
+    "BusinessRuleJobResultOutput",
+    "BusinessRuleJobResults",
+    "BusinessRuleJobStats",
     "BusinessRuleRunResult",
     "BusinessRuleSolutionContext",
     "BusinessRulesService",

@@ -91,6 +91,13 @@
       "additionalProperties": {
         "type": "string"
       }
+    },
+    "internalAttributes": {
+      "type": "object",
+      "description": "Key-value attributes the project declares. Each value is a string",
+      "additionalProperties": {
+        "type": "string"
+      }
     }
   },
   "additionalProperties": false

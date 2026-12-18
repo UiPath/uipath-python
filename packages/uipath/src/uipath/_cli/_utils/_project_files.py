@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Literal, Optional, Tuple
 
 import anyio
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from uipath._cli.models.uipath_json_schema import PackOptions, UiPathJsonConfig
 from uipath.platform.common import UiPathConfig
@@ -132,9 +132,18 @@ def get_project_config(directory: str) -> dict[str, Any]:
         console.error("pyproject.toml not found.")
 
     with open(config_path, "r") as config_file:
-        config_data = TypeAdapter(UiPathJsonConfig).validate_python(
-            json.load(config_file)
-        )
+        try:
+            config_data = TypeAdapter(UiPathJsonConfig).validate_python(
+                json.load(config_file)
+            )
+        except json.JSONDecodeError as e:
+            console.error(f"uipath.json is not valid JSON. {e}")
+        except ValidationError as e:
+            reasons = "; ".join(
+                f"{'.'.join(str(part) for part in reason['loc'])}: {reason['msg']}"
+                for reason in e.errors()
+            )
+            console.error(f"uipath.json is not valid. {reasons}")
 
     toml_data = read_toml_project(toml_path)
 

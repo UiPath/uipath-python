@@ -103,14 +103,23 @@ def is_retryable_response(response: Response) -> bool:
     return 500 <= response.status_code < 600
 
 
+def _retry_after_cap(retry_state: RetryCallState) -> float:
+    service = retry_state.args[0] if retry_state.args else None
+    return getattr(service, "_max_retry_after_delay", _MAX_RETRY_AFTER_DELAY)
+
+
 def platform_wait_strategy(retry_state: RetryCallState) -> float:
-    """Wait strategy that honors Retry-After, falling back to exponential backoff."""
+    """Wait strategy that honors Retry-After, falling back to exponential backoff.
+
+    Retry-After is capped by the calling service's `_max_retry_after_delay`,
+    or by the default cap when the call has no service.
+    """
     if retry_state.outcome is not None:
         exception = retry_state.outcome.exception()
         if exception is not None:
             retry_after = extract_retry_after_from_chain(exception)
             if retry_after is not None:
-                return min(retry_after, _MAX_RETRY_AFTER_DELAY)
+                return min(retry_after, _retry_after_cap(retry_state))
 
     backoff = exponential_backoff_with_jitter(
         retry_state.attempt_number, _INITIAL_BACKOFF
