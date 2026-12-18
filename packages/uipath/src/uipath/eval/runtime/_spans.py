@@ -125,21 +125,74 @@ def deserialize_span(data: dict[str, Any]) -> ReadableSpan:
     )
 
 
+# One stored part per suspended run of an eval item, keyed "<eval_item_id>:<index>".
+SPAN_PARTS_NAMESPACE = "eval_execution_span_parts"
+# The number of parts stored for an eval item, keyed by eval_item_id.
+SPAN_PART_COUNT_NAMESPACE = "eval_execution_span_part_count"
+# All spans of an eval item as one value, as versions before parts stored them.
+LEGACY_SPANS_NAMESPACE = "eval_execution_spans"
+
+
+def _span_part_key(eval_item_id: str, index: int) -> str:
+    return f"{eval_item_id}:{index}"
+
+
+async def _stored_span_part_count(
+    storage: UiPathRuntimeStorageProtocol, execution_id: str, eval_item_id: str
+) -> int:
+    data = await storage.get_value(
+        runtime_id=execution_id,
+        namespace=SPAN_PART_COUNT_NAMESPACE,
+        key=eval_item_id,
+    )
+    count = data.get("count") if isinstance(data, dict) else None
+    return count if isinstance(count, int) and count > 0 else 0
+
+
 async def save_execution_spans(
     storage: UiPathRuntimeStorageProtocol,
     execution_id: str,
     eval_item_id: str,
     spans: list[ReadableSpan],
+    *,
+    append: bool,
 ) -> None:
-    """Save execution spans to storage so they survive across suspend/resume."""
-    serialized = [serialize_span(s) for s in spans]
+    """Store the spans of one suspended run of an eval item as its next part.
+
+    Args:
+        storage: The runtime storage that survives suspend and resume.
+        execution_id: The eval execution the spans belong to.
+        eval_item_id: The eval item the spans belong to.
+        spans: The spans of this run only.
+        append: True for a resumed run: the part goes after the parts already
+            stored. False for a fresh run: earlier parts are dropped.
+    """
+    if append:
+        index = await _stored_span_part_count(storage, execution_id, eval_item_id)
+    else:
+        index = 0
+        await storage.set_value(
+            runtime_id=execution_id,
+            namespace=LEGACY_SPANS_NAMESPACE,
+            key=eval_item_id,
+            value=None,
+        )
     await storage.set_value(
         runtime_id=execution_id,
-        namespace="eval_execution_spans",
-        key=eval_item_id,
-        value={"spans": serialized},
+        namespace=SPAN_PARTS_NAMESPACE,
+        key=_span_part_key(eval_item_id, index),
+        value={"spans": [serialize_span(s) for s in spans]},
     )
-    logger.info(f"Saved {len(spans)} execution spans for eval_item {eval_item_id}")
+    await storage.set_value(
+        runtime_id=execution_id,
+        namespace=SPAN_PART_COUNT_NAMESPACE,
+        key=eval_item_id,
+        value={"count": index + 1},
+    )
+    logger.info(
+        f"Saved {len(spans)} execution spans for eval_item {eval_item_id} "
+        f"(part {index + 1})"
+    )
 
 
 async def load_execution_spans(
@@ -147,18 +200,35 @@ async def load_execution_spans(
     execution_id: str,
     eval_item_id: str,
 ) -> list[ReadableSpan]:
-    """Load saved execution spans from storage after resume."""
-    data = await storage.get_value(
+    """Load the spans every suspended run of an eval item stored, oldest first."""
+    spans: list[ReadableSpan] = []
+    legacy = await storage.get_value(
         runtime_id=execution_id,
-        namespace="eval_execution_spans",
+        namespace=LEGACY_SPANS_NAMESPACE,
         key=eval_item_id,
     )
-    if not data or "spans" not in data:
-        return []
-    spans = [deserialize_span(s) for s in data["spans"]]
-    logger.info(
-        f"Loaded {len(spans)} saved execution spans for eval_item {eval_item_id}"
-    )
+    if isinstance(legacy, dict) and "spans" in legacy:
+        spans.extend(deserialize_span(s) for s in legacy["spans"])
+
+    count = await _stored_span_part_count(storage, execution_id, eval_item_id)
+    for index in range(count):
+        part = await storage.get_value(
+            runtime_id=execution_id,
+            namespace=SPAN_PARTS_NAMESPACE,
+            key=_span_part_key(eval_item_id, index),
+        )
+        if not isinstance(part, dict) or "spans" not in part:
+            logger.warning(
+                f"Stored span part {index + 1} of {count} is missing for "
+                f"eval_item {eval_item_id}"
+            )
+            continue
+        spans.extend(deserialize_span(s) for s in part["spans"])
+
+    if spans:
+        logger.info(
+            f"Loaded {len(spans)} saved execution spans for eval_item {eval_item_id}"
+        )
     return spans
 
 
