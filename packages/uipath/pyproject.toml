@@ -1,6 +1,6 @@
 [project]
 name = "uipath"
-version = "2.16.13"
+version = "2.16.14"
 description = "Python SDK and CLI for UiPath Platform, enabling programmatic interaction with automation services, process management, and deployment tools."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -153,7 +153,8 @@ asyncio_mode = "auto"
 [tool.coverage.run]
 source = ["src"]
 relative_files = true
-patch = ["subprocess"]
+# The preload probe exits directly after writing its verdict, before atexit.
+patch = ["subprocess", "_exit"]
 sigterm = true
 omit = [
   "*/tests/*",

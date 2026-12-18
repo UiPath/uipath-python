@@ -1,9 +1,11 @@
 import asyncio
 import dataclasses
 import importlib
+import json
 import os
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from importlib.metadata import entry_points
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
@@ -91,6 +93,60 @@ DEFAULT_PRELOAD_MODULES = [
 ]
 
 
+def _checked_module_names(names: Iterable[str]) -> Iterator[str]:
+    if isinstance(names, (str, bytes)):
+        raise TypeError("expected a collection of module names")
+    for name in names:
+        if not isinstance(name, str) or not name or name.strip() != name:
+            raise ValueError(
+                "expected a nonempty module name without surrounding spaces"
+            )
+        yield name
+
+
+def preload_provider_modules(group: str, *, strict: bool) -> set[str]:
+    """Collect module names, requiring a complete list only for the CI check."""
+    modules: set[str] = set()
+    for provider in entry_points(group=group):
+        try:
+            names = provider.load()()
+            modules.update(_checked_module_names(names) if strict else names)
+        except Exception as error:
+            if strict:
+                raise RuntimeError(
+                    f"{group} provider {provider.name} failed: {error}"
+                ) from error
+            console.warning(f"Failed to load entry point {provider.name}: {error}")
+    return modules
+
+
+def preload_module_names(
+    skip: frozenset[str] = frozenset(), *, strict: bool = False
+) -> list[str]:
+    """The modules the server preloads, sorted, without the skipped ones.
+
+    Args:
+        skip: Names of modules to leave out, and of the packages whose submodules
+            are left out.
+        strict: Fail the preload check if a provider cannot supply its list.
+            Server startup logs the failure and continues.
+
+    Returns:
+        `DEFAULT_PRELOAD_MODULES` plus the modules returned by every
+        `uipath.preload` entry point, sorted.
+    """
+    modules_to_load: set[str] = set(DEFAULT_PRELOAD_MODULES)
+    modules_to_load.update(preload_provider_modules("uipath.preload", strict=strict))
+
+    return sorted(
+        module_name
+        for module_name in modules_to_load
+        if not any(
+            module_name == name or module_name.startswith(f"{name}.") for name in skip
+        )
+    )
+
+
 def preload_modules(skip: frozenset[str] = frozenset()) -> None:
     """Pre-load modules registered by all uipath packages.
 
@@ -101,20 +157,7 @@ def preload_modules(skip: frozenset[str] = frozenset()) -> None:
     console.info("Pre-loading modules...")
     start = time.perf_counter()
 
-    modules_to_load: set[str] = set(DEFAULT_PRELOAD_MODULES)
-
-    for ep in entry_points(group="uipath.preload"):
-        try:
-            get_modules = ep.load()
-            modules_to_load.update(get_modules())
-        except Exception as e:
-            console.warning(f"Failed to load entry point {ep.name}: {e}")
-
-    for module_name in modules_to_load:
-        if any(
-            module_name == name or module_name.startswith(f"{name}.") for name in skip
-        ):
-            continue
+    for module_name in preload_module_names(skip):
         if module_name in sys.modules:
             continue
         try:
@@ -168,6 +211,46 @@ async def start_ipc_server(pipe_name: str) -> None:
 # --------------------------------------------------------------------------- #
 # CLI                                                                         #
 # --------------------------------------------------------------------------- #
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _ServerOptions:
+    """The values supplied by Click for the server command."""
+
+    client_socket: str | None
+    server_socket: str | None
+    ipc_pipe: str | None
+    port: int | None
+    tcp: bool
+    supervisor: bool
+    max_jobs: int | None
+    spares: int | None
+    runtime_version: str | None
+    check_preload: bool
+    as_json: bool
+    worker: bool
+    fork_template: bool
+    control_fd: int | None
+    output_socket: str | None
+    parent_pid: int | None
+
+    @property
+    def explicit_supervisor(self) -> bool:
+        source = click.get_current_context().get_parameter_source("supervisor")
+        return self.supervisor and source == ParameterSource.COMMANDLINE
+
+    @property
+    def http_options(self) -> list[str]:
+        return [
+            name
+            for name, given in (
+                ("--client-socket", self.client_socket is not None),
+                ("--server-socket", self.server_socket is not None),
+                ("--port", self.port is not None),
+                ("--tcp", self.tcp),
+            )
+            if given
+        ]
 
 
 @click.command()
@@ -232,116 +315,159 @@ async def start_ipc_server(pipe_name: str) -> None:
     help="The version this server reports, and the one a resumed job must have "
     f"started on (default: installed uipath version; ${RUNTIME_VERSION_ENV}).",
 )
+@click.option(
+    "--check-preload",
+    is_flag=True,
+    help="Check that the preloaded modules leave the fork template fork safe, name "
+    "the module that is responsible when they do not, and exit (0: fork safe or "
+    "not checked, 1: not fork safe, 2: no result). Linux only.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="With --check-preload: print the report as one JSON object.",
+)
 @click.option("--worker", is_flag=True, hidden=True)
 @click.option("--fork-template", is_flag=True, hidden=True)
 @click.option("--control-fd", type=int, default=None, hidden=True)
 @click.option("--output-socket", type=str, default=None, hidden=True)
 @click.option("--parent-pid", type=int, default=None, hidden=True)
-def server(
-    client_socket: str | None,
-    server_socket: str | None,
-    ipc_pipe: str | None,
-    port: int | None,
-    tcp: bool,
-    supervisor: bool,
-    max_jobs: int | None,
-    spares: int | None,
-    runtime_version: str | None,
-    worker: bool,
-    fork_template: bool,
-    control_fd: int | None,
-    output_socket: str | None,
-    parent_pid: int | None,
-) -> None:
+def server(**kwargs: Any) -> None:
     """Serve run/debug/eval over HTTP, uipath-ipc (--ipc-pipe alone), or both."""
-    from . import _ensure_runtime_initialized
+    options = _ServerOptions(**kwargs)
+    if options.runtime_version:
+        os.environ[RUNTIME_VERSION_ENV] = options.runtime_version
+    if options.as_json and not options.check_preload:
+        raise click.UsageError("--json needs --check-preload")
+    if options.check_preload:
+        _validate_check_options(options)
+        click.get_current_context().exit(_run_preload_check(options.as_json))
+    if options.fork_template:
+        _start_template(options)
+    elif options.worker:
+        _start_worker(options)
+    elif _use_supervisor(options):
+        assert options.ipc_pipe is not None
+        _run_supervisor(options.ipc_pipe, options.max_jobs, options.spares)
+    else:
+        _start_server(options)
 
-    if runtime_version:
-        os.environ[RUNTIME_VERSION_ENV] = runtime_version
-    switched_on_by_flag = (
-        supervisor
-        and click.get_current_context().get_parameter_source("supervisor")
-        == ParameterSource.COMMANDLINE
-    )
-    http_options_given = [
-        name
-        for name, given in (
-            ("--client-socket", client_socket is not None),
-            ("--server-socket", server_socket is not None),
-            ("--port", port is not None),
-            ("--tcp", tcp),
+
+def _validate_check_options(options: _ServerOptions) -> None:
+    for name, given in (
+        ("--supervisor", options.explicit_supervisor),
+        ("--worker", options.worker),
+        ("--fork-template", options.fork_template),
+        ("--ipc-pipe", options.ipc_pipe is not None),
+        ("--max-jobs", options.max_jobs is not None),
+        ("--spares", options.spares is not None),
+        ("--control-fd", options.control_fd is not None),
+        ("--output-socket", options.output_socket is not None),
+        ("--parent-pid", options.parent_pid is not None),
+    ):
+        if given:
+            raise click.UsageError(f"--check-preload cannot be combined with {name}")
+    if http_options := options.http_options:
+        raise click.UsageError(
+            f"--check-preload cannot be combined with {http_options[0]}"
         )
-        if given
-    ]
-    http_option_given = bool(http_options_given)
-    if fork_template:
-        if control_fd is None:
-            raise click.UsageError("--fork-template needs --control-fd")
-        if worker:
-            raise click.UsageError("--fork-template cannot be combined with --worker")
-        if switched_on_by_flag:
-            raise click.UsageError(
-                "--fork-template cannot be combined with --supervisor"
-            )
-        if http_option_given:
-            raise click.UsageError(
-                "--fork-template serves no HTTP: drop --client-socket, "
-                "--server-socket, --port and --tcp"
-            )
-        if not _fork_template_supported():
-            raise click.UsageError("--fork-template is supported on Linux only")
-        from ._supervisor._template import run_template
 
-        run_template(control_fd, output_socket, parent_pid)
-        return
-    if worker:
-        if switched_on_by_flag:
-            raise click.UsageError("--worker cannot be combined with --supervisor")
-        if not ipc_pipe:
-            raise click.UsageError("--worker needs --ipc-pipe")
-        if http_option_given:
-            raise click.UsageError(
-                "--worker serves only the pipe: drop --client-socket, "
-                "--server-socket, --port and --tcp"
-            )
-        from ._supervisor._worker import run_worker, watch_parent_during_preload
 
-        with watch_parent_during_preload(parent_pid):
-            _ensure_runtime_initialized()
-            preload_modules()
-        run_worker(ipc_pipe, parent_pid=parent_pid)
-        return
-    if supervisor:
-        reason = None
-        if not ipc_pipe:
-            reason = "--supervisor needs --ipc-pipe"
-        elif http_option_given:
-            reason = "--supervisor serves the IPC channel only"
-        if reason is not None and switched_on_by_flag:
-            if http_option_given:
-                reason = f"{reason}; drop {', '.join(http_options_given)}"
-            raise click.UsageError(reason)
-        if reason is not None:
-            console.warning(
-                f"{SUPERVISOR_ENV} is set but {reason[len('--supervisor ') :]}; "
-                "running the server without the supervisor"
-            )
-            supervisor = False
-    if supervisor:
-        assert ipc_pipe is not None
-        _run_supervisor(ipc_pipe, max_jobs, spares)
-        return
-    if max_jobs is not None or spares is not None:
+def _start_template(options: _ServerOptions) -> None:
+    if options.control_fd is None:
+        raise click.UsageError("--fork-template needs --control-fd")
+    if options.worker:
+        raise click.UsageError("--fork-template cannot be combined with --worker")
+    if options.explicit_supervisor:
+        raise click.UsageError("--fork-template cannot be combined with --supervisor")
+    if options.http_options:
+        raise click.UsageError(
+            "--fork-template serves no HTTP: drop --client-socket, "
+            "--server-socket, --port and --tcp"
+        )
+    if not _fork_template_supported():
+        raise click.UsageError("--fork-template is supported on Linux only")
+    from ._supervisor._template import run_template
+
+    run_template(options.control_fd, options.output_socket, options.parent_pid)
+
+
+def _start_worker(options: _ServerOptions) -> None:
+    if options.explicit_supervisor:
+        raise click.UsageError("--worker cannot be combined with --supervisor")
+    if not options.ipc_pipe:
+        raise click.UsageError("--worker needs --ipc-pipe")
+    if options.http_options:
+        raise click.UsageError(
+            "--worker serves only the pipe: drop --client-socket, "
+            "--server-socket, --port and --tcp"
+        )
+    from . import _ensure_runtime_initialized
+    from ._supervisor._worker import run_worker, watch_parent_during_preload
+
+    with watch_parent_during_preload(options.parent_pid):
+        _ensure_runtime_initialized()
+        preload_modules()
+    run_worker(options.ipc_pipe, parent_pid=options.parent_pid)
+
+
+def _use_supervisor(options: _ServerOptions) -> bool:
+    if not options.supervisor:
+        return False
+    http_options = options.http_options
+    if not options.ipc_pipe:
+        reason = "needs --ipc-pipe"
+    elif http_options:
+        reason = "serves the IPC channel only"
+    else:
+        return True
+    if options.explicit_supervisor:
+        if http_options:
+            reason = f"{reason}; drop {', '.join(http_options)}"
+        raise click.UsageError(f"--supervisor {reason}")
+    console.warning(
+        f"{SUPERVISOR_ENV} is set but {reason}; "
+        "running the server without the supervisor"
+    )
+    return False
+
+
+def _start_server(options: _ServerOptions) -> None:
+    if options.max_jobs is not None or options.spares is not None:
         console.warning(
             "--max-jobs and --spares are ignored without --supervisor; "
             "running the server without the supervisor"
         )
+    from . import _ensure_runtime_initialized
     from ._telemetry import track_command
 
     _ensure_runtime_initialized()
     track_command("server")(_preload_and_run)(
-        client_socket, server_socket, ipc_pipe, port, tcp
+        options.client_socket,
+        options.server_socket,
+        options.ipc_pipe,
+        options.port,
+        options.tcp,
     )
+
+
+def _run_preload_check(as_json: bool) -> int:
+    from ._supervisor._preload_check import (
+        PreloadCheckError,
+        check_preload,
+        format_report,
+    )
+
+    try:
+        report = check_preload()
+    except PreloadCheckError as error:
+        click.echo(f"Error: {error}", err=True)
+        return 2
+    click.echo(
+        json.dumps(dataclasses.asdict(report)) if as_json else format_report(report)
+    )
+    return 0 if report.fork_safe or not report.supported else 1
 
 
 def _fork_template_supported() -> bool:
