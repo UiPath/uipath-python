@@ -57,14 +57,19 @@ def host_token(n: int) -> str:
 
 @dataclass
 class FakeJobTokenHost:
-    """A job's host: answers its n-th token request with ``host_token(n)``, or with ``answer(scopes)`` when set, and records the scopes."""
+    """A job's host: answers its n-th token request with ``host_token(n)``, or with ``answer(scopes)`` when set, and records the scopes; leaves requests pending when ``silent``."""
 
     answer: Callable[[str | None], str] | None = None
+    silent: bool = False
     requests: list[str | None] = field(default_factory=list)
+    pending: list["Future[str]"] = field(default_factory=list)
 
     def request(self, scopes: str | None) -> "Future[str]":
         self.requests.append(scopes)
         future: Future[str] = Future()
+        if self.silent:
+            self.pending.append(future)
+            return future
         try:
             n = len(self.requests)
             future.set_result(self.answer(scopes) if self.answer else host_token(n))
@@ -82,6 +87,8 @@ def job_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost
     host = FakeJobTokenHost()
     uninstall = _job_access_token.install_job_access_token(host.request)
     yield host
+    for future in host.pending:
+        future.cancel()
     uninstall()
 
 

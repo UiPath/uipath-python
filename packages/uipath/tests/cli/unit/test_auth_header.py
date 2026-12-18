@@ -1,8 +1,11 @@
+import time
 from typing import Any
 
+import pytest
 from socketio import AsyncClient  # type: ignore[import-untyped]
 
 from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
+from uipath._cli._utils import _auth_header
 from uipath._cli._utils._auth_header import bearer_header, headers_on_connect
 
 
@@ -73,3 +76,22 @@ async def test_headers_on_connect_keep_the_last_answer_while_the_host_fails(
     reconnect = await _sent_on_connect(on_connect)
 
     assert first == reconnect == {"Authorization": f"Bearer {host_token(1)}"}
+
+
+def _answers_late(scopes: str | None) -> str:
+    time.sleep(0.3)
+    return "late-token"
+
+
+async def test_headers_on_connect_wait_for_a_slow_host_only_after_the_first_connect(
+    monkeypatch: pytest.MonkeyPatch, job_token_host: FakeJobTokenHost
+) -> None:
+    monkeypatch.setattr(_auth_header, "_FIRST_LOOKUP_S", 0.1)
+    job_token_host.answer = _answers_late
+    on_connect = headers_on_connect({"Authorization": f"Bearer {START_TOKEN}"})
+
+    first = await _sent_on_connect(on_connect)
+    reconnect = await _sent_on_connect(on_connect)
+
+    assert first == {"Authorization": f"Bearer {START_TOKEN}"}
+    assert reconnect == {"Authorization": "Bearer late-token"}
