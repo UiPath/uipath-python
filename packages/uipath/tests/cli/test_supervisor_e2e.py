@@ -689,6 +689,29 @@ async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime
 
 
 @pytest.mark.timeout(120)
+async def test_malformed_args_do_not_pin_the_supervisor(
+    project: Path, worker_model: str
+) -> None:
+    with running_supervisor(
+        max_jobs=1, spares=0, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            invalid = run_request(
+                project, job_key(156), "sleep", job=PythonJobSettings(tenantId="t1")
+            )
+            invalid.args = '"unclosed'
+            rejected = await client.proxy.RunJob(invalid)
+            valid = await client.proxy.RunJob(
+                run_request(
+                    project, job_key(157), "sleep", job=PythonJobSettings(tenantId="t2")
+                )
+            )
+    assert (rejected.exitCode, rejected.reason) == (1, "failed")
+    assert rejected.error and "args" in rejected.error
+    assert (valid.exitCode, valid.reason) == (0, "completed")
+
+
+@pytest.mark.timeout(120)
 async def test_worker_directory_refusal_does_not_pin_the_supervisor(
     project: Path, worker_model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

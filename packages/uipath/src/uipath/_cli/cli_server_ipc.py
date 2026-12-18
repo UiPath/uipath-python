@@ -94,7 +94,13 @@ class PythonRuntimeService(IPythonRuntimeServer):
         if cmd is None:
             return _job_result(1, f"Unknown command: {command_name}")
 
-        args = parse_args(request.args)
+        try:
+            args = parse_args(request.args)
+        except ValueError as exc:
+            detail = f"Invalid args: {exc}"
+            if self._report_start_failure:
+                return PythonServerRunJobResult(1, detail, WORKER_START_FAILED)
+            return _job_result(1, detail)
 
         console.info(
             f"Running job {_run_id(request.jobKey, request.resumeVersion)}: {command_name} {args}"
@@ -194,8 +200,12 @@ class PythonRuntimeService(IPythonRuntimeServer):
             if handler is not None:
                 await handler.aflush_pending()
 
-        if self._report_start_failure and not started and result["ExitCode"] == 1:
-            return PythonServerRunJobResult(1, result["Error"], WORKER_START_FAILED)
+        if self._report_start_failure and not started:
+            # A stop can win before the execution lock is acquired. Keep its
+            # exit code so the supervisor can restore the public stopped result.
+            return PythonServerRunJobResult(
+                result["ExitCode"], result["Error"], WORKER_START_FAILED
+            )
         return _job_result(
             result["ExitCode"], result["Error"], stopped=bool(result.get("Stopped"))
         )

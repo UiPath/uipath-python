@@ -206,7 +206,7 @@ class SupervisorService(IPythonRuntimeServer):
         if refusal is not None:
             logger.warning(
                 "Refused job %s: %s",
-                run_id(request.jobKey, request.resumeVersion),
+                _display_name(request),
                 refusal.reason,
             )
             return refusal
@@ -376,6 +376,12 @@ class SupervisorService(IPythonRuntimeServer):
                 return PythonServerRunJobResult(
                     1, reported.error, JobEndReason.FAILED
                 ), False
+            if (
+                reported.reason == WORKER_START_FAILED
+                and reported.exitCode == EXIT_CODE_STOPPED
+            ):
+                job.refused_before_start = True
+                return _stopped(), False
             reason = reported.reason or reason_for_exit_code(
                 reported.exitCode, stopped=None
             )
