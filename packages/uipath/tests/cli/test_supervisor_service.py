@@ -4,7 +4,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -1761,6 +1761,7 @@ async def test_timed_out_probes_hold_their_read_slots_until_the_os_read_returns(
     source: FakeSource, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SupervisorService(source, max_jobs=1)
+    worker = Worker("w", "pipe", FakeTree())
     monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.1)
     gate = threading.Event()
     entered: list[int] = []
@@ -1772,16 +1773,62 @@ async def test_timed_out_probes_hold_their_read_slots_until_the_os_read_returns(
     try:
         for _ in range(2):
             with pytest.raises(TimeoutError):
-                await service._read_processes(read)
+                await service._read_processes(worker, read)
         with pytest.raises(TimeoutError, match="still busy"):
-            await service._read_processes(read)
+            await service._read_processes(Worker("other", "pipe2", FakeTree()), read)
         assert len(entered) == 2
     finally:
         gate.set()
 
     await until(lambda: service._read_slots.acquire(blocking=False), WAIT)
     service._read_slots.release()
-    assert await service._read_processes(lambda: 42) == 42
+    assert await service._read_processes(worker, lambda: 42) == 42
+
+
+async def test_stalled_reads_leave_capacity_for_a_neighbours_memory_limit(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_service, "_TREE_READ_TIMEOUT_SECONDS", 0.05)
+    source.single_use = True
+    pids = iter([1, 2])
+    source.make_tree = lambda: FakeTree(pid=next(pids))
+    gate = threading.Event()
+    stalled: list[int] = []
+
+    def probe(members: Iterable[int]) -> int:
+        if list(members) == [1]:
+            stalled.append(threading.get_ident())
+            gate.wait(WAIT)
+            return 0
+        return 300 * MIB
+
+    service = SupervisorService(
+        source, max_jobs=2, memory=probe, memory_poll_seconds=0.01
+    )
+    # Observe enough polling attempts to exhaust the entire service if every
+    # timeout started another OS read. Keep all the old reads blocked.
+    read = service._read_processes
+    attempts = 0
+
+    async def count_attempts(*args: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        return await read(*args)
+
+    monkeypatch.setattr(service, "_read_processes", count_attempts)
+    try:
+        first, worker = await start_request(service, source, limited(256, "a"))
+        await until(lambda: attempts >= 5, WAIT)
+        second, _ = await start_request(service, source, limited(100, "b"))
+        await until(second.done, 2)
+        assert (await second).reason == "memory_limit"
+        assert len(stalled) == 2
+        assert not first.done()
+        worker.proxy.finish()
+        assert (await outcome(first)).reason == "completed"
+    finally:
+        gate.set()
+        await service.aclose()
 
 
 async def test_sampling_recovers_while_an_earlier_read_is_still_stalled(

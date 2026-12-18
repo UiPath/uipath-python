@@ -37,7 +37,7 @@ from uipath._cli._server_contract import (
 from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
-from ._pool import Worker
+from ._pool import PROCESS_READS_PER_WORKER, Worker
 from ._process_tree import forget_process_scan
 from ._resources import MEMORY_POLL_SECONDS
 
@@ -164,7 +164,9 @@ class SupervisorService(IPythonRuntimeServer):
         self._memory_poll_seconds = memory_poll_seconds
         # A timed-out OS read cannot be cancelled. Allow one spare read per
         # job slot, with a hard cap even when every subsequent read stalls.
-        self._read_slots = threading.BoundedSemaphore(2 * max_jobs)
+        self._read_slots = threading.BoundedSemaphore(
+            PROCESS_READS_PER_WORKER * max_jobs
+        )
         self._admission = (
             admission if admission is not None else Admission(runtime_version())
         )
@@ -425,12 +427,17 @@ class SupervisorService(IPythonRuntimeServer):
                     )
         return await self._outcome(job, worker, call, name)
 
-    async def _read_processes(self, read: Callable[[], _Read]) -> _Read:
+    async def _read_processes(self, worker: Worker, read: Callable[[], _Read]) -> _Read:
         # The default executor joins all its threads at process exit. Do not
         # put an uninterruptible process read on the supervisor shutdown path.
         slots = self._read_slots
         if not slots.acquire(blocking=False):
             raise TimeoutError("All process readers are still busy")
+        # Permit a retry after one timeout, without letting a single worker
+        # fill the service-wide budget. Both slots belong to the OS read.
+        if not worker.read_slots.acquire(blocking=False):
+            slots.release()
+            raise TimeoutError("This worker's process readers are still busy")
         result: Future[_Read] = Future()
 
         def run() -> None:
@@ -441,6 +448,7 @@ class SupervisorService(IPythonRuntimeServer):
                     except BaseException as error:
                         result.set_exception(error)
             finally:
+                worker.read_slots.release()
                 slots.release()
 
         try:
@@ -448,6 +456,7 @@ class SupervisorService(IPythonRuntimeServer):
                 target=run, name="uipath-process-read", daemon=True
             ).start()
         except BaseException:
+            worker.read_slots.release()
             slots.release()
             raise
         return await asyncio.wait_for(
@@ -463,7 +472,7 @@ class SupervisorService(IPythonRuntimeServer):
             return frozenset(worker.tree.pids())
 
         try:
-            pids = await self._read_processes(read)
+            pids = await self._read_processes(worker, read)
             return pids or None
         except Exception:
             logger.warning(
@@ -522,7 +531,7 @@ class SupervisorService(IPythonRuntimeServer):
         while not ended.is_set():
             next_poll = time.monotonic() + self._memory_poll_seconds
             try:
-                used = await self._read_processes(read)
+                used = await self._read_processes(worker, read)
             except Exception:
                 used = None
                 if not warned:
