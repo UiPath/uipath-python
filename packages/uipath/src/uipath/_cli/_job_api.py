@@ -388,7 +388,7 @@ def install_access_token_requests(
         )
         return asyncio.run_coroutine_threadsafe(callback.GetUserAccessToken(dto), loop)
 
-    return install_job_access_token(job_key, request)
+    return install_job_access_token(request)
 
 
 def _runs_on(loop: asyncio.AbstractEventLoop) -> bool:

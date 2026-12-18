@@ -80,7 +80,7 @@ def job_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHost
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
     monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
     host = FakeJobTokenHost()
-    uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
+    uninstall = _job_access_token.install_job_access_token(host.request)
     yield host
     uninstall()
 
@@ -92,7 +92,7 @@ def split_token_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeJobTokenHo
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", START_TOKEN)
     monkeypatch.setenv("UNATTENDED_USER_ACCESS_TOKEN", "unattended-token")
     host = FakeJobTokenHost()
-    uninstall = _job_access_token.install_job_access_token(JOB_KEY, host.request)
+    uninstall = _job_access_token.install_job_access_token(host.request)
     yield host
     uninstall()
 
