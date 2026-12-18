@@ -56,14 +56,17 @@ class HostError(Exception):
 
 @dataclass
 class FakeHost:
-    """A job's host: answers its n-th token request with ``host-token-n``, or with ``answer(scopes)`` when set; leaves requests pending when ``silent``."""
+    """A job's host: answers its n-th token request with ``host-token-n``, or with ``answer(scopes)`` when set; leaves requests pending when ``silent``; sends nothing when ``refuse``."""
 
     answer: Callable[[str | None], Any] | None = None
     silent: bool = False
+    refuse: bool = False
     requests: list[str | None] = field(default_factory=list)
     pending: list["Future[Any]"] = field(default_factory=list)
 
     def request(self, scopes: str | None) -> "Future[Any]":
+        if self.refuse:
+            raise RuntimeError("refused on the IPC thread")
         self.requests.append(scopes)
         future: Future[Any] = Future()
         if self.silent:
@@ -269,10 +272,6 @@ def _fail_once(ask: Ask, host: FakeHost) -> None:
     host.answer = None
 
 
-def _refuse(scopes: str | None) -> "Future[Any]":
-    raise RuntimeError("refused on the IPC thread")
-
-
 @dataclass
 class FakeClock:
     """Stands in for the ``time`` module the getter reads ``monotonic()`` from."""
@@ -327,15 +326,41 @@ class TestAPauseAfterAFailedRequest:
 
         assert host.requests == [None]
 
-    def test_a_refused_request_pauses_too(
-        self, ask: Ask, job_env: None, clock: FakeClock
+    def test_a_refused_request_does_not_start_one(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
     ) -> None:
-        install_job_access_token(_refuse)
+        host.refuse = True
         with pytest.raises(RuntimeError, match="IPC thread"):
             ask()
+        host.refuse = False
+
+        assert ask() == "host-token-1"
+
+    def test_a_request_refused_as_it_ends_leaves_the_next_call_to_ask(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(ask, host)
+        clock.now += 30
+        host.refuse = True
+        with pytest.raises(RuntimeError, match="IPC thread"):
+            ask()
+        host.refuse = False
+
+        assert ask() == "host-token-2"
+        assert host.requests == [None, None]
+
+    def test_a_refused_request_with_scopes_leaves_it_as_it_is(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(ask, host)
+        host.refuse = True
+        with pytest.raises(RuntimeError, match="IPC thread"):
+            ask("OR.Jobs")
+        host.refuse = False
 
         with pytest.raises(RuntimeError, match="raise for up to"):
             ask()
+        assert host.requests == [None]
 
     def test_calls_with_scopes_still_ask_and_leave_it_as_it_is(
         self, ask: Ask, host: FakeHost, clock: FakeClock

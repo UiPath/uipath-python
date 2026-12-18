@@ -56,7 +56,8 @@ def install_job_access_token(request: TokenRequest) -> Callable[[], None]:
     """Answer the job's token requests through ``request`` until the returned function is called.
 
     The job's key and starting tokens are the ones in the environment now. ``request``
-    returns at once, with a future that another thread settles.
+    returns at once, with a future that another thread settles, or raises when it
+    sends nothing.
     """
     global _source
     _source = _JobTokenSource(
@@ -105,10 +106,16 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
     if source is None or source.cannot_issue:
         return None
     default_scopes = wire_scopes is None
-    if default_scopes:
-        _take_turn(source)
+    ended_pause = _take_turn(source) if default_scopes else None
     try:
-        answer = _ask(source, wire_scopes)
+        future = source.request(wire_scopes)
+    except Exception:
+        # Nothing reached the host: leave the pause as this call found it.
+        if ended_pause is not None:
+            source.retry_at = ended_pause
+        raise
+    try:
+        answer = _answer(future)
     except Exception as e:
         if getattr(e, "type_name", None) in _HOST_CANNOT_ISSUE:
             source.cannot_issue = True
@@ -186,8 +193,7 @@ def _should_follow(token: str, from_job_environment: bool) -> bool:
     return from_job_environment or token in source.start_tokens
 
 
-def _ask(source: _JobTokenSource, wire_scopes: str | None) -> str:
-    future = source.request(wire_scopes)
+def _answer(future: "Future[Any]") -> str:
     try:
         answer = future.result(timeout=_REQUEST_TIMEOUT_S)
     except TimeoutError:
@@ -200,11 +206,11 @@ def _ask(source: _JobTokenSource, wire_scopes: str | None) -> str:
     return answer
 
 
-def _take_turn(source: _JobTokenSource) -> None:
+def _take_turn(source: _JobTokenSource) -> float | None:
     """Raise during a pause. Once it is over, this call asks and the others keep raising."""
     retry_at = source.retry_at
     if retry_at is None:
-        return
+        return None
     now = time.monotonic()
     if now < retry_at:
         raise RuntimeError(
@@ -213,6 +219,7 @@ def _take_turn(source: _JobTokenSource) -> None:
         )
     # Outlasts this call's request; its answer or failure sets the next state.
     source.retry_at = now + _REQUEST_TIMEOUT_S + _PAUSE_AFTER_FAILURE_S
+    return retry_at
 
 
 def _pause(source: _JobTokenSource, error: Exception) -> None:
