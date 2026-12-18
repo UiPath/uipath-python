@@ -892,7 +892,7 @@ class TestPooledSinks:
 
 
 class TestPooledTokenRefresh:
-    """Every job run over IPC with a real job key renews its token, unasked."""
+    """Every job run over IPC with a real job key asks the host for its token."""
 
     @staticmethod
     def _fake_run(events: list[Any]) -> Any:
@@ -918,17 +918,13 @@ class TestPooledTokenRefresh:
     def _spy_token_refresher(
         monkeypatch: pytest.MonkeyPatch, events: list[Any]
     ) -> None:
-        from uipath._cli import _job_token
+        from uipath._cli import _job_api
 
-        class _Refresher:
-            def stop(self) -> None:
-                events.append(("stop-token",))
-
-        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> _Refresher:
+        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> Any:
             events.append(("install-token", jid, rv, cb))
-            return _Refresher()
+            return lambda: events.append(("stop-token",))
 
-        monkeypatch.setattr(_job_token, "install_job_token_refresher", install)
+        monkeypatch.setattr(_job_api, "install_access_token_requests", install)
 
     def test_runjob_installs_the_refresher_inside_the_run_and_removes_it_after(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1017,6 +1013,59 @@ class TestPooledTokenRefresh:
             ("clear",),
             ("stop-token",),
         ]
+
+    @pytest.mark.parametrize(
+        "job_key_variable",
+        [{}, {"UIPATH_JOB_KEY": JOB_ID.upper()}],
+        ids=["none", "upper"],
+    )
+    def test_a_job_gets_its_token_from_the_host_whatever_its_job_key_variable(
+        self, monkeypatch: pytest.MonkeyPatch, job_key_variable: dict[str, str]
+    ) -> None:
+        from uipath.platform.common import get_access_token
+
+        environment = {"UIPATH_ACCESS_TOKEN": "start-token", **job_key_variable}
+        tokens: list[str] = []
+
+        @click.command()
+        def token_cmd() -> None:
+            tokens.append(get_access_token())
+
+        monkeypatch.setitem(_server_core.COMMANDS, "token", token_cmd)
+        asked: list[str] = []
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                asked.append(request.jobKey)
+                return "fresh"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> Any:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return await proxy.RunJob(
+                    cast(
+                        Any,
+                        {
+                            "jobKey": JOB_ID,
+                            "command": "token",
+                            "args": [],
+                            "environmentVariables": environment,
+                        },
+                    )
+                )
+            finally:
+                await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert result.error is None, result.error
+        assert (tokens, asked) == (["fresh"], [JOB_ID])
 
     @pytest.mark.parametrize(
         "job_key", ["", "job-9", "00000000-0000-0000-0000-000000000000"]

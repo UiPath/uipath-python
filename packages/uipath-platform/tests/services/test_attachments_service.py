@@ -1408,6 +1408,26 @@ class TestBlobTransfers:
         assert (tmp_path / "sync.md").read_bytes() == b"draft"
         assert (tmp_path / "async.md").read_bytes() == b"draft"
 
+    async def test_an_async_blob_uri_asks_the_jobs_host_off_the_event_loop(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        job_host: Any,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+    ) -> None:
+        key = uuid.UUID(blob_uri_response["Id"])
+        blob_uri_response["BlobFileAccess"]["RequiresAuth"] = True
+        httpx_mock.add_response(
+            url=f"{attachment_api}({key})", method="GET", json=blob_uri_response
+        )
+
+        info = await service.get_blob_file_access_uri_async(key=key)
+
+        assert info.headers["Authorization"] == "Bearer host-token-2"
+        assert len(job_host.asking_threads) == 2
+        assert threading.get_ident() not in job_host.asking_threads
+
     async def test_a_failed_blob_transfer_does_not_restore_a_local_copy(
         self,
         httpx_mock: HTTPXMock,

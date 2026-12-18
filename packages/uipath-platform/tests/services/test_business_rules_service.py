@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, Mock
@@ -2752,6 +2753,32 @@ class TestDownload:
 
         artefact_request = httpx_mock.get_requests()[1]
         assert artefact_request.headers["authorization"] == "Bearer secret"
+
+    async def test_an_async_download_asks_the_jobs_host_off_the_event_loop(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        job_host: Any,
+        rule_url: str,
+        tmp_path: Any,
+        base_url: str,
+    ) -> None:
+        platform_uri = f"{base_url}/artefacts/rule.uirule"
+        httpx_mock.add_response(
+            url=f"{rule_url}/download",
+            method="GET",
+            json=_download_link(requiresAuth=True, downloadUri=platform_uri),
+        )
+        httpx_mock.add_response(url=platform_uri, method="GET", content=b"PK-archive")
+
+        await service.download_async(
+            RULE_KEY, tmp_path / "rule.uirule", folder_key=FOLDER_KEY
+        )
+
+        artefact_request = httpx_mock.get_requests()[1]
+        assert artefact_request.headers["authorization"] == "Bearer host-token-2"
+        assert len(job_host.asking_threads) == 2
+        assert threading.get_ident() not in job_host.asking_threads
 
     @pytest.mark.parametrize("mode", MODES)
     async def test_a_link_that_requires_auth_off_the_platform_is_refused(
