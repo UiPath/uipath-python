@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import itertools
 import json
+import logging
 import os
 import re
 import signal
@@ -44,6 +45,34 @@ from uipath._cli._supervisor._linux_proc import (
 from uipath._cli._supervisor._process_tree import server_command
 
 T = TypeVar("T")
+
+_PIPE_CHECK_LOGGERS = (
+    "uipath._cli._supervisor._peers",
+    "uipath._cli._supervisor._app",
+)
+
+
+@pytest.fixture(autouse=True)
+def caplog_reaches_pipe_check_loggers(
+    caplog: pytest.LogCaptureFixture,
+) -> Iterator[None]:
+    """Give caplog the records of the pipe check's loggers whatever ran before.
+
+    The Click CLI leaves the ``uipath`` logger with ``propagate = False``, so
+    records of the loggers below it never reach the root handler caplog uses.
+    """
+    loggers = [logging.getLogger(name) for name in _PIPE_CHECK_LOGGERS]
+    saved = [logger.propagate for logger in loggers]
+    for logger in loggers:
+        logger.propagate = False
+        logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        for logger, propagate in zip(loggers, saved, strict=True):
+            logger.removeHandler(caplog.handler)
+            logger.propagate = propagate
+
 
 HEAVY = (
     "aiohttp",
@@ -413,6 +442,15 @@ async def connect(path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter
     return await asyncio.open_unix_connection(path)
 
 
+async def serve_unix(
+    handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    path: str,
+) -> asyncio.Server:
+    if sys.platform == "win32":
+        raise RuntimeError("Unix sockets are a Linux matter here")
+    return await asyncio.start_unix_server(handler, path)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def no_default_event_loop() -> None:
     # pytest-asyncio creates the main thread's default loop on demand when none was
@@ -504,6 +542,7 @@ class Input:
     count: int = 0
     path: str = ""
     pid: int = 0
+    method: str = ""
 
 
 async def sleep(input: Input) -> dict:
@@ -529,7 +568,141 @@ async def hold(input: Input) -> dict:
     return {"pid": os.getpid()}
 
 
+def call_pipe(pipe, method, seconds):
+    import threading
+
+    from uipath_ipc import IpcClient, NamedPipeClientTransport
+
+    from uipath._cli._server_contract import IPythonRuntimeServer
+
+    async def call():
+        client = IpcClient(transport=NamedPipeClientTransport(pipe))
+        try:
+            proxy = client.get_proxy(IPythonRuntimeServer)
+            await asyncio.wait_for(getattr(proxy, method)(), seconds)
+            return "answered"
+        except Exception as error:
+            return type(error).__name__
+        finally:
+            await client.aclose()
+
+    outcome = []
+    thread = threading.Thread(target=lambda: outcome.append(asyncio.run(call())))
+    thread.start()
+    thread.join()
+    return outcome[0]
+
+
+def reach(pipe):
+    import socket
+
+    path = os.path.join(os.environ.get("TMPDIR") or "/tmp", "CoreFxPipe_" + pipe)
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.connect(path)
+        return "connected"
+    except OSError as error:
+        return type(error).__name__
+    finally:
+        sock.close()
+
+
+def detach_and_call(pipe, method, seconds, path):
+    if os.fork() == 0:
+        os.setsid()
+        parent = os.getpid()
+        if os.fork() == 0:
+            deadline = time.monotonic() + 10
+            while os.getppid() == parent and time.monotonic() < deadline:
+                time.sleep(0.01)
+            adopted_by = os.getppid()
+            outcome = call_pipe(pipe, method, seconds)
+            with open(path + ".tmp", "w") as f:
+                json.dump({"outcome": outcome, "pid": os.getpid(), "parent": adopted_by}, f)
+            os.replace(path + ".tmp", path)
+        os._exit(0)
+    os._exit(0)
+
+
+def keep_socket(socket_path, result):
+    import socket
+
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(socket_path)
+    parent = os.getpid()
+    if os.fork() != 0:
+        os._exit(0)
+    while os.getppid() == parent:
+        time.sleep(0.01)
+    outcome = "silent"
+    sock.settimeout(5)
+    try:
+        sock.sendall(b"x")
+        outcome = "reply" if sock.recv(1) else "closed"
+    except ConnectionError:
+        outcome = "closed"
+    except OSError:
+        pass
+    with open(result + ".tmp", "w") as f:
+        f.write(outcome)
+    os.replace(result + ".tmp", result)
+
+
 def main(input: Input) -> dict:
+    if input.mode == "ipc_kept":
+        result = "kept-" + input.key + ".txt"
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import main; main.keep_socket(%r, %r)" % (input.path, result),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).wait()
+        deadline = time.time() + 30
+        while not os.path.exists(result):
+            if time.time() > deadline:
+                raise RuntimeError("the child never reported")
+            time.sleep(0.02)
+        with open(result) as f:
+            return {"outcome": f.read()}
+    if input.mode == "ipc":
+        reachable = reach(input.name)
+        outcome = call_pipe(input.name, input.method, input.seconds or 5)
+        return {"reachable": reachable, "outcome": outcome, "pid": os.getpid()}
+    if input.mode == "ipc_detached":
+        path = "detached-" + input.key + ".txt"
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import main; main.detach_and_call(%r, %r, %r, %r)"
+                % (input.name, input.method, input.seconds or 5, path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).wait()
+        deadline = time.time() + (input.seconds or 5) + 25
+        while not os.path.exists(path):
+            if time.time() > deadline:
+                raise RuntimeError("the detached process never answered")
+            time.sleep(0.02)
+        with open(path) as f:
+            return json.load(f)
+    if input.mode == "own_pipe":
+        with open("/proc/self/cmdline", "rb") as f:
+            words = f.read().decode().split(chr(0))
+        path = "pipe-" + input.key + ".txt"
+        with open(path + ".tmp", "w") as f:
+            f.write(words[words.index("--ipc-pipe") + 1])
+        os.replace(path + ".tmp", path)
+        deadline = time.time() + (input.seconds or 120)
+        while not os.path.exists("release-" + input.key):
+            if time.time() > deadline:
+                raise RuntimeError("the job was never released")
+            time.sleep(0.02)
+        return {"pid": os.getpid()}
     if input.mode == "barrier":
         open(os.path.join(input.directory, input.key), "w").close()
         logger.info("%s start pid=%s", input.key, os.getpid())
@@ -1032,6 +1205,20 @@ def descendants_of(pid: int) -> list[int]:
             if its_parent == parent and child not in found:
                 found.append(child)
                 frontier.append(child)
+    return found
+
+
+def zombie_children_of(pid: int) -> list[int]:
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = stat_fields(read_stat(int(entry.name)))
+        except OSError:
+            continue
+        if fields[0] == "Z" and int(fields[1]) == pid:
+            found.append(int(entry.name))
     return found
 
 

@@ -2,6 +2,7 @@ import ast
 import asyncio
 import inspect
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 
 from tests.cli.utils.supervisor import (  # noqa: F401
+    caplog_reaches_pipe_check_loggers,
     fresh_server_state,
     no_default_event_loop,
     unique_pipe,
@@ -175,6 +177,67 @@ async def test_a_worker_told_its_real_parent_waits_to_be_attached(pipe: str) -> 
     assert not thread.is_alive()
 
 
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="peers are told apart on Linux"
+)
+
+
+@linux_only
+async def test_a_worker_serves_its_supervisor_only(pipe: str) -> None:
+    thread = _serve_in_background(pipe, supervisor_pid=os.getpid())
+
+    assert await with_proxy(pipe, lambda proxy: proxy.Register()) is True
+    await asyncio.to_thread(thread.join, 10)
+
+    assert not thread.is_alive()
+
+
+@linux_only
+async def test_a_worker_refuses_a_process_that_is_not_its_supervisor(
+    pipe: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="uipath._cli._supervisor._peers")
+    thread = _serve_in_background(
+        pipe, attach_timeout=4, supervisor_pid=os.getpid() + 1
+    )
+
+    with pytest.raises((TimeoutError, ConnectionError)):
+        await with_proxy(pipe, lambda proxy: proxy.Register(), 2.0)
+    await asyncio.to_thread(thread.join, 10)
+
+    assert not thread.is_alive()
+    refusals = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Refused a connection")
+    ]
+    assert refusals
+    assert refusals[0] == (
+        f"Refused a connection from process {os.getpid()}: "
+        "only the supervisor may use a worker's pipe"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="peers are not checked here")
+async def test_a_worker_serves_any_process_where_peers_are_not_checked(
+    pipe: str,
+) -> None:
+    thread = _serve_in_background(pipe, supervisor_pid=os.getpid() + 1)
+
+    assert await with_proxy(pipe, lambda proxy: proxy.Register()) is True
+    await asyncio.to_thread(thread.join, 10)
+
+    assert not thread.is_alive()
+
+
+def test_only_the_supervisor_is_let_into_a_workers_pipe() -> None:
+    refusal = _worker._worker_pipe_rule(4242)
+
+    assert refusal(4242) is None
+    assert refusal(4243) is not None
+    assert refusal(None) is not None
+
+
 @pytest.mark.timeout(120)
 async def test_the_worker_command_exits_cleanly_when_the_supervisor_disconnects(
     pipe: str,
@@ -332,6 +395,22 @@ async def test_run_worker_passes_the_parent_pid_on(
     assert received["pipe_name"] == "p"
     assert received["parent_pid"] == 4242
     assert received["on_detach"] is _worker._exit_even_if_a_job_is_stuck
+
+
+@pytest.mark.parametrize("supervisor_pid", [4242, None])
+async def test_run_worker_passes_the_supervisor_pid_on(
+    monkeypatch: pytest.MonkeyPatch, supervisor_pid: int | None
+) -> None:
+    received: dict[str, Any] = {}
+
+    async def serve(pipe_name: str, **kwargs: Any) -> None:
+        received.update(kwargs)
+
+    monkeypatch.setattr(_worker, "serve_worker", serve)
+
+    await asyncio.to_thread(_worker.run_worker, "p", supervisor_pid=supervisor_pid)
+
+    assert received["supervisor_pid"] == supervisor_pid
 
 
 SERVING_SCRIPT = """

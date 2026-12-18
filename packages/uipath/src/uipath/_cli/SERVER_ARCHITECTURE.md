@@ -101,10 +101,9 @@ wrapper. Enabling the flag alone does not guarantee policy enforcement.
 domain socket elsewhere. The message limit is 30 MiB (`_MAX_MESSAGE_BYTES` in `_job_api.py`).
 A job call has no server-side execution deadline.
 
-A worker serves `uipath-worker-<supervisor pid>-<worker id>`. The supervisor is the intended
-client. The first call attaches the worker. At this layer, access depends on OS permissions
-and the worker accepts the first caller without verifying its identity. On Unix, `uipath-ipc`
-makes the socket file owner-only. Processes running as the same user share this boundary.
+A worker serves `uipath-worker-<supervisor pid>-<worker id>`. The first call attaches the
+worker. On Linux the worker accepts only its supervisor (see [Who may connect](#who-may-connect)).
+Other platforms rely on OS permissions. On Unix, `uipath-ipc` makes the socket file owner-only.
 `remove_stale_pipe` asks `uipath-ipc` for the socket path to clean up after worker exit.
 The separate Linux output socket has its own peer check (section 7).
 
@@ -188,7 +187,7 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.12` and advertises `typed-job`,
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.13` and advertises `typed-job`,
 `memory-limit`, `usage` and `file-confinement`. For a job that started on that runtime, the executor can send
 this `RunJob` payload with a 512 MiB limit after preparing the attempt directory.
 
@@ -203,7 +202,7 @@ this `RunJob` payload with a 512 MiB limit after preparing the attempt directory
     "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.12",
+    "runtimeVersion": "2.16.13",
     "memoryLimitMb": 512
   }
 }
@@ -390,6 +389,60 @@ This capability limits filesystem access. Network access, filesystem socket conn
 and already open descriptors need separate controls. On ABI 5 and later the worker withholds
 the device-control right on all path grants. ABI 6 and later also restrict signals
 and abstract Unix socket connections outside the worker's Landlock domain.
+
+### Who may connect
+
+**Linux supervisor startup requires child subreaper mode.** The supervisor asks the
+kernel to [adopt orphaned descendants](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
+before it creates a worker pool or opens the client pipe. If the kernel refuses, the
+command reports an error and exits. The executor should treat this as a startup failure.
+Inline operation and other platforms do not require this setting.
+
+Start the supervisor as a child of the executor. Give both processes the same PID
+namespace and mount `/proc` for it. Before starting the pool, the supervisor checks
+that [`NStgid`](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html) in
+`/proc/self/status` contains exactly its own PID. A list of IDs means the mount
+belongs to an ancestor namespace. Missing or inconsistent data stops startup so
+the supervisor never uses a socket PID to read an unrelated process. A supervisor
+running as PID 1 is the ancestor of other processes it starts in that namespace.
+File confinement alone does not determine who may connect to a Unix socket.
+
+- **Client pipe.** Linux records the [peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
+  when a connection is established. The supervisor accepts itself and clients it can
+  trace outside its process tree. It follows parent PIDs in `/proc`, retrying an
+  incomplete walk up to three times in total. The limit is 64 steps per walk. It closes
+  connections from descendants, peers without a usable PID and peers whose ancestry
+  cannot be determined. The client receives no RPC result on such a connection.
+- **Connection lifetime.** On Linux with `SO_PEERPIDFD` support, the checked pipes
+  ask the socket for a handle to the original connector after the PID check. They
+  [poll the handle](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) without
+  waiting and close it before dispatch. If the connector has exited or the check
+  fails, the connection is refused. Older systems keep the PID checks, which cannot
+  establish that a PID was never recycled. This check runs at admission only.
+- **Worker pipe.** Each supervised worker accepts only its supervisor's PID. A spawned
+  worker receives that PID through `--parent-pid`. A forked worker receives it from
+  the template. The check needs no `/proc` access in a confined worker.
+- **Output socket.** The output hub checks the forked worker's PID against the expected
+  worker ID before attaching its output (section 7). The three channels use the same
+  Linux peer credential reader.
+
+The supervisor scans for exited children every five seconds off the event loop. On the
+event loop it checks ownership immediately before collecting each exit status. It leaves
+the fork template and spawned workers to their normal asyncio waiters. For a known
+forked worker adopted after template loss, it checks ownership and start time, then
+ends the original group before collecting its leader. While the template owns a worker,
+the supervisor targets the worker with a PID file descriptor or asks the template
+to stop the matching child. The template cleans up the group before reaping. Processes
+that leave the group and the loss of all cleanup owners require host supervision.
+
+The log limits
+refusals to one entry per reason per second and reports the suppressed count on the next
+entry for that reason.
+
+These checks distinguish processes by their relationship to the supervisor. They do
+not authenticate a particular external executor or replace OS permissions. A numeric PID
+can be reused between connection and lookup. Keep unrelated processes outside the
+server's OS account and namespace. Windows and macOS continue to use OS permissions.
 
 ## 5. A job from start to end in the supervised server
 
@@ -874,9 +927,10 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_supervisor/_worker.py` | Worker IPC service, attachment and shutdown. | |
 | `_supervisor/_preload_check.py` | Fork check, per-module measurements and report. | Imported only by `--check-preload`. |
 | `_supervisor/_process_tree.py` | Starting a process and ending its tree (process group, job object). | |
+| `_supervisor/_peers.py` | Ancestry, child adoption, reaping and checked transports. | Job-running code. |
 | `_supervisor/_linux_proc.py` | Reading a process's state and start time from `/proc` (Linux). | Anything from this package. |
 | `_supervisor/_resources.py` | Reading private memory. | |
-| `_supervisor/_peer_credentials.py` | Linux peer PID for the forked worker output socket. | |
+| `_supervisor/_peer_credentials.py` | Linux peer PID for the supervisor, workers and output socket. | |
 | `_supervisor/_output.py` | `OutputHub` labels console output and verifies output connections. | |
 
 Startup tests guard against importing `aiohttp`, `_server_core`, `cli_server_ipc`, `_telemetry`,
@@ -921,6 +975,7 @@ python -m pytest -o addopts= --no-cov -q -W error --tb=short @tests
 | `test_supervisor_cli.py`, `test_supervisor_service.py` | Options, mode selection and supervisor lifecycle with fake workers. |
 | `test_supervisor_pool.py`, `test_supervisor_spawn.py`, `test_supervisor_fork.py`, `test_supervisor_template.py`, `test_supervisor_worker.py` | Pool, process models and worker startup. |
 | `test_supervisor_preload_check.py` | Preload check, verdict and CLI reports. |
+| `test_supervisor_peers.py` | Linux peer identity, process ancestry, child adoption and transport checks. |
 | `test_supervisor_process_tree.py`, `test_supervisor_resources.py` | Process trees, memory reading. |
 | `test_supervisor_e2e.py` | A real supervisor with real workers, for each worker model. |
 

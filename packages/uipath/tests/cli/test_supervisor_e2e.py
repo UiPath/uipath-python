@@ -41,6 +41,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     until,
     worker_pids_of,
     write_module,
+    zombie_children_of,
 )
 from uipath._cli._server_confinement import MIN_LANDLOCK_ABI, landlock_abi
 from uipath._cli._server_contract import (
@@ -48,6 +49,7 @@ from uipath._cli._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from uipath._cli._supervisor._peers import _LOG_INTERVAL_SECONDS
 from uipath._cli._supervisor._resources import memory_supported
 
 on_linux = sys.platform == "linux"
@@ -69,6 +71,8 @@ logger = logging.getLogger("e2e-eval")
 @dataclass
 class Input:
     name: str
+    barrier: str
+    count: int
     seconds: float = 1.0
     cpu: float = 0.2
 
@@ -77,6 +81,13 @@ async def main(input: Input) -> dict:
     logger.info("%s start pid=%s", input.name, os.getpid())
     with open("pid-" + input.name + ".txt", "w") as f:
         f.write(str(os.getpid()))
+    with open(os.path.join(input.barrier, input.name), "w"):
+        pass
+    deadline = time.monotonic() + 60
+    while len(os.listdir(input.barrier)) < input.count:
+        if time.monotonic() > deadline:
+            raise RuntimeError("The evaluation jobs did not overlap")
+        await asyncio.sleep(0.05)
     busy_until = time.thread_time() + input.cpu
     while time.thread_time() < busy_until:
         pass
@@ -203,6 +214,29 @@ async def test_jobs_run_side_by_side(
         )
     )
     assert [r.reason for r in results] == ["completed"] * 4
+
+
+@default_model
+@pytest.mark.timeout(120)
+async def test_two_clients_receive_only_their_own_jobs_callbacks(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    first, second = job_key(15), job_key(16)
+    async with RecordingClient(supervisor.pipe_name) as other:
+        running = [
+            start_gated(client, folder, first),
+            start_gated(other, folder, second),
+        ]
+        try:
+            await until(lambda: first in client.logs and second in other.logs, 30)
+        finally:
+            for key in (first, second):
+                release_job(folder(key), key)
+            results = await asyncio.gather(*running)
+        assert [r.reason for r in results] == ["completed", "completed"]
+        for owner, key in ((client, first), (other, second)):
+            assert set(owner.logs) == {key}
+            assert set(owner.results) == {key}
 
 
 @default_model
@@ -366,7 +400,7 @@ async def test_a_dropped_client_never_leaves_two_workers_on_one_key(
         assert accepted is not None and accepted.reason == "completed"
 
 
-def make_eval_project(folder: Path, item: str) -> Path:
+def make_eval_project(folder: Path, item: str, barrier: Path, count: int) -> Path:
     (folder / "evaluations" / "eval-sets").mkdir(parents=True)
     (folder / "evaluations" / "evaluators").mkdir(parents=True)
     (folder / "main.py").write_text(EVAL_SCRIPT)
@@ -387,7 +421,11 @@ def make_eval_project(folder: Path, item: str) -> Path:
                     {
                         "id": item,
                         "name": item,
-                        "inputs": {"name": item, "seconds": 1.0, "cpu": 0.2},
+                        "inputs": {
+                            "name": item,
+                            "barrier": str(barrier),
+                            "count": count,
+                        },
                         "expectedOutput": {"result": item},
                         "evaluationCriterias": {"ExactMatchEvaluator": None},
                     }
@@ -430,10 +468,15 @@ def scores(result: Any) -> dict[str, float]:
 
 @pytest.mark.timeout(120)
 async def test_evaluation_jobs_run_side_by_side_in_their_own_folders(
-    supervisor: SupervisorProcess, client: RecordingClient, tmp_path: Path
+    supervisor: SupervisorProcess,
+    client: RecordingClient,
+    tmp_path: Path,
+    barrier: Path,
 ) -> None:
     items = [f"e{n}" for n in range(4)]
-    folders = [make_eval_project(tmp_path / item, item) for item in items]
+    folders = [
+        make_eval_project(tmp_path / item, item, barrier, len(items)) for item in items
+    ]
     keys = [job_key(81 + n) for n in range(4)]
     results = await asyncio.gather(
         *(
@@ -1117,13 +1160,25 @@ async def test_a_forked_worker_runs_the_job_inside_the_scope_from_a_worker_only_
 
 @linux_only
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("without_pidfd", [False, True])
 async def test_force_stop_with_a_stalled_template_preserves_the_other_worker(
-    folder: Folders,
+    folder: Folders, tmp_path: Path, without_pidfd: bool
 ) -> None:
     if sys.platform != "linux":
         pytest.skip("requires Linux signals")
+    env = dict(FORK_ENV)
+    if without_pidfd:
+        # Force the supervisor to ask the stalled template to stop its child.
+        hooks = tmp_path / "hooks"
+        hooks.mkdir()
+        (hooks / "sitecustomize.py").write_text(
+            "import signal\n"
+            "if hasattr(signal, 'pidfd_send_signal'):\n"
+            "    del signal.pidfd_send_signal\n"
+        )
+        env["PYTHONPATH"] = python_path_with(hooks)
     blocked, neighbour, followup = (job_key(i) for i in (262, 263, 264))
-    with running_supervisor(max_jobs=2, spares=0, env=FORK_ENV) as own:
+    with running_supervisor(max_jobs=2, spares=0, env=env) as own:
         async with RecordingClient(own.pipe_name) as client:
             target = asyncio.ensure_future(
                 client.proxy.RunJob(run_request(folder(blocked), blocked, "block"))
@@ -1181,6 +1236,33 @@ async def test_jobs_keep_running_after_the_template_is_killed(
     assert ready[0] == first_template
     assert ready[1] != first_template
     assert info.workerModel == "fork"
+
+
+@linux_only
+@pytest.mark.timeout(120)
+async def test_supervisor_cleans_up_a_worker_group_after_both_leaders_exit(
+    project: Path,
+) -> None:
+    key = job_key(254)
+    pids: dict[str, int] = {}
+    try:
+        with running_supervisor(max_jobs=1, spares=0, env=FORK_ENV) as own:
+            async with RecordingClient(own.pipe_name) as client:
+                running = asyncio.ensure_future(
+                    client.proxy.RunJob(run_request(project, key, "block"))
+                )
+                pids = await read_pids(project, key)
+                (template,) = template_pids(own)
+                kill_process(template)
+                assert await gone(template, 10)
+                assert pid_alive(pids["child"])
+                kill_process(pids["worker"])
+                result = await asyncio.wait_for(running, 30)
+                assert result.reason == "crashed"
+                assert await gone(pids["child"], 10)
+    finally:
+        if pids and pid_alive(pids["child"]):
+            kill_process(pids["child"])
 
 
 @linux_only
@@ -1741,6 +1823,157 @@ async def test_a_confined_job_is_stopped_by_force_and_the_server_goes_on(
     assert await gone(pids["worker"], 10)
     assert await gone(pids["child"], 10)
     assert next_result.reason == "completed"
+
+
+on_linux_only = pytest.mark.skipif(not on_linux, reason="peers are told apart on Linux")
+REFUSED = "Refused a connection from process"
+INSIDE = "it runs inside this server"
+CLOSED_BY_THE_SERVER = ("ConnectionError", "ConnectionResetError")
+
+
+def refusals(supervisor: SupervisorProcess, reason: str = "") -> int:
+    return sum(
+        1
+        for line in supervisor.output().splitlines()
+        if REFUSED in line and line.endswith(reason)
+    )
+
+
+async def let_the_refusal_log_interval_pass() -> None:
+    await asyncio.sleep(_LOG_INTERVAL_SECONDS)
+
+
+def refused_process_line(pid: int, reason: str) -> "re.Pattern[str]":
+    return re.compile(
+        rf"{REFUSED} {pid}( \(\d+ refusals since the last line were not logged\))?: "
+        rf"{re.escape(reason)}$",
+        re.MULTILINE,
+    )
+
+
+@on_linux_only
+@pytest.mark.timeout(120)
+async def test_a_job_cannot_use_the_supervisors_pipe(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    await let_the_refusal_log_interval_pass()
+    result, outputs = await run_in(
+        client,
+        folder("own"),
+        801,
+        "ipc",
+        None,
+        name=supervisor.pipe_name,
+        method="GetServerInfo",
+    )
+
+    assert result.reason == "completed"
+    assert outputs["reachable"] == "connected"
+    assert outputs["outcome"] in CLOSED_BY_THE_SERVER
+    await until(
+        lambda: bool(
+            refused_process_line(outputs["pid"], INSIDE).search(supervisor.output())
+        ),
+        15,
+        "the supervisor did not log the refusal",
+    )
+    after, _ = await run_in(client, folder("own"), 802, "sleep", None, seconds=0.1)
+    assert after.reason == "completed"
+
+
+@on_linux_only
+@pytest.mark.timeout(120)
+async def test_a_process_a_job_detached_cannot_use_the_supervisors_pipe_and_leaves_no_zombie(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    await let_the_refusal_log_interval_pass()
+    before = refusals(supervisor, INSIDE)
+
+    result, outputs = await run_in(
+        client,
+        folder("detached"),
+        803,
+        "ipc_detached",
+        None,
+        name=supervisor.pipe_name,
+        method="GetServerInfo",
+    )
+
+    assert result.reason == "completed"
+    assert outputs["parent"] == supervisor.process.pid
+    assert outputs["outcome"] != "answered"
+    await until(
+        lambda: refusals(supervisor, INSIDE) > before,
+        15,
+        "the supervisor did not log the refusal of the detached process",
+    )
+    child = Path("/proc") / str(outputs["pid"])
+    await until(lambda: not child.exists(), 15, "the adopted child was never reaped")
+    await until(
+        lambda: not zombie_children_of(supervisor.process.pid),
+        15,
+        "the supervisor kept a zombie child",
+    )
+    after, _ = await run_in(client, folder("detached"), 804, "sleep", None, seconds=0.1)
+    assert after.reason == "completed"
+
+
+@on_linux_only
+@pytest.mark.timeout(120)
+async def test_a_socket_kept_by_a_child_of_an_ended_process_is_not_served(
+    supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
+) -> None:
+    socket_path = Path(os.environ.get("TMPDIR") or "/tmp") / (
+        f"CoreFxPipe_{supervisor.pipe_name}"
+    )
+
+    result, outputs = await run_in(
+        client, folder("kept"), 808, "ipc_kept", None, path=str(socket_path)
+    )
+
+    assert result.reason == "completed"
+    assert outputs["outcome"] == "closed"
+    after, _ = await run_in(client, folder("kept"), 809, "sleep", None, seconds=0.1)
+    assert after.reason == "completed"
+
+
+@on_linux_only
+@pytest.mark.timeout(180)
+async def test_a_job_cannot_use_the_pipe_of_another_workers_job(
+    folder: Folders,
+) -> None:
+    first, second, third = job_key(805), job_key(806), job_key(807)
+    with running_supervisor(
+        max_jobs=2, spares=2, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as connected:
+            holder = asyncio.ensure_future(
+                connected.proxy.RunJob(run_request(folder(first), first, "own_pipe"))
+            )
+            pipe_file = folder(first) / f"pipe-{first}.txt"
+            await until(pipe_file.exists, 60, "the first job never named its pipe")
+            worker_pipe = pipe_file.read_text()
+
+            result, outputs = await run_in(
+                connected,
+                folder(second),
+                806,
+                "ipc",
+                None,
+                name=worker_pipe,
+                method="Register",
+            )
+            assert result.reason == "completed"
+            assert outputs["reachable"] == "connected"
+            assert outputs["outcome"] in CLOSED_BY_THE_SERVER
+
+            release_job(folder(first), first)
+            # The holder's result travels over the pipe the other job was refused on.
+            assert (await holder).reason == "completed"
+            after = await connected.proxy.RunJob(
+                run_request(folder(third), third, "sleep", seconds=0.1)
+            )
+            assert after.reason == "completed"
 
 
 def worker_exit_codes(output: str) -> list[str]:
