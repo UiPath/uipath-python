@@ -882,6 +882,49 @@ class TestPack:
             with zipfile.ZipFile(nupkg_path, "r") as z:
                 assert "content/uv.lock" not in z.namelist()
 
+    @pytest.mark.parametrize(
+        "pack_options",
+        [
+            {"filesExcluded": ["uv.lock"]},
+            {"includeUvLock": False},
+        ],
+        ids=["filesExcluded", "includeUvLock-false"],
+    )
+    @pytest.mark.parametrize("local_lock", [False, True], ids=["clean", "with-lock"])
+    def test_pack_opt_out_applies_before_the_lock_is_generated(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+        pack_options: dict,
+        local_lock: bool,
+    ) -> None:
+        """An opt-out in uipath.json yields the same package with or without a local uv.lock."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("uipath.json", "w") as f:
+                json.dump(create_uipath_json(pack_options=pack_options), f)
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            with open("main.py", "w") as f:
+                f.write("def main(input): return input")
+            if local_lock:
+                with open("uv.lock", "w") as f:
+                    f.write("# local lock")
+            self._init_project(runner)
+
+            with patch("uipath._cli._utils._uv_helpers.run_uv_lock") as run_uv_lock:
+                result = runner.invoke(cli, ["pack", "./"], env={})
+
+            assert result.exit_code == 0, result.output
+            run_uv_lock.assert_not_called()
+            assert os.path.exists("uv.lock") is local_lock
+
+            nupkg_path = (
+                f".uipath/{project_details.name}.{project_details.version}.nupkg"
+            )
+            with zipfile.ZipFile(nupkg_path, "r") as z:
+                assert "content/uv.lock" not in z.namelist()
+
     def test_files_excluded(
         self,
         runner: CliRunner,
