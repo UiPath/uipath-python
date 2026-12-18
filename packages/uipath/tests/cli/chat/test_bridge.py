@@ -905,6 +905,33 @@ class TestWaitForResumeEndToolCall:
         assert result["tool_call_id"] == "tc-100"
 
     @pytest.mark.anyio
+    async def test_end_tool_call_local_execution_unavailable_reaches_resume_value(
+        self,
+    ) -> None:
+        """A client endToolCall with localExecutionUnavailable is passed on as local_execution_unavailable."""
+        bridge = self._make_bridge()
+        await self._register(bridge, "tc-local")
+
+        event = self._make_end_event(
+            "tc-local",
+            output={"code": "LocalRobotUnavailable", "reason": "not installed"},
+        )
+        end = event["exchange"]["message"]["toolCall"]["endToolCall"]
+        end["isError"] = True
+        end["localExecutionUnavailable"] = True
+        await bridge._handle_conversation_event(event, "sid-1")
+
+        result = await bridge.wait_for_resume()
+
+        assert result["local_execution_unavailable"] is True
+        assert result["is_error"] is True
+        assert result["output"] == {
+            "code": "LocalRobotUnavailable",
+            "reason": "not installed",
+        }
+        assert result["tool_call_id"] == "tc-local"
+
+    @pytest.mark.anyio
     async def test_concurrent_tool_calls_all_early(self) -> None:
         """Multiple endToolCall responses arriving before any wait_for_resume are all preserved."""
         bridge = self._make_bridge()
