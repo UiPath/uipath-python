@@ -74,7 +74,7 @@ def server_command(
         env = {**(os.environ if env is None else env), **extra_environment}
         env["_UIPATH_SERVER_ENV_RESOLVED"] = "1"
     entry = _CLI_ENTRY
-    if "--worker" in server_args:
+    if "--worker" in server_args or "--fork-template" in server_args:
         # OutputHub reads UTF-8 from interpreter startup. Restore the original
         # environment before loading the CLI so jobs and their children inherit it.
         if env is None:
@@ -162,6 +162,7 @@ class SpawnedTree(ProcessTree, Protocol):
     """A process tree started by `spawn_tree`."""
 
     output: asyncio.StreamReader
+    exited: asyncio.Future[int]
 
 
 class _Protocol(asyncio.SubprocessProtocol):
@@ -195,10 +196,10 @@ class _BaseTree:
         self, transport: asyncio.SubprocessTransport, protocol: _Protocol
     ) -> None:
         self._transport = transport
-        self._protocol = protocol
+        self.exited = protocol.exited
         self.pid: int = transport.get_pid()
         self.output: asyncio.StreamReader = protocol.output
-        protocol.exited.add_done_callback(lambda _: self._on_exit())
+        self.exited.add_done_callback(lambda _: self._on_exit())
 
     def _on_exit(self) -> None:
         pass
@@ -208,9 +209,7 @@ class _BaseTree:
 
     async def wait(self, timeout: float) -> int | None:
         try:
-            code = await asyncio.wait_for(
-                asyncio.shield(self._protocol.exited), timeout
-            )
+            code = await asyncio.wait_for(asyncio.shield(self.exited), timeout)
         except asyncio.TimeoutError:
             return None
         return normalize_exit_code(code)
@@ -371,7 +370,9 @@ if sys.platform == "win32":  # pragma: no cover
         return OSError(f"could not {step}: {error}")
 
     async def spawn_tree(
-        command: list[str], env: dict[str, str] | None = None
+        command: list[str],
+        env: dict[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> SpawnedTree:
         """Start a process that is ended together with everything it starts.
 
@@ -381,13 +382,17 @@ if sys.platform == "win32":  # pragma: no cover
         Args:
             command: The command line.
             env: The environment, or None to inherit.
+            pass_fds: Descriptors the process inherits; Windows accepts none.
 
         Returns:
             The running tree; its `output` carries stdout and stderr merged.
 
         Raises:
+            ValueError: If `pass_fds` is not empty.
             OSError: If the process cannot be started or placed in its job.
         """
+        if pass_fds:
+            raise ValueError("pass_fds is not supported on Windows")
         transport, protocol = await asyncio.get_running_loop().subprocess_exec(
             _Protocol,
             *command,
@@ -433,13 +438,16 @@ else:
             self._release()
 
     async def spawn_tree(
-        command: list[str], env: dict[str, str] | None = None
+        command: list[str],
+        env: dict[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> SpawnedTree:
         """Start a process in its own session, ended together with its group.
 
         Args:
             command: The command line.
             env: The environment, or None to inherit.
+            pass_fds: Descriptors the process inherits.
 
         Returns:
             The running tree; its `output` carries stdout and stderr merged.
@@ -454,6 +462,7 @@ else:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
+            pass_fds=pass_fds,
             start_new_session=True,
         )
         return _PosixTree(transport, protocol)
