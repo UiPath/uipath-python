@@ -70,8 +70,9 @@ def server_command(
         executable = base
         env = dict(os.environ)
         env["__PYVENV_LAUNCHER__"] = sys.executable
-    if extra_environment:
+    if extra_environment is not None:
         env = {**(os.environ if env is None else env), **extra_environment}
+        env["_UIPATH_SERVER_ENV_RESOLVED"] = "1"
     entry = _CLI_ENTRY
     if "--worker" in server_args or "--fork-template" in server_args:
         # OutputHub reads UTF-8 from interpreter startup. Restore the original
