@@ -33,8 +33,11 @@ uipath server --supervisor --ipc-pipe example-runtime --max-jobs 4 --spares 2
    include the original `job.runtimeVersion`.
 3. If `RunJob` returns `busy`, back off or route the attempt elsewhere. A lost RPC response
    leaves the outcome unknown. Check the attempt before resubmitting to avoid running it twice.
-4. Use the final `RunJob` result to determine the outcome, even after `StopJob` succeeds.
-   Associate `usage` with the attempt. The supervisor PID is shared by every concurrent job.
+4. Check the final `RunJob` result even after `StopJob` succeeds. Associate `usage` with the
+   attempt. The supervisor PID is shared by every concurrent job.
+5. Before removing the attempt directory, read the configured job result file. A `completed`
+   call can leave a job suspended. Persist its resume triggers and collect any output arguments
+   referenced by `SetResult` while the files are available (section 5).
 
 Sections 3–6 cover the wire contract and job lifecycle. See section 7 for preload, section 8
 for memory accounting and section 9 for configuration.
@@ -87,7 +90,9 @@ worker logs a warning and continues the job without that scope.
 
 **Governance.** The SDK checks governance separately. After applying the job environment,
 `cli_run.py` and `cli_debug.py` call `resolve_governance()`. The feature flag
-`EnablePythonGovernanceChecker` controls the check.
+`EnablePythonGovernanceChecker` controls the check. If policy retrieval, policy compilation
+or evaluator setup fails, the worker logs a warning and runs the command without the governance
+wrapper. Enabling the flag alone does not guarantee policy enforcement.
 
 ## 3. Transports
 
@@ -162,7 +167,7 @@ are camelCase on the wire. `PROTOCOL_VERSION` is 2.
 | `args` | A single string, split with shell rules, or a list. |
 | `workingDirectory` | Directory the job runs in. |
 | `environmentVariables` | Variables added to the job's environment. |
-| `streamOutputOverIpc` | Sends the job's logs and result to the client over its `IPythonJobApi` callback. |
+| `streamOutputOverIpc` | Enables log and result callbacks through `IPythonJobApi`. A suspended run skips `SetResult` (section 5). |
 | `job` | `PythonJobSettings`, the typed description of the job. |
 | `userVariables` | Job variables applied after most typed settings, subject to the identity and governance rules in section 5. |
 
@@ -284,7 +289,7 @@ worker attaches, the pool reports no worker capabilities.
 
 | Reason | Exit code | Set by |
 |--------|-----------|--------|
-| `completed` | 0 | The job ended with code 0. |
+| `completed` | 0 | The command exited successfully. The job can still be suspended (section 5). |
 | `failed` | Job's nonzero code or 1 | The job or server failed, including malformed requests and duplicate attempts. |
 | `stopped` | 143 (`EXIT_CODE_STOPPED`) | A stop prevented dispatch or the worker cooperated with cancellation. |
 | `killed` | 143 | The supervisor terminated the worker on request or after a failed graceful stop. |
@@ -349,6 +354,10 @@ command starts, the supervisor releases only that attempt's reservation. For exa
 worker that cannot enter the requested directory reports a private start failure. The
 supervisor retires the worker and returns `failed` to the client.
 
+The supervisor also releases the reservation when a worker confirms that argument parsing
+failed or a cooperative stop took effect before the execution lock was acquired. The client
+receives `failed` or `stopped`, respectively. A stop after execution starts keeps the binding.
+
 On every other dispatched outcome, the supervisor binds the tenant for the server's lifetime
 before removing the reservation. This includes command errors, forced termination and lost
 replies. A later job from the same tenant can supply an organization missing from the binding.
@@ -365,7 +374,9 @@ Give each concurrent attempt a private writable working directory. Keep a shared
 read-only and make its entry points and project files available to the job. The Functions
 runtime looks up the project in the working directory. A separate `job.configPath` with its
 own `runtime.dir` keeps results, logs and state apart, but code can still write relative files.
-The supervisor does not reject duplicate directories. Set a private `TMPDIR` per job.
+The supervisor does not reject duplicate directories. Supply a private `TMPDIR` in the
+job's environment at dispatch. On POSIX, keep the launch-time `TMPDIR` shared so both
+ends of each IPC connection can locate the socket (section 9).
 
 ### Environment precedence
 
@@ -401,6 +412,17 @@ The supervisor relays `IPythonJobApi` callbacks to the current client. With
 `streamOutputOverIpc` enabled, a valid nonzero GUID is required before dispatch. Token renewal
 can also use the relay when streaming is off. A detached relay drops `SendLog`, returns false
 for `SetResult` and raises `RuntimeError` for `GetUserAccessToken`.
+
+Keep the following files accessible to the executor until it has collected the result.
+
+- **Job result.** For a run with a job ID, the runtime writes its status to the configured
+  result file (by default `__uipath/output.json`). A suspended run can return exit code 0
+  and `completed` from `RunJob` without calling `SetResult`. Check the file for
+  `"status": "suspended"` and persist `resume` or `resumeTriggers` before cleanup.
+  A missing callback alone cannot establish suspension because delivery can also fail.
+- **Output arguments.** For a streamed result, `SetResult` supplies `outputArgumentsFilePath`.
+  Read or copy the JSON at that path before removing the directory. The callback leaves
+  `outputArguments` unset. This separate file contains the output arguments only.
 
 Worker stdout and stderr go to the supervisor console. `OutputHub` labels lines by job, worker
 or template and preserves the label of a partial line across job changes. The queue holds at
@@ -500,9 +522,11 @@ checks at roughly one-second intervals. Once all outstanding exits are confirmed
 resumes unless the server is closing. This also covers a force stop during the final process
 scan and a worker terminated for exceeding its memory limit.
 
-**Client disconnect.** If the server's `RunJob` task is cancelled, the supervisor abandons
-any pending acquisition. For an assigned worker it detaches the relay, tries a graceful stop
-when applicable, then kills the worker, waits for exit and retires it. The attempt stays in
+**Client disconnect.** Once accepted, a graceful stop continues even if its `StopJob` caller
+disconnects. The worker's acknowledgement and job-scope teardown share one deadline.
+If the server's `RunJob` task is cancelled, the supervisor abandons any pending acquisition.
+For an assigned worker it detaches the relay and starts or joins the graceful stop when
+applicable. It then kills the worker, waits for exit and retires it. The attempt stays in
 the table during cleanup. Closing a client-side wait alone does not establish that the server
 received a cancellation.
 
@@ -572,7 +596,8 @@ A job completing after fallback to spawn would otherwise hide a fork regression.
    verification uses the same one-restart budget as a lost fork request.
 4. Both models attach through the private worker pipe. The supervisor calls `Register` and
    `GetServerInfo` with retries within a separate `WORKER_START_TIMEOUT_SECONDS` budget
-   (300 seconds). Only an attached worker can enter the ready pool.
+   (300 seconds). If a forked worker fails to attach because its template disappeared,
+   creation uses the same one-restart budget. Only an attached worker can enter the ready pool.
 
 ### Fallback
 
@@ -614,9 +639,10 @@ Exited processes count as zero. Unreadable processes are skipped, and an excepti
 probe logs one warning per job and sampling retries. If no reading is available, the sample
 contributes no peak. A persistently unreadable process can exceed its limit. A process read has
 a two-second deadline. Sampling can retry while the original OS read is still blocked.
-The supervisor allows up to twice the configured job count in simultaneous reads. Each
-outstanding read holds its place until it returns, including after a timeout. When all
-readers are occupied a sample is skipped. Reader threads do not hold up interpreter exit.
+Each worker can have at most two outstanding reads, so one stalled job cannot consume its
+neighbours' readers. The supervisor also limits total reads to twice the configured job count.
+Each read holds both slots until it returns, including after a timeout. When either limit is
+reached the sampler skips that poll. Reader threads do not hold up interpreter exit.
 
 Sampling can also miss short peaks, Linux descendants outside the group and memory shared
 only among members of the same job. A deployment requiring a hard per-job bound needs
@@ -652,7 +678,7 @@ The remaining settings use environment variables only.
 | `UIPATH_SERVER_WORKER_REUSE_LIMIT` | 1 | Maximum assignments per spawned worker. Minimum 1. Forked workers always get one. |
 | `UIPATH_SERVER_STOP_TIMEOUT_SECONDS` | 42 | Graceful stop deadline in seconds. Must be finite and positive. |
 | `UIPATH_SERVER_NOT_FORK_SAFE_MODULES` | none | Comma-separated exclusions for direct template preload. |
-| `UIPATH_SERVER_WORKER_ENV_<NAME>` | none | Pass the value as `<NAME>` in spawned workers and the fork template. |
+| `UIPATH_SERVER_WORKER_ENV_<NAME>` | none | Pass the value as `<NAME>` in spawned workers and the fork template. On POSIX, `TMPDIR` must match the supervisor's directory. |
 
 Invalid supervisor settings produce a usage error. An explicit `--supervisor` without an
 IPC pipe or with HTTP options also produces a usage error. If only the environment enables
@@ -664,16 +690,23 @@ The supervisor uses the internal options `--worker`, `--fork-template`, `--contr
 interpreter, with options that reproduce its flags, warning settings and `-X` options.
 The template defaults `OPENBLAS_NUM_THREADS` to 1 unless already set.
 
-The supervisor reads worker-only settings once at startup and removes the prefixed variables
-from its own environment. The unprefixed settings override inherited values in the children
-except for the runtime label, which always comes from the supervisor.
-Forked workers inherit them from the template. The supervisor ignores an empty suffix and
-logs setting names only. A job that sets a prefixed name later cannot change the launch
-environment.
+At startup the supervisor CLI loads the launch directory's `.env` with overrides enabled.
+It then collects worker-only settings, removes the prefixed names from its environment
+and logs names only. It ignores an empty suffix. Spawned workers and the fork template
+inherit the resolved environment with the unprefixed settings applied over it. They skip
+the second `.env` load. The supervisor passes its runtime label through `--runtime-version`,
+which takes precedence over worker settings. Forked workers inherit the template environment.
+Setting a prefixed name in a job cannot change the launch environment.
+
+On POSIX, set the shared IPC directory through `TMPDIR` on the supervisor.
+A different `UIPATH_SERVER_WORKER_ENV_TMPDIR` is a startup error. The supervisor uses its
+own spelling for equivalent paths. Section 5 covers temporary files created by the job.
 
 The pool starts at least one worker to discover capabilities, even with `--spares 0`.
-If the warmup worker exits before the pool reports ready, the pool replaces it.
-Once the initial workers are attached the supervisor starts serving and prints
+If the template reports that the first warmup fork failed, the supervisor retries it once.
+The pool replaces a worker lost between readiness checks. A creation failure, a failure to
+attach or a worker that fails its first liveness check can abort startup before the public
+pipe opens. Once the initial workers are ready the supervisor starts serving and prints
 `Supervisor listening on pipe '<name>' (<model> workers, up to <n> jobs at once)`.
 
 ## 10. Module map
