@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 import time
 import uuid
 from collections import deque
@@ -18,6 +19,7 @@ from ._process_tree import ProcessTree, remove_stale_pipe
 logger = logging.getLogger(__name__)
 
 WORKER_START_TIMEOUT_SECONDS = 300.0
+PROCESS_READS_PER_WORKER = 2
 RETIRE_GRACE_SECONDS = 10.0
 IDLE_WORKER_SECONDS = 60.0
 OUTPUT_DRAIN_SECONDS = 1.0
@@ -77,6 +79,13 @@ class Worker:
     single_use: bool = False
     ready_since: float = 0.0
     capabilities: frozenset[str] = frozenset()
+    # A slow probe can outlive an assignment, including across worker reuse.
+    read_slots: threading.BoundedSemaphore = field(
+        default_factory=lambda: threading.BoundedSemaphore(PROCESS_READS_PER_WORKER),
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
 
 class WorkerUnavailable(RuntimeError):
@@ -299,6 +308,9 @@ class WorkerPool:
                     self._give_back(waiter.result())
                 raise
         worker.jobs_run += 1
+        # A worker on its final assignment needs no before/after reuse checks.
+        if not self._factory.reusable or worker.jobs_run >= self._reuse_limit:
+            worker.single_use = True
         self._balance()
         return worker
 
@@ -310,14 +322,7 @@ class WorkerPool:
             clean: Whether the job left the worker fit for another job.
         """
         worker.relay.target = None
-        if (
-            clean
-            and not self._closed
-            and self._factory.reusable
-            and not worker.single_use
-            and worker.tree.alive()
-            and worker.jobs_run < self._reuse_limit
-        ):
+        if clean and not self._closed and not worker.single_use and worker.tree.alive():
             worker.label = f"worker {worker.worker_id}"
             self._offer(worker)
         else:

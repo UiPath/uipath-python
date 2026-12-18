@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -45,6 +46,7 @@ from uipath._cli._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from uipath._cli._supervisor._resources import memory_supported
 
 on_linux = sys.platform == "linux"
 
@@ -450,7 +452,10 @@ async def test_evaluation_jobs_run_side_by_side_in_their_own_folders(
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize(("reuse_limit", "expect_reuse"), [(None, False), ("2", True)])
+@pytest.mark.parametrize(
+    ("reuse_limit", "expect_reuse"),
+    [(None, False), ("2", sys.platform in ("linux", "win32"))],
+)
 async def test_spawn_reuse_is_opt_in_and_each_job_gets_a_clean_environment(
     project: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -956,7 +961,7 @@ async def test_a_terminated_supervisor_ends_its_jobs_and_workers(
 
 
 @pytest.mark.timeout(120)
-async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
+async def test_a_child_left_behind_by_a_finished_job_prevents_worker_reuse(
     project: Path, worker_model: str
 ) -> None:
     key = job_key(161)
@@ -965,12 +970,53 @@ async def test_a_child_left_behind_by_a_finished_job_ends_with_its_worker(
         spares=1,
         env={
             "UIPATH_SERVER_WORKER_MODEL": worker_model,
-            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "1",
+            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "2",
         },
     ) as own:
         async with RecordingClient(own.pipe_name) as client:
             result = await client.proxy.RunJob(
-                run_request(project, key, "block", seconds=1)
+                run_request(project, key, "block", seconds=0.2)
+            )
+            pids = await read_pids(project, key)
+            assert result.reason == "completed"
+            assert await gone(pids["child"], 20)
+            assert await gone(pids["worker"], 20)
+
+
+@pytest.mark.timeout(120)
+async def test_a_child_left_behind_by_a_finished_job_ends_with_the_default_reuse_limit(
+    project: Path, worker_model: str
+) -> None:
+    key = job_key(162)
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, key, "block", seconds=0.2)
+            )
+            pids = await read_pids(project, key)
+            assert result.reason == "completed"
+            assert await gone(pids["child"], 20)
+            assert await gone(pids["worker"], 20)
+
+
+@pytest.mark.timeout(120)
+async def test_a_child_started_just_before_its_job_ends_does_not_outlive_its_worker(
+    project: Path, worker_model: str
+) -> None:
+    key = job_key(163)
+    with running_supervisor(
+        max_jobs=1,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
+            "UIPATH_SERVER_WORKER_REUSE_LIMIT": "2",
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            result = await client.proxy.RunJob(
+                run_request(project, key, "block", seconds=0.01)
             )
             pids = await read_pids(project, key)
             assert result.reason == "completed"
@@ -1197,6 +1243,88 @@ async def test_an_unsafe_preload_makes_the_server_use_spares(
     assert template_pids(own) == []
 
 
+@pytest.mark.skipif(not memory_supported(), reason="memory is not measured here")
+@pytest.mark.timeout(120)
+async def test_a_job_over_its_memory_limit_is_ended_and_its_neighbour_finishes(
+    client: RecordingClient, folder: Folders
+) -> None:
+    baseline = await client.proxy.RunJob(
+        run_request(folder(job_key(171)), job_key(171), "sleep", seconds=0.2)
+    )
+    assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
+    start = baseline.usage.peakMemoryMb
+    a_key, b_key = job_key(172), job_key(173)
+    b_task = start_gated(client, folder, b_key)
+    await until(started(client, b_key), 30)
+    started_at = time.monotonic()
+    a_task = asyncio.ensure_future(
+        client.proxy.RunJob(
+            run_request(
+                folder(a_key),
+                a_key,
+                "alloc",
+                seconds=30,
+                mib=400,
+                job=PythonJobSettings(
+                    tenantId=SHARED_TENANT, memoryLimitMb=start + 200
+                ),
+            )
+        )
+    )
+    a = await a_task
+    a_elapsed = time.monotonic() - started_at
+    assert b_task.done() is False
+    release_job(folder(b_key), b_key)
+    b = await b_task
+    info = await client.proxy.GetServerInfo()
+    assert (a.exitCode, a.reason) == (137, "memory_limit")
+    assert b.reason == "completed"
+    assert b.usage is not None and b.usage.peakMemoryMb is not None
+    assert b.usage.peakMemoryMb > 0
+    assert a_elapsed < 20
+    assert a.usage is not None and a.usage.durationSeconds < 20
+    assert a.usage is not None and a.usage.peakMemoryMb is not None
+    assert a.usage.peakMemoryMb > start + 200
+    assert "memory-limit" in info.capabilities and "usage" in info.capabilities
+    assert info.runningJobs == 0
+
+
+@pytest.mark.skipif(not memory_supported(), reason="memory is not measured here")
+@pytest.mark.timeout(120)
+async def test_a_job_over_its_memory_limit_in_a_child_process_is_ended(
+    client: RecordingClient, folder: Folders
+) -> None:
+    baseline = await client.proxy.RunJob(
+        run_request(folder(job_key(174)), job_key(174), "sleep", seconds=0.2)
+    )
+    assert baseline.usage is not None and baseline.usage.peakMemoryMb is not None
+    start = baseline.usage.peakMemoryMb
+    key = job_key(175)
+    started_at = time.monotonic()
+    run = asyncio.ensure_future(
+        client.proxy.RunJob(
+            run_request(
+                folder(key),
+                key,
+                "alloc_child",
+                seconds=30,
+                mib=400,
+                job=PythonJobSettings(
+                    tenantId=SHARED_TENANT, memoryLimitMb=start + 200
+                ),
+            )
+        )
+    )
+    pids = await read_pids(folder(key), key)
+    result = await run
+    elapsed = time.monotonic() - started_at
+    assert (result.exitCode, result.reason) == (137, "memory_limit")
+    assert elapsed < 20
+    assert result.usage is not None and result.usage.peakMemoryMb is not None
+    assert result.usage.peakMemoryMb > start + 200
+    assert await gone(pids["child"], 10)
+
+
 @pytest.mark.timeout(120)
 async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neighbour(
     supervisor: SupervisorProcess, client: RecordingClient, folder: Folders
@@ -1218,6 +1346,54 @@ async def test_a_graceful_stop_ends_a_running_job_as_stopped_and_leaves_its_neig
     assert other.done() is False
     release_job(folder(neighbour), neighbour)
     assert (await other).reason == "completed"
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "win32"),
+    reason="requires /proc or Windows process enumeration",
+)
+@pytest.mark.timeout(120)
+async def test_ready_workers_killed_from_outside_do_not_stop_the_next_jobs(
+    folder: Folders, barrier: Path, worker_model: str
+) -> None:
+    keys = [job_key(191), job_key(192)]
+    with running_supervisor(
+        max_jobs=2, spares=2, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+
+        def ready_workers() -> list[int]:
+            if worker_model == "spawn":
+                return worker_pids_of(own.process.pid)
+            templates = template_pids(own)
+            return descendants_of(templates[0]) if templates else []
+
+        await until(lambda: len(ready_workers()) >= 2, 60)
+        victims = set(ready_workers())
+        for pid in victims:
+            with contextlib.suppress(OSError):
+                kill_process(pid)
+        await until(
+            lambda: not any(pid_alive(pid) for pid in victims),
+            30,
+            "the killed ready workers are still alive",
+        )
+
+        async with RecordingClient(own.pipe_name) as client:
+            results = await asyncio.gather(
+                *(
+                    client.proxy.RunJob(
+                        run_request(
+                            folder(key),
+                            key,
+                            "barrier",
+                            directory=str(barrier),
+                            count=2,
+                        )
+                    )
+                    for key in keys
+                )
+            )
+    assert [r.reason for r in results] == ["completed"] * 2
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")

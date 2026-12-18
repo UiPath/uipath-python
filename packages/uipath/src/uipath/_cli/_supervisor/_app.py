@@ -21,6 +21,7 @@ from ._config import SupervisorConfig
 from ._fork import ForkFactory, ForkFailed, TemplateGone, TemplateNotForkSafe
 from ._output import OutputHub
 from ._pool import Worker, WorkerFactory, WorkerPool
+from ._resources import memory_supported, private_bytes
 from ._service import SupervisorService
 from ._spawn import SpawnFactory
 
@@ -230,6 +231,7 @@ async def _serve(config: SupervisorConfig) -> None:
             config.max_jobs,
             stop_timeout=config.stop_timeout,
             admission=Admission(version),
+            memory=private_bytes if memory_supported() else None,
         )
         server = _new_pipe_server(config.pipe_name, service)
         try:

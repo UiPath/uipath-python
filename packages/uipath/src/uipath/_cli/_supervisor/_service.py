@@ -2,22 +2,28 @@
 
 import asyncio
 import logging
+import math
+import threading
 import time
 import uuid
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from uipath._cli._job_api import IPythonJobApi, is_wire_job_key
 from uipath._cli._server_admission import WORKER_START_FAILED, Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
+    EXIT_CODE_MEMORY_LIMIT,
     EXIT_CODE_STOPPED,
     PROTOCOL_VERSION,
     SERVER_COMMANDS,
     Capability,
     IPythonRuntimeServer,
     JobEndReason,
+    PythonJobUsage,
     PythonServerInfo,
     PythonServerRunJobResult,
     PythonServerRunRequest,
@@ -31,14 +37,19 @@ from uipath._cli._server_contract import (
 from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
-from ._pool import Worker
+from ._pool import PROCESS_READS_PER_WORKER, Worker
+from ._process_tree import forget_process_scan
+from ._resources import MEMORY_POLL_SECONDS
 
 logger = logging.getLogger(__name__)
 
 CRASH_EXIT_WAIT_SECONDS = 5.0
 _EXIT_RETRY_SECONDS = 1.0
+_TREE_READ_TIMEOUT_SECONDS = 2.0
 
 _JobKey = tuple[str, int | None]
+_MIB = 1024 * 1024
+_Read = TypeVar("_Read")
 
 
 class WorkerSource(Protocol):
@@ -93,6 +104,9 @@ class _Job:
     killed: bool = False
     exit_unconfirmed: bool = False
     released: bool = False
+    duration_seconds: float | None = None
+    peak_bytes: int | None = None
+    over_limit: str | None = None
     ending: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -129,6 +143,8 @@ class SupervisorService(IPythonRuntimeServer):
         stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS,
         kill_confirm: float = KILL_CONFIRM_SECONDS,
         admission: Admission | None = None,
+        memory: Callable[[Iterable[int]], int | None] | None = None,
+        memory_poll_seconds: float = MEMORY_POLL_SECONDS,
     ) -> None:
         """Create the service.
 
@@ -140,7 +156,17 @@ class SupervisorService(IPythonRuntimeServer):
                 and pausing admission. The job still holds its slot until exit.
             admission: The check applied to every request, by default an
                 ``Admission`` for this process's runtime version.
+            memory: Measures the private bytes of a set of processes; None means
+                memory is neither sampled nor limited.
+            memory_poll_seconds: Seconds between two samples of a running job.
         """
+        self._memory = memory
+        self._memory_poll_seconds = memory_poll_seconds
+        # A timed-out OS read cannot be cancelled. Allow one spare read per
+        # job slot, with a hard cap even when every subsequent read stalls.
+        self._read_slots = threading.BoundedSemaphore(
+            PROCESS_READS_PER_WORKER * max_jobs
+        )
         self._admission = (
             admission if admission is not None else Admission(runtime_version())
         )
@@ -175,6 +201,8 @@ class SupervisorService(IPythonRuntimeServer):
             Capability.CONCURRENT_JOBS,
             Capability.FORCE_STOP,
             Capability.TYPED_JOB,
+            *([Capability.MEMORY_LIMIT] if self._memory is not None else []),
+            Capability.USAGE,
         ]
         if Capability.JOB_SCOPE in self._source.worker_capabilities:
             capabilities.append(Capability.JOB_SCOPE)
@@ -247,7 +275,8 @@ class SupervisorService(IPythonRuntimeServer):
                     return acquired
                 return await self._run(job, acquired, name, message)
             except Exception as error:
-                return await self._fail_unexpectedly(job, name, error)
+                failure = await self._fail_unexpectedly(job, name, error)
+                return self._with_usage(job, failure)
         except asyncio.CancelledError:
             if job.worker is None:
                 self._finish(job, clean=True)
@@ -344,12 +373,20 @@ class SupervisorService(IPythonRuntimeServer):
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)
-        call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
-        job.call = call
-        # A detached client can leave a late exception on the worker RPC.
-        call.add_done_callback(_read_outcome)
-        await asyncio.wait({call})
-        result, clean = await self._outcome(job, worker, call, name)
+        before = None if worker.single_use else await self._read_tree(worker, name)
+        if job.killed:
+            await self._confirm_exit(job, worker, name)
+            self._finish(job, clean=False)
+            if job.exit_unconfirmed:
+                return _failed(f"Shutdown could not confirm worker exit for job {name}")
+            return _killed()
+        if job.stop_requested:
+            self._finish(job, clean=False)
+            return _stopped()
+        result, clean = await self._dispatch(job, worker, name)
+        if clean and not worker.single_use and not job.killed:
+            clean = not await self._left_processes(worker, before, name)
+        # A forced stop can also arrive during the final process scan.
         if job.killed:
             await self._confirm_exit(job, worker, name)
             if job.exit_unconfirmed:
@@ -357,7 +394,175 @@ class SupervisorService(IPythonRuntimeServer):
                     f"Shutdown could not confirm worker exit for job {name}"
                 )
         self._finish(job, clean=clean and not job.killed)
+        return self._with_usage(job, result)
+
+    async def _dispatch(
+        self, job: _Job, worker: Worker, name: str
+    ) -> tuple[PythonServerRunJobResult, bool]:
+        started_at = time.perf_counter()
+        call = asyncio.ensure_future(worker.proxy.RunJob(job.request))
+        job.call = call
+        # A detached client can leave a late exception on the worker RPC.
+        call.add_done_callback(_read_outcome)
+        sampling = asyncio.Event()
+        sampler = (
+            asyncio.ensure_future(self._sample(job, worker, name, call, sampling))
+            if self._memory is not None
+            else None
+        )
+        try:
+            await asyncio.wait({call})
+        finally:
+            job.duration_seconds = time.perf_counter() - started_at
+            sampling.set()
+            if sampler is not None:
+                try:
+                    # Keep an in-flight sample, but never let a stalled read hold a slot.
+                    await asyncio.wait_for(sampler, timeout=MEMORY_POLL_SECONDS)
+                except Exception:
+                    logger.warning(
+                        "Could not finish memory sampling for job %s",
+                        name,
+                        exc_info=True,
+                    )
+        return await self._outcome(job, worker, call, name)
+
+    async def _read_processes(self, worker: Worker, read: Callable[[], _Read]) -> _Read:
+        # The default executor joins all its threads at process exit. Do not
+        # put an uninterruptible process read on the supervisor shutdown path.
+        slots = self._read_slots
+        if not slots.acquire(blocking=False):
+            raise TimeoutError("All process readers are still busy")
+        # Permit a retry after one timeout, without letting a single worker
+        # fill the service-wide budget. Both slots belong to the OS read.
+        if not worker.read_slots.acquire(blocking=False):
+            slots.release()
+            raise TimeoutError("This worker's process readers are still busy")
+        result: Future[_Read] = Future()
+
+        def run() -> None:
+            try:
+                if result.set_running_or_notify_cancel():
+                    try:
+                        result.set_result(read())
+                    except BaseException as error:
+                        result.set_exception(error)
+            finally:
+                worker.read_slots.release()
+                slots.release()
+
+        try:
+            threading.Thread(
+                target=run, name="uipath-process-read", daemon=True
+            ).start()
+        except BaseException:
+            worker.read_slots.release()
+            slots.release()
+            raise
+        return await asyncio.wait_for(
+            asyncio.wrap_future(result), timeout=_TREE_READ_TIMEOUT_SECONDS
+        )
+
+    async def _read_tree(
+        self, worker: Worker, name: str, fresh: bool = False
+    ) -> frozenset[int] | None:
+        def read() -> frozenset[int]:
+            if fresh:
+                forget_process_scan()
+            return frozenset(worker.tree.pids())
+
+        try:
+            pids = await self._read_processes(worker, read)
+            return pids or None
+        except Exception:
+            logger.warning(
+                "Reading the processes of the worker of job %s failed",
+                name,
+                exc_info=True,
+            )
+            return None
+
+    async def _left_processes(
+        self, worker: Worker, before: frozenset[int] | None, name: str
+    ) -> bool:
+        if before is None:
+            return True
+        # The memory samplers' kept scan can predate a process the job started last.
+        after = await self._read_tree(worker, name, fresh=True)
+        if after is None:
+            return True
+        left = after - before
+        if left:
+            logger.info(
+                "Job %s left %d %s behind",
+                name,
+                len(left),
+                "process" if len(left) == 1 else "processes",
+            )
+        return bool(left)
+
+    def _with_usage(
+        self, job: _Job, result: PythonServerRunJobResult
+    ) -> PythonServerRunJobResult:
+        if job.duration_seconds is None:
+            return result
+        peak = None if job.peak_bytes is None else math.ceil(job.peak_bytes / _MIB)
+        result.usage = PythonJobUsage(peak, job.duration_seconds)
         return result
+
+    async def _sample(
+        self,
+        job: _Job,
+        worker: Worker,
+        name: str,
+        call: "asyncio.Future[PythonServerRunJobResult]",
+        ended: asyncio.Event,
+    ) -> None:
+        memory = self._memory
+        assert memory is not None
+
+        def read() -> int | None:
+            pids = list(worker.tree.pids())
+            return memory(pids) if pids else None
+
+        settings = job.request.job
+        limit = settings.memoryLimitMb if settings is not None else None
+        warned = False
+        while not ended.is_set():
+            next_poll = time.monotonic() + self._memory_poll_seconds
+            try:
+                used = await self._read_processes(worker, read)
+            except Exception:
+                used = None
+                if not warned:
+                    logger.warning(
+                        "Could not sample memory for job %s. Will retry.",
+                        name,
+                        exc_info=True,
+                    )
+                    warned = True
+            if used is not None:
+                job.peak_bytes = max(job.peak_bytes or 0, used)
+                if (
+                    limit is not None
+                    and limit > 0
+                    and used > limit * _MIB
+                    and not ended.is_set()
+                    and not call.done()
+                    and not job.killed
+                    and not job.finished.is_set()
+                ):
+                    job.over_limit = (
+                        f"Job {name} used {math.ceil(used / _MIB)} MiB of memory, "
+                        f"over its limit of {limit} MiB"
+                    )
+                    self._kill_now(job, worker)
+                    return
+            try:
+                await asyncio.wait_for(ended.wait(), next_poll - time.monotonic())
+            except asyncio.TimeoutError:
+                continue
+            return
 
     async def _outcome(
         self,
@@ -369,6 +574,13 @@ class SupervisorService(IPythonRuntimeServer):
         error: BaseException | None = (
             asyncio.CancelledError() if call.cancelled() else call.exception()
         )
+        if job.over_limit is not None:
+            return (
+                PythonServerRunJobResult(
+                    EXIT_CODE_MEMORY_LIMIT, job.over_limit, JobEndReason.MEMORY_LIMIT
+                ),
+                False,
+            )
         if error is None:
             reported = call.result()
             if reported.reason == WORKER_START_FAILED and reported.exitCode == 1:

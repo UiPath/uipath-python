@@ -5,8 +5,18 @@ import contextlib
 import os
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Mapping
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
+
+from ._linux_proc import (
+    ENDED_STATES,
+    parse_start_ticks,
+    read_stat,
+    read_state_and_start,
+    stat_fields,
+)
 
 _CLI_ENTRY = "from uipath._cli import cli; cli()"
 WORKER_OUTPUT_ENCODING = "utf-8"
@@ -23,7 +33,7 @@ if sys.flags.ignore_environment:
         stream.reconfigure(encoding="{WORKER_OUTPUT_ENCODING}", errors=stream.errors)
 """
 _KILLED_EXIT_CODE = 137
-_START_TICKS_INDEX = 19
+_SCAN_MAX_AGE_SECONDS = 0.25
 
 
 def interpreter_options() -> list[str]:
@@ -138,6 +148,93 @@ def normalize_exit_code(code: int | None) -> int:
     return code
 
 
+_monotonic = time.monotonic
+_scan_lock = threading.Condition()
+_refresh: object | None = None
+_ProcessGroups = dict[int, list[tuple[int, int]]]
+_scan: tuple[float, _ProcessGroups] | None = None
+
+
+def _scan_process_groups() -> _ProcessGroups:
+    groups: _ProcessGroups = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            pid = int(name)
+            content = read_stat(pid)
+            state, _parent, group = stat_fields(content)[:3]
+            if state in ENDED_STATES:
+                continue
+            groups.setdefault(int(group), []).append((pid, parse_start_ticks(content)))
+        except (
+            FileNotFoundError,
+            ProcessLookupError,
+            PermissionError,
+            IndexError,
+            ValueError,
+        ):
+            continue
+    return groups
+
+
+def forget_process_scan() -> None:
+    """Drop the kept scan of `/proc`, so the next `pids()` reads it afresh."""
+    global _scan, _refresh
+    with _scan_lock:
+        _scan = None
+        _refresh = None
+        _scan_lock.notify_all()
+
+
+def _process_groups() -> _ProcessGroups:
+    global _scan, _refresh
+    with _scan_lock:
+        # Share a healthy scan, but let a retry take over from a stuck reader.
+        if _refresh is not None:
+            _scan_lock.wait(timeout=_SCAN_MAX_AGE_SECONDS)
+        if _scan is not None and _monotonic() - _scan[0] < _SCAN_MAX_AGE_SECONDS:
+            return _scan[1]
+        ticket = _refresh = object()
+
+    groups: _ProcessGroups | None = None
+    try:
+        groups = _scan_process_groups()
+        return groups
+    finally:
+        with _scan_lock:
+            # A forced refresh or a newer reader supersedes this scan.
+            if _refresh is ticket:
+                if groups is not None:
+                    _scan = (_monotonic(), groups)
+                _refresh = None
+                _scan_lock.notify_all()
+
+
+def process_group_members(leader: int) -> list[int]:
+    """The live processes of the group a live leader heads, leader included.
+
+    The scan is reused while it is younger than a fraction of the memory poll
+    interval, so sampling many trees reads `/proc` once, not once per tree. A leader
+    younger than the scan is not in it, so it is added.
+
+    Args:
+        leader: The pid of the process that is also the process group id.
+
+    Returns:
+        The pids, leader first.
+    """
+    children = _process_groups().get(leader, [])
+    # A cached PID can have been reassigned to a different job.
+    members = [leader]
+    for pid, start in children:
+        if pid != leader:
+            seen = read_state_and_start(pid)
+            if seen is not None and seen[0] not in ENDED_STATES and seen[1] == start:
+                members.append(pid)
+    return members
+
+
 class ProcessTree(Protocol):
     """A process together with everything it started."""
 
@@ -145,6 +242,10 @@ class ProcessTree(Protocol):
 
     def alive(self) -> bool:
         """Whether the first process of the tree is still running."""
+        ...
+
+    def pids(self) -> list[int]:
+        """The processes of the tree that are alive; empty once it has exited."""
         ...
 
     def kill(self) -> None:
@@ -236,6 +337,9 @@ if sys.platform == "win32":  # pragma: no cover
     _STILL_ACTIVE = 259
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _ERROR_MORE_DATA = 234
+    _INITIAL_JOB_PIDS = 64
 
     class _IoCounters(ctypes.Structure):
         _fields_ = [
@@ -273,6 +377,16 @@ if sys.platform == "win32":  # pragma: no cover
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    def _job_pid_list(capacity: int) -> Any:
+        class JobPidList(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * capacity),
+            ]
+
+        return JobPidList()
+
     def _load_kernel32() -> ctypes.WinDLL:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -285,6 +399,13 @@ if sys.platform == "win32":  # pragma: no cover
         ]
         kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.GetExitCodeProcess.argtypes = [
@@ -358,6 +479,30 @@ if sys.platform == "win32":  # pragma: no cover
                 kernel32.CloseHandle(handle)
                 raise
 
+        def pids(self) -> list[int]:
+            if not self._job or not self.alive():
+                return []
+            capacity = _INITIAL_JOB_PIDS
+            while True:
+                listing = _job_pid_list(capacity)
+                if self._kernel32.QueryInformationJobObject(
+                    self._job,
+                    _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    ctypes.byref(listing),
+                    ctypes.sizeof(listing),
+                    None,
+                ):
+                    return [
+                        int(listing.ProcessIdList[index])
+                        for index in range(listing.NumberOfProcessIdsInList)
+                    ]
+                if (
+                    ctypes.get_last_error() != _ERROR_MORE_DATA
+                    and listing.NumberOfAssignedProcesses <= capacity
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                capacity = max(listing.NumberOfAssignedProcesses, capacity * 2)
+
         def kill(self) -> None:
             if self._job:
                 self._kernel32.TerminateJobObject(self._job, _KILLED_EXIT_CODE)
@@ -422,15 +567,63 @@ if sys.platform == "win32":  # pragma: no cover
         return tree
 
 else:
+    import select
     import signal
 
+    def _open_pidfd(pid: int) -> int | None:
+        if sys.platform == "linux":
+            with contextlib.suppress(AttributeError, OSError):
+                return os.pidfd_open(pid)
+        return None
+
     class _PosixTree(_BaseTree):
+        def __init__(
+            self, transport: asyncio.SubprocessTransport, protocol: _Protocol
+        ) -> None:
+            super().__init__(transport, protocol)
+            self._pidfd = _open_pidfd(self.pid)
+            seen = read_state_and_start(self.pid) if self._pidfd is None else None
+            self._start_ticks = seen[1] if seen else None
+
+        def alive(self) -> bool:
+            if self._transport.get_returncode() is not None:
+                return False
+            # A pidfd stays bound to this process even if asyncio's child
+            # watcher has already reaped it and the PID has been reused.
+            pidfd = self._pidfd
+            if pidfd is not None:
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                return not poller.poll(0) and self._transport.get_returncode() is None
+
+            if self._start_ticks is not None:
+                seen = read_state_and_start(self.pid)
+                if seen is not None:
+                    return seen[1] == self._start_ticks and seen[0] not in ENDED_STATES
+            if sys.platform != "linux":
+                return self._start_ticks is None
+            # An unreadable stat is not proof of exit. Check direct parenthood
+            # without consuming the exit status that belongs to asyncio.
+            try:
+                flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                return os.waitid(os.P_PID, self.pid, flags) is None
+            except OSError:
+                return False
+
         def _signal_group(self) -> None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.pid, signal.SIGKILL)
 
         def _on_exit(self) -> None:
             self._signal_group()
+            if self._pidfd is not None:
+                os.close(self._pidfd)
+                self._pidfd = None
+
+        def pids(self) -> list[int]:
+            if not self.alive():
+                return []
+            return process_group_members(self.pid)
 
         def kill(self) -> None:
             # The group id is the leader's pid, which may be reused once the leader
