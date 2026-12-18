@@ -22,7 +22,7 @@ from uipath._cli._server_contract import (
 from uipath._cli._utils._console import ConsoleLogger
 
 from ._config import SupervisorConfig
-from ._fork import ForkFactory, TemplateGone, TemplateNotForkSafe
+from ._fork import ForkFactory, ForkFailed, TemplateGone, TemplateNotForkSafe
 from ._output import OutputHub
 from ._peers import (
     PeerCheckedTransport,
@@ -65,6 +65,7 @@ class _ForkOrSpawnFactory:
         self._fork = ForkFactory(output, worker_environment)
         self._spawn = SpawnFactory(output, worker_environment)
         self._active: WorkerFactory = self._fork
+        self._first_fork = True
         self._spawn_start: asyncio.Future[None] | None = None
         self.model = self._fork.model
         self.reusable = self._fork.reusable
@@ -80,6 +81,12 @@ class _ForkOrSpawnFactory:
     async def create(self) -> Worker:
         if self._active is self._fork:
             try:
+                if self._first_fork:
+                    self._first_fork = False
+                    try:
+                        return await self._fork.create()
+                    except ForkFailed as error:
+                        logger.warning("Retrying the first warmup fork: %s", error)
                 return await self._fork.create()
             except TemplateGone as error:
                 await self._fall_back(str(error))
