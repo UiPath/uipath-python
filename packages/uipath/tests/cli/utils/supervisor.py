@@ -30,7 +30,11 @@ from uipath._cli._job_api import (
     PythonJobResultDto,
     PythonUserAccessTokenRequestDto,
 )
-from uipath._cli._server_contract import IPythonRuntimeServer, PythonServerRunRequest
+from uipath._cli._server_contract import (
+    IPythonRuntimeServer,
+    PythonJobSettings,
+    PythonServerRunRequest,
+)
 from uipath._cli._supervisor._linux_proc import (
     parse_start_ticks,
     read_stat,
@@ -460,6 +464,7 @@ class Input:
     name: str = ""
     value: str = ""
     set: bool = False
+    names: str = ""
     directory: str = ""
     count: int = 0
 
@@ -566,6 +571,8 @@ def main(input: Input) -> dict:
             "cwd": os.getcwd(),
             "pid": os.getpid(),
         }
+    if input.mode == "envs":
+        return {"variables": {n: os.environ.get(n) for n in input.names.split(",")}}
     if input.mode == "big":
         return {"data": "x" * (input.mib * 1024 * 1024)}
     if input.mode == "token":
@@ -641,6 +648,8 @@ def run_request(
     stream: bool = True,
     resume_version: int | None = None,
     env: dict[str, str] | None = None,
+    job: PythonJobSettings | None = None,
+    userVariables: dict[str, str] | None = None,
     **extra: Any,
 ) -> PythonServerRunRequest:
     input_file = project / f"input-{key}.json"
@@ -662,6 +671,8 @@ def run_request(
         workingDirectory=str(project),
         environmentVariables=dict(env or {}),
         streamOutputOverIpc=stream,
+        job=job,
+        userVariables=dict(userVariables or {}),
     )
 
 
@@ -777,7 +788,11 @@ LISTENING_TIMEOUT_SECONDS = 90.0
 
 @contextlib.contextmanager
 def running_supervisor(
-    *, max_jobs: int = 4, spares: int = 2, env: dict[str, str] | None = None
+    *,
+    max_jobs: int = 4,
+    spares: int = 2,
+    env: dict[str, str] | None = None,
+    runtime_version: str | None = None,
 ) -> Iterator[SupervisorProcess]:
     pipe_name = unique_pipe("uipath-e2e")
     command, tree_env = server_command(
@@ -789,6 +804,8 @@ def running_supervisor(
         "--spares",
         str(spares),
     )
+    if runtime_version is not None:
+        command.extend(["--runtime-version", runtime_version])
     process_env = dict(tree_env if tree_env is not None else os.environ)
     process_env.update(env or {})
     process = subprocess.Popen(

@@ -251,6 +251,65 @@ class TestIpcServer:
         assert stopped is False
         assert run.reason == "completed"
 
+    def test_early_stop_does_not_pin_the_tenant_of_a_skipped_job(
+        self, pipe, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
+            assert await proxy.StopJob(attempt)
+            first = {**attempt, "command": quick_command, "job": {"tenantId": "a"}}
+            stopped = await proxy.RunJob(first)
+            other = await proxy.RunJob(
+                {"jobKey": "other", "command": quick_command, "job": {"tenantId": "b"}}
+            )
+            retry = await proxy.RunJob(first)
+            return stopped, other, retry
+
+        stopped, other, retry = asyncio.run(_with_proxy(pipe, drive))
+        assert stopped.reason == "stopped"
+        assert other.reason == "completed"
+        assert retry.reason == "tenant_mismatch"
+
+    def test_bad_working_directory_does_not_pin_the_tenant(
+        self, pipe, quick_command, tmp_path
+    ):
+        async def drive(proxy: Any) -> Any:
+            bad = await proxy.RunJob(
+                {
+                    "command": quick_command,
+                    "job": {"tenantId": "a"},
+                    "workingDirectory": str(tmp_path / "missing"),
+                }
+            )
+            other = await proxy.RunJob(
+                {"command": quick_command, "job": {"tenantId": "b"}}
+            )
+            return bad, other
+
+        bad, other = asyncio.run(_with_proxy(pipe, drive))
+        assert "working directory" in bad.error
+        assert other.reason == "completed"
+
+    def test_conflicting_organization_variable_does_not_pin_a_tenant(
+        self, pipe, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            refused = await proxy.RunJob(
+                {
+                    "command": quick_command,
+                    "job": {"tenantId": "a", "organizationId": "org"},
+                    "userVariables": {"UIPATH_ORGANIZATION_ID": "other"},
+                }
+            )
+            accepted = await proxy.RunJob(
+                {"command": quick_command, "job": {"tenantId": "b"}}
+            )
+            return refused, accepted
+
+        refused, accepted = asyncio.run(_with_proxy(pipe, drive))
+        assert refused.reason == "tenant_mismatch"
+        assert accepted.reason == "completed"
+
     def test_bad_start_cannot_consume_a_pending_stop(self, pipe):
         async def drive(proxy: Any) -> Any:
             attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
@@ -296,7 +355,7 @@ class TestIpcServer:
             1,
         )
         assert (info.runningJobs, info.readyWorkers) == (0, 1)
-        assert info.capabilities == ["completion-reason"]
+        assert info.capabilities == ["completion-reason", "typed-job"]
         assert info.runtimeVersion == runtime_version()
 
     def test_run_job_names_the_reason_for_a_failure(self, pipe):
@@ -359,7 +418,11 @@ class TestIpcServer:
         without, with_provider = asyncio.run(_with_proxy(pipe, scenario))
 
         assert "job-scope" not in without.capabilities
-        assert with_provider.capabilities == ["completion-reason", "job-scope"]
+        assert with_provider.capabilities == [
+            "completion-reason",
+            "typed-job",
+            "job-scope",
+        ]
 
     @pytest.mark.timeout(120)
     def test_get_server_info_keeps_the_version_the_server_started_with(
@@ -1108,3 +1171,144 @@ class TestPooledTokenRefresh:
         assert result.exitCode == 1
         assert (result.error or "").startswith("streamOutputOverIpc needs a 'jobKey'")
         assert events == []
+
+
+async def test_todays_server_refuses_a_resume_from_another_runtime() -> None:
+    from uipath._cli._server_admission import Admission
+    from uipath._cli._server_contract import PythonJobSettings
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    request = _server_core_request(
+        resumeVersion=1, job=PythonJobSettings(runtimeVersion="1.0.0")
+    )
+
+    result = await service.RunJob(request)
+
+    assert (result.exitCode, result.reason) == (78, "runtime_mismatch")
+    assert result.error is not None and "1.0.0" in result.error
+
+
+async def test_the_inline_service_admits_by_the_version_it_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "9.9.9")
+    service = PythonRuntimeService()
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "1.0.0")
+    other = _server_core_request(
+        resumeVersion=1, job=PythonJobSettings(runtimeVersion="1.0.0")
+    )
+    same = _server_core_request(
+        resumeVersion=1, job=PythonJobSettings(runtimeVersion="9.9.9")
+    )
+
+    info = await service.GetServerInfo()
+    refused = await service.RunJob(other)
+
+    assert info.runtimeVersion == "9.9.9"
+    assert (refused.exitCode, refused.reason) == (78, "runtime_mismatch")
+    assert service._admission.refusal(same) is None
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_queued_stop_releases_only_the_pending_reservation(
+    monkeypatch: pytest.MonkeyPatch, private: bool
+) -> None:
+    from uipath._cli._server_admission import WORKER_START_FAILED
+    from uipath._cli._server_contract import PythonJobSettings
+
+    state = _server_core._ServerState()
+    monkeypatch.setattr(_server_core, "_state", state)
+    state.init()
+    assert state.lock is not None
+    service = PythonRuntimeService(report_start_failure=private)
+    first = _server_core_request(job=PythonJobSettings(tenantId="a"))
+    other = _server_core_request(jobKey="other", job=PythonJobSettings(tenantId="b"))
+    async with state.lock:
+        task = asyncio.create_task(service.RunJob(first))
+        async with asyncio.timeout(5):
+            while not state.executions:
+                await asyncio.sleep(0)
+            assert (await service.RunJob(other)).reason == "tenant_mismatch"
+            assert await _server_core.stop_execution(first.jobKey)
+            result = await task
+            assert result.exitCode == 143
+            assert result.reason == (WORKER_START_FAILED if private else "stopped")
+    assert not service._pending
+    assert service._admission.refusal(other) is None
+
+
+async def test_todays_server_refuses_another_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath._cli import cli_server_ipc
+    from uipath._cli._server_admission import Admission
+    from uipath._cli._server_contract import PythonJobSettings
+
+    async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["on_admit"]()
+        kwargs["on_run_start"]()
+        return {"ExitCode": 0, "Error": None}
+
+    monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+    service = PythonRuntimeService(Admission("2.0.0"))
+    first = _server_core_request(job=PythonJobSettings(tenantId="t1"))
+    other = _server_core_request(job=PythonJobSettings(tenantId="t2"))
+
+    await service.RunJob(first)
+    result = await service.RunJob(other)
+
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+
+
+async def test_todays_server_does_not_pin_a_request_it_answers_without_running() -> (
+    None
+):
+    from uipath._cli._server_admission import Admission
+    from uipath._cli._server_contract import PythonJobSettings
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    first = _server_core_request(
+        command="does_not_exist", job=PythonJobSettings(tenantId="a")
+    )
+    other = _server_core_request(
+        command="does_not_exist", job=PythonJobSettings(tenantId="b")
+    )
+
+    answered = await service.RunJob(first)
+    result = await service.RunJob(other)
+
+    assert answered.reason == "failed"
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "Unknown command" in result.error
+
+
+async def test_an_untyped_resume_is_not_refused() -> None:
+    from uipath._cli._server_admission import Admission
+
+    service = PythonRuntimeService(Admission("2.0.0"))
+    request = _server_core_request(resumeVersion=1, command="does_not_exist")
+
+    result = await service.RunJob(request)
+
+    assert result.reason == "failed"
+    assert "Unknown command" in (result.error or "")
+
+
+def _server_core_request(**fields: Any) -> Any:
+    from uipath._cli._server_contract import PythonServerRunRequest
+
+    return PythonServerRunRequest(**{"jobKey": "job-1", "command": "run", **fields})
+
+
+@pytest.mark.parametrize("value", ["text", ["a"], 3])
+async def test_todays_server_answers_a_job_that_is_not_a_description(
+    value: Any,
+) -> None:
+    service = PythonRuntimeService()
+
+    result = await service.RunJob(_server_core_request(job=value))
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "'job'" in result.error
