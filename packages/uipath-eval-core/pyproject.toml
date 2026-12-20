@@ -1,0 +1,9 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "uipath-eval-core"
+version = "0.1.0.dev0"
+requires-python = ">=3.10"
+description = "Offline adapters for workflow evaluation evidence"
