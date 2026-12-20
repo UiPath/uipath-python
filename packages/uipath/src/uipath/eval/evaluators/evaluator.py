@@ -15,8 +15,10 @@ from . import (
     ContainsEvaluator,
     ExactMatchEvaluator,
     JsonSimilarityEvaluator,
+    LegacyContextPrecisionEvaluator,
     LegacyCSVExactMatchEvaluator,
     LegacyExactMatchEvaluator,
+    LegacyFaithfulnessEvaluator,
     LegacyJsonSimilarityEvaluator,
     LegacyLlmAsAJudgeEvaluator,
     LegacyTrajectoryEvaluator,
@@ -60,6 +62,10 @@ def legacy_evaluator_discriminator(data: Any) -> str:
         evaluator_type = data.get("type")
         match category:
             case LegacyEvaluatorCategory.LlmAsAJudge:
+                if evaluator_type == LegacyEvaluatorType.ContextPrecision:
+                    return "LegacyContextPrecisionEvaluator"
+                if evaluator_type == LegacyEvaluatorType.Faithfulness:
+                    return "LegacyFaithfulnessEvaluator"
                 return "LegacyLLMEvaluator"
             case LegacyEvaluatorCategory.Trajectory:
                 return "LegacyTrajectoryEvaluator"
@@ -81,6 +87,14 @@ def legacy_evaluator_discriminator(data: Any) -> str:
 
 LegacyEvaluator = Annotated[
     Union[
+        Annotated[
+            LegacyContextPrecisionEvaluator,
+            Tag("LegacyContextPrecisionEvaluator"),
+        ],
+        Annotated[
+            LegacyFaithfulnessEvaluator,
+            Tag("LegacyFaithfulnessEvaluator"),
+        ],
         Annotated[
             LegacyLlmAsAJudgeEvaluator,
             Tag("LegacyLLMEvaluator"),
