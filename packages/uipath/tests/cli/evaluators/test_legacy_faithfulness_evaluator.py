@@ -407,6 +407,35 @@ class TestLegacyFaithfulnessEvaluator:
             assert "no context sources" in result.details.lower()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("actual", ["A generated claim.", False, 0])
+    async def test_claims_use_actual_target_instead_of_reference(
+        self, evaluator_with_mocked_llm, actual
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.target_output_key = "answer"
+        execution = WorkloadExecution(
+            agent_input={},
+            workload_trace=[],
+            workload_output={"answer": actual, "other": "unrelated"},
+        )
+        with (
+            patch.object(
+                evaluator,
+                "_extract_context_sources",
+                return_value=[{"content": "context", "source": "Test"}],
+            ),
+            patch.object(evaluator, "_extract_claims", new_callable=AsyncMock) as claims,
+        ):
+            claims.return_value = []
+            await evaluator.evaluate(
+                execution,
+                LegacyEvaluationCriteria(
+                    expected_output="Different reference", expected_agent_behavior=""
+                ),
+            )
+            claims.assert_awaited_once_with(evaluator._serialize_content(actual))
+
+    @pytest.mark.asyncio
     async def test_full_evaluation_with_no_verifiable_claims(
         self, evaluator_with_mocked_llm
     ) -> None:

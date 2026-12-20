@@ -78,8 +78,13 @@ class LegacyFaithfulnessEvaluator(
         if self.llm is None:
             self._initialize_llm()
 
-        # Extract workload output
-        workload_output = str(evaluation_criteria.expected_output or "")
+        # Faithfulness grades the generated claims against retrieved context.
+        actual = workload_execution.workload_output
+        if self.target_output_key != "*":
+            if not isinstance(actual, dict) or self.target_output_key not in actual:
+                raise ValueError("Faithfulness target output key is missing")
+            actual = actual[self.target_output_key]
+        workload_output = "" if actual is None else self._serialize_content(actual)
         if not workload_output or not workload_output.strip():
             return NumericEvaluationResult(
                 score=0.0,
