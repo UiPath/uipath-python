@@ -56,15 +56,19 @@ class HostError(Exception):
 
 @dataclass
 class FakeHost:
-    """A job's host: answers its n-th token request with ``host-token-n``, or with ``answer(scopes)`` when set; leaves requests pending when ``silent``; sends nothing when ``refuse``."""
+    """A job's host: answers its n-th token request with ``host-token-n``, or with ``answer(scopes)`` when set; leaves requests pending when ``silent``; sends nothing when ``refuse``; runs ``on_request`` once, at the next request."""
 
     answer: Callable[[str | None], Any] | None = None
     silent: bool = False
     refuse: bool = False
+    on_request: Callable[[], None] | None = None
     requests: list[str | None] = field(default_factory=list)
     pending: list["Future[Any]"] = field(default_factory=list)
 
     def request(self, scopes: str | None) -> "Future[Any]":
+        on_request, self.on_request = self.on_request, None
+        if on_request:
+            on_request()
         if self.refuse:
             raise RuntimeError("refused on the IPC thread")
         self.requests.append(scopes)
@@ -274,11 +278,15 @@ def _fail_once(ask: Ask, host: FakeHost) -> None:
 
 @dataclass
 class FakeClock:
-    """Stands in for the ``time`` module the getter reads ``monotonic()`` from."""
+    """Stands in for the ``time`` module the getter reads ``monotonic()`` from; runs ``on_read`` once, at the next read."""
 
     now: float = 1000.0
+    on_read: Callable[[], None] | None = None
 
     def monotonic(self) -> float:
+        on_read, self.on_read = self.on_read, None
+        if on_read:
+            on_read()
         return self.now
 
 
@@ -354,6 +362,34 @@ class TestAPauseAfterAFailedRequest:
         host.refuse = False
 
         assert ask() == "host-token-2"
+        assert host.requests == [None, None]
+
+    def test_a_failure_landing_while_a_refused_call_holds_the_turn_keeps_its_pause(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            failing = pool.submit(get_access_token)
+            _wait_for_pending(host, 1)
+            host.silent = False
+            _fail_once(get_access_token, host)
+            clock.now += 30
+
+            def fail_the_other_call() -> None:
+                host.pending[0].set_exception(
+                    HostError("System.UnauthorizedAccessException")
+                )
+                with pytest.raises(HostError):
+                    failing.result(timeout=5)
+
+            host.on_request = fail_the_other_call
+            host.refuse = True
+            with pytest.raises(RuntimeError, match="IPC thread"):
+                get_access_token()
+        host.refuse = False
+
+        with pytest.raises(RuntimeError, match=r"raise for up to 30 s\.$"):
+            get_access_token()
         assert host.requests == [None, None]
 
     def test_a_refused_request_with_scopes_leaves_it_as_it_is(
@@ -436,6 +472,50 @@ class TestAPauseAfterAFailedRequest:
             host.pending[0].set_result("host-token-2")
             assert asking.result(timeout=5) == "host-token-2"
         assert host.requests == [None, None]
+
+    def test_calls_racing_to_end_it_send_one_request(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        _fail_once(get_access_token, host)
+        clock.now += 30
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            racing: list[Future[str]] = []
+
+            def let_another_call_race() -> None:
+                racing.append(pool.submit(get_access_token))
+                wait(racing, timeout=0.2)
+
+            clock.on_read = let_another_call_race
+            asking = pool.submit(get_access_token)
+            _wait_for_pending(host, 1)
+
+            with pytest.raises(RuntimeError, match="raise for up to"):
+                racing[0].result(timeout=5)
+            host.pending[0].set_result("host-token-2")
+            assert asking.result(timeout=5) == "host-token-2"
+        assert host.requests == [None, None]
+
+    def test_an_answer_racing_a_failure_into_it_leaves_no_pause(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(get_access_token) for _ in range(2)]
+            _wait_for_pending(host, 2)
+            answered, failed = host.pending
+
+            def let_the_answer_race() -> None:
+                answered.set_result("host-token-a")
+                wait(calls, timeout=0.2, return_when=FIRST_COMPLETED)
+
+            clock.on_read = let_the_answer_race
+            failed.set_exception(HostError("System.UnauthorizedAccessException"))
+            wait(calls, timeout=5)
+        host.silent = False
+
+        assert get_access_token() == "host-token-3"
+        assert host.requests == [None] * 3
 
     @pytest.mark.parametrize("settled_first", ["answer", "failure"])
     def test_an_answer_to_a_call_alongside_a_failed_one_leaves_no_pause(

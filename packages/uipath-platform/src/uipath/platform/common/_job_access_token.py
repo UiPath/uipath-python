@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 import os
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from anyio import to_thread
@@ -48,12 +48,12 @@ class _JobTokenSource:
     # None while the host answers. After a failed request without scopes, the
     # ``time.monotonic()`` time before which calls without scopes do not ask.
     retry_at: float | None = None
-    # A fresh number per answer, so a racing store never brings back one a call already read.
-    last_answer_id: int = 0
+    answers_without_scopes: int = 0
+    # Guards the two fields above across the threads that call the getter.
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 _source: _JobTokenSource | None = None
-_answer_ids = itertools.count(1)
 
 
 def install_job_access_token(request: TokenRequest) -> Callable[[], None]:
@@ -112,14 +112,19 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
     if source is None or source.cannot_issue:
         return None
     default_scopes = wire_scopes is None
-    ended_pause = _take_turn(source) if default_scopes else None
-    answer_id = source.last_answer_id
+    with source.lock:
+        ended_pause = _take_turn(source) if default_scopes else None
+        turn_ends = source.retry_at
+        answers_before = source.answers_without_scopes
     try:
         future = source.request(wire_scopes)
     except Exception:
-        # Nothing reached the host: leave the pause as this call found it.
+        # Nothing reached the host: put back the pause this call ended, unless
+        # another call's answer or failure has changed it since.
         if ended_pause is not None:
-            source.retry_at = ended_pause
+            with source.lock:
+                if source.retry_at == turn_ends:
+                    source.retry_at = ended_pause
         raise
     try:
         answer = _answer(future)
@@ -127,11 +132,10 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
         if getattr(e, "type_name", None) in _HOST_CANNOT_ISSUE:
             source.cannot_issue = True
             return None
-        if default_scopes and source.last_answer_id == answer_id:
-            _pause(source, e)
+        if default_scopes:
+            _pause(source, answers_before, e)
         raise
     if default_scopes:
-        source.last_answer_id = next(_answer_ids)
         _resume(source)
     return answer
 
@@ -230,8 +234,15 @@ def _take_turn(source: _JobTokenSource) -> float | None:
     return retry_at
 
 
-def _pause(source: _JobTokenSource, error: Exception) -> None:
-    if source.retry_at is None:
+def _pause(source: _JobTokenSource, answers_before: int, error: Exception) -> None:
+    """Pause, unless the host answered a call without scopes since ``answers_before``."""
+    with source.lock:
+        if source.answers_without_scopes != answers_before:
+            return
+        starts = source.retry_at is None
+        source.retry_at = time.monotonic() + _PAUSE_AFTER_FAILURE_S
+    # Logged outside the lock: a log handler may ask for a token too.
+    if starts:
         logger.warning(
             "Could not get the job's current access token (%s: %s); calls without "
             "scopes raise for %g seconds, then the next one asks the host again.",
@@ -239,12 +250,14 @@ def _pause(source: _JobTokenSource, error: Exception) -> None:
             error,
             _PAUSE_AFTER_FAILURE_S,
         )
-    source.retry_at = time.monotonic() + _PAUSE_AFTER_FAILURE_S
 
 
 def _resume(source: _JobTokenSource) -> None:
-    if source.retry_at is not None:
+    with source.lock:
+        source.answers_without_scopes += 1
+        ends = source.retry_at is not None
         source.retry_at = None
+    if ends:
         logger.info("The host answered the job's access token request again.")
 
 
