@@ -1,6 +1,8 @@
 import asyncio
 from typing import Any
 
+from uipath.platform.constants import ENV_JOB_KEY
+
 from ._server_contract import (
     Capability,
     IPythonRuntimeServer,
@@ -77,6 +79,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             f"Running job {_run_id(request.jobKey, request.resumeVersion)}: {command_name} {args}"
         )
 
+        environment = request.environmentVariables
         on_run_start: "Any" = None
         on_run_end: "Any" = None
         installed: "list[Any]" = []
@@ -112,6 +115,9 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 loop = asyncio.get_running_loop()
                 job_key = request.jobKey
                 resume_version = request.resumeVersion
+                # Code in the job tells its job from the next by this variable.
+                given = environment if isinstance(environment, dict) else {}
+                environment = {**given, ENV_JOB_KEY: given.get(ENV_JOB_KEY) or job_key}
 
                 def _install() -> None:
                     if stream_output:
@@ -139,7 +145,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         result = await _run_command_isolated(
             cmd,
             args,
-            request.environmentVariables,
+            environment,
             request.workingDirectory,
             on_run_start=on_run_start,
             on_run_end=on_run_end,
