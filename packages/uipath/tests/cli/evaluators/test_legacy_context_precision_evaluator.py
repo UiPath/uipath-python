@@ -319,3 +319,28 @@ class TestLegacyContextPrecisionEvaluator:
         assert all(isinstance(c, str) for c in chunks)
         # Should be JSON serialized
         assert '"title"' in chunks[0] or '"content"' in chunks[0]
+
+
+@pytest.mark.asyncio
+async def test_batch_precision(evaluator_with_mocked_llm):
+    from types import SimpleNamespace
+
+    evaluator = evaluator_with_mocked_llm
+    span = SimpleNamespace(
+        attributes={
+            "type": "contextGroundingTool",
+            "retrieval_mode": "BatchTransform",
+            "query": "invoice",
+            "results": [{"z": 1, "a": 2}, "text"],
+        }
+    )
+    calls = evaluator._extract_context_groundings([span])
+    assert calls == [{"query": "invoice", "chunks": ['{"a":2,"z":1}', '"text"']}]
+    with patch.object(
+        evaluator,
+        "_get_structured_llm_response",
+        return_value={
+            "relevancies": [{}, {"relevancy_score": 0.5}, {"relevancy_score": True}]
+        },
+    ):
+        assert await evaluator._evaluate_context_grounding("invoice", ["text"]) == [0.5]

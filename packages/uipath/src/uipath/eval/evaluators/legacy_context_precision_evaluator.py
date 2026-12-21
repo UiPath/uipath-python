@@ -5,6 +5,13 @@ import json
 from typing import Any, Optional
 
 from pydantic import Field
+from uipath_eval_core.precision import (
+    call_score,
+    context_precision,
+    relevancies,
+    retrieval,
+    serialize_chunk,
+)
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
@@ -98,7 +105,7 @@ class LegacyContextPrecisionEvaluator(
 
     This evaluator extracts context grounding spans from workload execution traces
     and uses an LLM to score the relevance of each chunk to its corresponding query.
-    The final score is the mean of all chunk relevancy scores (normalized to 0-1).
+    The final score is the mean of all chunk relevancy scores (on a 0-100 scale).
     """
 
     model: str = Field(default="same-as-agent")
@@ -135,7 +142,7 @@ class LegacyContextPrecisionEvaluator(
             evaluation_criteria: Legacy evaluation criteria (unused for context precision)
 
         Returns:
-            NumericEvaluationResult with normalized score (0-1) and detailed justification
+            NumericEvaluationResult with score (0-100) and detailed justification
         """
         # Lazily initialize the LLM on first evaluation call
         if self.llm is None:
@@ -169,11 +176,11 @@ class LegacyContextPrecisionEvaluator(
             scores = await self._evaluate_context_grounding(query, chunks)
 
             if scores:
-                mean_score = sum(scores) / len(scores)
-                all_scores.append(mean_score)
+                mean_score = call_score(scores)
+                all_scores.append(scores)
 
                 # Format score summaries for this grounding
-                score_summaries = [f"Relevancy: {s:d}/100" for s in scores]
+                score_summaries = [f"Relevancy: {s:.0f}/100" for s in scores]
                 evaluation_details.append(
                     f'{idx}. Query: "{query}"\n'
                     f"\tAvg. Score: {mean_score:.1f}/100 ({len(scores)} chunks). "
@@ -187,8 +194,7 @@ class LegacyContextPrecisionEvaluator(
             )
 
         # Calculate overall mean score (0-100 range)
-        overall_mean = sum(all_scores) / len(all_scores)
-        overall_mean = max(0, min(100, overall_mean))
+        overall_mean = context_precision(all_scores)
 
         # Build justification
         justification = f"Overall Context Precision: {overall_mean:.1f}/100 ({len(context_groundings)} Context Tool Call(s) evaluated).\n"
@@ -239,27 +245,16 @@ class LegacyContextPrecisionEvaluator(
 
             attrs = span.attributes
 
-            if attrs.get("openinference.span.kind", None) != "RETRIEVER":
-                # NOTE: all tool calls can be extracted using this approach
+            call = retrieval(attrs)
+            if call is None:
                 continue
-
-            # Look for spans with input.value and output.value (context grounding calls)
-            query = attrs.get("input.value")
-            try:
-                chunks = self._normalize_chunks(
-                    json.loads(attrs.get("output.value")).get("documents")
-                )
-
-                if chunks:
-                    context_groundings.append(
-                        {
-                            "query": str(query),
-                            "chunks": chunks,
-                        }
-                    )
-            except (ValueError, KeyError, TypeError):
-                # Skip spans that don't have the expected structure
-                continue
+            query, items = call
+            chunks = (
+                [serialize_chunk(item) for item in items]
+                if attrs.get("type") == "contextGroundingTool"
+                else self._normalize_chunks(items)
+            )
+            context_groundings.append({"query": query, "chunks": chunks})
 
         return context_groundings
 
@@ -281,7 +276,7 @@ class LegacyContextPrecisionEvaluator(
 
     async def _evaluate_context_grounding(
         self, query: str, chunks: list[str]
-    ) -> list[int]:
+    ) -> list[float]:
         """Evaluate the relevance of chunks to a query using the LLM.
 
         Args:
@@ -300,20 +295,7 @@ class LegacyContextPrecisionEvaluator(
         # Get LLM response
         response_obj = await self._get_structured_llm_response(prompt)
 
-        # Extract relevancy scores from response
-        relevancies = response_obj.get("relevancies", [])
-        if not relevancies:
-            raise ValueError("No relevancies found in LLM response")
-
-        scores = []
-        for rel in relevancies:
-            if isinstance(rel, dict) and "relevancy_score" in rel:
-                score = rel["relevancy_score"]
-                # Clamp score to 0-100
-                score = max(0, min(100, int(score)))
-                scores.append(score)
-
-        return scores
+        return relevancies(response_obj.get("relevancies"))
 
     async def _get_structured_llm_response(
         self, evaluation_prompt: str
