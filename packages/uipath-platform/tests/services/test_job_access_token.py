@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -282,6 +282,13 @@ class FakeClock:
         return self.now
 
 
+def _wait_for_pending(host: FakeHost, count: int) -> None:
+    deadline = time.monotonic() + 5
+    while len(host.pending) < count:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+
+
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     clock = FakeClock()
@@ -429,6 +436,76 @@ class TestAPauseAfterAFailedRequest:
             host.pending[0].set_result("host-token-2")
             assert asking.result(timeout=5) == "host-token-2"
         assert host.requests == [None, None]
+
+    @pytest.mark.parametrize("settled_first", ["answer", "failure"])
+    def test_an_answer_to_a_call_alongside_a_failed_one_leaves_no_pause(
+        self, host: FakeHost, clock: FakeClock, settled_first: str
+    ) -> None:
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(get_access_token) for _ in range(2)]
+            _wait_for_pending(host, 2)
+            answered, failed = host.pending
+            settle = [
+                lambda: answered.set_result("host-token-a"),
+                lambda: failed.set_exception(
+                    HostError("System.UnauthorizedAccessException")
+                ),
+            ]
+            if settled_first == "failure":
+                settle.reverse()
+            settle[0]()
+            wait(calls, timeout=5, return_when=FIRST_COMPLETED)
+            settle[1]()
+            wait(calls, timeout=5)
+        host.silent = False
+
+        assert get_access_token() == "host-token-3"
+        assert host.requests == [None] * 3
+
+    def test_an_answer_landing_while_a_failed_call_sends_leaves_no_pause(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            answered = pool.submit(get_access_token)
+            _wait_for_pending(host, 1)
+            host.silent = False
+
+            def answer_the_other_then_fail(scopes: str | None) -> str:
+                host.pending[0].set_result("host-token-a")
+                assert answered.result(timeout=5) == "host-token-a"
+                raise HostError("System.UnauthorizedAccessException")
+
+            host.answer = answer_the_other_then_fail
+            with pytest.raises(HostError):
+                get_access_token()
+        host.answer = None
+
+        assert get_access_token() == "host-token-3"
+        assert host.requests == [None] * 3
+
+    def test_an_answer_with_scopes_alongside_a_failed_call_leaves_the_pause(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            failing = pool.submit(get_access_token)
+            _wait_for_pending(host, 1)
+            scoped = pool.submit(get_access_token, "OR.Jobs")
+            _wait_for_pending(host, 2)
+            host.pending[1].set_result("host-token-2")
+            assert scoped.result(timeout=5) == "host-token-2"
+            host.pending[0].set_exception(
+                HostError("System.UnauthorizedAccessException")
+            )
+            with pytest.raises(HostError):
+                failing.result(timeout=5)
+        host.silent = False
+
+        with pytest.raises(RuntimeError, match="raise for up to"):
+            get_access_token()
+        assert host.requests == [None, "OR.Jobs"]
 
     def test_a_streak_logs_one_warning_and_its_end_one_info(
         self,

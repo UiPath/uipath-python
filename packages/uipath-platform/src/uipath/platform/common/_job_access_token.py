@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import os
@@ -47,9 +48,12 @@ class _JobTokenSource:
     # None while the host answers. After a failed request without scopes, the
     # ``time.monotonic()`` time before which calls without scopes do not ask.
     retry_at: float | None = None
+    # A fresh number per answer, so a racing store never brings back one a call already read.
+    last_answer_id: int = 0
 
 
 _source: _JobTokenSource | None = None
+_answer_ids = itertools.count(1)
 
 
 def install_job_access_token(request: TokenRequest) -> Callable[[], None]:
@@ -72,6 +76,8 @@ def get_access_token(scopes: str | None = None) -> str:
     In a job connected to its host, each call asks the host for a token. After a failed
     request without scopes, calls without scopes raise at once for 30 seconds. Then one
     of them asks again while the others keep raising, until an answer ends the pause.
+    A failure starts no pause when the host answered another request without scopes
+    after it was sent.
     Elsewhere, and on a host that does not issue tokens, it returns the token in the
     environment.
 
@@ -107,6 +113,7 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
         return None
     default_scopes = wire_scopes is None
     ended_pause = _take_turn(source) if default_scopes else None
+    answer_id = source.last_answer_id
     try:
         future = source.request(wire_scopes)
     except Exception:
@@ -120,10 +127,11 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
         if getattr(e, "type_name", None) in _HOST_CANNOT_ISSUE:
             source.cannot_issue = True
             return None
-        if default_scopes:
+        if default_scopes and source.last_answer_id == answer_id:
             _pause(source, e)
         raise
     if default_scopes:
+        source.last_answer_id = next(_answer_ids)
         _resume(source)
     return answer
 
