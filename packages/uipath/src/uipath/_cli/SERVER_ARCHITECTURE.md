@@ -188,9 +188,9 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.10` and advertises `typed-job`,
-`memory-limit` and `usage`. For a job that started on that runtime, the executor can send
-this `RunJob` payload with a 512 MiB limit.
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.11` and advertises `typed-job`,
+`memory-limit`, `usage` and `file-confinement`. For a job that started on that runtime, the executor can send
+this `RunJob` payload with a 512 MiB limit after preparing the attempt directory.
 
 ```json
 {
@@ -198,10 +198,12 @@ this `RunJob` payload with a 512 MiB limit.
   "resumeVersion": 2,
   "command": "run",
   "args": ["--resume"],
+  "workingDirectory": "/jobs/example/resume-2",
   "job": {
+    "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.10",
+    "runtimeVersion": "2.16.11",
     "memoryLimitMb": 512
   }
 }
@@ -261,6 +263,7 @@ except for `memoryLimitMb` and `runtimeVersion`, which the server consumes direc
 | `governanceCondensedTraces` | `UIPATH_FEATURE_EnablePythonGovernanceCondensedTraces` |
 | `memoryLimitMb` | Positive integer limit in MiB for a supervised job (section 8). |
 | `runtimeVersion` | Runtime label to check on resume (section 5). |
+| `confineFileAccess`, `readablePaths`, `writablePaths` | File confinement and additional path grants (section 4). |
 
 With a typed job, the request's `jobKey` also sets `UIPATH_JOB_KEY`. Missing and empty strings
 set nothing. Governance booleans are written as `true` or `false`.
@@ -276,14 +279,16 @@ set nothing. Governance booleans are written as `true` or `false`.
 | `memory-limit` | The supervisor can apply a sampled private-memory limit (section 8). |
 | `usage` | Worker results include duration and a nullable peak memory measurement. |
 | `job-scope` | Workers report a registered job scope provider. Entry can still fail (section 2). |
+| `file-confinement` | Workers can confine a job to the requested file access rules. |
 
 Inline advertises `completion-reason` and `typed-job`, plus `job-scope` when a provider is
 registered. A supervisor always advertises `completion-reason`, `concurrent-jobs`, `force-stop`,
 `typed-job` and `usage`. It adds `memory-limit` when the memory probe is available.
 
 The supervisor learns worker capabilities through `GetServerInfo` at attachment. It advertises
-`job-scope` when the newest worker and every live ready worker report it. Before the first
-worker attaches, the pool reports no worker capabilities.
+`job-scope` or `file-confinement` when the newest worker and every live ready worker report
+the corresponding capability. Before the first worker attaches, the pool reports no worker
+capabilities.
 
 ### Reasons and exit codes
 
@@ -298,10 +303,12 @@ worker attaches, the pool reports no worker capabilities.
 | `runtime_mismatch` | 78 (`EXIT_CODE_REFUSED`) | The runtime label requested on resume differs from the server’s label. |
 | `tenant_mismatch` | 78 | Tenant, organization or identity-variable checks failed. |
 | `memory_limit` | 137 (`EXIT_CODE_MEMORY_LIMIT`) | A live job exceeded its sampled memory limit. |
+| `confinement_unavailable` | 78 | The supervisor or worker could not provide the requested file confinement. |
 
 Use `reason` when available. A job that exits with 143 on its own reports `failed`. The same
 code can accompany `stopped` or `killed`, and a crash can share code 137 with `memory_limit`.
-Inline returns `completed`, `failed`, `stopped` and the two mismatch reasons. If a worker omits
+Inline returns `completed`, `failed`, `stopped`, the two mismatch reasons and
+`confinement_unavailable` for a request that needs confinement. If a worker omits
 `reason`, `reason_for_exit_code` maps 0 to `completed`, 143 to `stopped` and other codes to `failed`.
 
 ### Compatibility rules
@@ -314,6 +321,75 @@ A server that lacks `GetServerInfo` supports no discoverable capabilities. Use o
 time and plain `environmentVariables` for legacy operation. Distinguish an unsupported method
 from a lost connection. A server without `typed-job` can ignore `job` and `userVariables`
 silently. If a caller requires a capability, use a server that advertises it.
+
+### File confinement
+
+For shared execution, the executor should give each attempt its own directory. Keep other
+attempts' directories outside every path the worker can read, including the server's import
+search path. The executor supplies the trusted paths. A grant on a directory includes its
+subdirectories.
+
+1. Check for `file-confinement` in `GetServerInfo` before sending a job that needs it. Older
+   runtimes can ignore unknown fields. If the capability is missing, choose a suitable server
+   or a dedicated execution environment.
+2. Set `job.confineFileAccess` to true and supply an absolute `workingDirectory`, as in the
+   resumed attempt above. Use `job.readablePaths` and `job.writablePaths` for any additional
+   absolute paths. Grant only what this attempt needs.
+3. Handle `confinement_unavailable` (exit code 78) even after a successful capability check.
+   Worker availability can change between calls. The supervisor refuses before acquiring a
+   worker if the pool lacks the capability. A worker can also refuse during setup. In either
+   case the job code has not run. Keep the confinement requirement on any retry.
+
+The worker probes the host kernel at runtime. It needs Linux [Landlock ABI 3 or later](https://docs.kernel.org/userspace-api/landlock.html#truncating-files)
+to restrict both writes and file truncation. An older or unavailable ABI leaves ordinary jobs
+available. Only a single-threaded, single-use forked worker can advertise this capability.
+Spawned workers, including the fallback in section 7, cannot offer it even with a reuse limit of one.
+If the pool switches to spawn while a job is waiting, the supervisor checks the acquired
+worker before dispatch. Refusing an incompatible worker leaves the tenant unbound.
+
+Landlock applies to the worker and the threads and child processes it creates. It cannot be
+undone. The worker consumes an early stop before it changes the process. Before applying the
+rules, it removes its own listening socket file while retaining the supervisor's open connection.
+It creates the default temporary directory only after the rules take effect.
+A confined worker cannot take another assignment. The supervisor retires it even on failure.
+
+- **Writable paths** include `workingDirectory`, `job.jobWorkingDirectory`, `job.writablePaths`
+  and `/dev/null`. The job can also read these paths.
+- **Readable paths** include the interpreter directories, executable and absolute `sys.path`
+  entries, the certificate store, system paths such as `/usr`, `/lib` and `/bin`,
+  `job.packageDirectory`, `job.governanceDirectory`, `job.sslCertFile`, `job.sslCertDir`,
+  an absolute `job.configPath` and `job.readablePaths`. The runtime builds these rules before
+  applying job variables. A variable cannot add a grant.
+- **System configuration.** The default rules grant individual files for the loader, name
+  resolution, time zone, MIME types, OS version and TLS. They omit the `/etc` directory.
+  Certificate roots still come from the interpreter and the host. A directory grant covers
+  its entire subtree, so check the interpreter search path and explicit directory grants
+  as well. If a package needs another configuration file, grant that file in
+  `job.readablePaths`.
+- **Temporary files** default to `<jobWorkingDirectory>/__uipath/tmp` when the executor
+  supplies a job directory. A relative directory is resolved from `workingDirectory` and
+  adds no grant. Otherwise the worker uses `<workingDirectory>/__uipath/tmp`. A supplied
+  `TMPDIR` takes precedence and still needs write access.
+  Using a shared cache as `workingDirectory` grants it write access even if it is also
+  listed as the package directory. The executor must supply private writable paths.
+  If the worker cannot create the default directory, it returns `failed` (exit code 1).
+  Check the attempt directory and permissions before retrying.
+  Clients opening named IPC pipes by name use their own temporary directory to locate them.
+- **Grant boundaries.** The server rejects the filesystem root and rechecks the opened
+  descriptor when constructing the ruleset. The executor must control the grant paths.
+  Landlock does not cover every [file metadata operation](https://docs.kernel.org/userspace-api/landlock.html),
+  including permission changes. Use OS ownership and separate mounts when these matter.
+- **Shared memory** in `/dev/shm` is outside the default grants. Python `multiprocessing`
+  locks, queues and process pools that use it can raise `PermissionError`. Adding `/dev/shm`
+  to `job.writablePaths` shares that directory with other jobs that have the same access.
+- **Path validation** rejects malformed grants with `failed`. Both read and write
+  grants exclude `/proc` and paths below it, including resolved symlink targets.
+  Missing paths get no rule. The server does not create a missing working directory.
+
+This capability limits filesystem access. Network access, filesystem socket connections
+and already open descriptors need separate controls. On ABI 5 and later the worker withholds
+the device-control right on all path grants. ABI 6 and later also restrict signals
+and abstract Unix socket connections outside the worker's Landlock domain.
 
 ## 5. A job from start to end in the supervised server
 
@@ -350,9 +426,10 @@ leaves the job table. Once a tenant is reserved or bound, a typed request must n
 tenant. A missing, empty or different tenant ID returns `tenant_mismatch`.
 
 If acquisition fails, a stop prevents dispatch or the worker confirms a failure before the
-command starts, the supervisor releases only that attempt's reservation. For example, a
-worker that cannot enter the requested directory reports a private start failure. The
-supervisor retires the worker and returns `failed` to the client.
+command starts, the supervisor releases only that attempt's reservation. Failure to apply
+the requested rules returns `confinement_unavailable`. Failure to prepare the temporary
+directory or enter the working directory returns `failed`. In both cases the supervisor
+retires the worker. A command that started and returned the same exit code binds the tenant.
 
 The supervisor also releases the reservation when a worker confirms that argument parsing
 failed or a cooperative stop took effect before the execution lock was acquired. The client
@@ -722,6 +799,7 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_server_http.py` | HTTP listener, acknowledgement and request checks. | |
 | `_server_admission.py` | Runtime and tenant checks (`Admission`). | |
 | `_server_job_settings.py` | `job_environment`, `malformed_job` and `identity_variable_error`. | |
+| `_server_confinement.py` | Landlock confinement: `confine`, `confinement_paths`, `landlock_abi`, `thread_count`. | Anything from the job-running code. |
 | `_supervisor/_config.py` | `SupervisorConfig`, defaults, environment variable names. | |
 | `_supervisor/_app.py` | Supervisor entry point, SIGTERM handling, worker factory selection and fallback. | Job-running code. |
 | `_supervisor/_service.py` | `SupervisorService` manages attempts, stopping, results and sampling. | Job-running code. |
@@ -771,6 +849,7 @@ python -m pytest -o addopts= --no-cov -q -W error --tb=short @tests
 | Files | Layer |
 |-------|-------|
 | `test_server_contract.py`, `test_server_admission.py`, `test_server_job_settings.py` | Contract, admission, job settings. |
+| `test_server_confinement.py` | File confinement with Landlock. |
 | `test_server_job_core.py`, `test_server_cancellation.py` | The job core and stopping. |
 | `test_server.py`, `test_server_http.py`, `test_server_ipc.py`, `test_server_transport.py` | HTTP, IPC, composition of channels. |
 | `test_server_startup_weight.py` | Loading the command imports nothing heavy. |

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from uipath._cli._job_api import _MAX_MESSAGE_BYTES, IPythonJobApi
-from uipath._cli._server_contract import IPythonRuntimeServer
+from uipath._cli._server_contract import Capability, IPythonRuntimeServer
 
 from ._process_tree import ProcessTree, remove_stale_pipe
 
@@ -259,6 +259,10 @@ class WorkerPool:
         reported. With no worker created yet the set is empty.
         """
         capabilities = self._worker_capabilities
+        # The factory switches models before the first spawned worker attaches.
+        # The last fork's capabilities can outlive that switch.
+        if self.model != "fork":
+            capabilities = capabilities - {Capability.FILE_CONFINEMENT}
         for worker in self._ready:
             if worker.tree.alive():
                 capabilities = capabilities & worker.capabilities
@@ -467,9 +471,17 @@ class WorkerPool:
         tree = worker.tree
         try:
             await detach(worker)
-            if await tree.wait(RETIRE_GRACE_SECONDS) is None:
+            code = await tree.wait(RETIRE_GRACE_SECONDS)
+            if code is None:
                 tree.kill()
                 await tree.wait(_KILL_CONFIRM_SECONDS)
+            else:
+                logger.info(
+                    "Worker %s (pid %s) exited with code %s",
+                    worker.worker_id,
+                    tree.pid,
+                    code,
+                )
         except Exception:
             logger.warning(
                 "Failed to retire worker %s", worker.worker_id, exc_info=True

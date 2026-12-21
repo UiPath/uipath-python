@@ -1,10 +1,23 @@
 import asyncio
+import os
+import tempfile
+from collections.abc import Callable
 from typing import Any
 
 from ._server_admission import WORKER_START_FAILED, Admission
+from ._server_confinement import (
+    MIN_LANDLOCK_ABI,
+    ConfinementUnavailable,
+    confine,
+    confinement_paths,
+    landlock_abi,
+    thread_count,
+)
 from ._server_contract import (
+    EXIT_CODE_REFUSED,
     Capability,
     IPythonRuntimeServer,
+    JobEndReason,
     Message,
     PythonServerInfo,
     PythonServerRunJobResult,
@@ -47,11 +60,26 @@ def _job_result(
     return PythonServerRunJobResult(exitCode=exit_code, error=error, reason=reason)
 
 
+def _confinement_refused(error: str) -> PythonServerRunJobResult:
+    return PythonServerRunJobResult(
+        EXIT_CODE_REFUSED, error, JobEndReason.CONFINEMENT_UNAVAILABLE
+    )
+
+
+class _JobSetupError(Exception):
+    """The worker cannot prepare the requested job directory."""
+
+
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
     def __init__(
-        self, admission: Admission | None = None, *, report_start_failure: bool = False
+        self,
+        admission: Admission | None = None,
+        *,
+        report_start_failure: bool = False,
+        single_use: bool = False,
+        before_confine: Callable[[], None] | None = None,
     ) -> None:
         """Create the service and resolve the runtime version it reports.
 
@@ -60,11 +88,60 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 the runtime version resolved here.
             report_start_failure: Tell the supervisor when a command failed before
                 it started. Only enabled on the private worker connection.
+            single_use: Whether this process runs one job only. Only then can it
+                confine a job's file access, because the restriction stays for the
+                life of the process.
+            before_confine: Called once, right before the rule set is applied, for
+                what has to be done while the process can still touch paths outside
+                it. A job whose call raises is refused and never runs.
         """
         self._admission = admission or Admission(runtime_version())
         self._report_start_failure = report_start_failure
         self._pending: dict[object, PythonServerRunRequest] = {}
         self.runtime_version = self._admission.runtime_version
+        self._single_use = single_use
+        self._before_confine = before_confine
+        self._confined = False
+
+    def _confine(
+        self, request: PythonServerRunRequest, environment: dict[str, str]
+    ) -> None:
+        if not self._single_use:
+            raise ConfinementUnavailable(
+                "File confinement needs a worker that runs one job only"
+            )
+        try:
+            readable, writable = confinement_paths(request)
+            if self._before_confine is not None:
+                self._before_confine()
+            confine(readable, writable)
+        except OSError as error:
+            raise ConfinementUnavailable(str(error)) from error
+
+        # Confinement is permanent even if temporary directory setup fails.
+        self._confined = True
+        tempfile.tempdir = None
+        if "TMPDIR" not in environment:
+            job_dir = request.job.jobWorkingDirectory if request.job else None
+            # This runs before the worker enters the attempt's working directory.
+            base = request.workingDirectory
+            if job_dir:
+                base = os.path.join(base, job_dir) if base else job_dir
+            if not base or not os.path.isdir(base):
+                if not job_dir:
+                    # Preserve the normal working-directory error from the core.
+                    return
+                raise _JobSetupError(
+                    "Cannot create job temporary directory: missing job directory"
+                )
+            temporary = os.path.join(base, "__uipath", "tmp")
+            try:
+                os.makedirs(temporary, exist_ok=True)
+            except OSError as error:
+                raise _JobSetupError(
+                    f"Cannot create job temporary directory: {error}"
+                ) from error
+            environment["TMPDIR"] = temporary
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")
@@ -166,9 +243,15 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 on_run_start = _install
                 on_run_end = _uninstall
 
+        environment = job_environment(request)
         reservation = object()
 
         def reserve() -> None:
+            # Consume early stops before the irreversible confinement step.
+            if self._confined:
+                raise ConfinementUnavailable("This worker has confined a job already")
+            if request.job is not None and request.job.confineFileAccess:
+                self._confine(request, environment)
             self._pending[reservation] = request
 
         started = False
@@ -184,7 +267,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             result = await _run_command_isolated(
                 cmd,
                 args,
-                job_environment(request),
+                environment,
                 request.workingDirectory,
                 on_run_start=start,
                 on_run_end=on_run_end,
@@ -192,6 +275,10 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 resume_version=request.resumeVersion,
                 on_admit=reserve,
             )
+        except ConfinementUnavailable as error:
+            return _confinement_refused(str(error))
+        except _JobSetupError as error:
+            result = {"ExitCode": 1, "Error": str(error)}
         finally:
             self._pending.pop(reservation, None)
 
@@ -214,6 +301,8 @@ class PythonRuntimeService(IPythonRuntimeServer):
         capabilities = [Capability.COMPLETION_REASON, Capability.TYPED_JOB]
         if _state.job_scope_provider is not None:
             capabilities.append(Capability.JOB_SCOPE)
+        if self._can_confine():
+            capabilities.append(Capability.FILE_CONFINEMENT)
         running = int(_state.lock is not None and _state.lock.locked())
         return PythonServerInfo(
             runtimeVersion=self.runtime_version,
@@ -223,6 +312,15 @@ class PythonRuntimeService(IPythonRuntimeServer):
             readyWorkers=1 - running,
             capabilities=capabilities,
         )
+
+    def _can_confine(self) -> bool:
+        if not self._single_use or self._confined or landlock_abi() < MIN_LANDLOCK_ABI:
+            return False
+        try:
+            return thread_count() == 1
+        except OSError:
+            # A restricted /proc must not prevent ordinary workers from attaching.
+            return False
 
     async def StopJob(self, request: PythonServerStopJobRequest) -> bool:
         error = attempt_error(request)

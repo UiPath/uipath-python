@@ -18,6 +18,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     TOKEN_ENV,
     RecordingClient,
     SupervisorProcess,
+    confined_job,
     descendants_of,
     end_process,
     fake_distribution,
@@ -41,6 +42,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     worker_pids_of,
     write_module,
 )
+from uipath._cli._server_confinement import MIN_LANDLOCK_ABI, landlock_abi
 from uipath._cli._server_contract import (
     PythonJobSettings,
     PythonServerRunRequest,
@@ -1444,3 +1446,354 @@ async def test_a_forked_job_whose_supervisor_is_killed_takes_its_processes_with_
     finally:
         if pids and pid_alive(pids["child"]):
             kill_process(pids["child"])
+
+
+needs_landlock = pytest.mark.skipif(
+    not on_linux or landlock_abi() < MIN_LANDLOCK_ABI, reason="requires Landlock ABI 3"
+)
+CONFINED = confined_job()
+
+
+@pytest.fixture(scope="module")
+def confining_supervisor() -> Iterator[SupervisorProcess]:
+    with running_supervisor(max_jobs=6, spares=2, env=FORK_ENV) as own:
+        yield own
+
+
+@pytest.fixture
+async def confining(
+    confining_supervisor: SupervisorProcess,
+) -> AsyncIterator[RecordingClient]:
+    async with RecordingClient(confining_supervisor.pipe_name) as connected:
+        info = await connected.proxy.GetServerInfo()
+        if info.workerModel != "fork":
+            pytest.skip("the fork template is not safe to use here")
+        yield connected
+
+
+async def run_in(
+    client: RecordingClient,
+    directory: Path,
+    number: int,
+    mode: str,
+    job: PythonJobSettings | None = CONFINED,
+    **extra: Any,
+) -> tuple[Any, dict[str, Any]]:
+    key = job_key(number)
+    result = await client.proxy.RunJob(
+        run_request(directory, key, mode, job=job, **extra)
+    )
+    outputs = client.results[key].outputArguments if key in client.results else {}
+    return result, outputs
+
+
+@pytest.fixture
+def two_directories(folder: Folders) -> tuple[Path, Path]:
+    first, second = folder("first"), folder("second")
+    (second / "secret.txt").write_text("secret")
+    return first, second
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_bad_job_directory_fails_after_confinement_without_pinning_the_tenant(
+    folder: Folders,
+) -> None:
+    directory = folder("bad-temp")
+    (directory / "__uipath").write_text("not a directory")
+    with running_supervisor(max_jobs=1, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            if (await client.proxy.GetServerInfo()).workerModel != "fork":
+                pytest.skip("the fork template is not safe to use here")
+            result, outputs = await run_in(
+                client, directory, 398, "env", confined_job(tenantId="t1")
+            )
+            retry, _ = await run_in(
+                client, folder("next"), 399, "env", confined_job(tenantId="t2")
+            )
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert "Cannot create job temporary directory" in str(result.error)
+    assert outputs == {}
+    assert (retry.exitCode, retry.reason) == (0, "completed")
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_confined_relative_job_directory_uses_the_attempt_for_temporary_files(
+    confining: RecordingClient, folder: Folders
+) -> None:
+    directory = folder("relative-temp")
+    work = directory / "work"
+    work.mkdir()
+    result, outputs = await run_in(
+        confining, directory, 400, "tempfile", confined_job(jobWorkingDirectory="work")
+    )
+
+    assert (result.exitCode, result.reason) == (0, "completed")
+    assert Path(outputs["path"]).parent == work / "__uipath" / "tmp"
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_works_in_its_own_directory_and_not_in_its_neighbours(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first, second = two_directories
+    secret = str(second / "secret.txt")
+    info = await confining.proxy.GetServerInfo()
+
+    attempts: dict[str, tuple[str, dict[str, Any]]] = {
+        "read_own": ("read", {"path": str(first / "main.py")}),
+        "write_own": ("write", {"path": str(first / "written.txt")}),
+        "read_other": ("read", {"path": secret}),
+        "write_other": ("write", {"path": str(second / "written.txt")}),
+        "list_other": ("list", {"path": str(second)}),
+        "list_parent": ("list", {"path": str(first.parent)}),
+        "list_proc": ("list", {"path": "/proc"}),
+        "read_own_status": ("read", {"path": "/proc/self/status"}),
+    }
+    answers = {}
+    for number, (name, (mode, extra)) in enumerate(attempts.items(), start=300):
+        result, outputs = await run_in(confining, first, number, mode, **extra)
+        assert result.reason == "completed", (name, result)
+        answers[name] = outputs["outcome"]
+    temp_result, temp_outputs = await run_in(confining, first, 310, "tempfile")
+    unconfined, unconfined_outputs = await run_in(
+        confining, first, 311, "read", job=None, path=secret
+    )
+
+    assert "file-confinement" in info.capabilities
+    assert answers == {
+        "read_own": "ok",
+        "write_own": "ok",
+        "read_other": "PermissionError",
+        "write_other": "PermissionError",
+        "list_other": "PermissionError",
+        "list_parent": "PermissionError",
+        "list_proc": "PermissionError",
+        "read_own_status": "PermissionError",
+    }
+    assert (first / "written.txt").read_text() == "written"
+    assert not (second / "written.txt").exists()
+    assert temp_result.reason == "completed"
+    assert Path(temp_outputs["path"]).parent == first / "__uipath" / "tmp"
+    assert (unconfined.reason, unconfined_outputs["outcome"]) == ("completed", "ok")
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_that_runs_for_seconds_completes(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    started_at = time.monotonic()
+
+    result, _ = await run_in(confining, two_directories[0], 320, "sleep", seconds=2.5)
+
+    assert result.reason == "completed"
+    assert time.monotonic() - started_at >= 2.5
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_cannot_inspect_or_signal_another_job(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first_dir, second_dir = two_directories
+    first_key = job_key(330)
+    first = asyncio.ensure_future(
+        run_in(confining, first_dir, 330, "announce", seconds=60)
+    )
+    first_pid = (await read_pids(first_dir, first_key))["worker"]
+    try:
+        _, environ = await run_in(
+            confining, second_dir, 331, "proc", name="environ", pid=first_pid
+        )
+        _, maps = await run_in(
+            confining, second_dir, 332, "proc", name="maps", pid=first_pid
+        )
+        _, parent = await run_in(confining, second_dir, 333, "proc", name="environ")
+        _, command_line = await run_in(
+            confining, second_dir, 336, "proc", name="cmdline", pid=first_pid
+        )
+        _, signalled = await run_in(confining, second_dir, 334, "signal", pid=first_pid)
+        _, control = await run_in(
+            confining, second_dir, 335, "proc", job=None, name="environ", pid=first_pid
+        )
+    finally:
+        release_job(first_dir, first_key)
+    first_result, _ = await first
+
+    assert environ["outcome"] == "PermissionError"
+    assert maps["outcome"] == "PermissionError"
+    assert parent["outcome"] == "PermissionError"
+    assert command_line["outcome"] == "PermissionError"
+    assert control["outcome"] == "ok"
+    if landlock_abi() >= 6:
+        assert signalled["outcome"] == "PermissionError"
+    assert first_result.reason == "completed"
+    if memory_supported():
+        assert first_result.usage is not None
+        assert first_result.usage.peakMemoryMb is not None
+        assert first_result.usage.peakMemoryMb > 0
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_reads_and_writes_the_paths_its_description_names(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first, second = two_directories
+    secret = str(second / "secret.txt")
+    readable = confined_job(readablePaths=[str(second)])
+    writable = confined_job(writablePaths=[str(second)])
+
+    _, read_it = await run_in(confining, first, 340, "read", readable, path=secret)
+    _, write_it = await run_in(
+        confining, first, 341, "write", readable, path=str(second / "new.txt")
+    )
+    _, write_there = await run_in(
+        confining, first, 342, "write", writable, path=str(second / "new.txt")
+    )
+
+    assert read_it["outcome"] == "ok"
+    assert write_it["outcome"] == "PermissionError"
+    assert write_there["outcome"] == "ok"
+    assert (second / "new.txt").read_text() == "written"
+
+
+@pytest.mark.timeout(120)
+async def test_a_server_on_spawned_workers_refuses_a_confined_job(
+    project: Path,
+) -> None:
+    with running_supervisor(
+        max_jobs=1, spares=1, env={"UIPATH_SERVER_WORKER_MODEL": "spawn"}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            result = await client.proxy.RunJob(
+                run_request(project, job_key(350), "sleep", job=CONFINED)
+            )
+
+    assert "file-confinement" not in info.capabilities
+    assert (result.exitCode, result.reason) == (78, "confinement_unavailable")
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("field", ["readablePaths", "writablePaths"])
+async def test_proc_grants_are_rejected_before_starting_a_confined_job(
+    confining: RecordingClient, folder: Folders, field: str
+) -> None:
+    directory = folder("invalid-grant")
+    job = confined_job(**{field: ["/proc"]})
+
+    result, outputs = await run_in(confining, directory, 360, "env", job)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert f"job.{field}" in str(result.error)
+    assert outputs == {}
+    fresh, _ = await run_in(confining, directory, 361, "env")
+    assert fresh.reason == "completed"
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_is_stopped_gracefully_and_the_server_goes_on(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first = two_directories[0]
+    key = job_key(380)
+    running = asyncio.ensure_future(run_in(confining, first, 380, "sleep", seconds=300))
+    await until(started(confining, key), 30)
+
+    answered = await confining.proxy.StopJob(
+        PythonServerStopJobRequest(jobKey=key, forceStop=False)
+    )
+    stopped, _ = await running
+    next_result, _ = await run_in(confining, first, 381, "sleep", seconds=0.2)
+    unconfined, _ = await run_in(confining, first, 382, "sleep", None, seconds=0.2)
+
+    assert answered is True
+    assert (stopped.exitCode, stopped.reason) == (143, "stopped")
+    assert next_result.reason == "completed"
+    assert unconfined.reason == "completed"
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_job_is_stopped_by_force_and_the_server_goes_on(
+    confining: RecordingClient, two_directories: tuple[Path, Path]
+) -> None:
+    first = two_directories[0]
+    key = job_key(390)
+    running = asyncio.ensure_future(run_in(confining, first, 390, "block", seconds=300))
+    pids = await read_pids(first, key)
+
+    answered = await confining.proxy.StopJob(
+        PythonServerStopJobRequest(jobKey=key, forceStop=True)
+    )
+    killed, _ = await running
+    next_result, _ = await run_in(confining, first, 391, "sleep", seconds=0.2)
+
+    assert answered is True
+    assert (killed.exitCode, killed.reason) == (143, "killed")
+    assert await gone(pids["worker"], 10)
+    assert await gone(pids["child"], 10)
+    assert next_result.reason == "completed"
+
+
+def worker_exit_codes(output: str) -> list[str]:
+    return re.findall(r"Worker \S+ \(pid \d+\) exited with code (\d+)", output)
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_worker_retires_cleanly_even_with_reuse_enabled(
+    folder: Folders,
+) -> None:
+    env = {**FORK_ENV, "UIPATH_SERVER_WORKER_REUSE_LIMIT": "5"}
+    with running_supervisor(max_jobs=1, spares=0, env=env) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            if info.workerModel != "fork":
+                pytest.skip("the fork template is not safe to use here")
+            result, first = await run_in(client, folder("job"), 395, "env")
+            assert result.reason == "completed"
+            await until(lambda: bool(worker_exit_codes(own.output())), 30)
+            assert worker_exit_codes(own.output()) == ["0"]
+            next_result, second = await run_in(
+                client, folder("next"), 397, "env", job=None
+            )
+        output = own.output()
+    assert next_result.reason == "completed"
+    assert first["pid"] != second["pid"]
+    assert "Traceback" not in output
+    assert "Unable to clean up" not in output
+
+
+@needs_landlock
+@pytest.mark.timeout(120)
+async def test_a_confined_worker_whose_template_is_gone_shuts_down_cleanly(
+    folder: Folders,
+) -> None:
+    key = job_key(396)
+    with running_supervisor(max_jobs=2, spares=1, env=FORK_ENV) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            if info.workerModel != "fork":
+                pytest.skip("the fork template is not safe to use here")
+            running = asyncio.ensure_future(run_in(client, folder("job"), 396, "gate"))
+            await until(started(client, key), 30)
+            (template,) = template_pids(own)
+            end_process(template)
+            await until(lambda: not pid_alive(template), 30)
+            release_job(folder("job"), key)
+            result, outputs = await running
+        await until(lambda: not worker_pids_of(own.process.pid), 30)
+        await asyncio.sleep(2)
+        output = own.output()
+    assert result.reason == "completed"
+    assert outputs["pid"] > 0
+    assert "Traceback" not in output
+    assert "Unable to clean up" not in output

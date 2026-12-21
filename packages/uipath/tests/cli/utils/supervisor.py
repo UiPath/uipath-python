@@ -20,6 +20,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Awaitable, Callable, TypeVar
 
+import coverage
 import pytest
 from uipath_ipc import IpcClient, NamedPipeClientTransport
 
@@ -46,6 +47,7 @@ T = TypeVar("T")
 
 HEAVY = (
     "aiohttp",
+    "uipath._cli._server_confinement",
     "uipath._cli._server_core",
     "uipath._cli.cli_server_ipc",
     "uipath._cli._telemetry",
@@ -472,10 +474,19 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 
 logger = logging.getLogger("e2e-job")
+
+
+def outcome_of(action):
+    try:
+        action()
+    except OSError as error:
+        return type(error).__name__
+    return "ok"
 
 
 @dataclass
@@ -491,6 +502,8 @@ class Input:
     names: str = ""
     directory: str = ""
     count: int = 0
+    path: str = ""
+    pid: int = 0
 
 
 async def sleep(input: Input) -> dict:
@@ -579,6 +592,37 @@ def main(input: Input) -> dict:
         logger.info("%s start pid=%s", input.key, os.getpid())
         time.sleep(input.seconds or 600)
         return {"pid": os.getpid()}
+    if input.mode == "read":
+        return {"outcome": outcome_of(lambda: open(input.path).read())}
+    if input.mode == "write":
+        return {"outcome": outcome_of(lambda: open(input.path, "w").write("written"))}
+    if input.mode == "list":
+        return {"outcome": outcome_of(lambda: os.listdir(input.path))}
+    if input.mode == "tempfile":
+        with tempfile.NamedTemporaryFile(delete=False) as made:
+            made.write(b"temporary")
+        return {"path": made.name}
+    if input.mode == "announce":
+        path = "pids-" + input.key + ".json"
+        with open(path + ".tmp", "w") as f:
+            json.dump({"worker": os.getpid()}, f)
+        os.replace(path + ".tmp", path)
+        deadline = time.time() + (input.seconds or 120)
+        while not os.path.exists("release-" + input.key):
+            if time.time() > deadline:
+                raise RuntimeError("the job was never released")
+            time.sleep(0.02)
+        return {"pid": os.getpid()}
+    if input.mode == "proc":
+        pid = input.pid or os.getppid()
+        return {
+            "outcome": outcome_of(
+                lambda: open("/proc/%d/%s" % (pid, input.name), "rb").read(1)
+            ),
+            "parent": os.getppid(),
+        }
+    if input.mode == "signal":
+        return {"outcome": outcome_of(lambda: os.kill(input.pid, 0))}
     if input.mode == "exit":
         os._exit(7)
     if input.mode == "chatty":
@@ -686,6 +730,20 @@ async def read_pids(project: Path, key: str, timeout: float = 30.0) -> dict[str,
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"no pids in {path}") from None
             await asyncio.sleep(0.05)
+
+
+def coverage_directories() -> list[str]:
+    measuring = coverage.Coverage.current()
+    if measuring is None:
+        return []
+    return [os.path.dirname(os.path.abspath(measuring.config.data_file))]
+
+
+def confined_job(**fields: Any) -> PythonJobSettings:
+    writable = [*fields.pop("writablePaths", []), *coverage_directories()]
+    return PythonJobSettings(
+        confineFileAccess=True, writablePaths=writable or None, **fields
+    )
 
 
 def run_request(

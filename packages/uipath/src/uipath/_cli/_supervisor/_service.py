@@ -17,6 +17,7 @@ from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
     EXIT_CODE_MEMORY_LIMIT,
+    EXIT_CODE_REFUSED,
     EXIT_CODE_STOPPED,
     PROTOCOL_VERSION,
     SERVER_COMMANDS,
@@ -109,6 +110,18 @@ class _Job:
     over_limit: str | None = None
     ending: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _confines(request: PythonServerRunRequest) -> bool:
+    return request.job is not None and request.job.confineFileAccess is True
+
+
+def _confinement_unavailable() -> PythonServerRunJobResult:
+    return PythonServerRunJobResult(
+        EXIT_CODE_REFUSED,
+        "File confinement is not available on this server",
+        JobEndReason.CONFINEMENT_UNAVAILABLE,
+    )
 
 
 def _read_outcome(call: "asyncio.Future[Any]") -> None:
@@ -206,6 +219,8 @@ class SupervisorService(IPythonRuntimeServer):
         ]
         if Capability.JOB_SCOPE in self._source.worker_capabilities:
             capabilities.append(Capability.JOB_SCOPE)
+        if Capability.FILE_CONFINEMENT in self._source.worker_capabilities:
+            capabilities.append(Capability.FILE_CONFINEMENT)
         return PythonServerInfo(
             protocolVersion=PROTOCOL_VERSION,
             runtimeVersion=self._admission.runtime_version,
@@ -217,10 +232,10 @@ class SupervisorService(IPythonRuntimeServer):
             healthy=healthy,
         )
 
-    async def RunJob(
-        self, request: PythonServerRunRequest, *, message: Any = None
-    ) -> PythonServerRunJobResult:
-        """Run a job on a worker and report how it ended."""
+    def _run_refusal(
+        self, request: PythonServerRunRequest
+    ) -> PythonServerRunJobResult | None:
+        """Check the request and server before consuming a stop or reserving a slot."""
         validation_error = attempt_error(request)
         if validation_error is not None:
             return _failed(validation_error)
@@ -246,12 +261,26 @@ class SupervisorService(IPythonRuntimeServer):
             return _failed("streamOutputOverIpc needs a valid jobKey (Guid)")
         if self._closing:
             return _failed("The server is shutting down")
+        if (
+            _confines(request)
+            and Capability.FILE_CONFINEMENT not in self._source.worker_capabilities
+        ):
+            return _confinement_unavailable()
         if not self._healthy:
             return PythonServerRunJobResult(
                 EXIT_CODE_BUSY,
                 "The server is waiting for a worker to exit",
                 JobEndReason.BUSY,
             )
+        return None
+
+    async def RunJob(
+        self, request: PythonServerRunRequest, *, message: Any = None
+    ) -> PythonServerRunJobResult:
+        """Run a job on a worker and report how it ended."""
+        refusal = self._run_refusal(request)
+        if refusal is not None:
+            return refusal
         key = _table_key(request)
         name = _display_name(request)
         if request.jobKey and self._take_early_stop(key):
@@ -370,6 +399,14 @@ class SupervisorService(IPythonRuntimeServer):
         if job.stop_requested:
             self._finish(job, clean=True)
             return _stopped()
+        # Acquisition can race with a switch from fork to spawn. Check the
+        # actual worker before dispatch commits a tenant to this supervisor.
+        if (
+            _confines(job.request)
+            and Capability.FILE_CONFINEMENT not in worker.capabilities
+        ):
+            self._finish(job, clean=True)
+            return _confinement_unavailable()
         worker.label = f"job {name}"
         if message is not None and message.client is not None:
             worker.relay.target = message.client.get_callback(IPythonJobApi)
@@ -393,7 +430,7 @@ class SupervisorService(IPythonRuntimeServer):
                 result = _failed(
                     f"Shutdown could not confirm worker exit for job {name}"
                 )
-        self._finish(job, clean=clean and not job.killed)
+        self._finish(job, clean=clean and not job.killed and not _confines(job.request))
         return self._with_usage(job, result)
 
     async def _dispatch(
@@ -583,6 +620,13 @@ class SupervisorService(IPythonRuntimeServer):
             )
         if error is None:
             reported = call.result()
+            if (
+                _confines(job.request)
+                and reported.exitCode == EXIT_CODE_REFUSED
+                and reported.reason == JobEndReason.CONFINEMENT_UNAVAILABLE
+            ):
+                job.refused_before_start = True
+                return reported, False
             if reported.reason == WORKER_START_FAILED and reported.exitCode == 1:
                 job.refused_before_start = True
                 return PythonServerRunJobResult(
