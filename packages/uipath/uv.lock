@@ -2756,6 +2756,7 @@ dependencies = [
     { name = "tenacity" },
     { name = "truststore" },
     { name = "uipath-core" },
+    { name = "uipath-eval-core" },
     { name = "uipath-ipc" },
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
@@ -2818,6 +2819,7 @@ requires-dist = [
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "truststore", specifier = ">=0.10.1" },
     { name = "uipath-core", editable = "../uipath-core" },
+    { name = "uipath-eval-core", editable = "../uipath-eval-core" },
     { name = "uipath-ipc", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-ipc", marker = "extra == 'ipc'", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-platform", editable = "../uipath-platform" },
@@ -2887,6 +2889,11 @@ dev = [
     { name = "ruff", specifier = ">=0.9.4" },
     { name = "rust-just", specifier = ">=1.39.0" },
 ]
+
+[[package]]
+name = "uipath-eval-core"
+version = "0.1.0"
+source = { editable = "../uipath-eval-core" }
 
 [[package]]
 name = "uipath-ipc"

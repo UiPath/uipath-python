@@ -1,11 +1,10 @@
 """CSV exact match evaluator for comparing specific columns in CSV outputs."""
 
-import csv
-import io
 import json
 from typing import Any
 
 from pydantic import Field, field_validator
+from uipath_eval_core.csv_match import csv_column_match
 
 from uipath.eval.models import (
     BooleanEvaluationResult,
@@ -95,18 +94,7 @@ class LegacyCSVExactMatchEvaluator(
         actual_csv = self._extract_csv_content(actual_output)
         expected_csv = self._extract_csv_content(expected_output)
 
-        # Parse target columns
-        target_columns = self._parse_target_columns(self.target_sub_output_key)
-
-        # Extract column values from both CSVs
-        actual_values = self._extract_single_record_from_csv(actual_csv, target_columns)
-        expected_values = self._extract_single_record_from_csv(
-            expected_csv, target_columns
-        )
-
-        # Compare values
-        match = self._do_values_match(actual_values, expected_values)
-
+        match = csv_column_match(actual_csv, expected_csv, self.target_sub_output_key)
         return BooleanEvaluationResult(score=match)
 
     def _extract_csv_content(self, output: Any) -> str:
@@ -142,102 +130,6 @@ class LegacyCSVExactMatchEvaluator(
             raise ValueError("CSV output is null or empty")
 
         return csv_content
-
-    def _parse_target_columns(self, target_sub_output_key: str) -> list[str]:
-        """Parse comma-separated target columns.
-
-        Args:
-            target_sub_output_key: Comma-separated column names
-
-        Returns:
-            List of column names (trimmed and filtered)
-
-        Raises:
-            ValueError: If no valid columns are found
-        """
-        columns = [
-            col.strip() for col in target_sub_output_key.split(",") if col.strip()
-        ]
-
-        if not columns:
-            raise ValueError("At least one target column must be specified")
-
-        return columns
-
-    def _extract_single_record_from_csv(
-        self, csv_content: str, target_columns: list[str]
-    ) -> dict[str, str]:
-        """Extract values for target columns from the first data row of CSV.
-
-        Args:
-            csv_content: The CSV content as string
-            target_columns: List of column names to extract
-
-        Returns:
-            Dictionary mapping column names to values
-
-        Raises:
-            ValueError: If CSV format is invalid, headers missing, or columns not found
-        """
-        try:
-            # Create CSV reader
-            reader = csv.DictReader(io.StringIO(csv_content))
-
-            # Get headers (field names)
-            if reader.fieldnames is None:
-                raise ValueError("CSV must contain headers")
-
-            headers = reader.fieldnames
-
-            # Create case-insensitive column mapping
-            column_map = {h.lower(): h for h in headers}
-
-            # Validate target columns exist (case-insensitive)
-            missing_columns = []
-            for col in target_columns:
-                if col.lower() not in column_map:
-                    missing_columns.append(col)
-
-            if missing_columns:
-                raise ValueError(f"Missing columns: {', '.join(missing_columns)}")
-
-            # Read first data row
-            try:
-                row = next(reader)
-            except StopIteration as e:
-                raise ValueError("CSV must contain one data row") from e
-
-            # Extract target column values
-            result = {}
-            for col in target_columns:
-                actual_col_name = column_map[col.lower()]
-                value = row.get(actual_col_name, "")
-                # Trim whitespace from values
-                result[col] = value.strip() if value else ""
-
-            return result
-
-        except csv.Error as e:
-            raise ValueError(f"Invalid CSV format: {e}") from e
-
-    def _do_values_match(
-        self, actual_values: dict[str, str], expected_values: dict[str, str]
-    ) -> bool:
-        """Compare actual and expected values.
-
-        Args:
-            actual_values: Dictionary of actual column values
-            expected_values: Dictionary of expected column values
-
-        Returns:
-            True if all values match exactly, False otherwise
-        """
-        for column, expected_value in expected_values.items():
-            actual_value = actual_values.get(column)
-            # Use exact string comparison (case-sensitive for values)
-            if actual_value != expected_value:
-                return False
-        return True
 
     async def _evaluate_line_by_line(
         self,
