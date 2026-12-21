@@ -48,7 +48,11 @@ def relevancies(items: object) -> list[float]:
     if isinstance(items, list):
         for item in items:
             score = item.get("relevancy_score") if isinstance(item, dict) else None
-            if type(score) in (int, float) and math.isfinite(score):
+            if (
+                isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and math.isfinite(score)
+            ):
                 scores.append(float(score))
     if not scores:
         raise ValueError("No valid numeric relevancies in model response")
