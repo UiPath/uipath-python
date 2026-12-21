@@ -646,3 +646,22 @@ async def test_line_by_line_with_job_attachment():
 # Note: Custom delimiters work but CSV must still use commas for column separation
 # Line-by-line evaluation with custom delimiter would split "Name,Age|John,25|Jane,30"
 # into ["Name,Age", "John,25", "Jane,30"] which creates valid CSV rows.
+
+
+@pytest.mark.asyncio
+async def test_multiline_cell_counts_as_one_record():
+    evaluator = LegacyCSVExactMatchEvaluator(
+        **_make_base_params(target_sub_output_key="Name"),
+        lineByLineEvaluation=True,
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        workload_execution=WorkloadExecution(
+            agent_input={}, workload_trace=[], workload_output='Name\n"first\nlast"\nB'
+        ),
+        evaluation_criteria=LegacyEvaluationCriteria(
+            expected_output={"content": 'Name\n"first\nother"\nB'},
+            expected_agent_behavior="",
+        ),
+    )
+    assert result.details.total_lines_actual == 2
+    assert result.score == 0.5

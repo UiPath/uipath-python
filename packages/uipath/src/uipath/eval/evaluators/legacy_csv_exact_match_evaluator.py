@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 from pydantic import Field, field_validator
-from uipath_eval_core.csv_match import csv_column_match
+from uipath_eval_core.csv_match import csv_column_match, csv_record_scores
 
 from uipath.eval.models import (
     BooleanEvaluationResult,
@@ -14,7 +14,6 @@ from uipath.eval.models import (
 from ..models.models import WorkloadExecution
 from .base_legacy_evaluator import LegacyEvaluationCriteria, LegacyEvaluatorConfig
 from .legacy_deterministic_evaluator_base import BaseLegacyDeterministicEvaluator
-from .line_by_line_utils import wrap_line_in_structure
 
 
 class LegacyCSVExactMatchEvaluatorConfig(LegacyEvaluatorConfig):
@@ -138,13 +137,7 @@ class LegacyCSVExactMatchEvaluator(
     ) -> EvaluationResult:
         """Override line-by-line evaluation to handle CSV structure properly.
 
-        For CSV files, we need to preserve headers when splitting into lines.
-        This method:
-        1. Extracts the CSV content (handles job attachments via _get_actual_output)
-        2. Splits into header + data lines
-        3. For each data line, creates a mini-CSV with header + that line
-        4. Evaluates each mini-CSV
-        5. Aggregates results
+        Compare logical records while preserving row details.
 
         Args:
             workload_execution: The execution details
@@ -180,116 +173,30 @@ class LegacyCSVExactMatchEvaluator(
         actual_csv = self._extract_csv_content(actual_output)
         expected_csv = self._extract_csv_content(expected_output)
 
-        # Split into lines
-        actual_lines = actual_csv.split(self.line_delimiter)
-        expected_lines = expected_csv.split(self.line_delimiter)
-
-        # Filter out empty lines
-        actual_lines = [line for line in actual_lines if line.strip()]
-        expected_lines = [line for line in expected_lines if line.strip()]
-
-        # Validate we have at least headers
-        if not actual_lines or not expected_lines:
-            raise ValueError("CSV must contain at least a header row")
-
-        # Extract headers (first line)
-        actual_header = actual_lines[0]
-        expected_header = expected_lines[0]
-
-        # Get data rows (everything after first line)
-        actual_data_rows = actual_lines[1:]
-        expected_data_rows = expected_lines[1:]
-
-        # Evaluate each line
-        line_details = []
-        line_results: list[tuple[int, Any]] = []
-        max_lines = max(len(actual_data_rows), len(expected_data_rows))
-
-        for i in range(max_lines):
-            actual_line = actual_data_rows[i] if i < len(actual_data_rows) else ""
-            expected_line = expected_data_rows[i] if i < len(expected_data_rows) else ""
-
-            # Create mini-CSVs with header + data line
-            if actual_line:
-                actual_mini_csv = f"{actual_header}{self.line_delimiter}{actual_line}"
-            else:
-                actual_mini_csv = actual_header  # Just header, will fail validation
-
-            if expected_line:
-                expected_mini_csv = (
-                    f"{expected_header}{self.line_delimiter}{expected_line}"
-                )
-            else:
-                expected_mini_csv = expected_header  # Just header, will fail validation
-
-            # Create a modified workload execution for this line
-            line_agent_execution = WorkloadExecution(
-                agent_input=workload_execution.agent_input,
-                workload_output=wrap_line_in_structure(
-                    actual_mini_csv, self.target_output_key
-                ),
-                workload_trace=workload_execution.workload_trace,
-                expected_agent_behavior=getattr(
-                    workload_execution, "expected_agent_behavior", None
-                ),
-                simulation_instructions=getattr(
-                    workload_execution, "simulation_instructions", ""
-                ),
+        rows = csv_record_scores(
+            actual_csv, expected_csv, self.target_sub_output_key, self.line_delimiter
+        )
+        line_details = [
+            LineEvaluationDetail(
+                line_number=i,
+                actual=row.actual or "",
+                expected=row.expected or "",
+                score=float(row.match),
+                details=None,
             )
-
-            # Create criteria for this line
-            line_criteria = LegacyEvaluationCriteria(
-                expected_output=wrap_line_in_structure(
-                    expected_mini_csv, self.target_output_key
-                ),
-                expected_agent_behavior=evaluation_criteria.expected_agent_behavior,
-            )
-
-            # Evaluate this line
-            try:
-                line_result = await self.evaluate(line_agent_execution, line_criteria)
-                score_value = (
-                    line_result.score if hasattr(line_result, "score") else 0.0
-                )
-            except Exception:
-                # If evaluation fails (e.g., missing data), score as 0
-                line_result = BooleanEvaluationResult(score=False)
-                score_value = 0.0
-
-            # Store line evaluation detail
-            line_details.append(
-                LineEvaluationDetail(
-                    line_number=i + 1,
-                    actual=actual_line,
-                    expected=expected_line,
-                    score=score_value,
-                    details=line_result.details
-                    if hasattr(line_result, "details")
-                    else None,
-                )
-            )
-
-            # Store for runtime extraction
-            line_results.append((i + 1, line_result))
-
-        # Calculate aggregate score
-        scores = []
-        for _line_num, result in line_results:
-            if hasattr(result, "score"):
-                score = result.score
-                # Convert boolean to float
-                if isinstance(score, bool):
-                    scores.append(1.0 if score else 0.0)
-                else:
-                    scores.append(float(score))
-
-        aggregated_score = sum(scores) / len(scores) if scores else 0.0
+            for i, row in enumerate(rows, 1)
+        ]
+        line_results = [
+            (i, BooleanEvaluationResult(score=row.match))
+            for i, row in enumerate(rows, 1)
+        ]
+        aggregated_score = sum(row.match for row in rows) / len(rows) if rows else 0.0
 
         # Create aggregated details
         details = LineByLineEvaluationDetails(
             line_by_line_results=line_details,
-            total_lines_actual=len(actual_data_rows),
-            total_lines_expected=len(expected_data_rows),
+            total_lines_actual=sum(row.actual is not None for row in rows),
+            total_lines_expected=sum(row.expected is not None for row in rows),
             aggregation_method=AggregationMethod.AVERAGE,
         )
 
