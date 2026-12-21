@@ -14,6 +14,7 @@ import click
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from tests.cli.utils.supervisor import no_default_event_loop  # noqa: F401
 from uipath._cli import _server_core, cli_server, cli_server_ipc
 from uipath._cli._execution_control import CURRENT_EXECUTION_CONTROL, run_execution_loop
 from uipath._cli._server_core import (

@@ -103,7 +103,10 @@ def load_environment_variables():
     load_dotenv(dotenv_path=os.path.join(os.getcwd(), DOTENV_FILE), override=True)
 
 
-load_environment_variables()
+# Supervised children inherit the resolved launch environment, including
+# worker-only overrides. Loading .env again would undo those overrides.
+if os.environ.pop("_UIPATH_SERVER_ENV_RESOLVED", None) != "1":
+    load_environment_variables()
 remove_unsupported_no_proxy_entries()
 add_cwd_to_path()
 
