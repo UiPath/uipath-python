@@ -49,7 +49,8 @@ class _JobTokenSource:
     # ``time.monotonic()`` time before which calls without scopes do not ask.
     retry_at: float | None = None
     answers_without_scopes: int = 0
-    # Guards the two fields above across the threads that call the getter.
+    last_answer_without_scopes: str | None = None
+    # Guards the three fields above across the threads that call the getter.
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
@@ -74,10 +75,11 @@ def get_access_token(scopes: str | None = None) -> str:
     """Return a current access token for the job.
 
     In a job connected to its host, each call asks the host for a token. After a failed
-    request without scopes, calls without scopes raise at once for 30 seconds. Then one
-    of them asks again while the others keep raising, until an answer ends the pause.
-    A failure starts no pause when the host answered another request without scopes
-    after it was sent.
+    request without scopes, calls without scopes return the host's last answer to such a
+    call for 30 seconds without asking, or raise when there is none. Then one of them asks
+    again while the others keep getting that answer, or raising, until an answer ends the
+    pause. A failure starts no pause when the host answered another request without
+    scopes after it was sent.
     Elsewhere, and on a host that does not issue tokens, it returns the token in the
     environment.
 
@@ -89,7 +91,7 @@ def get_access_token(scopes: str | None = None) -> str:
         TypeError: ``scopes`` is not a string.
         TimeoutError: The host did not answer within 30 seconds.
         RuntimeError: The host answered with no token, or a call without scopes came
-            during a pause.
+            during a pause, before any answer to one.
         SecretMissingError: There is no host to ask and no token in the environment.
         Exception: Any other error the host reports.
     """
@@ -113,6 +115,8 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
         return None
     default_scopes = wire_scopes is None
     with source.lock:
+        if default_scopes and (pause_left := _pause_left(source)):
+            return _held_answer(source, pause_left)
         ended_pause = _take_turn(source) if default_scopes else None
         turn_ends = source.retry_at
         answers_before = source.answers_without_scopes
@@ -136,7 +140,7 @@ def get_host_access_token(scopes: str | None = None) -> str | None:
             _pause(source, answers_before, e)
         raise
     if default_scopes:
-        _resume(source)
+        _resume(source, answer)
     return answer
 
 
@@ -218,20 +222,29 @@ def _answer(future: "Future[Any]") -> str:
     return answer
 
 
-def _take_turn(source: _JobTokenSource) -> float | None:
-    """Raise during a pause. Once it is over, this call asks and the others keep raising."""
-    retry_at = source.retry_at
-    if retry_at is None:
-        return None
-    now = time.monotonic()
-    if now < retry_at:
+def _pause_left(source: _JobTokenSource) -> float:
+    if source.retry_at is None:
+        return 0.0
+    return max(0.0, source.retry_at - time.monotonic())
+
+
+def _held_answer(source: _JobTokenSource, pause_left: float) -> str:
+    if source.last_answer_without_scopes is None:
         raise RuntimeError(
-            "A recent access token request failed; calls without scopes raise for up "
-            f"to {math.ceil(retry_at - now)} s."
+            "A recent access token request failed, and the host has answered no call "
+            "without scopes yet; calls without scopes raise for up to "
+            f"{math.ceil(pause_left)} s."
         )
-    # Outlasts this call's request; its answer or failure sets the next state.
-    source.retry_at = now + _REQUEST_TIMEOUT_S + _PAUSE_AFTER_FAILURE_S
-    return retry_at
+    return source.last_answer_without_scopes
+
+
+def _take_turn(source: _JobTokenSource) -> float | None:
+    """End a pause that is over, holding the turn for this call; return the pause it ended."""
+    ended = source.retry_at
+    if ended is not None:
+        # Outlasts this call's request; its answer or failure sets the next state.
+        source.retry_at = time.monotonic() + _REQUEST_TIMEOUT_S + _PAUSE_AFTER_FAILURE_S
+    return ended
 
 
 def _pause(source: _JobTokenSource, answers_before: int, error: Exception) -> None:
@@ -244,17 +257,19 @@ def _pause(source: _JobTokenSource, answers_before: int, error: Exception) -> No
     # Logged outside the lock: a log handler may ask for a token too.
     if starts:
         logger.warning(
-            "Could not get the job's current access token (%s: %s); calls without "
-            "scopes raise for %g seconds, then the next one asks the host again.",
+            "Could not get the job's current access token (%s: %s); for %g seconds, "
+            "calls without scopes get the host's last answer to such a call, or raise "
+            "without one, then the next one asks the host again.",
             type(error).__name__,
             error,
             _PAUSE_AFTER_FAILURE_S,
         )
 
 
-def _resume(source: _JobTokenSource) -> None:
+def _resume(source: _JobTokenSource, answer: str) -> None:
     with source.lock:
         source.answers_without_scopes += 1
+        source.last_answer_without_scopes = answer
         ends = source.retry_at is not None
         source.retry_at = None
     if ends:

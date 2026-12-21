@@ -135,7 +135,7 @@ from uipath.platform.common import get_access_token
 token = get_access_token()
 ```
 
-In a job connected to its host, each call asks the host for a token with `scopes`, one space-separated string, or with the job's default scopes, and raises `TimeoutError` when the host does not answer within 30 seconds. For 30 seconds after a failed call without `scopes`, calls without `scopes` raise `RuntimeError` at once. The first such call after that asks the host again, and the others keep raising until it gets an answer. Elsewhere, and on a host that does not issue tokens, it returns the token in the environment.
+In a job connected to its host, each call asks the host for a token with `scopes`, one space-separated string, or with the job's default scopes, and raises `TimeoutError` when the host does not answer within 30 seconds. For 30 seconds after a failed call without `scopes`, calls without `scopes` return the host's last answer to such a call at once, or raise `RuntimeError` when it has given none. The first such call after that asks the host again, and the others keep returning that answer, or raising, until it gets an answer. Elsewhere, and on a host that does not issue tokens, it returns the token in the environment.
 
 Code that keeps a token of its own calls `get_host_access_token()`, or `await get_host_access_token_async()`. It asks the same way and returns `None` where `get_access_token()` falls back to the environment.
 

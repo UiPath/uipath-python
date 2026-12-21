@@ -255,7 +255,7 @@ class TestAHostThatDoesNotAnswerInTime:
 
         assert host.pending[0].cancelled()
 
-    def test_the_next_call_without_scopes_raises_at_once(
+    def test_the_next_call_without_scopes_before_any_answer_raises_at_once(
         self, ask: Ask, job_env: None
     ) -> None:
         host = FakeHost(silent=True)
@@ -307,8 +307,9 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
 WARNING = (
     "WARNING",
     "Could not get the job's current access token (HostError: "
-    "System.UnauthorizedAccessException); calls without scopes raise for 30 seconds, "
-    "then the next one asks the host again.",
+    "System.UnauthorizedAccessException); for 30 seconds, calls without scopes get the "
+    "host's last answer to such a call, or raise without one, then the next one asks "
+    "the host again.",
 )
 
 
@@ -320,7 +321,7 @@ class TestAPauseAfterAFailedRequest:
             (lambda scopes: "", RuntimeError),
         ],
     )
-    def test_calls_without_scopes_raise_at_once_without_asking(
+    def test_calls_without_scopes_before_any_answer_raise_at_once_without_asking(
         self,
         ask: Ask,
         host: FakeHost,
@@ -340,6 +341,29 @@ class TestAPauseAfterAFailedRequest:
             ask("")
 
         assert host.requests == [None]
+
+    def test_calls_without_scopes_get_the_hosts_last_answer_without_asking(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        assert ask() == "host-token-1"
+        _fail_once(ask, host)
+
+        assert ask() == "host-token-1"
+        clock.now += 29.5
+        assert ask("") == "host-token-1"
+        assert host.requests == [None, None]
+
+    def test_the_answer_they_get_is_the_newest(
+        self, ask: Ask, host: FakeHost, clock: FakeClock
+    ) -> None:
+        assert ask() == "host-token-1"
+        _fail_once(ask, host)
+        clock.now += 30
+        assert ask() == "host-token-3"
+        _fail_once(ask, host)
+
+        assert ask() == "host-token-3"
+        assert host.requests == [None] * 4
 
     def test_a_refused_request_does_not_start_one(
         self, ask: Ask, host: FakeHost, clock: FakeClock
@@ -452,7 +476,7 @@ class TestAPauseAfterAFailedRequest:
             ask()
         assert host.requests == [None, None]
 
-    def test_while_one_call_asks_the_others_raise_at_once(
+    def test_while_one_call_asks_before_any_answer_the_others_raise_at_once(
         self, host: FakeHost, clock: FakeClock
     ) -> None:
         _fail_once(get_access_token, host)
@@ -472,6 +496,24 @@ class TestAPauseAfterAFailedRequest:
             host.pending[0].set_result("host-token-2")
             assert asking.result(timeout=5) == "host-token-2"
         assert host.requests == [None, None]
+
+    def test_while_one_call_asks_the_others_get_the_last_answer(
+        self, host: FakeHost, clock: FakeClock
+    ) -> None:
+        assert get_access_token() == "host-token-1"
+        _fail_once(get_access_token, host)
+        clock.now += 30
+        host.silent = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            asking = pool.submit(get_access_token)
+            _wait_for_pending(host, 1)
+            clock.now += 31
+
+            assert get_access_token() == "host-token-1"
+
+            host.pending[0].set_result("host-token-3")
+            assert asking.result(timeout=5) == "host-token-3"
+        assert host.requests == [None] * 3
 
     def test_calls_racing_to_end_it_send_one_request(
         self, host: FakeHost, clock: FakeClock
@@ -684,6 +726,15 @@ class TestGetHostAccessToken:
 
         assert host.requests == [None]
 
+    def test_during_a_pause_it_returns_the_hosts_last_answer(
+        self, ask_host: AskHost, host: FakeHost, clock: FakeClock
+    ) -> None:
+        assert ask_host() == "host-token-1"
+        _fail_once(get_access_token, host)
+
+        assert ask_host() == "host-token-1"
+        assert host.requests == [None, None]
+
 
 class TestWhichHostIsAsked:
     def test_a_host_of_another_job_is_not_asked(
@@ -694,6 +745,21 @@ class TestWhichHostIsAsked:
 
         assert ask() == "job-b-token"
         assert host.requests == []
+
+    def test_a_job_never_gets_the_last_answer_of_the_job_before(
+        self, ask: Ask, host: FakeHost, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert ask() == "host-token-1"
+        monkeypatch.setenv(ENV_JOB_KEY, "job-b")
+        next_host = FakeHost(
+            answer=_raise(HostError("System.UnauthorizedAccessException"))
+        )
+        install_job_access_token(next_host.request)
+        with pytest.raises(HostError):
+            ask()
+
+        with pytest.raises(RuntimeError, match="raise for up to"):
+            ask()
 
     def test_the_host_of_a_job_without_a_key_in_the_environment_is_asked(
         self, ask: Ask, monkeypatch: pytest.MonkeyPatch
@@ -786,7 +852,16 @@ class TestFollowJobAccessToken:
 
         assert follow(START_TOKEN) is None
 
-    def test_during_a_pause_it_gives_none_without_asking_or_logging(
+    def test_during_a_pause_it_gives_the_hosts_last_answer_without_asking(
+        self, follow: Follow, host: FakeHost
+    ) -> None:
+        assert follow(START_TOKEN) == "host-token-1"
+        _fail_once(get_access_token, host)
+
+        assert follow(START_TOKEN) == "host-token-1"
+        assert host.requests == [None, None]
+
+    def test_during_a_pause_before_any_answer_it_gives_none_without_asking_or_logging(
         self, follow: Follow, host: FakeHost, caplog: pytest.LogCaptureFixture
     ) -> None:
         _fail_once(get_access_token, host)
