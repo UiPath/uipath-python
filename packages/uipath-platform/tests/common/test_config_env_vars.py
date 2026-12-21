@@ -319,6 +319,41 @@ class TestConversationId:
         assert UiPathConfig.conversation_id == "conv-1"
 
 
+class TestIsEvaluationJob:
+    @pytest.fixture(autouse=True)
+    def _isolated_config(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        UiPathConfig.reset()
+        yield
+        UiPathConfig.reset()
+
+    @pytest.mark.parametrize("value", ["true", "True"])
+    def test_true_when_fps_properties_flag_it(self, tmp_path, value):
+        (tmp_path / UIPATH_CONFIG_FILE).write_text(
+            f'{{"fpsProperties": {{"evaluation.isEvaluation": "{value}"}}}}'
+        )
+        UiPathConfig.reset()
+        assert UiPathConfig.is_evaluation_job is True
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "{}",
+            '{"fpsProperties": []}',
+            '{"fpsProperties": {"evaluation.isEvaluation": "false"}}',
+            '{"fpsProperties": {"evaluation.isEvaluation": true}}',
+            "not json",
+        ],
+    )
+    def test_false_otherwise(self, tmp_path, content):
+        (tmp_path / UIPATH_CONFIG_FILE).write_text(content)
+        UiPathConfig.reset()
+        assert UiPathConfig.is_evaluation_job is False
+
+    def test_false_without_config_file(self):
+        assert UiPathConfig.is_evaluation_job is False
+
+
 class TestDebugResourceOverwrites:
     _PROJECT_ID = "11111111-1111-1111-1111-111111111111"
     _OVERWRITES = {"asset.A": {"name": "B", "folderPath": "F"}}

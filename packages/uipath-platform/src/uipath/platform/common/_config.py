@@ -219,6 +219,19 @@ class ConfigurationManager:
         )
 
     @property
+    def is_evaluation_job(self) -> bool:
+        """Whether this job was started by an evaluation run rather than a real one.
+
+        Read from the ``fpsProperties`` of the config file, where an evaluation
+        job carries ``evaluation.isEvaluation`` set to ``"true"``.
+        """
+        fps_properties = self._config_data.get("fpsProperties")
+        if not isinstance(fps_properties, dict):
+            return False
+        value = fps_properties.get("evaluation.isEvaluation")
+        return isinstance(value, str) and value.lower() == "true"
+
+    @property
     def debug_resource_overwrites(self) -> dict[str, Any] | None:
         """The resource overwrites a debug job carries, or None when it carries none.
 
