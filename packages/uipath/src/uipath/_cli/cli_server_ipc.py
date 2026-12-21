@@ -1,6 +1,7 @@
 import asyncio
 from typing import Any
 
+from ._server_admission import WORKER_START_FAILED, Admission
 from ._server_contract import (
     Capability,
     IPythonRuntimeServer,
@@ -21,6 +22,7 @@ from ._server_core import (
     parse_args,
     stop_execution,
 )
+from ._server_job_settings import job_environment, malformed_job
 from ._utils._console import ConsoleLogger
 
 console = ConsoleLogger()
@@ -48,9 +50,21 @@ def _job_result(
 class PythonRuntimeService(IPythonRuntimeServer):
     """``IPythonRuntimeServer`` implementation backed by run/debug/eval."""
 
-    def __init__(self) -> None:
-        """Resolve the runtime version this server reports."""
-        self.runtime_version: str = runtime_version()
+    def __init__(
+        self, admission: Admission | None = None, *, report_start_failure: bool = False
+    ) -> None:
+        """Create the service and resolve the runtime version it reports.
+
+        Args:
+            admission: The check applied to every request; by default one for
+                the runtime version resolved here.
+            report_start_failure: Tell the supervisor when a command failed before
+                it started. Only enabled on the private worker connection.
+        """
+        self._admission = admission or Admission(runtime_version())
+        self._report_start_failure = report_start_failure
+        self._pending: dict[object, PythonServerRunRequest] = {}
+        self.runtime_version = self._admission.runtime_version
 
     async def Register(self, message: "Message[None]") -> bool:
         console.info("Runtime client registered.")
@@ -62,7 +76,16 @@ class PythonRuntimeService(IPythonRuntimeServer):
         error = attempt_error(request)
         if error is not None:
             return _job_result(1, error)
-
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
+        refusal = self._admission.refusal(request, pending=self._pending.values())
+        if refusal is not None:
+            console.warning(
+                f"Refused job {_run_id(request.jobKey, request.resumeVersion)}: "
+                f"{refusal.reason}"
+            )
+            return refusal
         command_name = request.command
         if not isinstance(command_name, str) or not command_name:
             return _job_result(1, "Missing or invalid field: 'command'")
@@ -71,7 +94,13 @@ class PythonRuntimeService(IPythonRuntimeServer):
         if cmd is None:
             return _job_result(1, f"Unknown command: {command_name}")
 
-        args = parse_args(request.args)
+        try:
+            args = parse_args(request.args)
+        except ValueError as exc:
+            detail = f"Invalid args: {exc}"
+            if self._report_start_failure:
+                return PythonServerRunJobResult(1, detail, WORKER_START_FAILED)
+            return _job_result(1, detail)
 
         console.info(
             f"Running job {_run_id(request.jobKey, request.resumeVersion)}: {command_name} {args}"
@@ -137,28 +166,52 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 on_run_start = _install
                 on_run_end = _uninstall
 
-        result = await _run_command_isolated(
-            cmd,
-            args,
-            request.environmentVariables,
-            request.workingDirectory,
-            on_run_start=on_run_start,
-            on_run_end=on_run_end,
-            job_key=request.jobKey or None,
-            resume_version=request.resumeVersion,
-        )
+        reservation = object()
+
+        def reserve() -> None:
+            self._pending[reservation] = request
+
+        started = False
+
+        def start() -> None:
+            nonlocal started
+            started = True
+            self._admission.admit(request)
+            if on_run_start is not None:
+                on_run_start()
+
+        try:
+            result = await _run_command_isolated(
+                cmd,
+                args,
+                job_environment(request),
+                request.workingDirectory,
+                on_run_start=start,
+                on_run_end=on_run_end,
+                job_key=request.jobKey or None,
+                resume_version=request.resumeVersion,
+                on_admit=reserve,
+            )
+        finally:
+            self._pending.pop(reservation, None)
 
         # Await, don't block: these share this loop, and the peer may unregister the job once this returns.
         for handler in installed:
             if handler is not None:
                 await handler.aflush_pending()
 
+        if self._report_start_failure and not started:
+            # A stop can win before the execution lock is acquired. Keep its
+            # exit code so the supervisor can restore the public stopped result.
+            return PythonServerRunJobResult(
+                result["ExitCode"], result["Error"], WORKER_START_FAILED
+            )
         return _job_result(
             result["ExitCode"], result["Error"], stopped=bool(result.get("Stopped"))
         )
 
     async def GetServerInfo(self) -> PythonServerInfo:
-        capabilities = [Capability.COMPLETION_REASON]
+        capabilities = [Capability.COMPLETION_REASON, Capability.TYPED_JOB]
         if _state.job_scope_provider is not None:
             capabilities.append(Capability.JOB_SCOPE)
         running = int(_state.lock is not None and _state.lock.locked())

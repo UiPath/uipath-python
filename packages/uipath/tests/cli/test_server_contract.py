@@ -32,6 +32,10 @@ FORBIDDEN = (
 )
 
 
+def test_supervisor_accepts_exactly_the_workers_commands() -> None:
+    assert _server_contract.SERVER_COMMANDS == _server_core.COMMANDS.keys()
+
+
 @pytest.mark.timeout(120)
 def test_contract_module_imports_nothing_heavy() -> None:
     code = (
@@ -229,3 +233,21 @@ def test_runtime_version_is_unknown_without_the_distribution(
     monkeypatch.delenv("UIPATH_SERVER_RUNTIME_VERSION", raising=False)
     monkeypatch.setattr(importlib.metadata, "version", missing)
     assert runtime_version() == "unknown"
+
+
+def test_a_repr_never_shows_a_secret() -> None:
+    from uipath._cli._server_contract import PythonJobSettings
+
+    request = PythonServerRunRequest(
+        jobKey="k",
+        environmentVariables={"E": "env-secret"},
+        userVariables={"U": "user-secret"},
+        job=PythonJobSettings(tenantId="t1", userAccessToken="token-secret"),
+    )
+
+    shown = repr(request)
+
+    assert "t1" in shown
+    for secret in ("env-secret", "user-secret", "token-secret"):
+        assert secret not in shown
+        assert secret not in repr(request.job)

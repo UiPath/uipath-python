@@ -28,12 +28,14 @@ __all__ = [
     "EXIT_CODE_STOPPED",
     "PROTOCOL_VERSION",
     "RUNTIME_VERSION_ENV",
+    "SERVER_COMMANDS",
     "STOP_ESCALATION_SECONDS",
     "STOP_GRACE_SECONDS",
     "Capability",
     "IPythonRuntimeServer",
     "JobEndReason",
     "Message",
+    "PythonJobSettings",
     "PythonServerInfo",
     "PythonServerRunJobResult",
     "PythonServerRunRequest",
@@ -47,6 +49,8 @@ __all__ = [
 ]
 
 PROTOCOL_VERSION = 2
+# The supervisor validates commands without importing the worker's CLI modules.
+SERVER_COMMANDS = frozenset({"run", "debug", "eval"})
 
 # Distinct from any click exit code, so a stop on request is not read as a failure.
 EXIT_CODE_STOPPED = 143
@@ -77,7 +81,12 @@ class JobEndReason:
 
 
 class Capability:
-    """Feature names a server lists in ``PythonServerInfo.capabilities``."""
+    """Feature names a server lists in ``PythonServerInfo.capabilities``.
+
+    A client must check ``TYPED_JOB`` before it sends ``PythonServerRunRequest.job``: a
+    server without it ignores ``job`` and runs the request with ``environmentVariables``
+    alone, without any error.
+    """
 
     COMPLETION_REASON = "completion-reason"
     CONCURRENT_JOBS = "concurrent-jobs"
@@ -91,8 +100,56 @@ class Capability:
 
 
 @dataclass
+class PythonJobSettings:
+    """Typed description of a job; every field is optional."""
+
+    organizationId: str | None = None
+    tenantId: str | None = None
+    tenantName: str | None = None
+    projectKey: str | None = None
+    folderKey: str | None = None
+    url: str | None = None
+    robotKey: str | None = None
+    traceId: str | None = None
+    parentSpanId: str | None = None
+    rootSpanId: str | None = None
+    userAccessToken: str | None = field(default=None, repr=False)
+    packageId: str | None = None
+    packageVersion: str | None = None
+    processKey: str | None = None
+    configPath: str | None = None
+    conversationId: str | None = None
+    isDebug: bool | None = None
+    sslCertFile: str | None = None
+    sslCertDir: str | None = None
+    persistenceId: str | None = None
+    jobWorkingDirectory: str | None = None
+    packageDirectory: str | None = None
+    projectId: str | None = None
+    governanceEnabled: bool | None = None
+    governanceDirectory: str | None = None
+    governanceCondensedTraces: bool | None = None
+    runtimeVersion: str | None = None
+    memoryLimitMb: int | None = None
+
+
+@dataclass
 class PythonServerRunRequest:
-    """camelCase fields match the wire keys."""
+    """camelCase fields match the wire keys.
+
+    ``job`` is understood only by a server whose ``GetServerInfo`` lists
+    ``Capability.TYPED_JOB``. Send it only to such a server: one without that capability
+    ignores ``job`` and ``userVariables`` and runs the request with
+    ``environmentVariables`` alone. ``job.memoryLimitMb`` is enforced only by a server
+    that also lists ``Capability.MEMORY_LIMIT``; a client that needs the limit enforced
+    checks for that capability before it sends the job.
+
+    A typed request overriding a tenant ID, organization ID, UiPath URL or access
+    token through ``userVariables`` must include both ``job.tenantId`` and
+    ``job.organizationId``. The ID overrides must agree with the typed fields.
+    Per-service routes (``UIPATH_SERVICE_URL_*``) are host settings. The server
+    ignores them in ``userVariables``, even when both IDs are present.
+    """
 
     jobKey: str = ""
     resumeVersion: int | None = None
@@ -103,6 +160,8 @@ class PythonServerRunRequest:
     workingDirectory: str | None = None
     environmentVariables: dict[str, str] = field(default_factory=dict, repr=False)
     streamOutputOverIpc: bool = False
+    job: PythonJobSettings | None = None
+    userVariables: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass

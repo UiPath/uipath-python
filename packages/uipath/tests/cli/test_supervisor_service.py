@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11,8 +12,10 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     settle,
     until,
 )
+from uipath._cli._server_admission import WORKER_START_FAILED, Admission
 from uipath._cli._server_contract import (
     PROTOCOL_VERSION,
+    PythonJobSettings,
     PythonServerRunJobResult,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
@@ -33,7 +36,7 @@ def request(
     key: str = "a", resume: int | None = None, stream: bool = False
 ) -> PythonServerRunRequest:
     return PythonServerRunRequest(
-        jobKey=key, resumeVersion=resume, streamOutputOverIpc=stream
+        jobKey=key, resumeVersion=resume, command="run", streamOutputOverIpc=stream
     )
 
 
@@ -954,7 +957,12 @@ async def test_server_info_describes_the_pool_and_the_table(
     assert idle.maxConcurrentJobs == 3
     assert idle.runningJobs == 0
     assert idle.readyWorkers == 3
-    assert idle.capabilities == ["completion-reason", "concurrent-jobs", "force-stop"]
+    assert idle.capabilities == [
+        "completion-reason",
+        "concurrent-jobs",
+        "force-stop",
+        "typed-job",
+    ]
     run, worker = await start_job(service, source)
     busy = await service.GetServerInfo()
     assert (busy.runningJobs, busy.readyWorkers) == (1, 2)
@@ -976,6 +984,7 @@ async def test_get_server_info_lists_job_scope_when_the_workers_report_it(
         "completion-reason",
         "concurrent-jobs",
         "force-stop",
+        "typed-job",
         "job-scope",
     ]
 
@@ -1094,6 +1103,355 @@ def test_stop_timings_stay_under_the_handlers_minute() -> None:
     assert COOPERATIVE_STOP_TIMEOUT_SECONDS == 42.0
     assert KILL_CONFIRM_SECONDS == 10.0
     assert COOPERATIVE_STOP_TIMEOUT_SECONDS + KILL_CONFIRM_SECONDS < 60
+
+
+def typed_request(key: str, tenant: str, resume: int | None = None) -> Any:
+    return PythonServerRunRequest(
+        jobKey=key,
+        resumeVersion=resume,
+        command="run",
+        job=PythonJobSettings(organizationId="o", tenantId=tenant),
+    )
+
+
+async def test_supervisor_reports_the_runtime_version_used_by_admission(
+    source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "startup")
+    service = SupervisorService(source, max_jobs=2)
+    monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "changed")
+    other = typed_request("a", "t1", resume=1)
+    other.job.runtimeVersion = "changed"
+
+    assert (await service.GetServerInfo()).runtimeVersion == "startup"
+    assert (await service.RunJob(other)).reason == "runtime_mismatch"
+    assert source.acquire_count == 0
+
+
+@pytest.mark.parametrize("reason", ["stopped", "failed"])
+async def test_pending_acquisition_reserves_the_tenant_only_until_it_ends(
+    source: FakeSource, reason: str
+) -> None:
+    service = SupervisorService(source, max_jobs=2)
+    source.acquire_gate = asyncio.Event()
+    first = asyncio.create_task(service.RunJob(typed_request("a", "t1")))
+    await asyncio.wait_for(source.acquire_started.wait(), WAIT)
+    other = typed_request("b", "t2")
+    refused = await asyncio.wait_for(service.RunJob(other), WAIT)
+    assert refused.reason == "tenant_mismatch"
+    assert source.acquire_count == 1
+
+    if reason == "stopped":
+        assert await service.StopJob(stop("a"))
+    else:
+        source.acquire_error = WorkerUnavailable("no worker")
+    source.acquire_gate.set()
+    assert (await outcome(first)).reason == reason
+
+    source.acquire_error = None
+    retry = asyncio.create_task(service.RunJob(other))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    worker.proxy.finish()
+    assert (await outcome(retry)).reason == "completed"
+    assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("code", "error", "reason"),
+    [
+        (1, "Cannot change to working directory", "failed"),
+        (143, "Stopped on request", "stopped"),
+    ],
+)
+async def test_only_a_confirmed_non_start_releases_the_tenant(
+    service: SupervisorService, source: FakeSource, code: int, error: str, reason: str
+) -> None:
+    first = typed_request("a", "t1")
+    first.workingDirectory = "relative"
+    run = asyncio.create_task(service.RunJob(first))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    assert (await service.RunJob(typed_request("b", "t2"))).reason == "tenant_mismatch"
+
+    worker.proxy.finish(code, error, WORKER_START_FAILED)
+    result = await outcome(run)
+    assert (result.exitCode, result.error, result.reason) == (code, error, reason)
+    assert source.released == [(worker, False)]
+
+    retry = asyncio.create_task(service.RunJob(typed_request("b", "t2")))
+    second = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    # A command that actually ran can return the same public outcome.
+    second.proxy.finish(code, error, reason)
+    assert (await outcome(retry)).reason == reason
+    assert (await service.RunJob(typed_request("c", "t1"))).reason == "tenant_mismatch"
+
+
+async def test_a_lost_worker_reply_keeps_the_tenant(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    run = asyncio.create_task(service.RunJob(typed_request("a", "t1")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    worker.proxy.run_error = RuntimeError("lost reply")
+    worker.proxy.finish()
+    assert (await outcome(run)).reason == "failed"
+    assert (await service.RunJob(typed_request("b", "t2"))).reason == "tenant_mismatch"
+
+
+async def test_one_start_failure_cannot_release_another_jobs_tenant(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    a = asyncio.create_task(service.RunJob(typed_request("a", "t1")))
+    first = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    b = asyncio.create_task(service.RunJob(typed_request("b", "t1")))
+    second = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    second.proxy.finish()
+    assert (await outcome(b)).reason == "completed"
+    first.proxy.finish(1, "bad directory", WORKER_START_FAILED)
+    assert (await outcome(a)).reason == "failed"
+    assert (await service.RunJob(typed_request("c", "t2"))).reason == "tenant_mismatch"
+
+
+async def test_a_refused_job_takes_no_worker_and_no_slot(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=Admission("1")
+    )
+    pinned = asyncio.ensure_future(service.RunJob(typed_request("a", "t1")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+
+    result = await service.RunJob(typed_request("b", "t2"))
+
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+    assert source.acquire_count == 1
+    assert await running_jobs(service) == 1
+    worker.proxy.finish()
+    await outcome(pinned)
+
+
+async def test_a_service_created_without_an_admission_check_refuses_a_second_tenant(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2)
+    first = asyncio.ensure_future(service.RunJob(typed_request("a", "t1")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+
+    completed = await outcome(first)
+    refused = await asyncio.wait_for(service.RunJob(typed_request("b", "t2")), 1.0)
+
+    assert completed.exitCode == 0
+    assert (refused.exitCode, refused.reason) == (78, "tenant_mismatch")
+
+
+async def test_a_refused_job_leaves_the_early_stops_alone(
+    source: FakeSource,
+) -> None:
+    admission = Admission("1")
+    admission.admit(typed_request("seed", "t1"))
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
+    )
+    await service.StopJob(stop("b"))
+
+    refused = await service.RunJob(typed_request("b", "t2"))
+    later = await service.RunJob(request("b"))
+
+    assert refused.reason == "tenant_mismatch"
+    assert later.reason == "stopped"
+
+
+async def test_a_resume_from_another_runtime_is_refused_without_a_worker(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=Admission("2")
+    )
+    resume = typed_request("a", "t1", resume=1)
+    assert resume.job is not None
+    resume.job.runtimeVersion = "1"
+
+    result = await service.RunJob(resume)
+
+    assert (result.exitCode, result.reason) == (78, "runtime_mismatch")
+    assert source.acquire_count == 0
+
+
+@pytest.mark.parametrize("command", ["does_not_exist", "", None, ["run"]])
+async def test_an_invalid_command_neither_takes_a_worker_nor_pins_a_tenant(
+    source: FakeSource, command: Any
+) -> None:
+    admission = Admission("1")
+    service = SupervisorService(source, max_jobs=1, admission=admission)
+    invalid = typed_request("a", "t1")
+    invalid.command = command
+    source.acquire_error = AssertionError("an invalid command must not take a worker")
+
+    result = await service.RunJob(invalid)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error and "command" in result.error
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+    assert admission.refusal(typed_request("b", "t2")) is None
+
+
+@pytest.mark.parametrize(
+    "key", ["", "not-a-guid", "00000000-0000-0000-0000-000000000000"]
+)
+async def test_invalid_stream_key_does_not_reserve_or_pin(
+    source: FakeSource, key: str
+) -> None:
+    admission = Admission("1")
+    service = SupervisorService(source, max_jobs=1, admission=admission)
+    invalid = typed_request(key, "a")
+    invalid.streamOutputOverIpc = True
+    result = await service.RunJob(invalid)
+    assert result.reason == "failed"
+    assert result.error and "jobKey" in result.error
+    assert source.acquire_count == 0
+    assert admission.refusal(typed_request("valid", "b")) is None
+
+
+async def test_conflicting_tenant_variable_is_refused_before_acquiring_a_worker(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    job = typed_request("a", "t1")
+    job.userVariables = {"UIPATH_TENANT_ID": "t2"}
+    source.acquire_error = AssertionError("a refused request must not take a worker")
+
+    result = await service.RunJob(job)
+
+    assert (result.exitCode, result.reason) == (78, "tenant_mismatch")
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+async def test_a_memory_limit_of_the_wrong_type_is_answered_without_a_worker(
+    service: SupervisorService, source: FakeSource
+) -> None:
+    bad = PythonServerRunRequest(
+        jobKey="a",
+        job=PythonJobSettings(memoryLimitMb="512"),  # type: ignore[arg-type]
+    )
+
+    result = await service.RunJob(bad)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [("busy", "busy"), ("duplicate", "failed"), ("stopped", "stopped")],
+)
+async def test_a_typed_request_answered_without_running_does_not_pin_its_tenant(
+    source: FakeSource, case: str, reason: str
+) -> None:
+    service = SupervisorService(
+        source,
+        max_jobs=1 if case == "busy" else 2,
+        stop_timeout=0.2,
+        kill_confirm=0.2,
+        admission=Admission("1"),
+    )
+    occupant = None
+    if case != "stopped":
+        occupant = asyncio.ensure_future(service.RunJob(request("x")))
+        held = await asyncio.wait_for(source.handed_out.get(), WAIT)
+        await asyncio.wait_for(held.proxy.run_started.wait(), WAIT)
+    else:
+        await service.StopJob(stop("a"))
+
+    answered = await service.RunJob(
+        typed_request("x" if case == "duplicate" else "a", "a")
+    )
+
+    assert answered.reason == reason
+    if occupant is not None:
+        held.proxy.finish()
+        await outcome(occupant)
+    other = asyncio.ensure_future(service.RunJob(typed_request("b", "b")))
+    worker = await asyncio.wait_for(source.handed_out.get(), WAIT)
+    await asyncio.wait_for(worker.proxy.run_started.wait(), WAIT)
+    worker.proxy.finish()
+    result = await outcome(other)
+    assert (result.exitCode, result.reason) == (0, "completed")
+
+
+class _Collector(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.mark.parametrize(
+    ("key", "label"),
+    [("b", "b"), ("b\n[]" + "x" * 200, "b???" + "x" * 124)],
+    ids=["ordinary", "long-multiline"],
+)
+async def test_a_refusal_is_logged_once_with_the_run_id_and_nothing_else(
+    source: FakeSource,
+    key: str,
+    label: str,
+) -> None:
+    admission = Admission("1")
+    admission.admit(typed_request("seed", "t1"))
+    service = SupervisorService(
+        source, max_jobs=2, stop_timeout=0.2, kill_confirm=0.2, admission=admission
+    )
+    secret = typed_request(key, "t2", resume=4)
+    assert secret.job is not None
+    secret.job.userAccessToken = "TOKEN-VALUE"
+    collector = _Collector()
+    level = _service.logger.level
+    _service.logger.addHandler(collector)
+    _service.logger.setLevel(logging.WARNING)
+    try:
+        await service.RunJob(secret)
+    finally:
+        _service.logger.removeHandler(collector)
+        _service.logger.setLevel(level)
+
+    assert len(collector.records) == 1
+    text = collector.records[0].getMessage()
+    assert text == f"Refused job {label}-4: tenant_mismatch"
+    assert "TOKEN-VALUE" not in text
+
+
+@pytest.mark.parametrize("value", ["text", ["a"], 3])
+async def test_a_job_that_is_not_a_description_is_answered_without_a_worker(
+    service: SupervisorService, source: FakeSource, value: Any
+) -> None:
+    bad = PythonServerRunRequest(jobKey="a", job=value)
+
+    result = await service.RunJob(bad)
+
+    assert (result.exitCode, result.reason) == (1, "failed")
+    assert result.error is not None and "'job'" in result.error
+    assert source.acquire_count == 0
+    assert await running_jobs(service) == 0
+
+
+async def test_a_job_that_is_not_a_description_is_answered_before_admission(
+    source: FakeSource,
+) -> None:
+    service = SupervisorService(
+        source, max_jobs=2, admission=Admission(runtime_version())
+    )
+
+    result = await service.RunJob(
+        PythonServerRunRequest(jobKey="a", job=cast(Any, "text"))
+    )
+
+    assert result.reason == "failed"
+    assert source.acquire_count == 0
 
 
 @pytest.mark.parametrize("force", [False, True])

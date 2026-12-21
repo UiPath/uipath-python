@@ -131,7 +131,9 @@ async def serve_worker(
 
     server = IpcServer(
         transport=NamedPipeServerTransport(pipe_name),
-        services={IPythonRuntimeServer: PythonRuntimeService()},
+        services={
+            IPythonRuntimeServer: PythonRuntimeService(report_start_failure=True)
+        },
         request_timeout=None,
         before_call=lambda call: attached.set(),
         max_message_size=_MAX_MESSAGE_BYTES,

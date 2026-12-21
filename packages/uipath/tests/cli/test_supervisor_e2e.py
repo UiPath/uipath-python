@@ -41,6 +41,7 @@ from tests.cli.utils.supervisor import (  # noqa: F401
     write_module,
 )
 from uipath._cli._server_contract import (
+    PythonJobSettings,
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
@@ -589,6 +590,230 @@ async def test_a_supervisor_without_spares_lists_job_scope_before_any_job(
             info = await client.proxy.GetServerInfo()
     assert info.runningJobs == 0
     assert "job-scope" in info.capabilities
+
+
+@default_model
+@pytest.mark.timeout(120)
+async def test_a_typed_job_sees_its_settings_as_environment(
+    client: RecordingClient, project: Path
+) -> None:
+    key = job_key(95)
+    request = run_request(
+        project,
+        key,
+        "envs",
+        names="UIPATH_TENANT_ID,X,UIPATH_JOB_KEY",
+        job=PythonJobSettings(tenantId=SHARED_TENANT),
+        userVariables={"X": "1"},
+    )
+
+    result = await client.proxy.RunJob(request)
+    info = await client.proxy.GetServerInfo()
+
+    assert result.reason == "completed"
+    seen = client.results[key].outputArguments["variables"]
+    assert (seen["UIPATH_TENANT_ID"], seen["X"]) == (SHARED_TENANT, "1")
+    assert seen["UIPATH_JOB_KEY"] == request.jobKey
+    assert "typed-job" in info.capabilities
+
+
+@default_model
+@pytest.mark.timeout(120)
+async def test_a_server_refuses_another_tenant_and_a_resume_from_another_runtime(
+    project: Path, worker_model: str
+) -> None:
+    keys = [job_key(n) for n in (151, 152, 153, 154)]
+    with running_supervisor(
+        max_jobs=2,
+        spares=1,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
+            "UIPATH_SERVER_RUNTIME_VERSION": "9.9.9",
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            invalid = run_request(
+                project, job_key(150), "sleep", job=PythonJobSettings(tenantId="t2")
+            )
+            invalid.workingDirectory = str(project / "missing")
+            rejected = await client.proxy.RunJob(invalid)
+            first = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[0],
+                    "sleep",
+                    seconds=0.1,
+                    job=PythonJobSettings(organizationId="o", tenantId="t1"),
+                )
+            )
+            other_tenant = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[1],
+                    "sleep",
+                    seconds=0.1,
+                    job=PythonJobSettings(organizationId="o", tenantId="t2"),
+                )
+            )
+            other_runtime = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[2],
+                    "sleep",
+                    seconds=0.1,
+                    resume_version=1,
+                    job=PythonJobSettings(
+                        organizationId="o", tenantId="t1", runtimeVersion="1.0.0"
+                    ),
+                )
+            )
+            same_tenant = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    keys[3],
+                    "sleep",
+                    seconds=0.1,
+                    job=PythonJobSettings(organizationId="o", tenantId="T1"),
+                )
+            )
+            after = await client.proxy.GetServerInfo()
+    assert info.runtimeVersion == "9.9.9"
+    assert rejected.exitCode == 1
+    assert rejected.error and "working directory" in rejected.error
+    assert (first.exitCode, first.reason) == (0, "completed")
+    assert (other_tenant.exitCode, other_tenant.reason) == (78, "tenant_mismatch")
+    assert (other_runtime.exitCode, other_runtime.reason) == (78, "runtime_mismatch")
+    assert (same_tenant.exitCode, same_tenant.reason) == (0, "completed")
+    assert after.runningJobs == 0
+
+
+@pytest.mark.timeout(120)
+async def test_malformed_args_do_not_pin_the_supervisor(
+    project: Path, worker_model: str
+) -> None:
+    with running_supervisor(
+        max_jobs=1, spares=0, env={"UIPATH_SERVER_WORKER_MODEL": worker_model}
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            invalid = run_request(
+                project, job_key(156), "sleep", job=PythonJobSettings(tenantId="t1")
+            )
+            invalid.args = '"unclosed'
+            rejected = await client.proxy.RunJob(invalid)
+            valid = await client.proxy.RunJob(
+                run_request(
+                    project, job_key(157), "sleep", job=PythonJobSettings(tenantId="t2")
+                )
+            )
+    assert (rejected.exitCode, rejected.reason) == (1, "failed")
+    assert rejected.error and "args" in rejected.error
+    assert (valid.exitCode, valid.reason) == (0, "completed")
+
+
+@pytest.mark.timeout(120)
+async def test_worker_directory_refusal_does_not_pin_the_supervisor(
+    project: Path, worker_model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same relative path exists for the supervisor but not its workers.
+    monkeypatch.chdir(tmp_path)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(f"import os\nos.chdir({str(hooks)!r})\n")
+    with running_supervisor(
+        max_jobs=1,
+        spares=0,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
+            "UIPATH_SERVER_WORKER_ENV_PYTHONPATH": python_path_with(hooks),
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            invalid = run_request(
+                project, job_key(156), "sleep", job=PythonJobSettings(tenantId="t1")
+            )
+            invalid.workingDirectory = project.name
+            rejected = await client.proxy.RunJob(invalid)
+            valid = await client.proxy.RunJob(
+                run_request(
+                    project, job_key(157), "sleep", job=PythonJobSettings(tenantId="t2")
+                )
+            )
+    assert (rejected.exitCode, rejected.reason) == (1, "failed")
+    assert rejected.error and "working directory" in rejected.error
+    assert (valid.exitCode, valid.reason) == (0, "completed")
+
+
+@pytest.mark.timeout(120)
+async def test_force_stop_during_worker_directory_change(
+    project: Path, worker_model: str, tmp_path: Path
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    entered = tmp_path / "entered"
+    (hooks / "sitecustomize.py").write_text(
+        "import os, time\n"
+        "original = os.chdir\n"
+        "def change(path):\n"
+        f"    if path == {str(project)!r}:\n"
+        f"        open({str(entered)!r}, 'w').close()\n"
+        "        time.sleep(90)\n"
+        "    original(path)\n"
+        "os.chdir = change\n"
+    )
+    with running_supervisor(
+        max_jobs=2,
+        spares=0,
+        env={
+            "UIPATH_SERVER_WORKER_MODEL": worker_model,
+            "UIPATH_SERVER_WORKER_ENV_PYTHONPATH": python_path_with(hooks),
+        },
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            first = run_request(
+                project, job_key(158), "sleep", job=PythonJobSettings(tenantId="t1")
+            )
+            other = run_request(
+                project, job_key(159), "sleep", job=PythonJobSettings(tenantId="t2")
+            )
+            run = asyncio.ensure_future(client.proxy.RunJob(first))
+            await until(entered.exists, 30)
+            assert (await client.proxy.RunJob(other)).reason == "tenant_mismatch"
+            stop = PythonServerStopJobRequest(jobKey=first.jobKey, forceStop=True)
+            assert await asyncio.wait_for(client.proxy.StopJob(stop), 15)
+            assert (await asyncio.wait_for(run, 10)).reason == "killed"
+            # Without a worker reply the supervisor must assume dispatch succeeded.
+            assert (await client.proxy.RunJob(other)).reason == "tenant_mismatch"
+            assert (await client.proxy.GetServerInfo()).runningJobs == 0
+
+
+@pytest.mark.timeout(120)
+async def test_resume_uses_the_advertised_runtime_despite_a_launch_directory_dotenv(
+    project: Path, worker_model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("UIPATH_SERVER_RUNTIME_VERSION=from-file\n")
+    monkeypatch.chdir(tmp_path)
+    with running_supervisor(
+        max_jobs=1,
+        spares=1,
+        env={"UIPATH_SERVER_WORKER_MODEL": worker_model},
+        runtime_version="from-cli",
+    ) as own:
+        async with RecordingClient(own.pipe_name) as client:
+            info = await client.proxy.GetServerInfo()
+            result = await client.proxy.RunJob(
+                run_request(
+                    project,
+                    job_key(155),
+                    "sleep",
+                    resume_version=2,
+                    job=PythonJobSettings(
+                        tenantId="t", runtimeVersion=info.runtimeVersion
+                    ),
+                )
+            )
+    assert info.runtimeVersion == "from-cli"
+    assert (result.exitCode, result.reason) == (0, "completed")
 
 
 @default_model

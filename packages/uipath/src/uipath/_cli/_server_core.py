@@ -341,6 +341,7 @@ async def _run_command_isolated(
     on_run_end: Callable[[], None] | None = None,
     job_key: str | None = None,
     resume_version: int | None = None,
+    on_admit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run one command with per-job env/cwd isolation (the shared job core).
 
@@ -357,6 +358,10 @@ async def _run_command_isolated(
         logger.info("Job %s was stopped before it started; not running it", job_key)
         return _stopped_outcome()
 
+    # Reserve admission before yielding. The job commits it in on_run_start,
+    # after acquiring the lock and successfully changing directory.
+    if on_admit is not None:
+        on_admit()
     execution = _Execution(job_key or "", resume_version)
     if job_key:
         _state.executions.append(execution)

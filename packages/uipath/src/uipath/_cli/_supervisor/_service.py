@@ -7,12 +7,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._job_api import IPythonJobApi, is_wire_job_key
+from uipath._cli._server_admission import WORKER_START_FAILED, Admission
 from uipath._cli._server_contract import (
     EARLY_STOP_TTL_SECONDS,
     EXIT_CODE_BUSY,
     EXIT_CODE_STOPPED,
     PROTOCOL_VERSION,
+    SERVER_COMMANDS,
     Capability,
     IPythonRuntimeServer,
     JobEndReason,
@@ -26,6 +28,7 @@ from uipath._cli._server_contract import (
     run_id,
     runtime_version,
 )
+from uipath._cli._server_job_settings import malformed_job
 
 from ._config import COOPERATIVE_STOP_TIMEOUT_SECONDS, KILL_CONFIRM_SECONDS
 from ._pool import Worker
@@ -84,6 +87,7 @@ class _Job:
     worker: Worker | None = None
     acquiring: "asyncio.Future[Worker] | None" = None
     call: "asyncio.Future[PythonServerRunJobResult] | None" = None
+    refused_before_start: bool = False
     stopping: asyncio.Task[None] | None = None
     stop_requested: bool = False
     killed: bool = False
@@ -124,6 +128,7 @@ class SupervisorService(IPythonRuntimeServer):
         *,
         stop_timeout: float = COOPERATIVE_STOP_TIMEOUT_SECONDS,
         kill_confirm: float = KILL_CONFIRM_SECONDS,
+        admission: Admission | None = None,
     ) -> None:
         """Create the service.
 
@@ -133,7 +138,12 @@ class SupervisorService(IPythonRuntimeServer):
             stop_timeout: Seconds a worker has to answer a graceful stop.
             kill_confirm: Seconds to wait for exit before reporting a failed stop
                 and pausing admission. The job still holds its slot until exit.
+            admission: The check applied to every request, by default an
+                ``Admission`` for this process's runtime version.
         """
+        self._admission = (
+            admission if admission is not None else Admission(runtime_version())
+        )
         self._source = source
         self._max_jobs = max_jobs
         self._stop_timeout = stop_timeout
@@ -164,12 +174,13 @@ class SupervisorService(IPythonRuntimeServer):
             Capability.COMPLETION_REASON,
             Capability.CONCURRENT_JOBS,
             Capability.FORCE_STOP,
+            Capability.TYPED_JOB,
         ]
         if Capability.JOB_SCOPE in self._source.worker_capabilities:
             capabilities.append(Capability.JOB_SCOPE)
         return PythonServerInfo(
             protocolVersion=PROTOCOL_VERSION,
-            runtimeVersion=runtime_version(),
+            runtimeVersion=self._admission.runtime_version,
             workerModel=self._source.model,
             maxConcurrentJobs=self._max_jobs,
             runningJobs=running,
@@ -185,6 +196,26 @@ class SupervisorService(IPythonRuntimeServer):
         validation_error = attempt_error(request)
         if validation_error is not None:
             return _failed(validation_error)
+        malformed = malformed_job(request)
+        if malformed is not None:
+            return malformed
+        refusal = self._admission.refusal(
+            request,
+            pending=(job.request for job in self._jobs.values()),
+        )
+        if refusal is not None:
+            logger.warning(
+                "Refused job %s: %s",
+                _display_name(request),
+                refusal.reason,
+            )
+            return refusal
+        if not isinstance(request.command, str) or not request.command:
+            return _failed("Missing or invalid field: 'command'")
+        if request.command not in SERVER_COMMANDS:
+            return _failed(f"Unknown command: {request.command}")
+        if request.streamOutputOverIpc and not is_wire_job_key(request.jobKey):
+            return _failed("streamOutputOverIpc needs a valid jobKey (Guid)")
         if self._closing:
             return _failed("The server is shutting down")
         if not self._healthy:
@@ -340,6 +371,17 @@ class SupervisorService(IPythonRuntimeServer):
         )
         if error is None:
             reported = call.result()
+            if reported.reason == WORKER_START_FAILED and reported.exitCode == 1:
+                job.refused_before_start = True
+                return PythonServerRunJobResult(
+                    1, reported.error, JobEndReason.FAILED
+                ), False
+            if (
+                reported.reason == WORKER_START_FAILED
+                and reported.exitCode == EXIT_CODE_STOPPED
+            ):
+                job.refused_before_start = True
+                return _stopped(), False
             reason = reported.reason or reason_for_exit_code(
                 reported.exitCode, stopped=None
             )
@@ -422,6 +464,10 @@ class SupervisorService(IPythonRuntimeServer):
 
     def _finish(self, job: _Job, clean: bool) -> None:
         if self._jobs.get(job.table_key) is job:
+            # Until now the table reserved this identity. A lost response or a
+            # killed worker cannot prove that the command never started.
+            if job.call is not None and not job.refused_before_start:
+                self._admission.admit(job.request)
             del self._jobs[job.table_key]
         worker = job.worker
         if worker is not None and not job.released:
