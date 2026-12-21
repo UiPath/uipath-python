@@ -55,6 +55,18 @@ def interpreter_options() -> list[str]:
     return options
 
 
+def worker_entry(env: dict[str, str], entry: str) -> str:
+    """Capture UTF-8 from startup, then restore the child environment before import."""
+    saved = env.get("PYTHONIOENCODING")
+    if saved is not None:
+        env[_SAVED_ENCODING] = saved
+    else:
+        env.pop(_SAVED_ENCODING, None)
+    errors = (saved or "").partition(":")[2]
+    env["PYTHONIOENCODING"] = WORKER_OUTPUT_ENCODING + (":" + errors if errors else "")
+    return _WORKER_BOOTSTRAP + entry
+
+
 def server_command(
     *server_args: str, extra_environment: Mapping[str, str] | None = None
 ) -> tuple[list[str], dict[str, str] | None]:
@@ -91,20 +103,9 @@ def server_command(
             server_args += ("--runtime-version", version)
     entry = _CLI_ENTRY
     if "--worker" in server_args or "--fork-template" in server_args:
-        # OutputHub reads UTF-8 from interpreter startup. Restore the original
-        # environment before loading the CLI so jobs and their children inherit it.
         if env is None:
             env = dict(os.environ)
-        saved = env.get("PYTHONIOENCODING")
-        if saved is not None:
-            env[_SAVED_ENCODING] = saved
-        else:
-            env.pop(_SAVED_ENCODING, None)
-        errors = (saved or "").partition(":")[2]
-        env["PYTHONIOENCODING"] = WORKER_OUTPUT_ENCODING + (
-            ":" + errors if errors else ""
-        )
-        entry = _WORKER_BOOTSTRAP + entry
+        entry = worker_entry(env, entry)
     return [
         executable,
         *interpreter_options(),

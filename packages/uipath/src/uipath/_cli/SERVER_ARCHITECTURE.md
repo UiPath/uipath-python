@@ -188,7 +188,7 @@ on stop. The stop request (`PythonServerStopJobRequest`) carries the same `jobKe
 
 ### Example of a resumed attempt
 
-Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.11` and advertises `typed-job`,
+Suppose `GetServerInfo` reports `runtimeVersion` of `2.16.12` and advertises `typed-job`,
 `memory-limit`, `usage` and `file-confinement`. For a job that started on that runtime, the executor can send
 this `RunJob` payload with a 512 MiB limit after preparing the attempt directory.
 
@@ -203,7 +203,7 @@ this `RunJob` payload with a 512 MiB limit after preparing the attempt directory
     "confineFileAccess": true,
     "organizationId": "example-org",
     "tenantId": "example-tenant",
-    "runtimeVersion": "2.16.11",
+    "runtimeVersion": "2.16.12",
     "memoryLimitMb": 512
   }
 }
@@ -685,6 +685,68 @@ one restart attempt per creation. If startup fails, the template is unsafe or re
 `GetServerInfo.workerModel` then reports `spawn`. Existing forked workers remain single-use.
 Loss of the template alone does not stop jobs already running.
 
+### Checking the preload
+
+Run `uipath server --check-preload --json` on Linux in the same environment as the
+deployed server, with the consumer packages installed. Use it in package or image CI
+alongside a test that starts a supervisor and runs jobs on forked workers. The check
+itself starts no server. It can only see the packages and settings present at check time.
+
+- **Exit 0** on Linux means the template passed its readiness checks and the trial
+  fork succeeded. Other platforms skip the check and return 0 with `supported: false`
+  and `fork_safe: null`. A CI job that requires fork support should also verify
+  `supported` and `fork_safe`.
+- **Exit 1** means the template cannot fork safely. Read `problems` for the failed
+  conditions. If a module creates a persistent thread or socket at import time, defer
+  that work or register the module in `uipath.preload.not_fork_safe`.
+- **Exit 2** means the check could not produce a verdict. Read stderr before parsing
+  stdout. A provider in `uipath.preload` or `uipath.preload.not_fork_safe` that fails
+  to load, raises an exception or returns malformed names prevents a verdict. Each
+  provider must yield nonempty module names without surrounding whitespace. A single
+  string is invalid. During normal startup the runtime logs provider exceptions and
+  continues with the remaining providers.
+
+Omit `--json` for a text report. With `--json`, stdout contains one JSON object when
+a report is available. The check cannot be combined with server modes, IPC or HTTP
+options, `--max-jobs`, `--spares` or internal worker and template options.
+
+The check starts a child interpreter with the template environment, including worker-only
+settings, and the same Python interpreter options. A changed `SIGCHLD` handler blocks
+the trial fork just as it blocks the template. The check initializes the runtime
+factories, reads both provider groups and imports
+the eligible preload modules in server order, followed by `(worker modules)`.
+A missing optional module or a module that raises `ImportError` gets `imported: false`
+and an explanation in `error`. Other import exceptions end the check with exit 2.
+
+The first three entries in `modules` cover `(runtime factories)`, `(fork exclusion providers)`
+and `(preload providers)`. Check their `sources` for work that began during discovery,
+before the first named module was imported. For each stage and module, the report
+records elapsed time and increases in native thread count,
+open sockets, child processes and resident memory. When Python emits an audit event,
+the report includes the source location. A thread started in compiled code may only
+show up in the count. The check reports child processes without waiting for them. The
+probe writes its report to a separate inherited file descriptor, flushes diagnostics
+and exits directly. A non-daemon thread or multiprocessing helper cannot hold up normal
+interpreter shutdown and hide the verdict.
+
+The probe uses the template's UTF-8 output setup and worker environment. Standard input
+is the null device. The parent drains a pipe, keeps the first 1 MiB plus a truncation
+indicator and forwards it to stderr even on the 300-second timeout. The caller's streams
+do not affect the socket count. If a helper still owns a writer when the report completes,
+a separate reader discards late output until the last writer closes or ten seconds elapse.
+Long-lived helpers should redirect their output. The CLI does not wait for this reader.
+
+The supervisor and the check use the same `fork_blockers` rule. The template must have
+one native thread, zero open sockets and no loaded module marked as excluded. If any
+condition fails, the check skips the trial fork and reports `fork_ok: null`. Otherwise
+a forked child collects garbage, logs a message, starts and joins a thread, writes a
+completion marker and must exit successfully within 30 seconds. A callback that exits
+before the marker fails the trial even with exit code zero. The probe kills and reaps a
+stalled trial child and reports `fork_ok: false` (exit 1). The parent's watchdog allows
+two more seconds for that cleanup. If a callback blocks the probe itself, the parent
+ends its process group and reports a timeout without a verdict (exit 2). The overall
+check timeout continues to apply.
+
 ## 8. Memory limit and usage
 
 A positive integer `job.memoryLimitMb` requests a **sampled limit on private memory**.
@@ -745,6 +807,8 @@ Options of `uipath server`. A command-line value wins over its environment varia
 | `--supervisor` | `UIPATH_SERVER_SUPERVISOR` | off | Supervised IPC mode. Requires `--ipc-pipe`. |
 | `--max-jobs` | `UIPATH_SERVER_MAX_JOBS` | 8 | Concurrent slots. Minimum 1. |
 | `--spares` | `UIPATH_SERVER_SPARES` | 1 | Idle workers to keep ready. The value is nonnegative and capped at `--max-jobs`. |
+| `--check-preload` | | off | Check fork compatibility and exit. |
+| `--json` | | off | Print the preload report as JSON. Requires `--check-preload`. |
 | `--runtime-version` | `UIPATH_SERVER_RUNTIME_VERSION` | installed `uipath` version, else `unknown` | Version the server reports and a resumed job must have started on. |
 
 The remaining settings use environment variables only.
@@ -808,6 +872,7 @@ All files are in `packages/uipath/src/uipath/_cli/` unless stated.
 | `_supervisor/_fork.py` | `ForkFactory`, `ForkedTree`, the control protocol to the template. | |
 | `_supervisor/_template.py` | Preload, readiness reporting, forking and reaping. | |
 | `_supervisor/_worker.py` | Worker IPC service, attachment and shutdown. | |
+| `_supervisor/_preload_check.py` | Fork check, per-module measurements and report. | Imported only by `--check-preload`. |
 | `_supervisor/_process_tree.py` | Starting a process and ending its tree (process group, job object). | |
 | `_supervisor/_linux_proc.py` | Reading a process's state and start time from `/proc` (Linux). | Anything from this package. |
 | `_supervisor/_resources.py` | Reading private memory. | |
@@ -855,6 +920,7 @@ python -m pytest -o addopts= --no-cov -q -W error --tb=short @tests
 | `test_server_startup_weight.py` | Loading the command imports nothing heavy. |
 | `test_supervisor_cli.py`, `test_supervisor_service.py` | Options, mode selection and supervisor lifecycle with fake workers. |
 | `test_supervisor_pool.py`, `test_supervisor_spawn.py`, `test_supervisor_fork.py`, `test_supervisor_template.py`, `test_supervisor_worker.py` | Pool, process models and worker startup. |
+| `test_supervisor_preload_check.py` | Preload check, verdict and CLI reports. |
 | `test_supervisor_process_tree.py`, `test_supervisor_resources.py` | Process trees, memory reading. |
 | `test_supervisor_e2e.py` | A real supervisor with real workers, for each worker model. |
 
