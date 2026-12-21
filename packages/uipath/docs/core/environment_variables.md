@@ -139,4 +139,4 @@ In a job connected to its host, each call asks the host for a token with `scopes
 
 Code that keeps a token of its own calls `get_host_access_token()`, or `await get_host_access_token_async()`. It asks the same way and returns `None` where `get_access_token()` falls back to the environment.
 
-These functions need `uipath` 2.16.8 or later.
+These functions need `uipath` 2.16.9 or later.
