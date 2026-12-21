@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
+from pydantic import ValidationError
 from utils.project_details import ProjectDetails
 
 import uipath._cli.cli_pack as cli_pack
@@ -1169,6 +1170,124 @@ class TestPack:
                 "isAttended": False,
                 "isConversational": False,
             }
+            assert "internalAttributes" not in operate_data
+
+    @pytest.mark.parametrize(
+        "internal_attributes, expected",
+        [
+            (
+                {"models": "model1@1.0.1, model2", "other": "x"},
+                {"models": "model1@1.0.1, model2", "other": "x"},
+            ),
+            ({}, None),
+        ],
+    )
+    def test_generate_operate_file_copies_internal_attributes(
+        self,
+        internal_attributes: dict[str, str],
+        expected: dict[str, str] | None,
+    ) -> None:
+        from uipath._cli.models.runtime_schema import EntryPoint
+
+        entrypoints = [
+            EntryPoint(
+                filePath="agent1.py",
+                uniqueId="agent1-id",
+                type="agent",
+                input={"type": "object", "properties": {}},
+                output={"type": "object", "properties": {}},
+            )
+        ]
+        config = UiPathJsonConfig.model_validate(
+            {
+                "id": "00000000-0000-0000-0000-000000000001",
+                "internalAttributes": internal_attributes,
+            }
+        )
+
+        operate_data = cli_pack.generate_operate_file(entrypoints, config)
+
+        assert operate_data.get("internalAttributes") == expected
+
+    @pytest.mark.parametrize(
+        "internal_attributes",
+        [{"models": 3}, {"other": None}, {"other": {"a": "b"}}, ["models"]],
+    )
+    def test_internal_attributes_that_are_not_strings_are_refused(
+        self, internal_attributes
+    ) -> None:
+        with pytest.raises(ValidationError, match="internalAttributes"):
+            UiPathJsonConfig.model_validate({"internalAttributes": internal_attributes})
+
+    def test_pack_fails_with_the_reasons_when_uipath_json_is_not_valid(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+    ) -> None:
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            config = create_uipath_json()
+            config["internalAttributes"] = {"models": 3}
+            with open("uipath.json", "w") as f:
+                json.dump(config, f)
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+
+            result = runner.invoke(cli, ["pack", "./"], env={})
+
+            assert result.exit_code == 1
+            assert (
+                "uipath.json is not valid. "
+                "internalAttributes.models: Input should be a valid string"
+            ) in result.output
+            assert "Traceback" not in result.output
+
+    def test_pack_fails_with_the_reason_when_uipath_json_is_not_json(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+    ) -> None:
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("uipath.json", "w") as f:
+                f.write('{"internalAttributes": {"models": "model1",}}')
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+
+            result = runner.invoke(cli, ["pack", "./"], env={})
+
+            assert result.exit_code == 1
+            # The parser's own reason differs between Python versions.
+            assert "uipath.json is not valid JSON. " in result.output
+            assert not isinstance(result.exception, json.JSONDecodeError)
+
+    def test_pack_writes_internal_attributes_to_operate_json(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+    ) -> None:
+        internal_attributes = {"models": "model1@1.0.1", "other": "x"}
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            config = create_uipath_json()
+            config["internalAttributes"] = internal_attributes
+            with open("uipath.json", "w") as f:
+                json.dump(config, f)
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            with open("main.py", "w") as f:
+                f.write("def main(input): return input")
+            create_bindings_file()
+            create_entry_points_file()
+
+            result = runner.invoke(cli, ["pack", "./"], env={})
+            assert result.exit_code == 0
+
+            with zipfile.ZipFile(
+                f".uipath/{project_details.name}.{project_details.version}.nupkg", "r"
+            ) as z:
+                operate_data = json.loads(z.read("content/operate.json"))
+            assert operate_data["internalAttributes"] == internal_attributes
 
     def test_pack_uses_agent_id_as_project_id(
         self,
