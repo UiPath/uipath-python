@@ -12,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.common import _user_agent
 
 
 @pytest.fixture
@@ -43,6 +44,8 @@ def config(base_url: str, org: str, tenant: str, secret: str) -> UiPathApiConfig
 def version(monkeypatch: pytest.MonkeyPatch) -> str:
     test_version = "1.0.0"
     monkeypatch.setattr(importlib.metadata, "version", lambda _: test_version)
+    # The header's versions otherwise depend on what's installed.
+    monkeypatch.setattr(_user_agent, "_versions", lambda: test_version)
     return test_version
 
 
