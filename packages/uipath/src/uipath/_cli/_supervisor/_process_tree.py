@@ -249,6 +249,24 @@ def process_group_members(leader: int) -> list[int]:
     return members
 
 
+_own_pids: set[int] = set()
+_starting = 0
+
+
+def is_own_process(pid: int) -> bool:
+    """Whether this process starts and waits for the process `pid` itself.
+
+    Args:
+        pid: The process id.
+
+    Returns:
+        True for a process started by `spawn_tree` whose exit has not been seen yet,
+        and for every pid while a process is being started, because its pid is known
+        only once its start has completed.
+    """
+    return _starting > 0 or pid in _own_pids
+
+
 class ProcessTree(Protocol):
     """A process together with everything it started."""
 
@@ -598,6 +616,7 @@ else:
             self._pidfd = _open_pidfd(self.pid)
             seen = read_state_and_start(self.pid) if self._pidfd is None else None
             self._start_ticks = seen[1] if seen else None
+            _own_pids.add(self.pid)
 
         def alive(self) -> bool:
             if self._transport.get_returncode() is not None:
@@ -629,6 +648,8 @@ else:
                 os.killpg(self.pid, signal.SIGKILL)
 
         def _on_exit(self) -> None:
+            # asyncio has reaped the process by now.
+            _own_pids.discard(self.pid)
             self._signal_group()
             if self._pidfd is not None:
                 os.close(self._pidfd)
@@ -668,14 +689,19 @@ else:
         Raises:
             OSError: If the process cannot be started.
         """
-        transport, protocol = await asyncio.get_running_loop().subprocess_exec(
-            _Protocol,
-            *command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-            pass_fds=pass_fds,
-            start_new_session=True,
-        )
-        return _PosixTree(transport, protocol)
+        global _starting
+        _starting += 1
+        try:
+            transport, protocol = await asyncio.get_running_loop().subprocess_exec(
+                _Protocol,
+                *command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                pass_fds=pass_fds,
+                start_new_session=True,
+            )
+            return _PosixTree(transport, protocol)
+        finally:
+            _starting -= 1

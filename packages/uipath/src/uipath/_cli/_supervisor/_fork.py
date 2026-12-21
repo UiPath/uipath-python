@@ -11,6 +11,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 from ._linux_proc import ENDED_STATES, read_state_and_start
 from ._output import OutputHub
@@ -52,6 +53,16 @@ class _ControlLost(Exception):
     pass
 
 
+_forked_workers: WeakValueDictionary[int, "ForkedTree"] = WeakValueDictionary()
+
+
+def clean_up_adopted_worker(pid: int) -> None:
+    """End a known worker's group before the subreaper releases its PID."""
+    worker = _forked_workers.get(pid)
+    if worker is not None:
+        worker.end_owned_group(exited_only=True)
+
+
 class ForkedTree:
     """A worker forked by the template, which is not the supervisor's child.
 
@@ -77,6 +88,7 @@ class ForkedTree:
         """Record the process the template forked."""
         self.pid = pid
         self._start_ticks = start_ticks
+        _forked_workers[pid] = self
 
     def _bind_output(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -87,8 +99,11 @@ class ForkedTree:
         """Record the exit code the template reported."""
         if self._exit_timer is not None:
             self._exit_timer.cancel()
+            self._control.process.exited.remove_done_callback(self._finish_stop)
         if not self._exited.done():
             self._exited.set_result(code)
+        if _forked_workers.get(self.pid) is self:
+            del _forked_workers[self.pid]
             if self.cancelled_pipe is not None:
                 remove_stale_pipe(self.cancelled_pipe)
 
@@ -107,13 +122,21 @@ class ForkedTree:
         return process_group_members(self.pid)
 
     def _expect_exit(self) -> None:
-        if self._exit_timer is None and not self._control.gone:
+        if self._exit_timer is None:
             self._exit_timer = asyncio.get_running_loop().call_later(
                 _EXIT_REPORT_SECONDS, self._retire_unresponsive_template
             )
+            # Closing the control pipe can precede adoption. The template's
+            # exit completes the handoff even if nobody is waiting on this tree.
+            self._control.process.exited.add_done_callback(self._finish_stop)
+
+    def _finish_stop(self, _: asyncio.Future[int]) -> None:
+        if self._exit_timer is not None:
+            self._exit_timer.cancel()
+        self.end_owned_group()
 
     def _retire_unresponsive_template(self) -> None:
-        if self._exited.done() or self._control.gone:
+        if self._exited.done() or self._control.process.exited.done():
             return
         logger.warning(
             "Fork template failed to report the exit of worker %s after a kill. Retiring it.",
@@ -122,14 +145,41 @@ class ForkedTree:
         self._control.terminate()
 
     def kill(self) -> None:
-        """End the worker's process group, unless it is known to have exited."""
-        if sys.platform != "linux":
+        """Only the process that owns the worker may signal its numeric group."""
+        if sys.platform != "linux" or self.pid <= 0 or self._exited.done():
             return
-        if self.pid <= 0 or self._exited.done():
+        if self.end_owned_group():
             return
         self._expect_exit()
-        if not self._holds_pid():
-            return
+        # A pidfd stays bound across a concurrent template waitpid. Open it
+        # before checking start ticks, including during reparenting.
+        try:
+            fd = os.pidfd_open(self.pid)
+            try:
+                if self._holds_pid():
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                return
+            finally:
+                os.close(fd)
+        except (AttributeError, OSError):
+            pass
+        # The template serializes this request with waitpid. It also checks
+        # that the worker is still its child before acting on a delayed request.
+        self._control.stop_worker(self.pid, self._start_ticks)
+
+    def end_owned_group(self, *, exited_only: bool = False) -> bool:
+        """Signal a worker adopted after template loss, while it is our child."""
+        if sys.platform != "linux" or self.pid <= 0 or self._exited.done():
+            return False
+        try:
+            # WNOHANG returns None for a live child and raises for a non-child.
+            # Only the supervisor's event loop reaps adopted workers. Do not
+            # yield between proving ownership, checking the birth time and kill.
+            exited = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except OSError:
+            return False
+        if (exited_only and exited is None) or not self._holds_pid():
+            return False
         try:
             os.killpg(self.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -138,6 +188,7 @@ class ForkedTree:
                 os.kill(self.pid, signal.SIGKILL)
         except PermissionError:
             pass
+        return True
 
     async def wait(self, timeout: float) -> int | None:
         """Wait for the worker to exit.
@@ -229,6 +280,16 @@ class _Control:
         except (OSError, RuntimeError) as error:
             self.lose()
             raise _ControlLost(str(error)) from error
+
+    def stop_worker(self, pid: int, start_ticks: int) -> None:
+        """Queue a stop for the template that owns the worker."""
+        if self.gone:
+            return
+        request = {"op": "stop", "pid": pid, "startTicks": start_ticks}
+        try:
+            self.writer.write(json.dumps(request).encode() + b"\n")
+        except (OSError, RuntimeError):
+            self.lose()
 
     def lose(self) -> None:
         if self.gone:

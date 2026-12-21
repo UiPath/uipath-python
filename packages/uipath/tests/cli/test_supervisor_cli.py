@@ -198,6 +198,7 @@ class _Calls:
         self.supervisor: list[SupervisorConfig] = []
         self.classic: list[tuple[Any, ...]] = []
         self.worker: list[tuple[str, int | None]] = []
+        self.worker_supervisors: list[int | None] = []
         self.template: list[tuple[int, str | None, int | None]] = []
         self.preload = 0
         self.runtime_initialised = 0
@@ -222,8 +223,11 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
     )
     monkeypatch.setattr(_app, "run_supervisor", recorded.supervisor.append)
 
-    def run_worker(pipe_name: str, parent_pid: int | None = None) -> None:
+    def run_worker(
+        pipe_name: str, parent_pid: int | None = None, supervisor_pid: int | None = None
+    ) -> None:
         recorded.worker.append((pipe_name, parent_pid))
+        recorded.worker_supervisors.append(supervisor_pid)
 
     monkeypatch.setattr(_worker, "run_worker", run_worker)
 
@@ -458,7 +462,7 @@ def test_a_worker_ignores_the_supervisor_environment_switch(calls: _Calls) -> No
     assert calls.classic == []
 
 
-def test_the_worker_option_passes_the_parent_pid_on(
+def test_the_worker_option_uses_the_parent_pid_for_both_watchdog_and_supervisor(
     calls: _Calls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("os.getppid", lambda: 4242)
@@ -467,6 +471,7 @@ def test_the_worker_option_passes_the_parent_pid_on(
 
     assert (told.exit_code, untold.exit_code) == (0, 0)
     assert calls.worker == [("p", 4242), ("p", None)]
+    assert calls.worker_supervisors == [4242, None]
 
 
 def test_a_worker_with_the_supervisor_flag_is_a_usage_error(calls: _Calls) -> None:

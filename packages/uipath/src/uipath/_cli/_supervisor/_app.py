@@ -2,11 +2,15 @@
 
 import asyncio
 import contextlib
+import functools
 import logging
+import os
 import signal
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
+
+from uipath_ipc.transport.base import ServerTransport
 
 from uipath._cli._job_api import _MAX_MESSAGE_BYTES
 from uipath._cli._server_admission import Admission
@@ -20,7 +24,15 @@ from uipath._cli._utils._console import ConsoleLogger
 from ._config import SupervisorConfig
 from ._fork import ForkFactory, ForkFailed, TemplateGone, TemplateNotForkSafe
 from ._output import OutputHub
+from ._peers import (
+    PeerCheckedTransport,
+    become_subreaper,
+    procfs_matches_pid_namespace,
+    reap_adopted,
+    trace_ancestry,
+)
 from ._pool import Worker, WorkerFactory, WorkerPool
+from ._process_tree import is_own_process
 from ._resources import memory_supported, private_bytes
 from ._service import SupervisorService
 from ._spawn import SpawnFactory
@@ -29,6 +41,10 @@ console = ConsoleLogger()
 logger = logging.getLogger(__name__)
 
 _LOGGER_NAME = "uipath._cli._supervisor"
+_REAP_INTERVAL_SECONDS = 5.0
+_INSIDE = "it runs inside this server"
+_UNTRACED = "its process could not be traced"
+_UNIDENTIFIED = "its process could not be identified"
 
 
 class PipeUnavailable(RuntimeError):
@@ -123,15 +139,56 @@ async def create_source(config: SupervisorConfig, output: OutputHub) -> WorkerPo
     return WorkerPool(factory, config.spares, config.reuse_limit)
 
 
+def _supervisor_pipe_refusal(pid: int | None) -> str | None:
+    """Accept the supervisor itself and clients outside its process tree."""
+    me = os.getpid()
+    if pid is None or pid <= 0:
+        return _UNIDENTIFIED
+    if pid == me or pid == 1:
+        return None
+    verdict = trace_ancestry(pid, me)
+    if verdict == "outside":
+        return None
+    return _INSIDE if verdict == "inside" else _UNTRACED
+
+
+def _adopt_orphans() -> "asyncio.Task[None] | None":
+    if sys.platform != "linux":
+        return None
+    if not procfs_matches_pid_namespace():
+        raise PipeUnavailable(
+            "Cannot start the Linux supervisor: /proc must expose the "
+            "supervisor's PID namespace"
+        )
+    if not become_subreaper():
+        raise PipeUnavailable(
+            "Cannot start the Linux supervisor: child subreaper mode is required "
+            "to track orphaned job processes"
+        )
+    return asyncio.create_task(_reap_orphans())
+
+
 def _new_pipe_server(pipe_name: str, service: SupervisorService) -> Any:
     from uipath_ipc import IpcServer, NamedPipeServerTransport
 
+    transport: ServerTransport = NamedPipeServerTransport(pipe_name)
+    if sys.platform == "linux":
+        transport = PeerCheckedTransport(transport, _supervisor_pipe_refusal)
     return IpcServer(
-        transport=NamedPipeServerTransport(pipe_name),
+        transport=transport,
         services={IPythonRuntimeServer: service},
         request_timeout=None,
         max_message_size=_MAX_MESSAGE_BYTES,
     )
+
+
+async def _reap_orphans() -> None:
+    while True:
+        await asyncio.sleep(_REAP_INTERVAL_SECONDS)
+        try:
+            await reap_adopted(is_own_process)
+        except Exception:
+            logger.warning("Reaping adopted processes failed", exc_info=True)
 
 
 async def _close_all(*steps: Any) -> None:
@@ -223,7 +280,9 @@ async def _serve(config: SupervisorConfig) -> None:
     pool: WorkerPool | None = None
     service: SupervisorService | None = None
     server: Any = None
+    reaper: asyncio.Task[None] | None = None
     try:
+        reaper = _adopt_orphans()
         pool = await create_source(config, hub)
         await pool.start()
         service = SupervisorService(
@@ -252,7 +311,13 @@ async def _serve(config: SupervisorConfig) -> None:
             service and service.aclose,
             pool and pool.aclose,
             hub.aclose,
+            reaper and functools.partial(_stop, reaper),
         )
+
+
+async def _stop(task: "asyncio.Task[None]") -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 def _show_supervisor_logs() -> None:

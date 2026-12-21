@@ -8,11 +8,14 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from uipath._cli._server_contract import EXIT_CODE_STOPPED, STOP_GRACE_SECONDS
 
 from ._process_tree import pipe_socket_path
+
+if TYPE_CHECKING:
+    from uipath_ipc.transport.base import ServerTransport
 
 ATTACH_TIMEOUT_SECONDS = 300.0
 _POLL_SECONDS = 0.1
@@ -25,6 +28,7 @@ WORKER_MODULES = (
     "uipath._cli._server_core",
     "uipath._cli.cli_server_ipc",
     "uipath._cli._supervisor._output",
+    "uipath._cli._supervisor._peers",
 )
 
 
@@ -89,12 +93,22 @@ async def _wait_for_attach(
     return True
 
 
+def _worker_pipe_rule(supervisor_pid: int) -> Callable[[int | None], str | None]:
+    def refusal(pid: int | None) -> str | None:
+        if pid is not None and pid > 0 and pid == supervisor_pid:
+            return None
+        return "only the supervisor may use a worker's pipe"
+
+    return refusal
+
+
 async def serve_worker(
     pipe_name: str,
     attach_timeout: float = ATTACH_TIMEOUT_SECONDS,
     on_detach: Callable[[], None] | None = None,
     parent_pid: int | None = None,
     single_use: bool = False,
+    supervisor_pid: int | None = None,
 ) -> None:
     """Serve the job contract on a private pipe until the supervisor is gone.
 
@@ -117,6 +131,8 @@ async def serve_worker(
             process and its group after the exit hooks have run, so the worker does
             not end the group itself at detach; and it can confine that job's file
             access.
+        supervisor_pid: The only process allowed to connect, on Linux; None allows
+            every process of the user. A peer whose pid cannot be read is refused.
     """
     parent = os.getppid() if parent_pid is None else parent_pid
 
@@ -135,8 +151,13 @@ async def serve_worker(
     # must not attach the worker.
     attached = asyncio.Event()
 
+    transport: ServerTransport = NamedPipeServerTransport(pipe_name)
+    if supervisor_pid is not None and sys.platform == "linux":
+        from ._peers import PeerCheckedTransport
+
+        transport = PeerCheckedTransport(transport, _worker_pipe_rule(supervisor_pid))
     server = IpcServer(
-        transport=NamedPipeServerTransport(pipe_name),
+        transport=transport,
         services={
             IPythonRuntimeServer: PythonRuntimeService(
                 report_start_failure=True,
@@ -184,7 +205,10 @@ def _exit_even_if_a_job_is_stuck() -> None:
 
 
 def run_worker(
-    pipe_name: str, parent_pid: int | None = None, single_use: bool = False
+    pipe_name: str,
+    parent_pid: int | None = None,
+    single_use: bool = False,
+    supervisor_pid: int | None = None,
 ) -> None:
     """Run ``serve_worker`` on the event loop the platform needs.
 
@@ -192,12 +216,15 @@ def run_worker(
         pipe_name: The pipe to serve on.
         parent_pid: The supervisor's pid; None means the current parent.
         single_use: Whether the worker runs one job only, as a forked worker does.
+        supervisor_pid: The only process allowed to connect, on Linux; None allows
+            every process of the user.
     """
     coro = serve_worker(
         pipe_name,
         on_detach=_exit_even_if_a_job_is_stuck,
         parent_pid=parent_pid,
         single_use=single_use,
+        supervisor_pid=supervisor_pid,
     )
     if sys.platform == "win32":  # pragma: no cover
         with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
