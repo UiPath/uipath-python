@@ -12,6 +12,7 @@ from uipath_ipc import NamedPipeClientTransport, NamedPipeServerTransport
 
 from tests.cli.utils import supervisor as helpers
 from tests.cli.utils.supervisor import (  # noqa: F401
+    end_group,
     gone,
     no_default_event_loop,
     pid_alive,
@@ -22,8 +23,10 @@ from tests.cli.utils.supervisor import (  # noqa: F401
 from uipath._cli._supervisor import _process_tree
 from uipath._cli._supervisor._process_tree import (
     SpawnedTree,
+    forget_process_scan,
     interpreter_options,
     normalize_exit_code,
+    process_group_members,
     remove_stale_pipe,
     server_command,
     spawn_tree,
@@ -77,6 +80,28 @@ async def test_kill_ends_the_process_and_its_child(tmp_path: Path) -> None:
         assert await tree.wait(10) == 137
         assert await gone(child, 10)
         assert not tree.alive()
+    finally:
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker identity")
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("without_pidfd", [False, True])
+async def test_spawned_worker_kill_survives_an_unreadable_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_pidfd: bool
+) -> None:
+    if without_pidfd:
+        monkeypatch.setattr(_process_tree, "_open_pidfd", lambda pid: None)
+    pid_file = tmp_path / "child.pid"
+    tree = await _start(pid_file, "stay")
+    try:
+        child = await read_pid(pid_file)
+        assert tree.alive()
+        with monkeypatch.context() as during_stop:
+            during_stop.setattr(_process_tree, "read_state_and_start", lambda pid: None)
+            tree.kill()
+            assert await tree.wait(5) == 137
+            assert await gone(child, 5)
     finally:
         await _end(tree)
 
@@ -385,6 +410,68 @@ async def test_a_pid_held_by_a_process_created_after_it_was_first_seen_counts_as
         process.wait()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker identity")
+@pytest.mark.parametrize("without_pidfd", [False, True])
+async def test_unreadable_stat_after_exit_does_not_signal_a_recycled_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_pidfd: bool
+) -> None:
+    if without_pidfd:
+        monkeypatch.setattr(_process_tree, "_open_pidfd", lambda pid: None)
+    tree = await _start(tmp_path / "child.pid", "stay")
+    try:
+        await read_pid(tmp_path / "child.pid")
+        helpers.kill_process(tree.pid)
+        wait_without_yielding(lambda: not pid_alive(tree.pid))
+        # asyncio has not delivered the exit notification yet.
+        with monkeypatch.context() as during_stop:
+            during_stop.setattr(_process_tree, "read_state_and_start", lambda pid: None)
+            during_stop.setattr(os, "killpg", lambda *_: pytest.fail("late group kill"))
+            assert not tree.alive()
+            tree.kill()
+    finally:
+        await _end(tree)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker identity")
+async def test_start_time_mismatch_prevents_a_group_kill_without_pidfd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_process_tree, "_open_pidfd", lambda pid: None)
+    tree = await _start(tmp_path / "child.pid", "stay")
+    try:
+        await read_pid(tmp_path / "child.pid")
+        with monkeypatch.context() as during_stop:
+            during_stop.setattr(
+                _process_tree, "read_state_and_start", lambda pid: ("S", -1)
+            )
+            during_stop.setattr(os, "killpg", lambda *_: pytest.fail("wrong process"))
+            assert not tree.alive()
+            tree.kill()
+    finally:
+        await _end(tree)
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "win32"),
+    reason="requires /proc or Windows process handles",
+)
+@pytest.mark.timeout(120)
+async def test_a_process_ended_from_outside_is_not_alive_before_the_loop_hears_of_it(
+    tmp_path: Path,
+) -> None:
+    tree = await _start(tmp_path / "child.pid", "stay")
+    try:
+        await read_pid(tmp_path / "child.pid")
+        assert tree.alive()
+
+        helpers.kill_process(tree.pid)
+        wait_without_yielding(lambda: not pid_alive(tree.pid))
+
+        assert tree.alive() is False
+    finally:
+        await _end(tree)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="named pipes are sockets only here")
 def test_a_stale_pipe_is_removed_where_the_ipc_library_binds_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -406,6 +493,47 @@ def test_the_ipc_library_still_names_the_path_of_a_pipe() -> None:
 
     assert client == server
     assert client.endswith("CoreFxPipe_x")
+
+
+NAMED_CHILD = r"""
+import ctypes, sys, time
+ctypes.CDLL(None).prctl(15, b"\xff\xfe\xfdname")
+print("named", flush=True)
+time.sleep(60)
+"""
+
+LEADER_OF_NAMED_CHILD = f"""
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", {NAMED_CHILD!r}], stdout=subprocess.PIPE)
+assert child.stdout is not None
+child.stdout.readline()
+print(child.pid, flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc is Linux")
+@pytest.mark.timeout(120)
+def test_a_process_with_an_undecodable_name_is_still_a_group_member() -> None:
+    leader = subprocess.Popen(
+        [sys.executable, "-c", LEADER_OF_NAMED_CHILD],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert leader.stdout is not None
+    try:
+        child_pid = int(leader.stdout.readline())
+        forget_process_scan()
+
+        members = process_group_members(leader.pid)
+
+        assert child_pid in members
+        assert leader.pid in members
+    finally:
+        forget_process_scan()
+        end_group(leader.pid)
+        leader.wait()
+        leader.stdout.close()
 
 
 @pytest.mark.parametrize("setting", [None, "cp1252:backslashreplace"])
