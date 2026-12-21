@@ -27,10 +27,10 @@ WORKER_MODULES = (
 
 @contextmanager
 def watch_parent_during_preload(parent_pid: int | None) -> Iterator[None]:
-    """Cover Linux spawn startup before the IPC parent monitor can run.
+    """Cover a Linux worker or template until it can monitor its supervisor.
 
-    Only the freshly spawned worker uses this. Once it starts serving, the
-    disconnect handler needs to shut down the whole group, including helpers.
+    Restore the previous signal before serving so the disconnect handler can
+    shut down the whole group, including helpers.
     """
     if sys.platform != "linux" or parent_pid is None:
         yield
@@ -91,6 +91,7 @@ async def serve_worker(
     attach_timeout: float = ATTACH_TIMEOUT_SECONDS,
     on_detach: Callable[[], None] | None = None,
     parent_pid: int | None = None,
+    single_use: bool = False,
 ) -> None:
     """Serve the job contract on a private pipe until the supervisor is gone.
 
@@ -98,7 +99,9 @@ async def serve_worker(
     ``attach_timeout``, or its process ends first, the worker returns; after it, the
     worker returns when the supervisor's connection closes. On POSIX, when the
     supervisor's process is gone by then, the worker ends its own process group
-    instead, so that nothing a job left there outlives the supervisor.
+    instead, so that nothing a job left there outlives the supervisor. A single-use
+    worker always returns: its caller runs the exit hooks, flushes the streams and
+    then ends the process and its group.
 
     Args:
         pipe_name: The pipe to serve on.
@@ -107,6 +110,9 @@ async def serve_worker(
             server shuts down (shutdown waits for a running job).
         parent_pid: The process whose end ends an unattached worker; None means
             the parent at the time of the call.
+        single_use: Whether the worker was forked to run one job only. Its caller
+            ends the process and its group after the exit hooks have run, so the
+            worker does not end the group itself at detach.
     """
     parent = os.getppid() if parent_pid is None else parent_pid
 
@@ -137,7 +143,7 @@ async def serve_worker(
             await asyncio.sleep(_POLL_SECONDS)
         if on_detach is not None:
             on_detach()
-        if sys.platform != "win32" and os.getppid() != parent:
+        if not single_use and sys.platform != "win32" and os.getppid() != parent:
             _end_own_tree()
 
 
@@ -155,15 +161,21 @@ def _exit_even_if_a_job_is_stuck() -> None:
     timer.start()
 
 
-def run_worker(pipe_name: str, parent_pid: int | None = None) -> None:
+def run_worker(
+    pipe_name: str, parent_pid: int | None = None, single_use: bool = False
+) -> None:
     """Run ``serve_worker`` on the event loop the platform needs.
 
     Args:
         pipe_name: The pipe to serve on.
         parent_pid: The supervisor's pid; None means the current parent.
+        single_use: Whether the worker was forked to run one job only.
     """
     coro = serve_worker(
-        pipe_name, on_detach=_exit_even_if_a_job_is_stuck, parent_pid=parent_pid
+        pipe_name,
+        on_detach=_exit_even_if_a_job_is_stuck,
+        parent_pid=parent_pid,
+        single_use=single_use,
     )
     if sys.platform == "win32":  # pragma: no cover
         with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
