@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 
 from ..._utils._ssl_context import get_httpx_client_kwargs
+from ._auth_header import bearer_header
 from ._console import ConsoleLogger
 
 console = ConsoleLogger()
@@ -19,7 +20,7 @@ def get_release_info(
     folder_id: str,
 ) -> tuple[Any, Any] | tuple[None, None]:
     headers = {
-        "Authorization": f"Bearer {token}",
+        **bearer_header(token),
         "x-uipath-organizationunitid": str(folder_id),
     }
 
