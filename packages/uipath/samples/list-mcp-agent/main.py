@@ -1,10 +1,10 @@
-import os
-
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic.dataclasses import dataclass
 
 from uipath.platform import UiPath
+from uipath.platform.common import get_access_token_async
+from uipath.platform.errors import SecretMissingError
 from uipath.platform.orchestrator import McpServer
 from uipath.tracing import traced
 
@@ -33,9 +33,10 @@ async def connect_and_list_tools(server: McpServer) -> list[str]:
     tool_descriptions = []
 
     try:
-        access_token = os.environ.get("UIPATH_ACCESS_TOKEN")
-        if not access_token:
-            tool_descriptions.append("No UIPATH_ACCESS_TOKEN environment variable found. Please authenticate using `uipath auth`")
+        try:
+            access_token = await get_access_token_async()
+        except SecretMissingError:
+            tool_descriptions.append("No access token found. Please authenticate using `uipath auth`")
             return tool_descriptions
 
         if not server.mcp_url:

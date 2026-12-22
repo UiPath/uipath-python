@@ -892,7 +892,7 @@ class TestPooledSinks:
 
 
 class TestPooledTokenRefresh:
-    """Every job run over IPC with a real job key renews its token, unasked."""
+    """Every job run over IPC with a real job key asks the host for its token."""
 
     @staticmethod
     def _fake_run(events: list[Any]) -> Any:
@@ -918,17 +918,13 @@ class TestPooledTokenRefresh:
     def _spy_token_refresher(
         monkeypatch: pytest.MonkeyPatch, events: list[Any]
     ) -> None:
-        from uipath._cli import _job_token
+        from uipath._cli import _job_api
 
-        class _Refresher:
-            def stop(self) -> None:
-                events.append(("stop-token",))
-
-        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> _Refresher:
+        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> Any:
             events.append(("install-token", jid, rv, cb))
-            return _Refresher()
+            return lambda: events.append(("stop-token",))
 
-        monkeypatch.setattr(_job_token, "install_job_token_refresher", install)
+        monkeypatch.setattr(_job_api, "install_access_token_requests", install)
 
     def test_runjob_installs_the_refresher_inside_the_run_and_removes_it_after(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1016,6 +1012,133 @@ class TestPooledTokenRefresh:
             ("run",),
             ("clear",),
             ("stop-token",),
+        ]
+
+    @pytest.mark.parametrize(
+        ("job_key_variable", "job_key_seen"),
+        [({}, JOB_ID), ({"UIPATH_JOB_KEY": JOB_ID.upper()}, JOB_ID.upper())],
+        ids=["none", "upper"],
+    )
+    def test_a_job_gets_its_token_from_the_host_whatever_its_job_key_variable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_key_variable: dict[str, str],
+        job_key_seen: str,
+    ) -> None:
+        from uipath.platform.common import get_access_token
+
+        environment = {"UIPATH_ACCESS_TOKEN": "start-token", **job_key_variable}
+        tokens: list[tuple[str, str | None]] = []
+
+        @click.command()
+        def token_cmd() -> None:
+            tokens.append((get_access_token(), os.environ.get("UIPATH_JOB_KEY")))
+
+        monkeypatch.setitem(_server_core.COMMANDS, "token", token_cmd)
+        asked: list[str] = []
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                asked.append(request.jobKey)
+                return "fresh"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> Any:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return await proxy.RunJob(
+                    cast(
+                        Any,
+                        {
+                            "jobKey": JOB_ID,
+                            "command": "token",
+                            "args": [],
+                            "environmentVariables": environment,
+                        },
+                    )
+                )
+            finally:
+                await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert result.error is None, result.error
+        assert (tokens, asked) == ([("fresh", job_key_seen)], [JOB_ID])
+
+    @pytest.mark.parametrize(
+        "job_key_variable", [{}, {"UIPATH_JOB_KEY": ""}], ids=["none", "empty"]
+    )
+    def test_successive_jobs_without_a_job_key_variable_keep_their_clients_apart(
+        self, monkeypatch: pytest.MonkeyPatch, job_key_variable: dict[str, str]
+    ) -> None:
+        from uipath.platform import UiPath
+
+        second_job = "9b2d5c1a-7e3f-4a6b-8c9d-0e1f2a3b4c5d"
+        environment = {
+            "UIPATH_URL": "https://cloud.uipath.com/org/tenant",
+            "UIPATH_ACCESS_TOKEN": "start-token",
+            **job_key_variable,
+        }
+        kept: list[Any] = []
+        seen: list[tuple[str | None, str]] = []
+
+        def _see() -> None:
+            header = kept[0].api_client.auth_headers["Authorization"]
+            seen.append((os.environ.get("UIPATH_JOB_KEY"), header))
+
+        @click.command()
+        def first() -> None:
+            kept.append(UiPath())
+            _see()
+
+        @click.command()
+        def second() -> None:
+            _see()
+
+        monkeypatch.setitem(_server_core.COMMANDS, "first", first)
+        monkeypatch.setitem(_server_core.COMMANDS, "second", second)
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                return f"token-of-{request.jobKey}"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> list[Any]:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return [
+                    await proxy.RunJob(
+                        cast(
+                            Any,
+                            {
+                                "jobKey": job_key,
+                                "command": command,
+                                "args": [],
+                                "environmentVariables": environment,
+                            },
+                        )
+                    )
+                    for job_key, command in ((JOB_ID, "first"), (second_job, "second"))
+                ]
+            finally:
+                await client.aclose()
+
+        results = asyncio.run(scenario())
+        assert [result.error for result in results] == [None, None]
+        assert seen == [
+            (JOB_ID, f"Bearer token-of-{JOB_ID}"),
+            (second_job, f"Bearer token-of-{JOB_ID}"),
         ]
 
     @pytest.mark.parametrize(

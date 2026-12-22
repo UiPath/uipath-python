@@ -2734,7 +2734,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.16.9"
+version = "2.16.10"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },
@@ -2899,7 +2899,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.47"
+version = "0.3.48"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },

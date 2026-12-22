@@ -30,6 +30,8 @@ from uipath.platform.chat import (
     ToolPropertyDefinition,
     UiPathLlmChatService,
 )
+from uipath.platform.common import get_access_token_async
+from uipath.platform.errors import SecretMissingError
 from uipath.tracing import traced
 
 # Load environment variables from .env file if it exists
@@ -301,9 +303,12 @@ async def main(input: AgentInput) -> AgentOutput:
     3. Multi-turn conversations with tool results
     """
     # Initialize the LLM service
-    # Get credentials from environment variables
+    # Get the URL from the environment and the job's current token
     base_url = os.environ.get("UIPATH_URL")
-    access_token = os.environ.get("UIPATH_ACCESS_TOKEN")
+    try:
+        access_token = await get_access_token_async()
+    except SecretMissingError:
+        access_token = None
 
     if not base_url or not access_token:
         error_msg = """
