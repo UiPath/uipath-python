@@ -8,6 +8,7 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult
 
+from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.platform.common._span_utils import SpanSource, SpanStatus
 from uipath.platform.constants import (
@@ -177,37 +178,103 @@ def _exporter_seeing_auth(seen: list[str | None]) -> LlmOpsHttpExporter:
     return exporter
 
 
-def test_send_ignores_a_changed_token_when_no_renewal_runs(
+_SPANS_URL = "https://test.uipath.com/org/tenant/llmopstenant_/api/Traces/v3/spans"
+
+
+def test_send_keeps_the_starting_token_when_no_host_is_installed(
     mock_env_vars: None,
 ) -> None:
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    url = "https://test.uipath.com/org/tenant/llmopstenant_/api/Traces/v3/spans"
 
     os.environ["UIPATH_ACCESS_TOKEN"] = "changed-token"
-    exporter._send_with_retries(url, [])
+    exporter._send_with_retries(_SPANS_URL, [])
 
     assert seen == ["Bearer test-token"]
     assert exporter.auth_token == "test-token"
 
 
-def test_send_uses_the_token_currently_in_the_environment(
-    mock_env_vars: None, token_renewal_running: None
+def test_each_send_uses_the_hosts_answer(
+    job_token_host: FakeJobTokenHost,
 ) -> None:
-    """A token renewed in the environment after construction goes out on the next upload."""
     seen: list[str | None] = []
     exporter = _exporter_seeing_auth(seen)
-    url = "https://test.uipath.com/org/tenant/llmopstenant_/api/Traces/v3/spans"
 
-    exporter._send_with_retries(url, [])
-    os.environ["UIPATH_ACCESS_TOKEN"] = "renewed-token"
-    exporter._send_with_retries(url, [])
-    del os.environ["UIPATH_ACCESS_TOKEN"]
-    exporter._send_with_retries(url, [])
+    exporter._send_with_retries(_SPANS_URL, [])
+    exporter._send_with_retries(_SPANS_URL, [])
 
-    assert seen == ["Bearer test-token", "Bearer renewed-token", "Bearer renewed-token"]
-    assert exporter.auth_token == "renewed-token"
-    assert exporter.headers["Authorization"] == "Bearer renewed-token"
+    assert job_token_host.requests == [None, None]
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
+    assert exporter.auth_token == host_token(2)
+    assert exporter.headers["Authorization"] == f"Bearer {host_token(2)}"
+    assert exporter.http_client.headers["Authorization"] == f"Bearer {host_token(2)}"
+
+
+def test_send_keeps_the_last_token_when_the_host_fails(
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    def fail(scopes: str | None) -> str:
+        raise RuntimeError("host unavailable")
+
+    job_token_host.answer = fail
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(1)}"]
+    assert exporter.auth_token == host_token(1)
+
+
+def test_send_follows_the_access_token_when_the_unattended_one_differs(
+    split_token_host: FakeJobTokenHost,
+) -> None:
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert seen == [f"Bearer {host_token(1)}"]
+
+
+def test_send_uses_an_answer_equal_to_the_starting_token(
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    seen: list[str | None] = []
+    exporter = _exporter_seeing_auth(seen)
+    exporter._send_with_retries(_SPANS_URL, [])
+    job_token_host.answer = lambda scopes: START_TOKEN
+
+    exporter._send_with_retries(_SPANS_URL, [])
+
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {START_TOKEN}"]
+    assert exporter.auth_token == START_TOKEN
+
+
+def test_a_retry_sends_the_hosts_answer_of_that_moment(
+    job_token_host: FakeJobTokenHost,
+) -> None:
+    seen: list[str | None] = []
+
+    def fail_once(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("Authorization"))
+        if len(seen) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200)
+
+    exporter = LlmOpsHttpExporter()
+    exporter.http_client.close()
+    exporter.http_client = httpx.Client(
+        **get_httpx_client_kwargs(headers=exporter.headers),
+        transport=httpx.MockTransport(fail_once),
+    )
+
+    with patch("uipath.tracing._otel_exporters.time.sleep"):
+        result = exporter._send_with_retries(_SPANS_URL, [])
+
+    assert result == SpanExportResult.SUCCESS
+    assert seen == [f"Bearer {host_token(1)}", f"Bearer {host_token(2)}"]
 
 
 def test_shutdown_closes_http_client(mock_env_vars):
