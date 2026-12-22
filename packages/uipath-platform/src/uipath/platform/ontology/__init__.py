@@ -2,7 +2,7 @@
 
 Provides the ``OntologyService`` client for reading a deployed ontology by id,
 downloading the artifact files it was installed from, reading its graph and
-running SQL over its objects, plus the Pydantic models for those answers.
+running SQL and operations over its objects, plus the Pydantic models for those answers.
 """
 
 from ._ontology_service import (
@@ -16,6 +16,8 @@ from .ontology import (
     OntologyArtifactContent,
     OntologyArtifactIntegrityError,
     OntologyDetails,
+    OntologyOperation,
+    OntologyOperationOutcomeUnknownError,
     SkippedArtifact,
     SqlColumn,
     SqlResult,
@@ -29,6 +31,8 @@ __all__ = [
     "OntologyArtifactContent",
     "OntologyArtifactIntegrityError",
     "OntologyDetails",
+    "OntologyOperation",
+    "OntologyOperationOutcomeUnknownError",
     "OntologyService",
     "SkippedArtifact",
     "SqlColumn",

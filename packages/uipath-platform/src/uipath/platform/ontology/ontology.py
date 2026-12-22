@@ -139,3 +139,36 @@ class SqlResult(BaseModel):
         if self.columns:
             return [column.name for column in self.columns]
         return list(self.rows[0].keys()) if self.rows else []
+
+
+class OntologyOperation(BaseModel):
+    """One operation of an ontology: what it does, and the inputs it takes.
+
+    ``kind`` is ``READ`` or ``WRITE``. ``input_schema`` is the JSON Schema of the
+    operation's parameters, in the form a model's tool call takes.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    kind: str
+    label: Optional[str] = None
+    description: Optional[str] = None
+    input_schema: Dict[str, Any] = Field(default_factory=dict)
+
+
+class OntologyOperationOutcomeUnknownError(Exception):
+    """An operation was sent and no usable answer came back.
+
+    What it writes may or may not be saved. Sending it again can write twice, so
+    check the data first.
+    """
+
+    def __init__(self, operation: str, reason: str) -> None:
+        """Name the operation and why its outcome is unknown."""
+        self.operation = operation
+        self.reason = reason
+        super().__init__(
+            f"The outcome of operation '{operation}' is unknown ({reason}). "
+            "Its write may or may not be saved."
+        )

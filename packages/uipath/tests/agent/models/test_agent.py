@@ -4056,6 +4056,30 @@ class TestDataFabricContextConfig:
         assert parsed.ontology_set[0].folder_key == "f1"
         assert parsed.ontology_set[1].name == "finance"
 
+    def test_ontology_item_keeps_the_agreed_operations(self):
+        """The operations list survives a round trip, and a wrong kind is refused."""
+        item = {
+            "name": "cases",
+            "folderId": "f1",
+            "operations": [{"name": "holdCase", "kind": "WRITE"}],
+        }
+        config = {
+            "$resourceType": "context",
+            "name": "Cases",
+            "description": "",
+            "contextType": "datafabricontology",
+            "ontologySet": [item],
+        }
+
+        parsed = AgentContextResourceConfig.model_validate(config)
+        dumped = parsed.model_dump(by_alias=True)
+
+        assert dumped["ontologySet"][0]["operations"] == item["operations"]
+
+        item["operations"] = [{"name": "holdCase", "kind": "write"}]
+        with pytest.raises(ValidationError):
+            AgentContextResourceConfig.model_validate(config)
+
     def test_ontology_item_requires_folder_id(self):
         """folderId is required on each ontology item."""
         config = {

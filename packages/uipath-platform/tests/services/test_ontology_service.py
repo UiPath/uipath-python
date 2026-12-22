@@ -2,7 +2,11 @@ import hashlib
 import json
 from typing import Any
 
+import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
@@ -17,10 +21,12 @@ from uipath.platform.constants import (
     HEADER_INTERNAL_TENANT_ID,
     HEADER_USER_AGENT,
 )
+from uipath.platform.errors import EnrichedException
 from uipath.platform.ontology import (
     ArtifactDownload,
     OntologyArtifact,
     OntologyArtifactIntegrityError,
+    OntologyOperationOutcomeUnknownError,
     OntologyService,
     SqlResult,
 )
@@ -489,3 +495,144 @@ class TestCheckedStatement:
     def test_rejects_a_blank_statement(self) -> None:
         with pytest.raises(ValueError, match="non-empty"):
             _checked_statement("  ")
+
+
+class TestOperations:
+    async def test_list_reads_kind_and_inputs(
+        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
+    ) -> None:
+        schema = {"type": "object", "properties": {"case_id": {"type": "string"}}}
+        httpx_mock.add_response(
+            url=f"{api}/{ONTOLOGY_ID}/graph/operations",
+            json=[
+                {
+                    "name": "holdCase",
+                    "kind": "WRITE",
+                    "description": "Put a case on hold",
+                    "input_schema": schema,
+                    "statement": "UPDATE ...",
+                }
+            ],
+        )
+
+        operations = await service.list_operations_async(ONTOLOGY_ID)
+
+        assert [(o.name, o.kind) for o in operations] == [("holdCase", "WRITE")]
+        assert operations[0].input_schema == schema
+
+    async def test_invoke_posts_params_and_waits_longer_than_the_route(
+        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{api}/{ONTOLOGY_ID}/operations/holdCase/invoke",
+            json={"rowsAffected": 1, "traceId": "t"},
+        )
+
+        answer = await service.invoke_operation_async(
+            ONTOLOGY_ID, "holdCase", {"case_id": "42"}
+        )
+
+        assert answer["rowsAffected"] == 1
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.method == "POST"
+        assert json.loads(request.content) == {"params": {"case_id": "42"}}
+        assert request.extensions["timeout"]["read"] > 140
+
+    async def test_operation_name_cannot_add_a_path(
+        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
+    ) -> None:
+        httpx_mock.add_response(json={"rowsAffected": 0})
+
+        await service.invoke_operation_async(ONTOLOGY_ID, "../x")
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b"/operations/..%2Fx/invoke" in request.url.raw_path
+
+    @pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
+    async def test_write_is_sent_once_and_reports_unknown(
+        self, httpx_mock: HTTPXMock, service: OntologyService, status: int
+    ) -> None:
+        httpx_mock.add_response(status_code=status, json={"retriable": False})
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError, match=str(status)):
+            await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.RemoteProtocolError])
+    async def test_write_with_a_lost_answer_is_unknown(
+        self,
+        httpx_mock: HTTPXMock,
+        service: OntologyService,
+        error: type[httpx.TransportError],
+    ) -> None:
+        httpx_mock.add_exception(error("lost"))
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_write_that_was_never_sent_is_not_unknown(
+        self, httpx_mock: HTTPXMock, service: OntologyService
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("refused"))
+
+        with pytest.raises(httpx.ConnectError):
+            await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (400, {"code": "UNKNOWN_PARAMETER", "retriable": False}),
+            (422, {"code": "PRECHECK_FAILED", "retriable": False}),
+            (503, {"code": "SCRIPTS_BUSY", "retriable": True}),
+        ],
+    )
+    async def test_write_the_service_did_not_run_is_a_plain_error(
+        self,
+        httpx_mock: HTTPXMock,
+        service: OntologyService,
+        status: int,
+        body: dict[str, Any],
+    ) -> None:
+        httpx_mock.add_response(status_code=status, json=body)
+
+        with pytest.raises(EnrichedException) as raised:
+            await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+        assert raised.value.status_code == status
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_read_is_retried(
+        self, httpx_mock: HTTPXMock, service: OntologyService
+    ) -> None:
+        httpx_mock.add_response(status_code=503, headers={"retry-after": "0"})
+        httpx_mock.add_response(json={"rows": [], "rowCount": 0})
+
+        answer = await service.invoke_operation_async(
+            ONTOLOGY_ID, "listOpenCases", read_only=True
+        )
+
+        assert answer["rows"] == []
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_trace_leaves_out_params_and_answer(
+        self,
+        httpx_mock: HTTPXMock,
+        service: OntologyService,
+        recorded_spans: InMemorySpanExporter,
+    ) -> None:
+        httpx_mock.add_response(json={"row": {"iban": "secret-out"}})
+
+        await service.invoke_operation_async(
+            ONTOLOGY_ID, "getCase", {"case_id": "secret-in"}, read_only=True
+        )
+
+        (span,) = recorded_spans.get_finished_spans()
+        recorded = json.dumps(dict(span.attributes or {}))
+        assert "getCase" in recorded
+        assert "secret-in" not in recorded
+        assert "secret-out" not in recorded
