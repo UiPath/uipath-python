@@ -123,6 +123,33 @@ async def test_without_a_known_outcome_the_error_is_sent_as_before(
     )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("code", "detail", "message"),
+    [
+        (
+            _BLOCKED,
+            "PII (email)",
+            "This request was blocked by a guardrail: PII (email).",
+        ),
+        (_BLOCKED, None, "This request was blocked by a guardrail."),
+        (_BLOCKED, "", "This request was blocked by a guardrail."),
+        (_BLOCKED, {"found": _SECRET}, "This request was blocked by a guardrail."),
+        (_UNCHECKED, "PII (email)", "A guardrail could not be checked. Try again."),
+    ],
+)
+async def test_a_reverted_exchange_says_what_kind_of_content_was_blocked(
+    code: str, detail: Any, message: str
+) -> None:
+    error = _error(code, "reverted")
+    error.exchange_block_detail = detail  # type: ignore[attr-defined]
+
+    sent = await _sent(_bridge(), error)
+
+    assert sent["exchangeError"]["startError"]["message"] == message
+    assert _SECRET not in str(sent)
+
+
 class _BlockedRuntime:
     def __init__(self, error: Exception) -> None:
         self.error = error

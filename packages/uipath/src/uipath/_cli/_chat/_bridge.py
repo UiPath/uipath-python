@@ -125,15 +125,20 @@ def _resolve_guardrail_error(error: Exception) -> tuple[str, str]:
     """Map a guardrail block to a CAS error ID and a fixed message.
 
     The error's own text is never used: it can hold the guardrail's reason,
-    which quotes the content it detected.
+    which quotes the content it detected. ``exchange_block_detail`` is the
+    runtime's own word for the kind of content, such as "PII (email)".
     """
     error_code, _ = _extract_error_info(error)
-    cas_error_id = (
-        CASErrorId.GUARDRAIL_ERROR
-        if error_code.rsplit(".", 1)[-1] == "TERMINATION_GUARDRAIL_ERROR"
-        else CASErrorId.GUARDRAIL_VIOLATION
-    )
-    return cas_error_id, _CAS_ERROR_MESSAGES[cas_error_id]
+    if error_code.rsplit(".", 1)[-1] == "TERMINATION_GUARDRAIL_ERROR":
+        cas_error_id = CASErrorId.GUARDRAIL_ERROR
+        return cas_error_id, _CAS_ERROR_MESSAGES[cas_error_id]
+
+    cas_error_id = CASErrorId.GUARDRAIL_VIOLATION
+    message = _CAS_ERROR_MESSAGES[cas_error_id]
+    detail = getattr(error, "exchange_block_detail", None)
+    if isinstance(detail, str) and detail:
+        message = f"{message.rstrip('.')}: {detail}."
+    return cas_error_id, message
 
 
 class SocketIOChatBridge:
