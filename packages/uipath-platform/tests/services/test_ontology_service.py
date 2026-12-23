@@ -369,6 +369,29 @@ class TestOntologyService:
 
         assert await service.get_graph_async(ONTOLOGY_ID) == graph
 
+    def test_get_object_reads_one_object_view(
+        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
+    ) -> None:
+        view = {"name": "SalesOrder", "properties": [{"name": "total"}]}
+        httpx_mock.add_response(
+            url=f"{api}/{ONTOLOGY_ID}/graph/objects/SalesOrder", json=view
+        )
+
+        assert service.get_object(ONTOLOGY_ID, "SalesOrder") == view
+
+    async def test_get_object_async_encodes_the_name_as_one_segment(
+        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{api}/{ONTOLOGY_ID}/graph/objects/Sales%2F..%2FOrder", json={}
+        )
+
+        assert await service.get_object_async(ONTOLOGY_ID, "Sales/../Order") == {}
+
+    def test_get_object_refuses_a_blank_name(self, service: OntologyService) -> None:
+        with pytest.raises(ValueError, match="object_name"):
+            service.get_object(ONTOLOGY_ID, " ")
+
     async def test_execute_sql_posts_statement_and_params(
         self, httpx_mock: HTTPXMock, service: OntologyService, api: str
     ) -> None:
