@@ -23,6 +23,7 @@ from uipath.eval.mocks._simulate_component_service import (
 from uipath.eval.mocks._types import (
     ComponentSimulationConfig,
     MockingContext,
+    SimulationConfig,
     SimulationStrategy,
     UnknownMockingStrategy,
 )
@@ -214,6 +215,41 @@ class TestSimulateComponentMockerResponse:
                 await my_tool()
 
         clear_execution_context()
+
+    @pytest.mark.asyncio
+    async def test_agent_with_only_nested_simulations_runs_for_real(self):
+        config = SimulationConfig.model_validate(
+            {
+                "components": [
+                    {
+                        "componentId": "SumAgent",
+                        "simulationStrategy": 0,
+                        "childSimulations": [
+                            {
+                                "componentId": "AddNumbers",
+                                "simulationStrategy": 1,
+                                "mockValue": {"sum": 70},
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        ctx = MockingContext(strategy=None, components=config.components)
+        svc = _make_service_mock({"status": 1, "simulatedOutput": "made up"})
+
+        @mockable(name="SumAgent")
+        async def sum_agent() -> str:
+            return "real"
+
+        set_execution_context(ctx, _mock_span_collector, "x")
+        try:
+            with patch(_SIMULATE_PATH, return_value=svc):
+                assert await sum_agent() == "real"
+            assert is_tool_simulated("SumAgent") is False
+        finally:
+            clear_execution_context()
+        svc.simulate.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_raises_no_mock_found_for_unconfigured_tool(self):
