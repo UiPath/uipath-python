@@ -461,7 +461,7 @@ def tool_calls_args_score(
         actual_tool_calls: List of actual tool calls with their arguments.
         expected_tool_calls: List of expected tool calls with their arguments.
         strict: If True, the function will return 0 if not all expected tool calls are matched.
-        subset: If True, the function will check if the expected args are a subset of the actual args.
+        subset: If True, extra actual args are allowed. If False, the args must match exactly.
         justification_key: Key to use for the justification in the returned dict.
 
     Returns:
@@ -501,25 +501,13 @@ def tool_calls_args_score(
                 tool_key = f"{call.name}_{tool_counters[call.name]}"
                 tool_counters[call.name] += 1
 
-                # Check arguments based on mode
                 if subset:
-                    # Subset mode: safely check if all expected args exist and match
-                    # Capture 'call' as a default argument to bind the loop variable
-                    args_check = (  # noqa: E731
-                        lambda k, v, call=call: k in call.args and call.args[k] == v
+                    args_match = all(
+                        key in call.args and call.args[key] == value
+                        for key, value in expected_tool_call.args.items()
                     )
                 else:
-                    # Exact mode: direct access (may raise KeyError)
-                    # Capture 'call' as a default argument to bind the loop variable
-                    args_check = lambda k, v, call=call: call.args[k] == v  # noqa: E731
-
-                try:
-                    args_match = all(
-                        args_check(k, v) for k, v in expected_tool_call.args.items()
-                    )
-                except KeyError:
-                    # Only possible in exact mode when key is missing
-                    args_match = False
+                    args_match = call.args == expected_tool_call.args
 
                 justifications[justification_key][tool_key] = (
                     f"Actual: {call.args}, Expected: {expected_tool_call.args}, Score: {float(args_match)}"

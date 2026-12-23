@@ -24,7 +24,7 @@ The Tool Call Args Evaluator validates that an agent calls tools with the correc
 |-----------|------|---------|-------------|
 | `name` | `str` | `"ToolCallArgsEvaluator"` | The evaluator's name |
 | `strict` | `bool` | `False` | Controls scoring when multiple tools expected: True = all-or-nothing (1.0 or 0.0), False = proportional (ratio of matched tools) |
-| `subset` | `bool` | `False` | If True, actual args can be a subset of expected; if False, must match all expected args |
+| `subset` | `bool` | `False` | If True, the actual call can have extra args; if False, its args must match the expected args exactly |
 | `default_evaluation_criteria` | `ToolCallArgsEvaluationCriteria or None` | `None` | Default criteria |
 
 ### Evaluation Modes

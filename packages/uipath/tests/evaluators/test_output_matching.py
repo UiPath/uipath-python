@@ -5,10 +5,13 @@ from typing import Any
 
 import pytest
 
-from uipath.eval._helpers.evaluators_helpers import tool_calls_output_score
+from uipath.eval._helpers.evaluators_helpers import (
+    tool_calls_args_score,
+    tool_calls_output_score,
+)
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
-from uipath.eval.models.models import ToolOutput, WorkloadExecution
+from uipath.eval.models.models import ToolCall, ToolOutput, WorkloadExecution
 
 
 async def _score(evaluator_type: Any, output: Any, criteria: dict[str, Any]) -> float:
@@ -80,4 +83,26 @@ def test_strict_tool_output_does_not_depend_on_call_order(
     result, _ = tool_calls_output_score(
         _outputs(*actual), _outputs(*expected), strict=True
     )
+    assert result == score
+
+
+@pytest.mark.parametrize(
+    ("actual_args", "subset", "score"),
+    [
+        ({"id": 1}, False, 1.0),
+        ({"id": 1, "force": True}, False, 0.0),
+        ({"id": 1, "force": True}, True, 1.0),
+        ({"force": True}, False, 0.0),
+        ({"force": True}, True, 0.0),
+    ],
+)
+def test_extra_tool_arguments_need_subset(
+    actual_args: dict[str, Any], subset: bool, score: float
+) -> None:
+    result, _ = tool_calls_args_score(
+        [ToolCall(name="delete", args=actual_args)],
+        [ToolCall(name="delete", args={"id": 1})],
+        subset=subset,
+    )
+
     assert result == score
