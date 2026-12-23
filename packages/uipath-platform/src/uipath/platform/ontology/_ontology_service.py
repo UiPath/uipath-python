@@ -23,7 +23,7 @@ from httpx import (
     Timeout,
     TransportError,
 )
-from tenacity import stop_after_attempt
+from tenacity import retry_if_exception
 from uipath.core.tracing import traced
 
 from ..common._base_service import BaseService
@@ -59,10 +59,23 @@ MAX_CONCURRENT_DOWNLOADS = 4
 # 140 s, so the client waits a little longer and gets the route's own answer.
 _INVOKE_TIMEOUT = Timeout(30.0, read=150.0)
 
-# ``BaseService.request_async`` without its retries: an operation that writes, sent
-# again after its answer was lost, writes twice.
-_request_once_async = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
-    stop=stop_after_attempt(1)
+
+def _nothing_ran(error: BaseException) -> bool:
+    """Whether the service promises, with ``retriable: true``, that nothing ran."""
+    cause = error.__cause__
+    if not isinstance(cause, HTTPStatusError):
+        return False
+    try:
+        body = cause.response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("retriable") is True
+
+
+# ``BaseService.request_async`` for an operation that writes. Sent again after its
+# answer was lost it could write twice, so only the service's promise allows a retry.
+_request_write_async = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
+    retry=retry_if_exception(_nothing_ran)
 )
 
 # Raised before the request is sent, so nothing can have been written.
@@ -618,8 +631,9 @@ class OntologyService(BaseService):
     ) -> Dict[str, Any]:
         """Run one operation with the caller's permissions.
 
-        The operation is sent once. Pass ``read_only=True`` only for an operation of
-        kind ``READ``: it is then retried after a transient failure, as other calls are.
+        A write is sent again only when the service says that nothing ran, for example
+        because it is busy. Pass ``read_only=True`` only for an operation of kind
+        ``READ``: it is then retried after any transient failure, as other calls are.
 
         Args:
             ontology_id: The ontology's id, or its name with a folder.
@@ -641,7 +655,7 @@ class OntologyService(BaseService):
         spec = self._invoke_spec(
             ontology_id, operation, params, folder_key, folder_path
         )
-        send = BaseService.request_async if read_only else _request_once_async
+        send = BaseService.request_async if read_only else _request_write_async
         try:
             response = await send(
                 self,
@@ -850,20 +864,13 @@ def _may_have_written(error: TransportError | EnrichedException) -> bool:
     """Whether a failed operation could still have saved its write.
 
     A 4xx is a refusal, except 408, a timeout. A 5xx leaves it open, unless the
-    service itself says ``retriable: true``, its promise that nothing ran.
+    service promises that nothing ran.
     """
     if isinstance(error, TransportError):
         return not isinstance(error, _NOT_SENT)
     if error.status_code != 408 and error.status_code < 500:
         return False
-    cause = error.__cause__
-    if not isinstance(cause, HTTPStatusError):
-        return True
-    try:
-        body = cause.response.json()
-    except ValueError:
-        return True
-    return not (isinstance(body, dict) and body.get("retriable") is True)
+    return not _nothing_ran(error)
 
 
 def _verify(content: OntologyArtifactContent, expected: OntologyArtifact) -> None:

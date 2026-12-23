@@ -588,7 +588,7 @@ class TestOperations:
         [
             (400, {"code": "UNKNOWN_PARAMETER", "retriable": False}),
             (422, {"code": "PRECHECK_FAILED", "retriable": False}),
-            (503, {"code": "SCRIPTS_BUSY", "retriable": True}),
+            (429, {"code": "TOO_MANY_SCRIPTS"}),
         ],
     )
     async def test_write_the_service_did_not_run_is_a_plain_error(
@@ -605,6 +605,49 @@ class TestOperations:
 
         assert raised.value.status_code == status
         assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("status", [429, 503])
+    async def test_write_is_sent_again_when_nothing_ran(
+        self, httpx_mock: HTTPXMock, service: OntologyService, status: int
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=status, json={"retriable": True}, headers={"retry-after": "0"}
+        )
+        httpx_mock.add_response(json={"rowsAffected": 1})
+
+        answer = await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+        assert answer["rowsAffected"] == 1
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_write_that_stays_busy_is_a_plain_error(
+        self, httpx_mock: HTTPXMock, service: OntologyService
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=503,
+            json={"retriable": True},
+            headers={"retry-after": "0"},
+            is_reusable=True,
+        )
+
+        with pytest.raises(EnrichedException) as raised:
+            await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+        assert raised.value.status_code == 503
+        assert len(httpx_mock.get_requests()) == 5
+
+    async def test_write_lost_after_a_busy_answer_is_not_sent_again(
+        self, httpx_mock: HTTPXMock, service: OntologyService
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=429, json={"retriable": True}, headers={"retry-after": "0"}
+        )
+        httpx_mock.add_exception(httpx.ReadTimeout("lost"))
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await service.invoke_operation_async(ONTOLOGY_ID, "holdCase")
+
+        assert len(httpx_mock.get_requests()) == 2
 
     async def test_read_is_retried(
         self, httpx_mock: HTTPXMock, service: OntologyService
