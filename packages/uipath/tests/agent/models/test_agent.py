@@ -29,6 +29,7 @@ from uipath.agent.models.agent import (
     AgentGuardrailActionType,
     AgentGuardrailBlockAction,
     AgentGuardrailEscalateAction,
+    AgentGuardrailFailAndRetryAction,
     AgentGuardrailLogAction,
     AgentGuardrailSeverityLevel,
     AgentGuardrailUnknownAction,
@@ -1620,6 +1621,69 @@ class TestAgentBuilderConfig:
         assert action.details["$actionType"] == "futureActionType"
         assert action.details["someParameter"] == "someValue"
         assert action.details["anotherParameter"] == 123
+
+    @staticmethod
+    def _definition_with_guardrail_action(action: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": "test-action",
+            "name": "Agent with a guardrail",
+            "version": "1.0.0",
+            "settings": {
+                "model": "gpt-4o-2024-11-20",
+                "maxTokens": 16384,
+                "temperature": 0,
+                "engine": "basic-v1",
+            },
+            "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {"type": "object", "properties": {}},
+            "resources": [],
+            "guardrails": [
+                {
+                    "$guardrailType": "custom",
+                    "id": "g",
+                    "name": "Custom Guardrail",
+                    "description": "",
+                    "rules": [{"$ruleType": "always", "applyTo": "input"}],
+                    "action": action,
+                    "enabledForEvals": True,
+                    "selector": {"scopes": ["Tool"], "matchNames": ["Send Email"]},
+                }
+            ],
+            "messages": [{"role": "system", "content": "Test system message"}],
+        }
+
+    @pytest.mark.parametrize(
+        "action, expected",
+        [
+            ({"$actionType": "failAndRetry", "maxFailedAttempts": 5}, 5),
+            ({"$actionType": "FailAndRetry", "maxFailedAttempts": 2}, 2),
+            ({"$actionType": "failandretry"}, 3),
+        ],
+    )
+    def test_fail_and_retry_guardrail_action(
+        self, action: dict[str, Any], expected: int
+    ):
+        config: AgentDefinition = TypeAdapter(AgentDefinition).validate_python(
+            self._definition_with_guardrail_action(action)
+        )
+
+        assert config.guardrails is not None
+        guardrail = config.guardrails[0]
+        assert isinstance(guardrail, AgentCustomGuardrail)
+        assert isinstance(guardrail.action, AgentGuardrailFailAndRetryAction)
+        assert guardrail.action.model_dump(by_alias=True, mode="json") == {
+            "$actionType": "failAndRetry",
+            "maxFailedAttempts": expected,
+        }
+
+    @pytest.mark.parametrize("attempts", [1, 11])
+    def test_fail_and_retry_refuses_attempts_out_of_range(self, attempts: int):
+        with pytest.raises(ValidationError, match="maxFailedAttempts"):
+            TypeAdapter(AgentDefinition).validate_python(
+                self._definition_with_guardrail_action(
+                    {"$actionType": "failAndRetry", "maxFailedAttempts": attempts}
+                )
+            )
 
     def test_agent_with_unknown_context_retrieval_mode(self):
         """Test that AgentDefinition handles unknown context retrieval modes gracefully"""
