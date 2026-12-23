@@ -11,7 +11,7 @@ managed by `EntitySchemaService` / `EntityDataService` and exposed alongside
 ontology operations through `EntitiesService`.
 """
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,16 +20,8 @@ from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import header_folder
 from ..common._models import Endpoint, RequestSpec
+from ..ontology.ontology import OntologyOperationItem
 from ..orchestrator._folder_service import FolderService
-
-
-class DataFabricOntologyOperationItem(BaseModel):
-    """An ontology operation the agent may call, as its builder agreed to it."""
-
-    model_config = ConfigDict(extra="allow")
-
-    name: str
-    kind: Literal["READ", "WRITE"]
 
 
 class DataFabricOntologyItem(BaseModel):
@@ -43,7 +35,7 @@ class DataFabricOntologyItem(BaseModel):
     folder_key: str = Field(alias="folderId")
     description: Optional[str] = None
     id: Optional[str] = None
-    operations: Optional[List[DataFabricOntologyOperationItem]] = None
+    operations: Optional[List[OntologyOperationItem]] = None
 
 
 class EntityOntologyService(BaseService):

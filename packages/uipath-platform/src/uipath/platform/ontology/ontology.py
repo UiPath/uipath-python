@@ -7,7 +7,7 @@ was installed from, a graph view, and a SQL surface over its objects.
 """
 
 import hashlib
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -155,6 +155,18 @@ class OntologyOperation(BaseModel):
     label: Optional[str] = None
     description: Optional[str] = None
     input_schema: Dict[str, Any] = Field(default_factory=dict)
+
+
+class OntologyOperationItem(BaseModel):
+    """An operation the agent may call, as saved in the agent's configuration.
+
+    The service's own record of an operation is ``OntologyOperation``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    kind: Literal["READ", "WRITE"]
 
 
 class OntologyOperationOutcomeUnknownError(Exception):

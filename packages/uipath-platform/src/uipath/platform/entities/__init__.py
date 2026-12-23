@@ -6,7 +6,6 @@ This module contains models related to UiPath Entities service.
 from ._entities_service import EntitiesService
 from ._entity_ontology_service import (
     DataFabricOntologyItem,
-    DataFabricOntologyOperationItem,
 )
 from .entities import (
     AggregateRow,
@@ -66,7 +65,6 @@ __all__ = [
     "DataDirectionType",
     "DataFabricEntityItem",
     "DataFabricOntologyItem",
-    "DataFabricOntologyOperationItem",
     "EntitiesService",
     "Entity",
     "EntityAggregate",
