@@ -1134,7 +1134,7 @@ dev = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.48"
+version = "0.3.49"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -1169,7 +1169,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "pydantic-function-models", specifier = ">=0.1.11" },
-    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "sqlparse", specifier = ">=0.6.1,<0.7.0" },
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "truststore", specifier = ">=0.10.1" },
