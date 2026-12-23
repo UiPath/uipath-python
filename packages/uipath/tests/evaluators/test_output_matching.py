@@ -1,0 +1,83 @@
+"""How the output evaluators match numbers and repeated tool calls."""
+
+import uuid
+from typing import Any
+
+import pytest
+
+from uipath.eval._helpers.evaluators_helpers import tool_calls_output_score
+from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
+from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
+from uipath.eval.models.models import ToolOutput, WorkloadExecution
+
+
+async def _score(evaluator_type: Any, output: Any, criteria: dict[str, Any]) -> float:
+    evaluator = evaluator_type.model_validate(
+        {
+            "evaluatorConfig": {"name": "test", "targetOutputKey": "a"},
+            "id": str(uuid.uuid4()),
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"a": output}, workload_trace=[]
+    )
+    result = await evaluator.validate_and_evaluate_criteria(execution, criteria)
+    return result.score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (10, "10", 1.0),
+        ("10", 10, 1.0),
+        (10, "10.0", 1.0),
+        (10.0, "10", 1.0),
+        (10.0, "10.0", 1.0),
+        (10.5, "10.5", 1.0),
+        (10, 10.0, 1.0),
+        ([1, {"b": 2}], [1.0, {"b": 2.0}], 1.0),
+        (10, "11", 0.0),
+        (10, "ten", 0.0),
+        (True, "1", 0.0),
+        (9007199254740993, 9007199254740992, 0.0),
+        (9007199254740993, "9007199254740993", 1.0),
+        ("010", "10", 0.0),
+    ],
+)
+async def test_exact_match(output: Any, expected: Any, score: float) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    assert await _score(ExactMatchEvaluator, output, criteria) == score
+
+
+@pytest.mark.parametrize(
+    ("output", "text", "score"),
+    [
+        (12345678901234567890, "12345678901234567890", 1.0),
+        (10, ".0", 0.0),
+        (10.5, "10.5", 1.0),
+    ],
+)
+async def test_contains(output: Any, text: str, score: float) -> None:
+    assert await _score(ContainsEvaluator, output, {"searchText": text}) == score
+
+
+def _outputs(*values: str) -> list[ToolOutput]:
+    return [ToolOutput(name="t", output=value) for value in values]
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected", "score"),
+    [
+        (("x", "y"), ("y", "x"), 1.0),
+        (("x", "y"), ("y",), 1.0),
+        (("x", "y"), ("y", "z"), 0.0),
+        (("x",), ("x", "x"), 0.0),
+    ],
+)
+def test_strict_tool_output_does_not_depend_on_call_order(
+    actual: tuple[str, ...], expected: tuple[str, ...], score: float
+) -> None:
+    result, _ = tool_calls_output_score(
+        _outputs(*actual), _outputs(*expected), strict=True
+    )
+    assert result == score

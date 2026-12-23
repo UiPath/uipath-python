@@ -3,6 +3,7 @@
 import copy
 import json
 import logging
+import re
 from abc import abstractmethod
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -35,6 +36,35 @@ from .base_evaluator import (
 T = TypeVar("T", bound=BaseEvaluationCriteria)
 
 logger = logging.getLogger(__name__)
+
+# Models don't always fill in the required tool arguments, so an answer can come
+# back without a score.
+MAX_JUDGE_ATTEMPTS = 3
+_RETRY_INSTRUCTION = (
+    "Call submit_evaluation with both arguments: a justification and a numeric "
+    "score between 0 and 100."
+)
+# Some Claude models write the score as raw tool markup at the end of the
+# justification instead of in its own argument.
+_SCORE_IN_JUSTIFICATION = re.compile(
+    r"</justification>\s*<parameter name=\"score\">\s*(\d+(?:\.\d+)?)\s*"
+    r"(?:</parameter>\s*)?$"
+)
+
+
+def _recover_score(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Move a score written at the end of the justification to its own argument."""
+    justification = arguments.get("justification")
+    if "score" in arguments or not isinstance(justification, str):
+        return arguments
+    match = _SCORE_IN_JUSTIFICATION.search(justification)
+    if match is None:
+        return arguments
+    return {
+        **arguments,
+        "justification": justification[: match.start()].rstrip(),
+        "score": match.group(1),
+    }
 
 
 class LLMJudgeJustification(BaseEvaluatorJustification):
@@ -304,6 +334,28 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
             f"📤 Full request body:\n{json.dumps(request_body_for_log, indent=2)}"
         )
 
+        for attempt in range(1, MAX_JUDGE_ATTEMPTS + 1):
+            response = await self._call_llm(request_data, model)
+            try:
+                return self._extract_tool_call_response(response, model)
+            except UiPathEvaluationError as e:
+                if attempt == MAX_JUDGE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    f"Judge answer from {model} was unusable ({e.error_info.code}), "
+                    f"asking again ({attempt} of {MAX_JUDGE_ATTEMPTS} calls used)"
+                )
+                if attempt == 1:
+                    request_data["messages"] = [
+                        *request_data["messages"],
+                        {"role": "user", "content": _RETRY_INSTRUCTION},
+                    ]
+
+        raise AssertionError("unreachable")
+
+    async def _call_llm(self, request_data: dict[str, Any], model: str) -> Any:
+        """Send one judge request and return the raw response."""
+        assert self.llm_service is not None
         try:
             response = await self.llm_service(**request_data)
         except Exception as e:
@@ -356,8 +408,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         logger.info(f"✅ LLM response received successfully from {model}")
         logger.debug(f"Response: {response}")
 
-        # Extract structured output from tool call
-        return self._extract_tool_call_response(response, model)
+        return response
 
     def _extract_tool_call_response(self, response: Any, model: str) -> LLMResponse:
         """Extract the evaluation response from the tool call.
@@ -404,7 +455,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
 
             # Extract the tool call arguments
             tool_call = message.tool_calls[0]
-            arguments = tool_call.arguments
+            arguments = _recover_score(tool_call.arguments)
 
             logger.debug(f"Tool call arguments: {arguments}")
 

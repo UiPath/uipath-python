@@ -1,5 +1,8 @@
 """Exact match evaluator for workload outputs."""
 
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
 from pydantic import Field, model_validator
 
 from .._helpers.helpers import to_json_value
@@ -16,6 +19,18 @@ from .output_evaluator import (
     OutputEvaluator,
     OutputEvaluatorConfig,
 )
+
+
+def _number_equals_text(number: Any, text: Any) -> bool:
+    """Whether text writes the same number, such as "10" or "10.0" for 10."""
+    if isinstance(number, bool) or not isinstance(number, (int, float)):
+        return False
+    if not isinstance(text, str):
+        return False
+    try:
+        return Decimal(str(number)) == Decimal(text)
+    except InvalidOperation:
+        return False
 
 
 class ExactMatchEvaluatorConfig(OutputEvaluatorConfig[OutputEvaluationCriteria]):
@@ -95,8 +110,8 @@ class ExactMatchEvaluator(
     """Evaluator that performs exact structural matching between expected and actual outputs.
 
     This evaluator returns True if the actual output exactly matches the expected output
-    after canonical JSON normalization, and False otherwise. Numbers are normalized
-    to floats for consistent comparison.
+    after canonical JSON normalization, and False otherwise. Numbers are compared by
+    value, so 10, 10.0 and the text "10" all match.
     """
 
     @classmethod
@@ -130,7 +145,11 @@ class ExactMatchEvaluator(
             if not self.evaluator_config.case_sensitive:
                 actual_str = actual_str.lower()
                 expected_str = expected_str.lower()
-            is_exact_match = actual_str == expected_str
+            is_exact_match = (
+                actual_str == expected_str
+                or _number_equals_text(actual_output, expected_output)
+                or _number_equals_text(expected_output, actual_output)
+            )
         else:
             is_exact_match = actual_output == expected_output
 

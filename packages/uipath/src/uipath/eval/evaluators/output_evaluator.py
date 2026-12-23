@@ -114,18 +114,12 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         J: The justification type
     """
 
-    def _normalize_numbers(self, obj: Any) -> Any:
-        """Recursively normalize int/float to float for consistent numeric comparison.
-
-        Converts all numeric values (int, float) to float in nested structures
-        (dicts, lists), while preserving booleans and other data types.
-        """
+    def _tuples_to_lists(self, obj: Any) -> Any:
+        """Recursively turn tuples into lists, so both sides have JSON types."""
         if isinstance(obj, dict):
-            return {k: self._normalize_numbers(v) for k, v in obj.items()}
+            return {k: self._tuples_to_lists(v) for k, v in obj.items()}
         if isinstance(obj, (list, tuple)):
-            return [self._normalize_numbers(v) for v in obj]
-        if isinstance(obj, (int, float)) and not isinstance(obj, bool):
-            return float(obj)
+            return [self._tuples_to_lists(v) for v in obj]
         return obj
 
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
@@ -160,7 +154,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                 if is_job_attachment_uri(v):
                     attachment_id = extract_attachment_id(v)
                     list_result[k] = download_attachment_as_string(attachment_id)
-            return self._normalize_numbers(list_result)
+            return self._tuples_to_lists(list_result)
         elif key != "*":
             try:
                 result = resolve_output_path(workload_execution.workload_output, key)
@@ -178,7 +172,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             attachment_id = extract_attachment_id(result)
             result = download_attachment_as_string(attachment_id)
 
-        return self._normalize_numbers(result)
+        return self._tuples_to_lists(result)
 
     def _get_full_expected_output(self, evaluation_criteria: T) -> Any:
         """Get the full expected output from the evaluation criteria."""
@@ -250,7 +244,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             expected_output = self._resolve_list_key_expected(expected_output, key)
         elif key != "*":
             expected_output = self._resolve_scalar_key_expected(expected_output, key)
-        return self._normalize_numbers(expected_output)
+        return self._tuples_to_lists(expected_output)
 
     async def validate_and_evaluate_criteria(
         self,

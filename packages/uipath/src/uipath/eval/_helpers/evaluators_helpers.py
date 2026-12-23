@@ -582,6 +582,7 @@ def tool_calls_output_score(
 
     for expected_tool_call_output in expected_tool_calls_outputs:
         matched = False
+        mismatches: dict[str, str] = {}
 
         # Look through ALL actual tool calls to find a match
         for idx, actual_tool_call_output in enumerate(actual_tool_calls_outputs):
@@ -605,24 +606,16 @@ def tool_calls_output_score(
                     visited.add(idx)
                     matched = True
                     break
-                elif strict:
-                    # In strict mode, any mismatch returns 0 immediately
-                    return 0.0, {
-                        "expected": str(expected_tool_calls_outputs),
-                        "actual": str(actual_tool_calls_outputs),
-                        justification_key: {
-                            tool_key: justifications[justification_key][tool_key]
-                        },
-                    }
-                # In non-strict mode with mismatch, continue looking for perfect match
-                # DON'T add to visited, DON'T break
+                mismatches[tool_key] = justifications[justification_key][tool_key]
+                # Keep looking: a later call of the same tool can still match.
 
         # If no match found and we're in strict mode, return 0
         if not matched and strict:
             return 0.0, {
                 "expected": str(expected_tool_calls_outputs),
                 "actual": str(actual_tool_calls_outputs),
-                justification_key: {
+                justification_key: mismatches
+                or {
                     "_result": f"No matching actual tool call found for expected {expected_tool_call_output.name}"
                 },
             }
