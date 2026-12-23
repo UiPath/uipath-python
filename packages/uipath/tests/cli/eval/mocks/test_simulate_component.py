@@ -217,7 +217,7 @@ class TestSimulateComponentMockerResponse:
         clear_execution_context()
 
     @pytest.mark.asyncio
-    async def test_agent_with_only_nested_simulations_runs_for_real(self):
+    async def test_agent_with_only_nested_simulations_is_not_run(self):
         config = SimulationConfig.model_validate(
             {
                 "components": [
@@ -240,12 +240,15 @@ class TestSimulateComponentMockerResponse:
 
         @mockable(name="SumAgent")
         async def sum_agent() -> str:
-            return "real"
+            raise AssertionError("the agent ran for real")
 
         set_execution_context(ctx, _mock_span_collector, "x")
         try:
             with patch(_SIMULATE_PATH, return_value=svc):
-                assert await sum_agent() == "real"
+                with pytest.raises(
+                    UiPathMockResponseGenerationError, match="'SumAgent' was not run"
+                ):
+                    await sum_agent()
             assert is_tool_simulated("SumAgent") is False
         finally:
             clear_execution_context()

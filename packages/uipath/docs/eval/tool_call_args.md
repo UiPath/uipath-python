@@ -57,10 +57,10 @@ The Tool Call Args Evaluator validates that an agent calls tools with the correc
 
 For each tool call:
 1. Match tool calls by name
-2. Compare arguments based on mode (strict or JSON similarity)
-3. Calculate score based on match quality
+2. Compare the arguments: all of them must match, and `subset` decides if extra ones are allowed
+3. Score the call 1.0 if they match, 0.0 otherwise
 
-**Final score**: Average across all expected tool calls
+**Final score**: The share of expected tool calls that match, or 1.0 or 0.0 with `strict`
 
 ## Examples
 
@@ -453,11 +453,13 @@ The evaluator returns a `ToolCallArgsEvaluatorJustification` with:
 {
     "explained_tool_calls_args": {
         "update_user_0": "Actual: {'user_id': 123, 'status': 'active'}, Expected: {'user_id': 123, 'status': 'active'}, Score: 1.0",
-        "send_email_0": "Actual: {'to': 'user@example.com', 'subject': 'Hello'}, Expected: {'to': 'user@example.com'}, Score: 1.0",
-        "log_event_0": "Actual: {'type': 'info', 'message': 'Success'}, Expected: {'type': 'info'}, Score: 1.0"
+        "send_email_0": "Actual: {'to': 'user@example.com', 'subject': 'Hello'}, Expected: {'to': 'user@example.com'}, Score: 0.0",
+        "log_event_0": "Actual: {'type': 'info', 'message': 'Success'}, Expected: {'type': 'info'}, Score: 0.0"
     }
 }
 ```
+
+The last two calls have an extra argument, so they score 0.0 with `subset` off. With `subset` on, they score 1.0.
 
 ## Best Practices
 
@@ -496,7 +498,7 @@ The evaluator returns a `ToolCallArgsEvaluatorJustification` with:
 ## Limitations
 
 1. **Tool name matching** - Must match exact tool names from trace
-2. **Order matters for multiple calls** - First expected call matches first actual call of that name
+2. **Order is not checked** - An expected call can match any call of that name
 3. **No cross-tool validation** - Each tool evaluated independently
 4. **Case-sensitive** - Keys and values are case-sensitive
 
