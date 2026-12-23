@@ -71,6 +71,10 @@ def _segment(value: str, what: str) -> str:
     """One URL path segment, encoded so an id or file name can never add a path."""
     if not value or not value.strip():
         raise ValueError(f"{what} must be a non-empty string")
+    if value in (".", ".."):
+        # quote() keeps dots and httpx removes dot segments, so ".." would
+        # address the parent route instead of failing.
+        raise ValueError(f"{what} cannot be '.' or '..'")
     return quote(value, safe="")
 
 

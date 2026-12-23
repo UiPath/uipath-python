@@ -392,6 +392,21 @@ class TestOntologyService:
         with pytest.raises(ValueError, match="object_name"):
             service.get_object(ONTOLOGY_ID, " ")
 
+    @pytest.mark.parametrize("name", [".", ".."])
+    def test_get_object_refuses_a_dot_segment(
+        self, service: OntologyService, name: str
+    ) -> None:
+        # httpx would remove the segment and read the whole graph instead.
+        with pytest.raises(ValueError, match="object_name cannot be"):
+            service.get_object(ONTOLOGY_ID, name)
+
+    @pytest.mark.parametrize("name", [".", ".."])
+    async def test_get_object_async_refuses_a_dot_segment(
+        self, service: OntologyService, name: str
+    ) -> None:
+        with pytest.raises(ValueError, match="object_name cannot be"):
+            await service.get_object_async(ONTOLOGY_ID, name)
+
     async def test_execute_sql_posts_statement_and_params(
         self, httpx_mock: HTTPXMock, service: OntologyService, api: str
     ) -> None:
