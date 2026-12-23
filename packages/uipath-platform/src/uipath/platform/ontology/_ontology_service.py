@@ -71,6 +71,10 @@ def _segment(value: str, what: str) -> str:
     """One URL path segment, encoded so an id or file name can never add a path."""
     if not value or not value.strip():
         raise ValueError(f"{what} must be a non-empty string")
+    if value in (".", ".."):
+        # quote() keeps dots and httpx removes dot segments, so ".." would
+        # address the parent route instead of failing.
+        raise ValueError(f"{what} cannot be '.' or '..'")
     return quote(value, safe="")
 
 
@@ -457,6 +461,64 @@ class OntologyService(BaseService):
         )
         return response.json()
 
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_get_object", run_type="uipath")
+    def get_object(
+        self,
+        ontology_id: str,
+        object_name: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read one object of the ontology's graph in full.
+
+        The graph lists objects and relationships; this view adds what the listing
+        leaves out, each property with its label, range, kind, definition and
+        synonyms. Returned as the service sends it, like :meth:`get_graph`, since
+        its shape is still evolving.
+
+        Args:
+            ontology_id: The ontology's id, or its name with a folder.
+            object_name: The object's name, as the graph lists it.
+            folder_key: The key of the ontology's folder; needed when addressing by name.
+            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
+
+        Returns:
+            Dict[str, Any]: the object view.
+
+        Raises:
+            ValueError: If ``object_name`` is blank.
+        """
+        spec = self._object_spec(ontology_id, object_name, folder_key, folder_path)
+        response = self.request(spec.method, url=spec.endpoint, headers=spec.headers)
+        return response.json()
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_get_object", run_type="uipath")
+    async def get_object_async(
+        self,
+        ontology_id: str,
+        object_name: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read one object of the ontology's graph in full. See :meth:`get_object`."""
+        spec = self._object_spec(ontology_id, object_name, folder_key, folder_path)
+        response = await self.request_async(
+            spec.method, url=spec.endpoint, headers=spec.headers
+        )
+        return response.json()
+
     # ── SQL ──────────────────────────────────────────────────────────────
 
     @resource_override(
@@ -595,6 +657,22 @@ class OntologyService(BaseService):
         return RequestSpec(
             method="GET",
             endpoint=Endpoint(f"{_BASE}/{_segment(ontology_id, 'ontology_id')}/graph"),
+            headers=_folder_headers(folder_key, folder_path),
+        )
+
+    @staticmethod
+    def _object_spec(
+        ontology_id: str,
+        object_name: str,
+        folder_key: Optional[str],
+        folder_path: Optional[str],
+    ) -> RequestSpec:
+        return RequestSpec(
+            method="GET",
+            endpoint=Endpoint(
+                f"{_BASE}/{_segment(ontology_id, 'ontology_id')}/graph/objects/"
+                f"{_segment(object_name, 'object_name')}"
+            ),
             headers=_folder_headers(folder_key, folder_path),
         )
 
