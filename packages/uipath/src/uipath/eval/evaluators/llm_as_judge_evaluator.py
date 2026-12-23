@@ -3,7 +3,6 @@
 import copy
 import json
 import logging
-import re
 from abc import abstractmethod
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -26,6 +25,7 @@ from ..models.llm_judge_types import (
     LLMJudgePromptTemplates,
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
+from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,
@@ -36,35 +36,6 @@ from .base_evaluator import (
 T = TypeVar("T", bound=BaseEvaluationCriteria)
 
 logger = logging.getLogger(__name__)
-
-# Models don't always fill in the required tool arguments, so an answer can come
-# back without a score.
-MAX_JUDGE_ATTEMPTS = 3
-_RETRY_INSTRUCTION = (
-    "Call submit_evaluation with both arguments: a justification and a numeric "
-    "score between 0 and 100."
-)
-# Some Claude models write the score as raw tool markup at the end of the
-# justification instead of in its own argument.
-_SCORE_IN_JUSTIFICATION = re.compile(
-    r"</justification>\s*<parameter name=\"score\">\s*(\d+(?:\.\d+)?)\s*"
-    r"(?:</parameter>\s*)?$"
-)
-
-
-def _recover_score(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Move a score written at the end of the justification to its own argument."""
-    justification = arguments.get("justification")
-    if "score" in arguments or not isinstance(justification, str):
-        return arguments
-    match = _SCORE_IN_JUSTIFICATION.search(justification)
-    if match is None:
-        return arguments
-    return {
-        **arguments,
-        "justification": justification[: match.start()].rstrip(),
-        "score": match.group(1),
-    }
 
 
 class LLMJudgeJustification(BaseEvaluatorJustification):
@@ -348,7 +319,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
                 if attempt == 1:
                     request_data["messages"] = [
                         *request_data["messages"],
-                        {"role": "user", "content": _RETRY_INSTRUCTION},
+                        {"role": "user", "content": RETRY_INSTRUCTION},
                     ]
 
         raise AssertionError("unreachable")
@@ -455,7 +426,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
 
             # Extract the tool call arguments
             tool_call = message.tool_calls[0]
-            arguments = _recover_score(tool_call.arguments)
+            arguments = recover_score(tool_call.arguments)
 
             logger.debug(f"Tool call arguments: {arguments}")
 

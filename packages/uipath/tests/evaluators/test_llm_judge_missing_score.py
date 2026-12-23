@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from uipath.eval.evaluators.legacy_llm_helpers import ask_judge
 from uipath.eval.evaluators.llm_judge_output_evaluator import LLMJudgeOutputEvaluator
 from uipath.eval.models.models import UiPathEvaluationError
 
@@ -90,3 +91,27 @@ async def test_ignores_score_markup_quoted_inside_the_justification() -> None:
 
     assert result.score == 80.0
     assert service.await_count == 2
+
+
+async def test_legacy_judges_ask_again_too() -> None:
+    chat = AsyncMock(side_effect=[_response(NO_SCORE), _response(GOOD)])
+    request = {"model": "m", "messages": [{"role": "user", "content": "prompt"}]}
+
+    result = await ask_judge(SimpleNamespace(chat_completions=chat), request)
+
+    assert (result.score, result.justification) == (80.0, "Close enough.")
+    assert (
+        "submit_evaluation" in chat.await_args_list[1].kwargs["messages"][-1]["content"]
+    )
+    assert len(request["messages"]) == 1
+
+
+async def test_legacy_judges_give_up_after_three_calls() -> None:
+    chat = AsyncMock(side_effect=[_response(NO_SCORE)] * 3)
+
+    with pytest.raises(ValueError, match="Missing 'score'"):
+        await ask_judge(
+            SimpleNamespace(chat_completions=chat), {"model": "m", "messages": []}
+        )
+
+    assert chat.await_count == 3

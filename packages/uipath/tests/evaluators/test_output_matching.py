@@ -11,16 +11,19 @@ from uipath.eval._helpers.evaluators_helpers import (
 )
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
+from uipath.eval.evaluators.json_similarity_evaluator import JsonSimilarityEvaluator
 from uipath.eval.evaluators.multiclass_classification_evaluator import (
     MulticlassClassificationEvaluator,
 )
 from uipath.eval.models.models import ToolCall, ToolOutput, WorkloadExecution
 
 
-async def _score(evaluator_type: Any, output: Any, criteria: dict[str, Any]) -> float:
+async def _score(
+    evaluator_type: Any, output: Any, criteria: dict[str, Any], **config: Any
+) -> float:
     evaluator = evaluator_type.model_validate(
         {
-            "evaluatorConfig": {"name": "test", "targetOutputKey": "a"},
+            "evaluatorConfig": {"name": "test", "targetOutputKey": "a", **config},
             "id": str(uuid.uuid4()),
         }
     )
@@ -43,6 +46,7 @@ async def _score(evaluator_type: Any, output: Any, criteria: dict[str, Any]) -> 
         (10, 10.0, 1.0),
         ([1, {"b": 2}], [1.0, {"b": 2.0}], 1.0),
         (10, "11", 0.0),
+        (10, "1_0", 0.0),
         (10, "ten", 0.0),
         (True, "1", 0.0),
         (9007199254740993, 9007199254740992, 0.0),
@@ -56,6 +60,26 @@ async def _score(evaluator_type: Any, output: Any, criteria: dict[str, Any]) -> 
 async def test_exact_match(output: Any, expected: Any, score: float) -> None:
     criteria = {"expectedOutput": {"a": expected}}
     assert await _score(ExactMatchEvaluator, output, criteria) == score
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (10, 10.0, 1.0),
+        (10.0, 10, 1.0),
+        (10, "10.0", 1.0),
+        ("10.0", 10, 1.0),
+        (10, "10\n20", 0.5),
+        (10, "010", 0.0),
+        ("10\n20", "10\n20", 1.0),
+    ],
+)
+async def test_line_by_line_compares_a_number_by_value(
+    evaluator: Any, output: Any, expected: Any, score: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    assert await _score(evaluator, output, criteria, lineByLineEvaluator=True) == score
 
 
 @pytest.mark.parametrize(

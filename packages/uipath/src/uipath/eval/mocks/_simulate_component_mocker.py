@@ -32,18 +32,23 @@ def _named_arguments(
 ) -> dict[str, Any]:
     """Return a call's arguments by parameter name, which simulation rules match on.
 
+    Parameters left on their default are included, so a rule can match them too.
+
     Falls back to the raw args and kwargs when the call does not fit the signature.
     """
     try:
         signature = inspect.signature(func)
-        named = dict(signature.bind(*args, **kwargs).arguments)
+        bound = signature.bind(*args, **kwargs)
     except (TypeError, ValueError):
         return {"args": list(args), "kwargs": kwargs}
+    bound.apply_defaults()
+    named = dict(bound.arguments)
     for name, parameter in signature.parameters.items():
         if parameter.kind is inspect.Parameter.VAR_KEYWORD:
-            named.update(named.pop(name, {}))
-        elif parameter.kind is inspect.Parameter.VAR_POSITIONAL and name in named:
-            named[name] = list(named[name])
+            named.update(named.pop(name))
+        elif parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            if extra := named.pop(name):
+                named[name] = list(extra)
     return named
 
 

@@ -256,6 +256,7 @@ class TestPayloadConstruction:
         set_execution_context(_make_context("my_tool"), _mock_span_collector, "x")
         with patch(_SIMULATE_PATH, return_value=svc_mock):
             await with_parameters("Paris", days=3)
+            await with_parameters("Paris")
             await with_kwargs(city="Paris")
             await with_extras("Paris", "Rome", unit="c")
             await with_extras("Paris")
@@ -263,6 +264,7 @@ class TestPayloadConstruction:
 
         assert [call.args[0]["input"] for call in svc_mock.simulate.call_args_list] == [
             {"city": "Paris", "days": 3},
+            {"city": "Paris", "days": 1},
             {"city": "Paris"},
             {"city": "Paris", "more": ["Rome"], "unit": "c"},
             {"city": "Paris"},

@@ -1,9 +1,5 @@
 """Exact match evaluator for workload outputs."""
 
-import re
-from decimal import Decimal
-from typing import Any
-
 from pydantic import Field, model_validator
 
 from .._helpers.helpers import to_json_value
@@ -14,24 +10,13 @@ from ..models import (
     WorkloadExecution,
 )
 from ._aggregator_specs import AggregatorSpec
+from ._number_text import number_equals_text
 from .base_evaluator import BaseEvaluatorJustification
 from .output_evaluator import (
     OutputEvaluationCriteria,
     OutputEvaluator,
     OutputEvaluatorConfig,
 )
-
-# No leading zeros: "02134" is a zip code or an account number, not 2134.
-_PLAIN_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
-
-
-def _number_equals_text(number: Any, text: Any) -> bool:
-    """Whether text writes the same number, such as "10" or "10.0" for 10."""
-    if isinstance(number, bool) or not isinstance(number, (int, float)):
-        return False
-    if not isinstance(text, str) or not _PLAIN_NUMBER.fullmatch(text):
-        return False
-    return Decimal(str(number)) == Decimal(text)
 
 
 class ExactMatchEvaluatorConfig(OutputEvaluatorConfig[OutputEvaluationCriteria]):
@@ -149,8 +134,8 @@ class ExactMatchEvaluator(
                 expected_str = expected_str.lower()
             is_exact_match = (
                 actual_str == expected_str
-                or _number_equals_text(actual_output, expected_output)
-                or _number_equals_text(expected_output, actual_output)
+                or number_equals_text(actual_output, expected_output)
+                or number_equals_text(expected_output, actual_output)
             )
         else:
             is_exact_match = actual_output == expected_output
