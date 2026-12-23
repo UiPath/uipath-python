@@ -34,3 +34,14 @@ def text_to_number(text: str) -> int | float | str:
     if number_value(text) is None:
         return text
     return float(text) if "." in text else int(text)
+
+
+def with_plain_numbers(value: Any) -> Any:
+    """Value with whole floats as integers at any depth, so 10 and 10.0 read the same."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {key: with_plain_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [with_plain_numbers(item) for item in value]
+    return value

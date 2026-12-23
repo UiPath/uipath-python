@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from .._helpers.output_path import resolve_output_path
 from ..models import WorkloadExecution
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
-from ._number_text import is_number, text_to_number
+from ._number_text import is_number, text_to_number, with_plain_numbers
 from .attachment_utils import (
     download_attachment_as_string,
     extract_attachment_id,
@@ -312,6 +312,11 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
 
         actual_output = self._get_actual_output(workload_execution)
         expected_output = self._get_expected_output(evaluation_criteria)
+
+        # An object or a list is split as text, so its numbers need one form.
+        if not isinstance(actual_output, str) and not isinstance(expected_output, str):
+            actual_output = with_plain_numbers(actual_output)
+            expected_output = with_plain_numbers(expected_output)
 
         actual_lines: list[Any] = split_into_lines(
             actual_output, self.evaluator_config.line_delimiter, key_str
