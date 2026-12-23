@@ -1,6 +1,7 @@
 """Exact match evaluator for workload outputs."""
 
-from decimal import Decimal, InvalidOperation
+import re
+from decimal import Decimal
 from typing import Any
 
 from pydantic import Field, model_validator
@@ -20,17 +21,17 @@ from .output_evaluator import (
     OutputEvaluatorConfig,
 )
 
+# No leading zeros: "02134" is a zip code or an account number, not 2134.
+_PLAIN_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
+
 
 def _number_equals_text(number: Any, text: Any) -> bool:
     """Whether text writes the same number, such as "10" or "10.0" for 10."""
     if isinstance(number, bool) or not isinstance(number, (int, float)):
         return False
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not _PLAIN_NUMBER.fullmatch(text):
         return False
-    try:
-        return Decimal(str(number)) == Decimal(text)
-    except InvalidOperation:
-        return False
+    return Decimal(str(number)) == Decimal(text)
 
 
 class ExactMatchEvaluatorConfig(OutputEvaluatorConfig[OutputEvaluationCriteria]):
@@ -111,7 +112,8 @@ class ExactMatchEvaluator(
 
     This evaluator returns True if the actual output exactly matches the expected output
     after canonical JSON normalization, and False otherwise. Numbers are compared by
-    value, so 10, 10.0 and the text "10" all match.
+    value, so 10 and 10.0 match. When the output itself is a single value, a number also
+    matches its text, such as "10"; inside an object or a list it does not.
     """
 
     @classmethod

@@ -11,6 +11,9 @@ from uipath.eval._helpers.evaluators_helpers import (
 )
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
+from uipath.eval.evaluators.multiclass_classification_evaluator import (
+    MulticlassClassificationEvaluator,
+)
 from uipath.eval.models.models import ToolCall, ToolOutput, WorkloadExecution
 
 
@@ -45,6 +48,9 @@ async def _score(evaluator_type: Any, output: Any, criteria: dict[str, Any]) -> 
         (9007199254740993, 9007199254740992, 0.0),
         (9007199254740993, "9007199254740993", 1.0),
         ("010", "10", 0.0),
+        (10, "010", 0.0),
+        (-10, "-10.0", 1.0),
+        ({"b": 10}, {"b": "10"}, 0.0),
     ],
 )
 async def test_exact_match(output: Any, expected: Any, score: float) -> None:
@@ -62,6 +68,26 @@ async def test_exact_match(output: Any, expected: Any, score: float) -> None:
 )
 async def test_contains(output: Any, text: str, score: float) -> None:
     assert await _score(ContainsEvaluator, output, {"searchText": text}) == score
+
+
+async def test_classification_label_of_a_whole_number() -> None:
+    evaluator = MulticlassClassificationEvaluator.model_validate(
+        {
+            "evaluatorConfig": {
+                "name": "test",
+                "targetOutputKey": "a",
+                "classes": ["1", "2"],
+            },
+            "id": str(uuid.uuid4()),
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"a": 1}, workload_trace=[]
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        execution, {"expectedClass": "1"}
+    )
+    assert result.score == 1.0
 
 
 def _outputs(*values: str) -> list[ToolOutput]:
