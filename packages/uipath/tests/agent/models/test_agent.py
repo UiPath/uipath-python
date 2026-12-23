@@ -33,6 +33,7 @@ from uipath.agent.models.agent import (
     AgentGuardrailSeverityLevel,
     AgentGuardrailUnknownAction,
     AgentIntegrationToolResourceConfig,
+    AgentInternalAnalyzeFilesToolProperties,
     AgentInternalBatchTransformToolProperties,
     AgentInternalCreateFileToolProperties,
     AgentInternalDeepRagToolProperties,
@@ -79,6 +80,42 @@ from uipath.platform.guardrails import (
     EnumListParameterValue,
     MapEnumParameterValue,
 )
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected"),
+    [
+        ({}, "native"),
+        ({"pdfRenderingMode": "native"}, "native"),
+        ({"pdfRenderingMode": "pages"}, "pages"),
+        ({"pdfRenderingMode": "strips"}, "strips"),
+    ],
+)
+def test_analyze_files_pdf_rendering_mode(properties, expected):
+    resource = AgentInternalToolResourceConfig.model_validate(
+        {
+            "type": AgentToolType.INTERNAL,
+            "name": "Analyze Files",
+            "description": "Analyze attachments",
+            "inputSchema": {},
+            "properties": {"toolType": "analyze-attachments", **properties},
+        }
+    )
+    assert isinstance(resource.properties, AgentInternalAnalyzeFilesToolProperties)
+    assert resource.properties.pdf_rendering_mode == expected
+    assert resource.properties.model_dump(by_alias=True, exclude_none=True) == {
+        "toolType": "analyze-attachments",
+        "pdfRenderingMode": expected,
+        "requireConversationalConfirmation": False,
+    }
+
+
+@pytest.mark.parametrize("mode", [None, "bogus"])
+def test_analyze_files_rejects_invalid_pdf_rendering_mode(mode):
+    with pytest.raises(ValidationError, match="pdfRenderingMode"):
+        AgentInternalAnalyzeFilesToolProperties.model_validate(
+            {"toolType": "analyze-attachments", "pdfRenderingMode": mode}
+        )
 
 
 class TestAgentBuilderConfig:
