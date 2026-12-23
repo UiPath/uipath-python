@@ -11,13 +11,17 @@ does: ``BaseService.request`` redirects the call and injects the routing headers
 import asyncio
 import logging
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from email.message import Message
+from json import JSONDecodeError
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from httpx import (
     ConnectError,
     ConnectTimeout,
+    DecodingError,
     HTTPStatusError,
     PoolTimeout,
     Timeout,
@@ -32,6 +36,7 @@ from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import header_folder
 from ..common._models import Endpoint, RequestSpec
+from ..common.retry import is_retryable_unless_read_timeout
 from ..errors import EnrichedException
 from .ontology import (
     ArtifactDownload,
@@ -72,11 +77,24 @@ def _nothing_ran(error: BaseException) -> bool:
     return isinstance(body, dict) and body.get("retriable") is True
 
 
-# ``BaseService.request_async`` for an operation that writes. Sent again after its
-# answer was lost it could write twice, so only the service's promise allows a retry.
-_request_write_async = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
-    retry=retry_if_exception(_nothing_ran)
-)
+def _failed_early(error: BaseException) -> bool:
+    """Whether a READ failed for a passing reason before its time ran out.
+
+    One that used up the time limit would most likely do so again.
+    """
+    if isinstance(error, EnrichedException) and error.status_code in (504, 524):
+        return False
+    return is_retryable_unless_read_timeout(error)
+
+
+# ``BaseService.request`` with the retries an operation allows. A write sent again after
+# its answer was lost could write twice, so only the service's promise allows a retry.
+_WRITE_RETRY = retry_if_exception(_nothing_ran)
+_READ_RETRY = retry_if_exception(_failed_early)
+_request_write = BaseService.request.retry_with(retry=_WRITE_RETRY)  # type: ignore[attr-defined]
+_request_read = BaseService.request.retry_with(retry=_READ_RETRY)  # type: ignore[attr-defined]
+_request_write_async = BaseService.request_async.retry_with(retry=_WRITE_RETRY)  # type: ignore[attr-defined]
+_request_read_async = BaseService.request_async.retry_with(retry=_READ_RETRY)  # type: ignore[attr-defined]
 
 # Raised before the request is sent, so nothing can have been written.
 _NOT_SENT = (ConnectError, ConnectTimeout, PoolTimeout)
@@ -585,7 +603,7 @@ class OntologyService(BaseService):
         folder_identifier="folder_path",
     )
     @traced(name="ontology_list_operations", run_type="uipath")
-    async def list_operations_async(
+    def list_operations(
         self,
         ontology_id: str,
         *,
@@ -603,10 +621,88 @@ class OntologyService(BaseService):
             List[OntologyOperation]: every operation, ordered by name.
         """
         spec = self._operations_spec(ontology_id, folder_key, folder_path)
+        response = self.request(spec.method, url=spec.endpoint, headers=spec.headers)
+        return [OntologyOperation.model_validate(item) for item in response.json()]
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(name="ontology_list_operations", run_type="uipath")
+    async def list_operations_async(
+        self,
+        ontology_id: str,
+        *,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> List[OntologyOperation]:
+        """List the ontology's operations. See :meth:`list_operations`."""
+        spec = self._operations_spec(ontology_id, folder_key, folder_path)
         response = await self.request_async(
             spec.method, url=spec.endpoint, headers=spec.headers
         )
         return [OntologyOperation.model_validate(item) for item in response.json()]
+
+    @resource_override(
+        resource_type="ontology",
+        resource_identifier="ontology_id",
+        folder_identifier="folder_path",
+    )
+    @traced(
+        name="ontology_invoke_operation",
+        run_type="uipath",
+        input_processor=_traced_invoke_inputs,
+        hide_output=True,
+    )
+    def invoke_operation(
+        self,
+        ontology_id: str,
+        operation: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        read_only: bool = False,
+        folder_key: Optional[str] = None,
+        folder_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run one operation with the caller's permissions.
+
+        A write is sent again only when the service says that nothing ran, for example
+        because it is busy. Pass ``read_only=True`` only for an operation of kind
+        ``READ``: it is then also retried after a passing failure, but not after a
+        timeout.
+
+        Args:
+            ontology_id: The ontology's id, or its name with a folder.
+            operation: The operation's name.
+            params: Values for the operation's parameters.
+            read_only: Whether the operation is a READ, which is safe to send again.
+            folder_key: The key of the ontology's folder; needed when addressing by name.
+            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
+
+        Returns:
+            Dict[str, Any]: the service's answer: ``rows`` for a READ of many objects,
+            ``row`` for a READ of one, ``rowsAffected`` for a WRITE.
+
+        Raises:
+            OntologyOperationOutcomeUnknownError: If a write was sent and it is not
+                known whether it was saved.
+            EnrichedException: If the service refused the operation.
+        """
+        spec = self._invoke_spec(
+            ontology_id, operation, params, folder_key, folder_path
+        )
+        send = _request_read if read_only else _request_write
+        with _unknown_outcome(operation, read_only):
+            response = send(
+                self,
+                spec.method,
+                url=spec.endpoint,
+                json=spec.json,
+                headers=spec.headers,
+                timeout=_INVOKE_TIMEOUT,
+            )
+            return response.json()
 
     @resource_override(
         resource_type="ontology",
@@ -629,34 +725,12 @@ class OntologyService(BaseService):
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run one operation with the caller's permissions.
-
-        A write is sent again only when the service says that nothing ran, for example
-        because it is busy. Pass ``read_only=True`` only for an operation of kind
-        ``READ``: it is then retried after any transient failure, as other calls are.
-
-        Args:
-            ontology_id: The ontology's id, or its name with a folder.
-            operation: The operation's name.
-            params: Values for the operation's parameters.
-            read_only: Whether the operation is a READ, which is safe to send again.
-            folder_key: The key of the ontology's folder; needed when addressing by name.
-            folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
-
-        Returns:
-            Dict[str, Any]: the service's answer: ``rows`` for a READ of many objects,
-            ``row`` for a READ of one, ``rowsAffected`` for a WRITE.
-
-        Raises:
-            OntologyOperationOutcomeUnknownError: If a write was sent and it is not
-                known whether it was saved.
-            EnrichedException: If the service refused the operation.
-        """
+        """Run one operation with the caller's permissions. See :meth:`invoke_operation`."""
         spec = self._invoke_spec(
             ontology_id, operation, params, folder_key, folder_path
         )
-        send = BaseService.request_async if read_only else _request_write_async
-        try:
+        send = _request_read_async if read_only else _request_write_async
+        with _unknown_outcome(operation, read_only):
             response = await send(
                 self,
                 spec.method,
@@ -665,16 +739,7 @@ class OntologyService(BaseService):
                 headers=spec.headers,
                 timeout=_INVOKE_TIMEOUT,
             )
-        except (TransportError, EnrichedException) as e:
-            if read_only or not _may_have_written(e):
-                raise
-            reason = (
-                f"HTTP {e.status_code}"
-                if isinstance(e, EnrichedException)
-                else type(e).__name__
-            )
-            raise OntologyOperationOutcomeUnknownError(operation, reason) from e
-        return response.json()
+            return response.json()
 
     # ── specs ────────────────────────────────────────────────────────────
 
@@ -860,17 +925,40 @@ class OntologyService(BaseService):
         return content
 
 
-def _may_have_written(error: TransportError | EnrichedException) -> bool:
+def _may_have_written(error: Exception) -> bool:
     """Whether a failed operation could still have saved its write.
 
     A 4xx is a refusal, except 408, a timeout. A 5xx leaves it open, unless the
-    service promises that nothing ran.
+    service promises that nothing ran. So does an answer that never came or cannot
+    be read.
     """
-    if isinstance(error, TransportError):
+    if not isinstance(error, EnrichedException):
         return not isinstance(error, _NOT_SENT)
     if error.status_code != 408 and error.status_code < 500:
         return False
     return not _nothing_ran(error)
+
+
+@contextmanager
+def _unknown_outcome(operation: str, read_only: bool) -> Iterator[None]:
+    """Report a write whose answer was lost or unreadable as an unknown outcome."""
+    try:
+        yield
+    except (
+        TransportError,
+        DecodingError,
+        EnrichedException,
+        JSONDecodeError,
+        UnicodeDecodeError,
+    ) as e:
+        if read_only or not _may_have_written(e):
+            raise
+        reason = (
+            f"HTTP {e.status_code}"
+            if isinstance(e, EnrichedException)
+            else type(e).__name__
+        )
+        raise OntologyOperationOutcomeUnknownError(operation, reason) from e
 
 
 def _verify(content: OntologyArtifactContent, expected: OntologyArtifact) -> None:

@@ -4057,7 +4057,7 @@ class TestDataFabricContextConfig:
         assert parsed.ontology_set[1].name == "finance"
 
     def test_ontology_item_keeps_the_agreed_operations(self):
-        """The operations list survives a round trip, and a wrong kind is refused."""
+        """The operations list survives a round trip, and an unknown kind is left out."""
         item = {
             "name": "cases",
             "folderId": "f1",
@@ -4076,9 +4076,21 @@ class TestDataFabricContextConfig:
 
         assert dumped["ontologySet"][0]["operations"] == item["operations"]
 
-        item["operations"] = [{"name": "holdCase", "kind": "write"}]
-        with pytest.raises(ValidationError):
-            AgentContextResourceConfig.model_validate(config)
+        item["operations"] = [
+            {"name": "holdCase", "kind": "write"},
+            {"name": "newer", "kind": "ACTION"},
+        ]
+        parsed = AgentContextResourceConfig.model_validate(config)
+
+        assert parsed.ontology_set is not None
+        operations = parsed.ontology_set[0].operations or []
+        assert [(o.name, o.kind) for o in operations] == [("holdCase", "WRITE")]
+
+        item["operations"] = [{"name": "newer", "kind": "ACTION"}]
+        parsed = AgentContextResourceConfig.model_validate(config)
+
+        assert parsed.ontology_set is not None
+        assert parsed.ontology_set[0].operations == []
 
     def test_ontology_item_requires_folder_id(self):
         """folderId is required on each ontology item."""

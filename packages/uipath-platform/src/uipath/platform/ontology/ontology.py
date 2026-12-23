@@ -7,9 +7,13 @@ was installed from, a graph view, and a SQL surface over its objects.
 """
 
 import hashlib
-from typing import Any, Dict, List, Literal, Optional
+import logging
+from functools import partial
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+logger = logging.getLogger(__name__)
 
 ONTOLOGY_DEPLOYED_STATE = "DEPLOYED"
 """The state an ontology must be in for the runtime to use it."""
@@ -157,6 +161,10 @@ class OntologyOperation(BaseModel):
     input_schema: Dict[str, Any] = Field(default_factory=dict)
 
 
+def _upper(value: Any) -> Any:
+    return value.upper() if isinstance(value, str) else value
+
+
 class OntologyOperationItem(BaseModel):
     """An operation the agent may call, as saved in the agent's configuration.
 
@@ -166,7 +174,40 @@ class OntologyOperationItem(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str
-    kind: Literal["READ", "WRITE"]
+    kind: Annotated[Literal["READ", "WRITE"], BeforeValidator(_upper)]
+
+
+class DataFabricOntologyItem(BaseModel):
+    """A single Data Fabric ontology reference from agent configuration."""
+
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="allow"
+    )
+
+    name: str
+    folder_key: str = Field(alias="folderId")
+    description: Optional[str] = None
+    id: Optional[str] = None
+    operations: Optional[List[OntologyOperationItem]] = None
+
+    @field_validator("operations", mode="before")
+    @classmethod
+    def _drop_unknown_kinds(cls, value: Any) -> Any:
+        """Leave out an operation of unknown kind, so the agent still loads."""
+        if not isinstance(value, list):
+            return value
+        known = []
+        for item in value:
+            get = item.get if isinstance(item, dict) else partial(getattr, item)
+            if _upper(get("kind", None)) in ("READ", "WRITE"):
+                known.append(item)
+            else:
+                logger.warning(
+                    "Ontology operation '%s' left out, its kind '%s' is unknown",
+                    get("name", None),
+                    get("kind", None),
+                )
+        return known
 
 
 class OntologyOperationOutcomeUnknownError(Exception):

@@ -12,6 +12,7 @@ from ._ontology_service import (
 from .ontology import (
     ONTOLOGY_DEPLOYED_STATE,
     ArtifactDownload,
+    DataFabricOntologyItem,
     OntologyArtifact,
     OntologyArtifactContent,
     OntologyArtifactIntegrityError,
@@ -27,6 +28,7 @@ from .ontology import (
 __all__ = [
     "ArtifactDownload",
     "DEFAULT_MAX_ARTIFACT_BYTES",
+    "DataFabricOntologyItem",
     "ONTOLOGY_DEPLOYED_STATE",
     "OntologyArtifact",
     "OntologyArtifactContent",

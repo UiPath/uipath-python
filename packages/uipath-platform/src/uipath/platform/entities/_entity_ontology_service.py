@@ -11,31 +11,14 @@ managed by `EntitySchemaService` / `EntityDataService` and exposed alongside
 ontology operations through `EntitiesService`.
 """
 
-from typing import Any, Dict, List, Optional
-
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, Optional
 
 from ..common._base_service import BaseService
 from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import header_folder
 from ..common._models import Endpoint, RequestSpec
-from ..ontology.ontology import OntologyOperationItem
 from ..orchestrator._folder_service import FolderService
-
-
-class DataFabricOntologyItem(BaseModel):
-    """A single Data Fabric ontology reference from agent configuration."""
-
-    model_config = ConfigDict(
-        validate_by_name=True, validate_by_alias=True, extra="allow"
-    )
-
-    name: str
-    folder_key: str = Field(alias="folderId")
-    description: Optional[str] = None
-    id: Optional[str] = None
-    operations: Optional[List[OntologyOperationItem]] = None
 
 
 class EntityOntologyService(BaseService):
