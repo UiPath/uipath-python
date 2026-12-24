@@ -103,6 +103,7 @@ Services provide both sync and async variants (e.g., `.invoke()` and `.invoke_as
 | `chat/` | LLM gateway, conversations, throttling |
 | `connections/` | External connection management, plus running calls through a connection: `execute_activity()` on a connector object and `execute_http()` to the vendor, neither raising on a non-2xx (`_execution_service.py`, pure request/response helpers in the private `_execution/`) |
 | `context_grounding/` | RAG services (DeepRAG, batch RAG, ephemeral indexes) |
+| `decisions/` | Decisions API on LLMOps: record decisions on a trace (`create()`) and read them (`retrieve()`, `list()`, `query()`) |
 | `documents/` | Document Understanding (IXP) |
 | `entities/` | Data Service entity management |
 | `ontology/` | Ontology service: an ontology by id, its artifact files, its graph, SQL over its objects |

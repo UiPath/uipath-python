@@ -27,6 +27,7 @@ from .errors import BaseUrlMissingError, SecretMissingError
 from .external_applications import ExternalApplicationService
 from .governance import GovernanceService
 from .guardrails import GuardrailsService
+from .decisions import DecisionsService
 from .memory import MemoryService
 from .ontology import OntologyService
 from .orchestrator import (
@@ -136,6 +137,10 @@ class UiPath:
             self.folders,
             self.buckets,
         )
+
+    @property
+    def decisions(self) -> DecisionsService:
+        return DecisionsService(self._config, self._execution_context)
 
     @property
     def memory(self) -> MemoryService:
