@@ -218,7 +218,7 @@ class TestSimulateComponentPayloadSerialization:
             result = await extraction_tool(id=_ATTACHMENT_ID)
 
         assert result == "ok"
-        assert captured[0]["input"]["kwargs"]["id"] == _ATTACHMENT_ID
+        assert captured[0]["input"] == {"id": _ATTACHMENT_ID}
 
 
 class TestSimulateComponentServiceUnchangedBehaviour:
