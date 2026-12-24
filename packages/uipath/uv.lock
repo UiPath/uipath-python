@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 
 [options]
@@ -3024,7 +3024,7 @@ dev = [
 
 [[package]]
 name = "uipath-eval-core"
-version = "0.1.0"
+version = "0.1.4"
 source = { editable = "../uipath-eval-core" }
 
 [package.optional-dependencies]
@@ -3035,6 +3035,14 @@ patterns = [
 [package.metadata]
 requires-dist = [{ name = "regex", marker = "extra == 'patterns'", specifier = ">=2025.7.34" }]
 provides-extras = ["patterns"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=1.14.1" },
+    { name = "pytest", specifier = ">=7.4.0" },
+    { name = "pytest-cov", specifier = ">=4.1.0" },
+    { name = "ruff", specifier = ">=0.9.4" },
+]
 
 [[package]]
 name = "uipath-ipc"

@@ -663,5 +663,6 @@ async def test_multiline_cell_counts_as_one_record():
             expected_agent_behavior="",
         ),
     )
+    assert isinstance(result.details, LineByLineEvaluationDetails)
     assert result.details.total_lines_actual == 2
     assert result.score == 0.5
