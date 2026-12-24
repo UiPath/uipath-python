@@ -13,6 +13,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 
 from uipath.eval.evaluators import LegacyFaithfulnessEvaluator
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
+from uipath.eval.evaluators.legacy_faithfulness_evaluator import _is_blank
 from uipath.eval.models.models import (
     ErrorEvaluationResult,
     LegacyEvaluatorCategory,
@@ -479,7 +480,9 @@ class TestLegacyFaithfulnessEvaluator:
         assert evaluator_with_mocked_llm._resolve_target_output(output) == expected
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("output", [{}, {"answer": " "}, ""])
+    @pytest.mark.parametrize(
+        "output", [{}, "", {"answer": " "}, {"answer": None}, {"answer": {"items": []}}]
+    )
     async def test_an_empty_output_scores_zero(
         self, evaluator_with_mocked_llm, output
     ) -> None:
@@ -494,6 +497,75 @@ class TestLegacyFaithfulnessEvaluator:
         )
         assert result.score == 0.0
         assert "No workload output" in result.details
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "key, output", [("*", {}), ("answer", {"answer": None}), ("*", {"a": None})]
+    )
+    async def test_an_empty_output_scores_zero_line_by_line(
+        self, evaluator_with_mocked_llm, key, output
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = key
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock, return_value=[]
+        ) as claims:
+            result = await evaluator.validate_and_evaluate_criteria(
+                WorkloadExecution(
+                    agent_input={},
+                    workload_trace=[_tool_span("evidence")],
+                    workload_output=output,
+                ),
+                LegacyEvaluationCriteria(
+                    expected_output="", expected_agent_behavior=""
+                ),
+            )
+
+        assert result.score == 0.0
+        claims.assert_not_awaited()
+
+    @pytest.mark.parametrize("value", [False, 0])
+    def test_false_and_zero_are_answers(self, value) -> None:
+        assert not _is_blank({"answer": value})
+
+    @pytest.mark.asyncio
+    async def test_a_longer_expected_answer_does_not_lower_the_score(
+        self, evaluator_with_mocked_llm
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = "answer"
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock, return_value=[]
+        ):
+            result = await evaluator.validate_and_evaluate_criteria(
+                WorkloadExecution(
+                    agent_input={},
+                    workload_trace=[_tool_span("evidence")],
+                    workload_output={"answer": "one line"},
+                ),
+                LegacyEvaluationCriteria(
+                    expected_output={"answer": "a\nb\nc\nd"},
+                    expected_agent_behavior="",
+                ),
+            )
+
+        assert result.score == 100.0
+
+    @pytest.mark.parametrize("kind", ["TOOL", "TOOL_CALL", "toolCall", "RETRIEVER"])
+    @pytest.mark.parametrize("output", ['{"temp": 3}', "3 degrees", "[1, 2]"])
+    def test_every_tool_result_shape_is_evidence(
+        self, evaluator_with_mocked_llm, kind, output
+    ) -> None:
+        if kind == "RETRIEVER" and output.startswith("{"):
+            output = '{"documents": ["3 degrees"]}'
+        span = ReadableSpan(
+            name="tool",
+            attributes={"openinference.span.kind": kind, "output.value": output},
+        )
+
+        assert len(evaluator_with_mocked_llm._extract_context_sources([span])) == 1
 
     @pytest.mark.asyncio
     async def test_line_by_line_judges_each_line_of_a_nested_key(
@@ -575,7 +647,7 @@ class TestLegacyFaithfulnessEvaluator:
             ),
         )
         assert isinstance(result, ErrorEvaluationResult)
-        assert "target output key is missing" in str(result.details)
+        assert "is missing from the output" in str(result.details)
 
     @pytest.mark.asyncio
     async def test_full_evaluation_with_no_verifiable_claims(
