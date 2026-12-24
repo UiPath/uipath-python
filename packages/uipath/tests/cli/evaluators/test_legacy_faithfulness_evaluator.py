@@ -9,10 +9,13 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
 
 from uipath.eval.evaluators import LegacyFaithfulnessEvaluator
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
+from uipath.eval.evaluators.legacy_faithfulness_evaluator import _is_blank
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
     WorkloadExecution,
@@ -68,6 +71,16 @@ def _make_mock_span(tool_name: str, output_data: dict[str, Any]):
     return MockSpan()
 
 
+def _tool_span(result: str) -> ReadableSpan:
+    return ReadableSpan(
+        name="tool",
+        attributes={
+            "openinference.span.kind": "TOOL",
+            "output.value": json.dumps({"result": result}),
+        },
+    )
+
+
 def _make_retriever_span(query: str, documents: list[str]):
     """Create a mock RETRIEVER span with context grounding data."""
     return _make_mock_span(
@@ -95,6 +108,19 @@ class TestLegacyFaithfulnessEvaluator:
 
         assert len(sources) == 2
         assert all("content" in s and "source" in s for s in sources)
+
+    @pytest.mark.parametrize("kind", ["LLM", "AGENT", "CHAIN", "UNKNOWN"])
+    def test_the_agents_own_answer_is_not_a_source(
+        self, evaluator_with_mocked_llm, kind
+    ) -> None:
+        spans = [
+            _make_mock_span(kind, {"answer": "made up"}),
+            _make_mock_span("TOOL", {"result": "evidence"}),
+        ]
+
+        sources = evaluator_with_mocked_llm._extract_context_sources(spans)
+
+        assert [s["source"] for s in sources] == ["TOOL"]
 
     @pytest.mark.asyncio
     async def test_context_source_extraction_from_retriever(
@@ -405,6 +431,223 @@ class TestLegacyFaithfulnessEvaluator:
 
             assert result.score == 0.0
             assert "no context sources" in result.details.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("actual", ["A generated claim.", False, 0])
+    async def test_claims_use_actual_target_instead_of_reference(
+        self, evaluator_with_mocked_llm, actual
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.target_output_key = "answer"
+        execution = WorkloadExecution(
+            agent_input={},
+            workload_trace=[],
+            workload_output={"answer": actual, "other": "unrelated"},
+        )
+        with (
+            patch.object(
+                evaluator,
+                "_extract_context_sources",
+                return_value=[{"content": "context", "source": "Test"}],
+            ),
+            patch.object(
+                evaluator, "_extract_claims", new_callable=AsyncMock
+            ) as claims,
+        ):
+            claims.return_value = []
+            await evaluator.evaluate(
+                execution,
+                LegacyEvaluationCriteria(
+                    expected_output="Different reference", expected_agent_behavior=""
+                ),
+            )
+            claims.assert_awaited_once_with(evaluator._serialize_content(actual))
+
+    @pytest.mark.parametrize(
+        ("key", "expected"),
+        [
+            ("result.answer", "nested"),
+            ("items[1].text", "second"),
+            ("*", {"result": {"answer": "nested"}, "items": [{}, {"text": "second"}]}),
+        ],
+    )
+    def test_target_output_key_is_a_path(
+        self, evaluator_with_mocked_llm, key, expected
+    ) -> None:
+        evaluator_with_mocked_llm.target_output_key = key
+        output = {"result": {"answer": "nested"}, "items": [{}, {"text": "second"}]}
+
+        assert evaluator_with_mocked_llm._resolve_target_output(output) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output", [{}, "", {"answer": " "}, {"answer": None}, {"answer": {"items": []}}]
+    )
+    async def test_an_empty_output_scores_zero(
+        self, evaluator_with_mocked_llm, output
+    ) -> None:
+        execution = WorkloadExecution(
+            agent_input={},
+            workload_trace=[_tool_span("evidence")],
+            workload_output=output,
+        )
+        result = await evaluator_with_mocked_llm.evaluate(
+            execution,
+            LegacyEvaluationCriteria(expected_output="", expected_agent_behavior=""),
+        )
+        assert result.score == 0.0
+        assert "No workload output" in result.details
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "key, output", [("*", {}), ("answer", {"answer": None}), ("*", {"a": None})]
+    )
+    async def test_an_empty_output_scores_zero_line_by_line(
+        self, evaluator_with_mocked_llm, key, output
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = key
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock, return_value=[]
+        ) as claims:
+            result = await evaluator.validate_and_evaluate_criteria(
+                WorkloadExecution(
+                    agent_input={},
+                    workload_trace=[_tool_span("evidence")],
+                    workload_output=output,
+                ),
+                LegacyEvaluationCriteria(
+                    expected_output="", expected_agent_behavior=""
+                ),
+            )
+
+        assert result.score == 0.0
+        claims.assert_not_awaited()
+
+    @pytest.mark.parametrize("value", [False, 0])
+    def test_false_and_zero_are_answers(self, value) -> None:
+        assert not _is_blank({"answer": value})
+
+    @pytest.mark.asyncio
+    async def test_a_longer_expected_answer_does_not_lower_the_score(
+        self, evaluator_with_mocked_llm
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = "answer"
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock, return_value=[]
+        ):
+            result = await evaluator.validate_and_evaluate_criteria(
+                WorkloadExecution(
+                    agent_input={},
+                    workload_trace=[_tool_span("evidence")],
+                    workload_output={"answer": "one line"},
+                ),
+                LegacyEvaluationCriteria(
+                    expected_output={"answer": "a\nb\nc\nd"},
+                    expected_agent_behavior="",
+                ),
+            )
+
+        assert result.score == 100.0
+
+    @pytest.mark.parametrize("kind", ["TOOL", "TOOL_CALL", "toolCall", "RETRIEVER"])
+    @pytest.mark.parametrize("output", ['{"temp": 3}', "3 degrees", "[1, 2]"])
+    def test_every_tool_result_shape_is_evidence(
+        self, evaluator_with_mocked_llm, kind, output
+    ) -> None:
+        if kind == "RETRIEVER" and output.startswith("{"):
+            output = '{"documents": ["3 degrees"]}'
+        span = ReadableSpan(
+            name="tool",
+            attributes={"openinference.span.kind": kind, "output.value": output},
+        )
+
+        assert len(evaluator_with_mocked_llm._extract_context_sources([span])) == 1
+
+    @pytest.mark.asyncio
+    async def test_line_by_line_judges_each_line_of_a_nested_key(
+        self, evaluator_with_mocked_llm
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = "result.answer"
+        execution = WorkloadExecution(
+            agent_input={},
+            workload_trace=[_tool_span("evidence")],
+            workload_output={"result": {"answer": "first\nsecond"}},
+        )
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock, return_value=[]
+        ) as claims:
+            result = await evaluator.validate_and_evaluate_criteria(
+                execution,
+                LegacyEvaluationCriteria(
+                    expected_output="", expected_agent_behavior=""
+                ),
+            )
+
+        assert [call.args[0] for call in claims.await_args_list] == ["first", "second"]
+        assert result.score == 100.0
+
+    @pytest.mark.asyncio
+    async def test_line_by_line_with_a_missing_key_is_an_error(
+        self, evaluator_with_mocked_llm
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = "answer"
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock
+        ) as claims:
+            result = await evaluator.validate_and_evaluate_criteria(
+                WorkloadExecution(
+                    agent_input={}, workload_trace=[], workload_output={"other": "text"}
+                ),
+                LegacyEvaluationCriteria(
+                    expected_output="", expected_agent_behavior=""
+                ),
+            )
+
+        assert isinstance(result, ErrorEvaluationResult)
+        claims.assert_not_awaited()
+
+    @pytest.mark.parametrize("key", ["*", "report.file"])
+    def test_job_attachment_output_is_downloaded(
+        self, evaluator_with_mocked_llm, key
+    ) -> None:
+        attachment_id = "11111111-2222-3333-4444-555555555555"
+        uri = f"urn:uipath:cas:file:orchestrator:{attachment_id}"
+        evaluator_with_mocked_llm.target_output_key = key
+        with patch(
+            "uipath.eval.evaluators.legacy_faithfulness_evaluator.download_attachment_as_string",
+            return_value="file text",
+        ) as download:
+            output = uri if key == "*" else {"report": {"file": uri}}
+            actual = evaluator_with_mocked_llm._resolve_target_output(output)
+
+        assert actual == "file text"
+        download.assert_called_once_with(attachment_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output", [{"other": "unrelated"}, "plain text"])
+    async def test_missing_target_output_key_is_an_error(
+        self, evaluator_with_mocked_llm, output
+    ) -> None:
+        evaluator_with_mocked_llm.target_output_key = "answer"
+        execution = WorkloadExecution(
+            agent_input={}, workload_trace=[], workload_output=output
+        )
+        result = await evaluator_with_mocked_llm.evaluate(
+            execution,
+            LegacyEvaluationCriteria(
+                expected_output="Reference", expected_agent_behavior=""
+            ),
+        )
+        assert isinstance(result, ErrorEvaluationResult)
+        assert "is missing from the output" in str(result.details)
 
     @pytest.mark.asyncio
     async def test_full_evaluation_with_no_verifiable_claims(
