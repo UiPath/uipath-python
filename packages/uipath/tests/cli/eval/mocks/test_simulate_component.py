@@ -23,6 +23,7 @@ from uipath.eval.mocks._simulate_component_service import (
 from uipath.eval.mocks._types import (
     ComponentSimulationConfig,
     MockingContext,
+    SimulationConfig,
     SimulationStrategy,
     UnknownMockingStrategy,
 )
@@ -216,6 +217,44 @@ class TestSimulateComponentMockerResponse:
         clear_execution_context()
 
     @pytest.mark.asyncio
+    async def test_agent_with_only_nested_simulations_is_not_run(self):
+        config = SimulationConfig.model_validate(
+            {
+                "components": [
+                    {
+                        "componentId": "SumAgent",
+                        "simulationStrategy": 0,
+                        "childSimulations": [
+                            {
+                                "componentId": "AddNumbers",
+                                "simulationStrategy": 1,
+                                "mockValue": {"sum": 70},
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        ctx = MockingContext(strategy=None, components=config.components)
+        svc = _make_service_mock({"status": 1, "simulatedOutput": "made up"})
+
+        @mockable(name="SumAgent")
+        async def sum_agent() -> str:
+            raise AssertionError("the agent ran for real")
+
+        set_execution_context(ctx, _mock_span_collector, "x")
+        try:
+            with patch(_SIMULATE_PATH, return_value=svc):
+                with pytest.raises(
+                    UiPathMockResponseGenerationError, match="'SumAgent' was not run"
+                ):
+                    await sum_agent()
+            assert is_tool_simulated("SumAgent") is False
+        finally:
+            clear_execution_context()
+        svc.simulate.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_raises_no_mock_found_for_unconfigured_tool(self):
         ctx = _make_context("my_tool")
 
@@ -237,6 +276,68 @@ class TestSimulateComponentMockerResponse:
 
 
 class TestPayloadConstruction:
+    @pytest.mark.asyncio
+    async def test_arguments_are_sent_by_name(self):
+        svc_mock = _make_service_mock({"status": 1, "simulatedOutput": "ok"})
+
+        @mockable(name="my_tool")
+        async def with_parameters(city: str, days: int = 1) -> str:
+            raise NotImplementedError()
+
+        @mockable(name="my_tool")
+        async def with_kwargs(**kwargs: Any) -> str:
+            raise NotImplementedError()
+
+        @mockable(name="my_tool")
+        async def with_extras(city: str, *more: str, **rest: Any) -> str:
+            raise NotImplementedError()
+
+        set_execution_context(_make_context("my_tool"), _mock_span_collector, "x")
+        with patch(_SIMULATE_PATH, return_value=svc_mock):
+            await with_parameters("Paris", days=3)
+            await with_parameters("Paris")
+            await with_kwargs(city="Paris")
+            await with_extras("Paris", "Rome", unit="c")
+            await with_extras("Paris")
+        clear_execution_context()
+
+        assert [call.args[0]["input"] for call in svc_mock.simulate.call_args_list] == [
+            {"city": "Paris", "days": 3},
+            {"city": "Paris", "days": 1},
+            {"city": "Paris"},
+            {"city": "Paris", "more": ["Rome"], "unit": "c"},
+            {"city": "Paris"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("execution_id", "run_id"),
+        [
+            (
+                "8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60",
+                "8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60",
+            ),
+            ("not-a-uuid", None),
+        ],
+    )
+    async def test_execution_id_is_sent_as_run_id(
+        self, execution_id: str, run_id: str | None
+    ):
+        svc_mock = _make_service_mock({"status": 1, "simulatedOutput": "ok"})
+
+        @mockable()
+        async def my_tool() -> str:
+            raise NotImplementedError()
+
+        set_execution_context(
+            _make_context("my_tool"), _mock_span_collector, execution_id
+        )
+        with patch(_SIMULATE_PATH, return_value=svc_mock):
+            await my_tool()
+        clear_execution_context()
+
+        assert svc_mock.simulate.call_args.args[0]["runId"] == run_id
+
     @pytest.mark.asyncio
     async def test_payload_fields_sent_to_service(self):
         ctx = _make_context("my_tool", instruction="Do something", workload_id="wl-99")

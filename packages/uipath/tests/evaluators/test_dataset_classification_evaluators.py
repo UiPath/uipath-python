@@ -7,6 +7,7 @@ per-datapoint evaluator configs' embedded ``aggregators`` lists.
 """
 
 import uuid
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -668,3 +669,27 @@ class TestComputeDatasetEvaluatorResults:
         assert details["nScored"] == 1
         # confusion_matrix variant: scalar fields are absent, not null.
         assert "perClass" not in details and "macro" not in details
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "classes", "matrix"),
+    [
+        ("10", 10.0, ["10", "20"], [[1, 0], [0, 0]]),
+        (1.0, 1, ["0.0", "1.0"], [[0, 0], [0, 1]]),
+        (10, "10.0", ["10", "20"], [[1, 0], [0, 0]]),
+        (10, 20.0, ["10", "20"], [[0, 0], [1, 0]]),
+        # Two texts are compared as texts, so this one is a miss.
+        ("10", "10.0", ["10", "20"], [[0, 0], [0, 0]]),
+    ],
+)
+def test_number_labels_follow_the_exact_match_score(
+    expected: Any, actual: Any, classes: list[str], matrix: list[list[int]]
+) -> None:
+    justification = BaseEvaluatorJustification(expected=expected, actual=actual)
+    result = ClassificationDatasetEvaluator(
+        ConfusionMatrixAggregatorSpec(), source_evaluator="exact", classes=classes
+    ).evaluate([EvaluationResultDto(score=1.0, details=justification.model_dump())])
+
+    assert isinstance(result.details, ClassificationDetails)
+    assert result.details.confusion_matrix == matrix
+    assert result.details.n_scored == 1

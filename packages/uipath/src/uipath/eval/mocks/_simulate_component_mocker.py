@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import uuid
 from typing import Any, Callable, cast
 
 from pydantic import TypeAdapter
@@ -24,6 +26,40 @@ from ._simulated_error import SIMULATED_ERROR, UiPathSimulatedToolError
 from ._types import ComponentSimulationConfig, MockingContext
 
 logger = logging.getLogger(__name__)
+
+
+def _named_arguments(
+    func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """Return a call's arguments by parameter name, which simulation rules match on.
+
+    Parameters left on their default are included, so a rule can match them too.
+
+    Falls back to the raw args and kwargs when the call does not fit the signature.
+    """
+    try:
+        signature = inspect.signature(func)
+        bound = signature.bind(*args, **kwargs)
+    except (TypeError, ValueError):
+        return {"args": list(args), "kwargs": kwargs}
+    bound.apply_defaults()
+    named = dict(bound.arguments)
+    for name, parameter in signature.parameters.items():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            named.update(named.pop(name))
+        elif parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            if extra := named.pop(name):
+                named[name] = list(extra)
+    return named
+
+
+def _current_run_id() -> str | None:
+    """Return the execution id when it is a UUID, the only form the API accepts."""
+    execution_id = execution_id_context.get()
+    try:
+        return str(uuid.UUID(execution_id)) if execution_id else None
+    except ValueError:
+        return None
 
 
 class SimulateComponentMocker(Mocker):
@@ -56,6 +92,14 @@ class SimulateComponentMocker(Mocker):
         if component is None:
             raise UiPathNoMockFoundError(f"No simulation config for '{tool_name}'.")
 
+        if component.child_simulations:
+            # Running it for real would also run the tools meant to be simulated.
+            raise UiPathMockResponseGenerationError(
+                f"'{tool_name}' was not run: simulating only the tools of a called "
+                "agent is not supported yet. Simulate the whole agent, or remove "
+                "the simulations of its tools."
+            )
+
         args, kwargs = invocation
 
         return_type: Any = func.__annotations__.get("return", None) or Any
@@ -63,7 +107,7 @@ class SimulateComponentMocker(Mocker):
             params.get("output_schema") or TypeAdapter(return_type).json_schema()
         )
         output_schema = component.output_schema or _cleanup_schema(raw_output_schema)
-        input_payload = {"args": list(args), "kwargs": kwargs}
+        input_payload = _named_arguments(func, args, kwargs)
         input_schema = component.input_schema or params.get("input_schema")
 
         execution_history = self._build_execution_history()
@@ -80,6 +124,7 @@ class SimulateComponentMocker(Mocker):
 
         payload: dict[str, Any] = {
             "workloadId": self._workload_id,
+            "runId": _current_run_id(),
             "componentId": component.component_id,
             "componentType": component.component_type or "tool",
             "componentDescription": component.component_description

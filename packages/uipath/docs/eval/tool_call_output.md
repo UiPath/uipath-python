@@ -52,10 +52,10 @@ The Tool Call Output Evaluator validates that tools return the expected outputs.
 
 For each expected tool output:
 1. Find matching tool calls by name in the trace
-2. Compare actual output with expected output
-3. Use strict or JSON similarity comparison based on mode
+2. Compare the outputs, which must be equal
+3. Score the output 1.0 if one of those calls matches, 0.0 otherwise
 
-**Final score**: Average across all expected tool outputs
+**Final score**: The share of expected outputs that match, or 1.0 or 0.0 with `strict`
 
 ## Examples
 
@@ -420,7 +420,7 @@ The evaluator returns a `ToolCallOutputEvaluatorJustification` with:
 ## Limitations
 
 1. **Tool name matching** - Must match exact tool names from trace
-2. **Order matters** - First expected output matches first actual call of that tool
+2. **Order is not checked** - An expected output can match any call of that tool
 3. **No temporal validation** - Doesn't verify when outputs occurred
 4. **Case-sensitive** - Keys and values are case-sensitive
 
