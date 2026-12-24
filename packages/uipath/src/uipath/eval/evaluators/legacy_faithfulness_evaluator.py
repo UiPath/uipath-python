@@ -9,8 +9,14 @@ from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
+from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
+from .attachment_utils import (
+    download_attachment_as_string,
+    extract_attachment_id,
+    is_job_attachment_uri,
+)
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -59,6 +65,16 @@ class LegacyFaithfulnessEvaluator(
             action_id=eval_set_run_id_context.get(),
         )
 
+    def _resolve_target_output(self, output: Any) -> Any:
+        if self.target_output_key and self.target_output_key != "*":
+            try:
+                output = resolve_output_path(output, self.target_output_key)
+            except (KeyError, IndexError, TypeError) as error:
+                raise ValueError("Faithfulness target output key is missing") from error
+        if is_job_attachment_uri(output):
+            return download_attachment_as_string(extract_attachment_id(output))
+        return output
+
     @track_evaluation_metrics
     async def evaluate(
         self,
@@ -79,11 +95,7 @@ class LegacyFaithfulnessEvaluator(
             self._initialize_llm()
 
         # Faithfulness grades the generated claims against retrieved context.
-        actual = workload_execution.workload_output
-        if self.target_output_key != "*":
-            if not isinstance(actual, dict) or self.target_output_key not in actual:
-                raise ValueError("Faithfulness target output key is missing")
-            actual = actual[self.target_output_key]
+        actual = self._resolve_target_output(workload_execution.workload_output)
         workload_output = "" if actual is None else self._serialize_content(actual)
         if not workload_output or not workload_output.strip():
             return NumericEvaluationResult(
