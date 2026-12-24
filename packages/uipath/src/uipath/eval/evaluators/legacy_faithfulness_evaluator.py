@@ -9,6 +9,7 @@ from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
+from .._helpers.helpers import is_empty_value
 from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
@@ -66,14 +67,31 @@ class LegacyFaithfulnessEvaluator(
         )
 
     def _resolve_target_output(self, output: Any) -> Any:
-        if self.target_output_key and self.target_output_key != "*":
+        key = self.target_output_key
+        if isinstance(output, dict) and key in output:
+            # Line by line wraps each line under the whole key, dots included.
+            output = output[key]
+        elif key and key != "*":
             try:
-                output = resolve_output_path(output, self.target_output_key)
+                output = resolve_output_path(output, key)
             except (KeyError, IndexError, TypeError) as error:
                 raise ValueError("Faithfulness target output key is missing") from error
         if is_job_attachment_uri(output):
             return download_attachment_as_string(extract_attachment_id(output))
         return output
+
+    def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
+        return self._resolve_target_output(workload_execution.workload_output)
+
+    @track_evaluation_metrics
+    async def _evaluate_line_by_line(
+        self,
+        workload_execution: WorkloadExecution,
+        evaluation_criteria: LegacyEvaluationCriteria,
+    ) -> EvaluationResult:
+        return await super()._evaluate_line_by_line(
+            workload_execution, evaluation_criteria
+        )
 
     @track_evaluation_metrics
     async def evaluate(
@@ -95,16 +113,15 @@ class LegacyFaithfulnessEvaluator(
             self._initialize_llm()
 
         # Faithfulness grades the generated claims against retrieved context.
-        actual = self._resolve_target_output(workload_execution.workload_output)
-        workload_output = "" if actual is None else self._serialize_content(actual)
-        if not workload_output or not workload_output.strip():
+        actual = self._get_actual_output(workload_execution)
+        if is_empty_value(actual):
             return NumericEvaluationResult(
                 score=0.0,
                 details="No workload output provided for faithfulness evaluation.",
             )
 
         # Stage 1: Extract verifiable claims from workload output
-        claims = await self._extract_claims(workload_output)
+        claims = await self._extract_claims(self._serialize_content(actual))
 
         if not claims:
             return NumericEvaluationResult(
