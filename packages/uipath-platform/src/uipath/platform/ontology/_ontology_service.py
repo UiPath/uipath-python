@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from email.message import Message
 from json import JSONDecodeError
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, get_args
 from urllib.parse import quote
 
 from httpx import (
@@ -45,6 +45,7 @@ from .ontology import (
     OntologyArtifactIntegrityError,
     OntologyDetails,
     OntologyOperation,
+    OntologyOperationKind,
     OntologyOperationOutcomeUnknownError,
     SkippedArtifact,
     SqlResult,
@@ -103,7 +104,7 @@ _NOT_SENT = (ConnectError, ConnectTimeout, PoolTimeout)
 _TRACED_INVOKE_INPUTS = {
     "ontology_id",
     "operation",
-    "read_only",
+    "kind",
     "folder_key",
     "folder_path",
 }
@@ -661,22 +662,24 @@ class OntologyService(BaseService):
         operation: str,
         params: Optional[Dict[str, Any]] = None,
         *,
-        read_only: bool = False,
+        kind: OntologyOperationKind,
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run one operation with the caller's permissions.
 
         A write is sent again only when the service says that nothing ran, for example
-        because it is busy. Pass ``read_only=True`` only for an operation of kind
-        ``READ``: it is then also retried after a passing failure, but not after a
-        timeout.
+        because it is busy. A read is also retried after a passing failure, but not
+        after a timeout.
+
+        ``kind`` does not stop a write. It is what the caller expects, and it decides
+        only how a failure is handled; the operation does what the ontology defines.
 
         Args:
             ontology_id: The ontology's id, or its name with a folder.
             operation: The operation's name.
             params: Values for the operation's parameters.
-            read_only: Whether the operation is a READ, which is safe to send again.
+            kind: The operation's kind, as ``list_operations`` gives it.
             folder_key: The key of the ontology's folder; needed when addressing by name.
             folder_path: The path of the ontology's folder; exclusive with ``folder_key``.
 
@@ -685,15 +688,16 @@ class OntologyService(BaseService):
             ``row`` for a READ of one, ``rowsAffected`` for a WRITE.
 
         Raises:
+            ValueError: If ``kind`` is neither ``READ`` nor ``WRITE``.
             OntologyOperationOutcomeUnknownError: If a write was sent and it is not
                 known whether it was saved.
             EnrichedException: If the service refused the operation.
         """
         spec = self._invoke_spec(
-            ontology_id, operation, params, folder_key, folder_path
+            ontology_id, operation, params, kind, folder_key, folder_path
         )
-        send = _request_read if read_only else _request_write
-        with _unknown_outcome(operation, read_only):
+        send = _request_read if kind == "READ" else _request_write
+        with _unknown_outcome(operation, kind):
             response = send(
                 self,
                 spec.method,
@@ -721,16 +725,16 @@ class OntologyService(BaseService):
         operation: str,
         params: Optional[Dict[str, Any]] = None,
         *,
-        read_only: bool = False,
+        kind: OntologyOperationKind,
         folder_key: Optional[str] = None,
         folder_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run one operation with the caller's permissions. See :meth:`invoke_operation`."""
         spec = self._invoke_spec(
-            ontology_id, operation, params, folder_key, folder_path
+            ontology_id, operation, params, kind, folder_key, folder_path
         )
-        send = _request_read_async if read_only else _request_write_async
-        with _unknown_outcome(operation, read_only):
+        send = _request_read_async if kind == "READ" else _request_write_async
+        with _unknown_outcome(operation, kind):
             response = await send(
                 self,
                 spec.method,
@@ -831,9 +835,12 @@ class OntologyService(BaseService):
         ontology_id: str,
         operation: str,
         params: Optional[Dict[str, Any]],
+        kind: OntologyOperationKind,
         folder_key: Optional[str],
         folder_path: Optional[str],
     ) -> RequestSpec:
+        if kind not in get_args(OntologyOperationKind):
+            raise ValueError(f"kind must be READ or WRITE, not {kind!r}")
         return RequestSpec(
             method="POST",
             endpoint=Endpoint(
@@ -940,7 +947,7 @@ def _may_have_written(error: Exception) -> bool:
 
 
 @contextmanager
-def _unknown_outcome(operation: str, read_only: bool) -> Iterator[None]:
+def _unknown_outcome(operation: str, kind: OntologyOperationKind) -> Iterator[None]:
     """Report a write whose answer was lost or unreadable as an unknown outcome."""
     try:
         yield
@@ -951,7 +958,7 @@ def _unknown_outcome(operation: str, read_only: bool) -> Iterator[None]:
         JSONDecodeError,
         UnicodeDecodeError,
     ) as e:
-        if read_only or not _may_have_written(e):
+        if kind == "READ" or not _may_have_written(e):
             raise
         reason = (
             f"HTTP {e.status_code}"

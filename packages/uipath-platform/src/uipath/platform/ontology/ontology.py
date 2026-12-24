@@ -145,6 +145,10 @@ class SqlResult(BaseModel):
         return list(self.rows[0].keys()) if self.rows else []
 
 
+#: What an operation does to the data: a ``WRITE`` changes it.
+OntologyOperationKind = Literal["READ", "WRITE"]
+
+
 class OntologyOperation(BaseModel):
     """One operation of an ontology: what it does, and the inputs it takes.
 
@@ -174,7 +178,7 @@ class OntologyOperationItem(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str
-    kind: Annotated[Literal["READ", "WRITE"], BeforeValidator(_upper)]
+    kind: Annotated[OntologyOperationKind, BeforeValidator(_upper)]
 
 
 class DataFabricOntologyItem(BaseModel):
