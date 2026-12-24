@@ -2734,10 +2734,11 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.17.1"
+version = "2.17.2"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },
+    { name = "certifi" },
     { name = "click" },
     { name = "coverage" },
     { name = "graphtty" },
@@ -2800,6 +2801,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "applicationinsights", specifier = ">=0.11.10" },
+    { name = "certifi", specifier = ">=2026.10.19" },
     { name = "click", specifier = ">=8.3.3,<9.0.0" },
     { name = "coverage", specifier = ">=7.8.2" },
     { name = "graphtty", specifier = "==0.1.8" },
@@ -2899,10 +2901,11 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.48"
+version = "0.3.49"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },
+    { name = "certifi" },
     { name = "httpx" },
     { name = "pydantic-function-models" },
     { name = "pyyaml" },
@@ -2915,6 +2918,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.14.2" },
+    { name = "certifi", specifier = ">=2026.10.19" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "pydantic-function-models", specifier = ">=0.1.11" },
     { name = "pyyaml", specifier = ">=6.0" },
