@@ -7,6 +7,7 @@ from typing import Any
 
 
 def serialize_chunk(value: Any) -> str:
+    """Render a chunk as compact JSON with top-level keys sorted."""
     if isinstance(value, dict):
         value = dict(sorted(value.items()))
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -25,6 +26,7 @@ def documents(attributes: Mapping[str, Any]) -> list[Any]:
 
 
 def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
+    """Return the query and chunks of a retrieval span, or None for other spans."""
     if attributes.get("type") == "contextGroundingTool":
         query = attributes.get("query")
         chunks = attributes.get("results")
@@ -44,11 +46,16 @@ def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
 
 
 def relevancies(items: object) -> list[float]:
+    """Collect the finite numeric scores; raise when the judge returned none."""
     scores = []
     if isinstance(items, list):
         for item in items:
             score = item.get("relevancy_score") if isinstance(item, dict) else None
-            if type(score) in (int, float) and math.isfinite(score):
+            if (
+                isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and math.isfinite(score)
+            ):
                 scores.append(float(score))
     if not scores:
         raise ValueError("No valid numeric relevancies in model response")
@@ -56,6 +63,7 @@ def relevancies(items: object) -> list[float]:
 
 
 def call_score(scores: Sequence[float]) -> float:
+    """Average one retrieval call and clamp it to 0-100."""
     if not scores:
         raise ValueError("Cannot score an empty retrieval")
     return min(100.0, max(0.0, sum(scores) / len(scores)))
