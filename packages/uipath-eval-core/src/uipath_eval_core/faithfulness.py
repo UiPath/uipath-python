@@ -7,6 +7,17 @@ from typing import Any
 
 from .precision import documents, serialize_chunk
 
+# uipath-langchain marks A2A and conversational agent calls "toolCall".
+_TOOL_KINDS = ("TOOL", "TOOL_CALL", "toolCall")
+
+
+def _output(attributes: Mapping[str, Any]) -> Any:
+    raw = attributes.get("output.value")
+    try:
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return raw or None
+
 
 def _native_content(item: Any) -> str:
     if isinstance(item, list):
@@ -31,10 +42,8 @@ def sources(
     counts: Counter[str] = Counter()
     for attrs in spans:
         kind = attrs.get("openinference.span.kind")
-        if attrs.get("type") == "toolCall":
-            name = attrs.get("toolName")
-            if not isinstance(name, str) or not name:
-                continue
+        name = attrs.get("toolName")
+        if attrs.get("type") == "toolCall" and isinstance(name, str) and name:
             counts[name] += 1
             label = f"{name} [{counts[name]}]"
             tool_type = str(attrs.get("toolType")).lower()
@@ -50,21 +59,17 @@ def sources(
                 {"source": label, "content": _native_content(item)} for item in items
             )
             continue
+        if kind != "RETRIEVER" and kind not in _TOOL_KINDS:
+            continue
+        value = _output(attrs)
+        if value is None:
+            continue
         if kind == "RETRIEVER":
-            items = documents(attrs)
+            items = documents(attrs) if isinstance(value, dict) else [value]
             label = "Context Grounding"
-        elif kind in ("TOOL", "TOOL_CALL"):
-            raw = attrs.get("output.value")
-            try:
-                value = json.loads(raw) if isinstance(raw, str) else raw
-            except ValueError:
-                continue
-            if value is None:
-                continue
+        else:
             items = [value]
             label = str(attrs.get("tool.name") or kind)
-        else:
-            continue
         for item in items:
             evidence.append(
                 {
