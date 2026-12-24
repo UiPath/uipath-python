@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pysignalr.messages import CompletionMessage
 
+from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
 from uipath._cli._debug import _bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
 from uipath.runtime import (
@@ -141,15 +142,14 @@ async def test_a_completion_for_a_cancelled_send_is_ignored() -> None:
     assert await completion_handlers[0](CompletionMessage(invocation_id="1")) is None
 
 
-async def test_connect_sends_the_token_currently_in_the_environment(
-    monkeypatch: pytest.MonkeyPatch, token_renewal_running: None
+async def test_connect_sends_the_jobs_current_token(
+    job_token_host: FakeJobTokenHost,
 ) -> None:
     from unittest.mock import patch
 
-    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "renewed-token")
     bridge = SignalRDebugBridge(
         hub_url="https://hub.example/signalr/robotdebug",
-        access_token="startup-token",
+        access_token=START_TOKEN,
         headers={"X-Keep": "yes"},
     )
     seen: dict[str, Any] = {}
@@ -178,6 +178,6 @@ async def test_connect_sends_the_token_currently_in_the_environment(
     with patch("pysignalr.client.SignalRClient", FakeSignalRClient):
         await bridge.connect()
 
-    assert seen["headers"]["Authorization"] == "Bearer renewed-token"
+    assert seen["headers"]["Authorization"] == f"Bearer {host_token(1)}"
     assert seen["headers"]["X-Keep"] == "yes"
-    assert bridge.access_token == "startup-token"
+    assert bridge.access_token == START_TOKEN

@@ -8,6 +8,7 @@ import pytest
 from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
+from uipath.platform.constants import ENV_JOB_KEY, HEADER_JOB_KEY
 from uipath.platform.documents import (
     ActionPriority,
     ClassificationResult,
@@ -3373,6 +3374,46 @@ class TestDocumentsService:
         assert response.project_id == project_id
         assert response.tag == "staging"
         assert response.api_version == api_version(service)
+
+    @pytest.mark.parametrize(
+        "job_key", ["job-key-1", None], ids=["in_a_job", "outside_a_job"]
+    )
+    def test_requests_carry_the_job_key_in_a_job(
+        self,
+        httpx_mock: HTTPXMock,
+        service: DocumentsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        ixp_extraction_response: dict[str, Any],
+        job_key: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        # ARRANGE
+        if job_key:
+            monkeypatch.setenv(ENV_JOB_KEY, job_key)
+        else:
+            monkeypatch.delenv(ENV_JOB_KEY, raising=False)
+        project_id = str(uuid4())
+        operation_id = str(uuid4())
+
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/du_/api/framework/projects/{project_id}/{tag_route(service, 'staging')}/document-types/{UUID(int=0)}/extraction/result/{operation_id}?api-version={api_version(service)}",
+            status_code=200,
+            json={"status": "Succeeded", "result": ixp_extraction_response},
+        )
+
+        # ACT
+        service.retrieve_ixp_extraction_result(
+            project_id=project_id,
+            tag="staging",
+            operation_id=operation_id,
+        )
+
+        # ASSERT
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.headers.get(HEADER_JOB_KEY) == job_key
 
     @pytest.mark.parametrize("mode", ["sync", "async"])
     @pytest.mark.asyncio
