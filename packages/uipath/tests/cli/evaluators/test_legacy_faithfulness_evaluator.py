@@ -438,6 +438,39 @@ class TestLegacyFaithfulnessEvaluator:
             )
             claims.assert_awaited_once_with(evaluator._serialize_content(actual))
 
+    @pytest.mark.parametrize(
+        ("key", "expected"),
+        [
+            ("result.answer", "nested"),
+            ("items[1].text", "second"),
+            ("*", {"result": {"answer": "nested"}, "items": [{}, {"text": "second"}]}),
+        ],
+    )
+    def test_target_output_key_is_a_path(
+        self, evaluator_with_mocked_llm, key, expected
+    ) -> None:
+        evaluator_with_mocked_llm.target_output_key = key
+        output = {"result": {"answer": "nested"}, "items": [{}, {"text": "second"}]}
+
+        assert evaluator_with_mocked_llm._resolve_target_output(output) == expected
+
+    @pytest.mark.parametrize("key", ["*", "report.file"])
+    def test_job_attachment_output_is_downloaded(
+        self, evaluator_with_mocked_llm, key
+    ) -> None:
+        attachment_id = "11111111-2222-3333-4444-555555555555"
+        uri = f"urn:uipath:cas:file:orchestrator:{attachment_id}"
+        evaluator_with_mocked_llm.target_output_key = key
+        with patch(
+            "uipath.eval.evaluators.legacy_faithfulness_evaluator.download_attachment_as_string",
+            return_value="file text",
+        ) as download:
+            output = uri if key == "*" else {"report": {"file": uri}}
+            actual = evaluator_with_mocked_llm._resolve_target_output(output)
+
+        assert actual == "file text"
+        download.assert_called_once_with(attachment_id)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("output", [{"other": "unrelated"}, "plain text"])
     async def test_missing_target_output_key_is_an_error(
