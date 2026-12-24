@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
 
 from uipath.eval.evaluators import LegacyFaithfulnessEvaluator
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
@@ -69,6 +70,16 @@ def _make_mock_span(tool_name: str, output_data: dict[str, Any]):
     return MockSpan()
 
 
+def _tool_span(result: str) -> ReadableSpan:
+    return ReadableSpan(
+        name="tool",
+        attributes={
+            "openinference.span.kind": "TOOL",
+            "output.value": json.dumps({"result": result}),
+        },
+    )
+
+
 def _make_retriever_span(query: str, documents: list[str]):
     """Create a mock RETRIEVER span with context grounding data."""
     return _make_mock_span(
@@ -96,6 +107,19 @@ class TestLegacyFaithfulnessEvaluator:
 
         assert len(sources) == 2
         assert all("content" in s and "source" in s for s in sources)
+
+    @pytest.mark.parametrize("kind", ["LLM", "AGENT", "CHAIN", "UNKNOWN"])
+    def test_the_agents_own_answer_is_not_a_source(
+        self, evaluator_with_mocked_llm, kind
+    ) -> None:
+        spans = [
+            _make_mock_span(kind, {"answer": "made up"}),
+            _make_mock_span("TOOL", {"result": "evidence"}),
+        ]
+
+        sources = evaluator_with_mocked_llm._extract_context_sources(spans)
+
+        assert [s["source"] for s in sources] == ["TOOL"]
 
     @pytest.mark.asyncio
     async def test_context_source_extraction_from_retriever(
@@ -455,6 +479,70 @@ class TestLegacyFaithfulnessEvaluator:
         output = {"result": {"answer": "nested"}, "items": [{}, {"text": "second"}]}
 
         assert evaluator_with_mocked_llm._resolve_target_output(output) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output", [{}, {"answer": " "}, ""])
+    async def test_an_empty_output_scores_zero(
+        self, evaluator_with_mocked_llm, output
+    ) -> None:
+        execution = WorkloadExecution(
+            agent_input={},
+            workload_trace=[_tool_span("evidence")],
+            workload_output=output,
+        )
+        result = await evaluator_with_mocked_llm.evaluate(
+            execution,
+            LegacyEvaluationCriteria(expected_output="", expected_agent_behavior=""),
+        )
+        assert result.score == 0.0
+        assert "No workload output" in result.details
+
+    @pytest.mark.asyncio
+    async def test_line_by_line_judges_each_line_of_a_nested_key(
+        self, evaluator_with_mocked_llm
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = "result.answer"
+        execution = WorkloadExecution(
+            agent_input={},
+            workload_trace=[_tool_span("evidence")],
+            workload_output={"result": {"answer": "first\nsecond"}},
+        )
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock, return_value=[]
+        ) as claims:
+            result = await evaluator.validate_and_evaluate_criteria(
+                execution,
+                LegacyEvaluationCriteria(
+                    expected_output="", expected_agent_behavior=""
+                ),
+            )
+
+        assert [call.args[0] for call in claims.await_args_list] == ["first", "second"]
+        assert result.score == 100.0
+
+    @pytest.mark.asyncio
+    async def test_line_by_line_with_a_missing_key_is_an_error(
+        self, evaluator_with_mocked_llm
+    ) -> None:
+        evaluator = evaluator_with_mocked_llm
+        evaluator.line_by_line_evaluation = True
+        evaluator.target_output_key = "answer"
+        with patch.object(
+            evaluator, "_extract_claims", new_callable=AsyncMock
+        ) as claims:
+            result = await evaluator.validate_and_evaluate_criteria(
+                WorkloadExecution(
+                    agent_input={}, workload_trace=[], workload_output={"other": "text"}
+                ),
+                LegacyEvaluationCriteria(
+                    expected_output="", expected_agent_behavior=""
+                ),
+            )
+
+        assert isinstance(result, ErrorEvaluationResult)
+        claims.assert_not_awaited()
 
     @pytest.mark.parametrize("key", ["*", "report.file"])
     def test_job_attachment_output_is_downloaded(
