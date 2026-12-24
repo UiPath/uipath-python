@@ -217,7 +217,7 @@ jobs:
   build-uipath:
     needs: [detect-publishable-packages, wait-for-uipath-platform, wait-for-uipath-eval-core]
     if: |
-      always() &&
+      always() && needs.wait-for-uipath-eval-core.result == 'success' &&
       contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath')
     uses: ./.github/workflows/build-package.yml
     with:
