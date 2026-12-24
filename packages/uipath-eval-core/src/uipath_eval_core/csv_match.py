@@ -36,6 +36,8 @@ def csv_column_match(actual: str, expected: str, target_columns: str) -> bool:
 
 @dataclass(frozen=True)
 class RecordScore:
+    """One aligned record pair; a side is None when its row is missing."""
+
     actual: str | None
     expected: str | None
     match: bool

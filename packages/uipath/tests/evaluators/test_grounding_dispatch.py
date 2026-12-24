@@ -26,9 +26,9 @@ def test_grounding_dispatch(kind: int, judge: type) -> None:
         "updatedAt": "2026-01-01T00:00:00Z",
     }
     evaluator = EvaluatorFactory.create_evaluator(data, agent_model="fixture-model")
+    assert type(evaluator) is judge
     assert isinstance(
         evaluator, (LegacyContextPrecisionEvaluator, LegacyFaithfulnessEvaluator)
     )
-    assert type(evaluator) is judge
     assert evaluator.model == "fixture-model"
     assert data["model"] == "same-as-agent"
