@@ -424,7 +424,9 @@ class TestLegacyFaithfulnessEvaluator:
                 "_extract_context_sources",
                 return_value=[{"content": "context", "source": "Test"}],
             ),
-            patch.object(evaluator, "_extract_claims", new_callable=AsyncMock) as claims,
+            patch.object(
+                evaluator, "_extract_claims", new_callable=AsyncMock
+            ) as claims,
         ):
             claims.return_value = []
             await evaluator.evaluate(
