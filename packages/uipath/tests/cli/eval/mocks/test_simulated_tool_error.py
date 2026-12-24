@@ -12,7 +12,10 @@ from uipath.eval.mocks._mock_runtime import (
     set_execution_context,
 )
 from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
-from uipath.eval.mocks._simulated_error import UiPathSimulatedToolError
+from uipath.eval.mocks._simulated_error import (
+    UiPathSimulatedToolError,
+    UiPathSimulationUserError,
+)
 from uipath.eval.mocks._types import (
     ComponentSimulationConfig,
     MockingContext,
@@ -41,8 +44,9 @@ def simulated_lookup(monkeypatch: pytest.MonkeyPatch):
     clear_execution_context()
 
 
-def _failed(title: str, message: str) -> dict[str, Any]:
-    return {"status": 2, "error": {"title": title, "message": message}}
+def _failed(title: str, message: str, error_type: int = 0) -> dict[str, Any]:
+    error = {"title": title, "message": message, "errorType": error_type}
+    return {"status": 2, "error": error}
 
 
 async def test_a_raise_rule_fails_the_tool_with_its_message(
@@ -62,15 +66,34 @@ async def test_a_raise_rule_fails_the_tool_with_its_message(
     assert raised.value.error_info.category is UiPathErrorCategory.USER
 
 
-async def test_another_failure_keeps_its_message(httpx_mock: HTTPXMock) -> None:
+async def test_a_failure_the_user_can_fix_is_a_user_error(
+    httpx_mock: HTTPXMock,
+) -> None:
     httpx_mock.add_response(
-        status_code=402, json=_failed("LICENSING_QUOTA_EXCEEDED", "No units left")
+        status_code=422, json=_failed("NO_MATCHING_BEHAVIOR", "No behavior matched")
     )
 
-    with pytest.raises(UiPathMockResponseGenerationError, match="No units left") as e:
+    with pytest.raises(UiPathSimulationUserError) as raised:
         await lookup()
 
-    assert not isinstance(e.value, UiPathSimulatedToolError)
+    assert not isinstance(raised.value, UiPathSimulatedToolError)
+    assert isinstance(raised.value, UiPathMockResponseGenerationError)
+    assert str(raised.value) == "No behavior matched"
+    assert raised.value.error_info.title == "Could not simulate 'lookup'"
+    assert raised.value.error_info.category is UiPathErrorCategory.USER
+
+
+async def test_a_system_failure_names_the_tool(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        status_code=500,
+        json=_failed("WORKFLOW_EXECUTION_FAILED", "An internal error", error_type=1),
+    )
+
+    with pytest.raises(UiPathMockResponseGenerationError) as raised:
+        await lookup()
+
+    assert not isinstance(raised.value, UiPathBaseRuntimeError)
+    assert str(raised.value) == "Simulation of 'lookup' failed: An internal error"
 
 
 @pytest.mark.parametrize(
