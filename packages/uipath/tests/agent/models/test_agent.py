@@ -33,6 +33,7 @@ from uipath.agent.models.agent import (
     AgentGuardrailLogAction,
     AgentGuardrailSeverityLevel,
     AgentGuardrailUnknownAction,
+    AgentGuardrailUserConfirmationAction,
     AgentIntegrationToolResourceConfig,
     AgentInternalBatchTransformToolProperties,
     AgentInternalCreateFileToolProperties,
@@ -1684,6 +1685,20 @@ class TestAgentBuilderConfig:
                     {"$actionType": "failAndRetry", "maxFailedAttempts": attempts}
                 )
             )
+
+    @pytest.mark.parametrize("action_type", ["userConfirmation", "UserConfirmation"])
+    def test_user_confirmation_guardrail_action(self, action_type: str):
+        config: AgentDefinition = TypeAdapter(AgentDefinition).validate_python(
+            self._definition_with_guardrail_action({"$actionType": action_type})
+        )
+
+        assert config.guardrails is not None
+        guardrail = config.guardrails[0]
+        assert isinstance(guardrail, AgentCustomGuardrail)
+        assert isinstance(guardrail.action, AgentGuardrailUserConfirmationAction)
+        assert guardrail.action.model_dump(by_alias=True, mode="json") == {
+            "$actionType": "userConfirmation"
+        }
 
     def test_agent_with_unknown_context_retrieval_mode(self):
         """Test that AgentDefinition handles unknown context retrieval modes gracefully"""

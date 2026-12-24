@@ -206,6 +206,7 @@ class AgentGuardrailActionType(str, CaseInsensitiveEnum):
     FAIL_AND_RETRY = "failAndRetry"
     FILTER = "filter"
     LOG = "log"
+    USER_CONFIRMATION = "userConfirmation"
     UNKNOWN = "unknown"  # fallback branch discriminator
 
 
@@ -1583,6 +1584,20 @@ class AgentGuardrailEscalateAction(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
 
+class AgentGuardrailUserConfirmationAction(BaseModel):
+    """Agent guardrail user confirmation action model.
+
+    A blocked tool input waits for the user to confirm or reject the call in the chat.
+    """
+
+    action_type: Literal[AgentGuardrailActionType.USER_CONFIRMATION] = Field(
+        alias="$actionType",
+        default=AgentGuardrailActionType.USER_CONFIRMATION,
+        frozen=True,
+    )
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+
 class AgentGuardrailUnknownAction(BaseModel):
     """Fallback for unknown guardrail actions."""
 
@@ -1601,6 +1616,7 @@ GuardrailAction = Annotated[
         AgentGuardrailFilterAction,
         AgentGuardrailLogAction,
         AgentGuardrailEscalateAction,
+        AgentGuardrailUserConfirmationAction,
         AgentGuardrailUnknownAction,  # when parent sets $actionType="unknown"
     ],
     Field(discriminator="action_type"),
