@@ -7,6 +7,7 @@ import tomllib
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Literal, Optional, Tuple
+from urllib.parse import urlsplit
 
 import anyio
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -411,6 +412,53 @@ def read_toml_project(file_path: str) -> dict[str, Any]:
     }
 
 
+class UvConfigCredentialsError(ValueError):
+    """Raised when a uv.toml about to be packaged carries credentials in a URL."""
+
+
+def _urls_with_credentials(value: object, redacted: list[str]) -> None:
+    """Collect every URL in a parsed TOML value that embeds a username or password."""
+    if isinstance(value, dict):
+        for item in value.values():
+            _urls_with_credentials(item, redacted)
+    elif isinstance(value, list):
+        for item in value:
+            _urls_with_credentials(item, redacted)
+    elif isinstance(value, str) and "://" in value:
+        parts = urlsplit(value)
+        if parts.username or parts.password:
+            host = parts.hostname or ""
+            redacted.append(f"{parts.scheme}://***@{host}{parts.path}")
+
+
+def reject_credentials_in_uv_config(path: str) -> None:
+    """Refuse to package a uv.toml that would ship credentials.
+
+    uv accepts index and find-links URLs with inline userinfo, and a package
+    is downloadable by everyone who can see it in Orchestrator. uv reads the
+    same credentials from the keyring or from UV_INDEX_<NAME>_USERNAME and
+    UV_INDEX_<NAME>_PASSWORD, which stay on the machine that runs it.
+
+    Args:
+        path: The uv.toml about to be packaged
+
+    Raises:
+        UvConfigCredentialsError: If any URL in the file carries a username or password
+    """
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    redacted: list[str] = []
+    _urls_with_credentials(data, redacted)
+    if redacted:
+        raise UvConfigCredentialsError(
+            "uv.toml carries credentials in "
+            + ", ".join(redacted)
+            + " and would ship them inside the package. Move them to the keyring or "
+            "to UV_INDEX_<NAME>_USERNAME / UV_INDEX_<NAME>_PASSWORD, or exclude the "
+            "file with packOptions.filesExcluded."
+        )
+
+
 def files_to_include(
     pack_options: Optional[PackOptions],
     directory: str,
@@ -438,7 +486,10 @@ def files_to_include(
     if directories_to_ignore is None:
         directories_to_ignore = []
     if include_uv_lock:
-        files_included += ["uv.lock"]
+        # uv.toml shapes the lock (resolution mode, exclude-newer, indexes) and
+        # the robot validates uv.lock against it on `uv sync --locked`, so the
+        # two travel together. A project without the file is unaffected.
+        files_included += ["uv.lock", "uv.toml"]
     if pack_options is not None:
         if pack_options.file_extensions_included:
             file_extensions_included.extend(pack_options.file_extensions_included)
@@ -547,6 +598,10 @@ def files_to_include(
                         is_binary=is_binary_file(file_extension),
                     )
                 )
+    for packaged in extra_files:
+        if packaged.relative_path.replace("\\", "/") == "uv.toml":
+            reject_credentials_in_uv_config(packaged.file_path)
+
     return extra_files, skipped_files
 
 

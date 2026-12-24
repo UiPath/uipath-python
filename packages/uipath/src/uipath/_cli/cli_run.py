@@ -339,6 +339,9 @@ def run(  # NOSONAR: one parameter per click option
                                     runtime = UiPathMockRuntime(
                                         delegate=base_runtime,
                                         mocking_context=mocking_context,
+                                        # The same after a resume, so a rule with
+                                        # several answers continues in order.
+                                        execution_id=ctx.job_id,
                                     )
 
                             if ctx.job_id:

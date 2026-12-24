@@ -284,6 +284,7 @@ def debug(
                                         delegate_runtime = UiPathMockRuntime(
                                             delegate=debug_runtime,
                                             mocking_context=mocking_context,
+                                            execution_id=ctx.job_id,
                                         )
                                 else:
                                     mocking_context = load_simulation_config(
@@ -293,6 +294,7 @@ def debug(
                                     delegate_runtime = UiPathMockRuntime(
                                         delegate=debug_runtime,
                                         mocking_context=mocking_context,
+                                        execution_id=ctx.job_id,
                                     )
 
                                 ctx.result = await delegate_runtime.execute(
