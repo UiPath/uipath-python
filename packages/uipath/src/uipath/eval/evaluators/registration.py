@@ -65,16 +65,20 @@ def find_base_evaluator_class(file_path: Path) -> str | None:
 
 def load_evaluator_class(file_path: Path, class_name: str) -> Any | None:
     """Dynamically load the evaluator class from the file."""
+    module_name = "custom_evaluator"
     try:
         parent_dir = str(file_path.parent)
         if parent_dir not in sys.path:
             sys.path.insert(0, parent_dir)
 
-        spec = importlib.util.spec_from_file_location("custom_evaluator", file_path)
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
         if spec is None or spec.loader is None:
             return None
 
         module = importlib.util.module_from_spec(spec)
+        # Pydantic resolves generic models through sys.modules while the
+        # module executes, so it must be registered first.
+        sys.modules[module_name] = module
         spec.loader.exec_module(module)
 
         if hasattr(module, class_name):
@@ -82,9 +86,10 @@ def load_evaluator_class(file_path: Path, class_name: str) -> Any | None:
 
         return None
     except Exception as e:
-        logger.error(f"Error loading class: {e}")
+        logger.error(f"Error loading class: {type(e).__name__}: {e}")
         return None
     finally:
+        sys.modules.pop(module_name, None)
         # Remove from sys.path
         if parent_dir in sys.path:
             sys.path.remove(parent_dir)
