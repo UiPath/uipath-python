@@ -52,6 +52,8 @@ class CASErrorId:
     INCOMPLETE_RESPONSE = "AGENT_RESPONSE_IS_INCOMPLETE"
     MAX_STEPS_REACHED = "AGENT_MAXIMUM_SEQUENTIAL_STEPS_REACHED"
     INVALID_INPUT = "AGENT_INVALID_INPUT"
+    GUARDRAIL_VIOLATION = "AGENT_GUARDRAIL_VIOLATION"
+    GUARDRAIL_ERROR = "AGENT_GUARDRAIL_ERROR"
     DEFAULT_ERROR = "AGENT_RUNTIME_ERROR"
 
 
@@ -60,6 +62,8 @@ _CAS_ERROR_MESSAGES: dict[str, str] = {
     CASErrorId.LICENSING: "Your action could not be completed. You've used all your units for this period. Please contact your administrator to add more units or wait until your allowance replenishes, then try again.",
     CASErrorId.INCOMPLETE_RESPONSE: "Could not obtain a full response from the model through streamed completion call.",
     CASErrorId.MAX_STEPS_REACHED: "Maximum number of sequential steps reached. You may send a new message to tell the agent to continue.",
+    CASErrorId.GUARDRAIL_VIOLATION: "This request was blocked by a guardrail.",
+    CASErrorId.GUARDRAIL_ERROR: "A guardrail could not be checked. Try again.",
     CASErrorId.DEFAULT_ERROR: "An unexpected error has occurred.",
 }
 
@@ -109,6 +113,32 @@ def _resolve_cas_error(error: Exception) -> tuple[str, str]:
     cas_error_id = _CAS_ERROR_ID_MAP.get(suffix, CASErrorId.DEFAULT_ERROR)
     cas_message = _CAS_ERROR_MESSAGES.get(cas_error_id) or error_message
     return cas_error_id, cas_message
+
+
+def _exchange_outcome(error: Exception) -> str | None:
+    """What a runtime that blocked on a guardrail wants done with the exchange."""
+    outcome = getattr(error, "exchange_outcome", None)
+    return outcome if outcome in ("reverted", "kept") else None
+
+
+def _resolve_guardrail_error(error: Exception) -> tuple[str, str]:
+    """Map a guardrail block to a CAS error ID and a fixed message.
+
+    The error's own text is never used: it can hold the guardrail's reason,
+    which quotes the content it detected. ``exchange_block_detail`` is the
+    runtime's own word for the kind of content, such as "PII (email)".
+    """
+    error_code, _ = _extract_error_info(error)
+    if error_code.rsplit(".", 1)[-1] == "TERMINATION_GUARDRAIL_ERROR":
+        cas_error_id = CASErrorId.GUARDRAIL_ERROR
+        return cas_error_id, _CAS_ERROR_MESSAGES[cas_error_id]
+
+    cas_error_id = CASErrorId.GUARDRAIL_VIOLATION
+    message = _CAS_ERROR_MESSAGES[cas_error_id]
+    detail = getattr(error, "exchange_block_detail", None)
+    if isinstance(detail, str) and detail:
+        message = f"{message.rstrip('.')}: {detail}."
+    return cas_error_id, message
 
 
 class SocketIOChatBridge:
@@ -395,13 +425,28 @@ class SocketIOChatBridge:
         CAS-specific error IDs and messages matching the Temporal backend
         for frontend consistency.
 
+        An error with an ``exchange_outcome`` attribute is a guardrail block.
+        When this bridge owns the exchange end, ``"reverted"`` asks CAS to
+        delete the exchange and ``"kept"`` ends it normally instead.
+
         Args:
             error: The exception that caused the error.
         """
+        outcome = _exchange_outcome(error)
+        if outcome == "kept" and self.end_exchange:
+            await self.emit_exchange_end_event()
+            return
+
         client = self._require_client()
 
         # Extract and map error to CAS-specific error ID and message.
-        cas_error_id, cas_message = _resolve_cas_error(error)
+        details = None
+        if outcome is None:
+            cas_error_id, cas_message = _resolve_cas_error(error)
+        else:
+            cas_error_id, cas_message = _resolve_guardrail_error(error)
+            if outcome == "reverted" and self.end_exchange:
+                details = {"revertExchange": True}
 
         try:
             exchange_error_event = UiPathConversationEvent(
@@ -412,6 +457,7 @@ class SocketIOChatBridge:
                         error_id=cas_error_id,
                         start=UiPathConversationErrorStartEvent(
                             message=cas_message,
+                            details=details,
                         ),
                     ),
                 ),
