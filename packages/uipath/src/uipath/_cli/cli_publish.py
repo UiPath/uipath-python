@@ -7,6 +7,7 @@ import httpx
 
 from .._utils._ssl_context import get_httpx_client_kwargs
 from ._telemetry import track_command
+from ._utils._auth_header import bearer_header
 from ._utils._common import get_env_vars
 from ._utils._console import ConsoleLogger
 from ._utils._folders import get_personal_workspace_info_async
@@ -123,11 +124,10 @@ def find_feed_by_folder_name(
 def publish(feed, folder):
     """Publish the package."""
     [base_url, token] = get_env_vars()
-    headers = {"Authorization": f"Bearer {token}"}
     # If folder is provided directly, look it up
     if folder:
         with console.spinner("Fetching available package feeds..."):
-            available_feeds = get_available_feeds(base_url, headers)
+            available_feeds = get_available_feeds(base_url, bearer_header(token))
 
         matching_feed = find_feed_by_folder_name(folder, available_feeds)
 
@@ -139,7 +139,7 @@ def publish(feed, folder):
             console.error(f"Folder '{folder}' not found.")
     elif feed is None:
         with console.spinner("Fetching available package feeds..."):
-            available_feeds = get_available_feeds(base_url, headers)
+            available_feeds = get_available_feeds(base_url, bearer_header(token))
         console.display_options(
             [feed[0] for feed in available_feeds], "Select package feed:"
         )
@@ -191,7 +191,7 @@ def publish(feed, folder):
                 files = {
                     "file": (package_to_publish_path, f, "application/octet-stream")
                 }
-                response = client.post(url, headers=headers, files=files)
+                response = client.post(url, headers=bearer_header(token), files=files)
 
                 if response.status_code == 200:
                     console.success("Package published successfully!")

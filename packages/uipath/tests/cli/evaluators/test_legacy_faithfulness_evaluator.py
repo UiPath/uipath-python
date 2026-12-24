@@ -13,6 +13,7 @@ import pytest
 from uipath.eval.evaluators import LegacyFaithfulnessEvaluator
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
     WorkloadExecution,
@@ -424,7 +425,9 @@ class TestLegacyFaithfulnessEvaluator:
                 "_extract_context_sources",
                 return_value=[{"content": "context", "source": "Test"}],
             ),
-            patch.object(evaluator, "_extract_claims", new_callable=AsyncMock) as claims,
+            patch.object(
+                evaluator, "_extract_claims", new_callable=AsyncMock
+            ) as claims,
         ):
             claims.return_value = []
             await evaluator.evaluate(
@@ -434,6 +437,24 @@ class TestLegacyFaithfulnessEvaluator:
                 ),
             )
             claims.assert_awaited_once_with(evaluator._serialize_content(actual))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output", [{"other": "unrelated"}, "plain text"])
+    async def test_missing_target_output_key_is_an_error(
+        self, evaluator_with_mocked_llm, output
+    ) -> None:
+        evaluator_with_mocked_llm.target_output_key = "answer"
+        execution = WorkloadExecution(
+            agent_input={}, workload_trace=[], workload_output=output
+        )
+        result = await evaluator_with_mocked_llm.evaluate(
+            execution,
+            LegacyEvaluationCriteria(
+                expected_output="Reference", expected_agent_behavior=""
+            ),
+        )
+        assert isinstance(result, ErrorEvaluationResult)
+        assert "target output key is missing" in str(result.details)
 
     @pytest.mark.asyncio
     async def test_full_evaluation_with_no_verifiable_claims(
