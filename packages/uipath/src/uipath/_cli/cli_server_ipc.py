@@ -1,6 +1,8 @@
 import asyncio
 from typing import Any
 
+from uipath.platform.constants import ENV_JOB_KEY
+
 from ._server_contract import (
     Capability,
     IPythonRuntimeServer,
@@ -77,10 +79,11 @@ class PythonRuntimeService(IPythonRuntimeServer):
             f"Running job {_run_id(request.jobKey, request.resumeVersion)}: {command_name} {args}"
         )
 
+        environment = request.environmentVariables
         on_run_start: "Any" = None
         on_run_end: "Any" = None
         installed: "list[Any]" = []
-        token_refreshers: "list[Any]" = []
+        uninstall_access_token: "list[Any]" = []
         stream_output = request.streamOutputOverIpc
         client = message.client if message is not None else None
         if stream_output or client is not None:
@@ -88,6 +91,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
             from ._job_api import (
                 IPythonJobApi,
                 clear_runtime_sinks,
+                install_access_token_requests,
                 install_runtime_sinks,
                 is_wire_job_key,
             )
@@ -102,7 +106,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
 
             if problem is not None and stream_output:
                 return _job_result(1, f"streamOutputOverIpc {problem}")
-            # Token renewal rides along; a host that cannot renew ends it.
+            # Access token requests ride along.
             if client is not None and problem is None:
                 # get_callback only wraps the connection, so this cannot tell us whether the peer
                 # actually hosts the contract; a peer that doesn't shows up as a failing send.
@@ -111,6 +115,9 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 loop = asyncio.get_running_loop()
                 job_key = request.jobKey
                 resume_version = request.resumeVersion
+                # Code in the job tells its job from the next by this variable.
+                given = environment if isinstance(environment, dict) else {}
+                environment = {**given, ENV_JOB_KEY: given.get(ENV_JOB_KEY) or job_key}
 
                 def _install() -> None:
                     if stream_output:
@@ -120,10 +127,8 @@ class PythonRuntimeService(IPythonRuntimeServer):
                             )
                         )
                     # The job's environment is applied by now; jobs run one at a time.
-                    from ._job_token import install_job_token_refresher
-
-                    token_refreshers.append(
-                        install_job_token_refresher(
+                    uninstall_access_token.append(
+                        install_access_token_requests(
                             job_key, resume_version, callback, loop
                         )
                     )
@@ -131,8 +136,8 @@ class PythonRuntimeService(IPythonRuntimeServer):
                 def _uninstall() -> None:
                     if stream_output:
                         clear_runtime_sinks()
-                    for refresher in token_refreshers:
-                        refresher.stop()
+                    for uninstall in uninstall_access_token:
+                        uninstall()
 
                 on_run_start = _install
                 on_run_end = _uninstall
@@ -140,7 +145,7 @@ class PythonRuntimeService(IPythonRuntimeServer):
         result = await _run_command_isolated(
             cmd,
             args,
-            request.environmentVariables,
+            environment,
             request.workingDirectory,
             on_run_start=on_run_start,
             on_run_end=on_run_end,
