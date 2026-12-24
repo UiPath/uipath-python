@@ -13,6 +13,7 @@ from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
+from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
     LLMResponse,
@@ -24,6 +25,7 @@ from ..models.llm_judge_types import (
     LLMJudgePromptTemplates,
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
+from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,
@@ -164,8 +166,10 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         llm_response = await self._get_llm_response(evaluation_prompt)
         validated_justification = self.validate_justification(
             {
-                "expected": str(self._get_expected_output(evaluation_criteria)),
-                "actual": str(self._get_actual_output(workload_execution)),
+                "expected": to_json_value(
+                    self._get_expected_output(evaluation_criteria)
+                ),
+                "actual": to_json_value(self._get_actual_output(workload_execution)),
                 "justification": llm_response.justification,
             }
         )
@@ -301,6 +305,28 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
             f"📤 Full request body:\n{json.dumps(request_body_for_log, indent=2)}"
         )
 
+        for attempt in range(1, MAX_JUDGE_ATTEMPTS + 1):
+            response = await self._call_llm(request_data, model)
+            try:
+                return self._extract_tool_call_response(response, model)
+            except UiPathEvaluationError as e:
+                if attempt == MAX_JUDGE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    f"Judge answer from {model} was unusable ({e.error_info.code}), "
+                    f"asking again ({attempt} of {MAX_JUDGE_ATTEMPTS} calls used)"
+                )
+                if attempt == 1:
+                    request_data["messages"] = [
+                        *request_data["messages"],
+                        {"role": "user", "content": RETRY_INSTRUCTION},
+                    ]
+
+        raise AssertionError("unreachable")
+
+    async def _call_llm(self, request_data: dict[str, Any], model: str) -> Any:
+        """Send one judge request and return the raw response."""
+        assert self.llm_service is not None
         try:
             response = await self.llm_service(**request_data)
         except Exception as e:
@@ -353,8 +379,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         logger.info(f"✅ LLM response received successfully from {model}")
         logger.debug(f"Response: {response}")
 
-        # Extract structured output from tool call
-        return self._extract_tool_call_response(response, model)
+        return response
 
     def _extract_tool_call_response(self, response: Any, model: str) -> LLMResponse:
         """Extract the evaluation response from the tool call.
@@ -401,7 +426,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
 
             # Extract the tool call arguments
             tool_call = message.tool_calls[0]
-            arguments = tool_call.arguments
+            arguments = recover_score(tool_call.arguments)
 
             logger.debug(f"Tool call arguments: {arguments}")
 

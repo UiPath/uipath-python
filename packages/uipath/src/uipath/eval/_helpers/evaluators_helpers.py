@@ -461,7 +461,7 @@ def tool_calls_args_score(
         actual_tool_calls: List of actual tool calls with their arguments.
         expected_tool_calls: List of expected tool calls with their arguments.
         strict: If True, the function will return 0 if not all expected tool calls are matched.
-        subset: If True, the function will check if the expected args are a subset of the actual args.
+        subset: If True, extra actual args are allowed. If False, the args must match exactly.
         justification_key: Key to use for the justification in the returned dict.
 
     Returns:
@@ -501,25 +501,13 @@ def tool_calls_args_score(
                 tool_key = f"{call.name}_{tool_counters[call.name]}"
                 tool_counters[call.name] += 1
 
-                # Check arguments based on mode
                 if subset:
-                    # Subset mode: safely check if all expected args exist and match
-                    # Capture 'call' as a default argument to bind the loop variable
-                    args_check = (  # noqa: E731
-                        lambda k, v, call=call: k in call.args and call.args[k] == v
+                    args_match = all(
+                        key in call.args and call.args[key] == value
+                        for key, value in expected_tool_call.args.items()
                     )
                 else:
-                    # Exact mode: direct access (may raise KeyError)
-                    # Capture 'call' as a default argument to bind the loop variable
-                    args_check = lambda k, v, call=call: call.args[k] == v  # noqa: E731
-
-                try:
-                    args_match = all(
-                        args_check(k, v) for k, v in expected_tool_call.args.items()
-                    )
-                except KeyError:
-                    # Only possible in exact mode when key is missing
-                    args_match = False
+                    args_match = call.args == expected_tool_call.args
 
                 justifications[justification_key][tool_key] = (
                     f"Actual: {call.args}, Expected: {expected_tool_call.args}, Score: {float(args_match)}"
@@ -582,6 +570,7 @@ def tool_calls_output_score(
 
     for expected_tool_call_output in expected_tool_calls_outputs:
         matched = False
+        mismatches: dict[str, str] = {}
 
         # Look through ALL actual tool calls to find a match
         for idx, actual_tool_call_output in enumerate(actual_tool_calls_outputs):
@@ -605,24 +594,16 @@ def tool_calls_output_score(
                     visited.add(idx)
                     matched = True
                     break
-                elif strict:
-                    # In strict mode, any mismatch returns 0 immediately
-                    return 0.0, {
-                        "expected": str(expected_tool_calls_outputs),
-                        "actual": str(actual_tool_calls_outputs),
-                        justification_key: {
-                            tool_key: justifications[justification_key][tool_key]
-                        },
-                    }
-                # In non-strict mode with mismatch, continue looking for perfect match
-                # DON'T add to visited, DON'T break
+                mismatches[tool_key] = justifications[justification_key][tool_key]
+                # Keep looking: a later call of the same tool can still match.
 
         # If no match found and we're in strict mode, return 0
         if not matched and strict:
             return 0.0, {
                 "expected": str(expected_tool_calls_outputs),
                 "actual": str(actual_tool_calls_outputs),
-                justification_key: {
+                justification_key: mismatches
+                or {
                     "_result": f"No matching actual tool call found for expected {expected_tool_call_output.name}"
                 },
             }
@@ -634,14 +615,34 @@ def tool_calls_output_score(
     ), justifications
 
 
-def trace_to_str(workload_trace: Sequence[ReadableSpan]) -> str:
+def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
+    """Render a workload's own output for the run-history string."""
+    if isinstance(workload_output, str):
+        return workload_output
+    try:
+        return json.dumps(workload_output, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(workload_output)
+
+
+def trace_to_str(
+    workload_trace: Sequence[ReadableSpan],
+    workload_output: dict[str, Any] | str | None = None,
+) -> str:
     """Convert OTEL spans to a platform-style workload run history string.
 
     Creates a similar structure to LangChain message processing but using OTEL spans.
-    Only processes tool spans (spans with 'tool.name' attribute).
+    Tool spans (spans with 'tool.name' attribute) are rendered as the trajectory;
+    the workload's own output is appended as a final "Agent Output" block.
+
+    LLM spans are deliberately not rendered — they carry the full system prompt
+    and would swamp the judge's context. `workload_output` is the workload's
+    answer, so it is passed in rather than recovered from the trace.
 
     Args:
         workload_trace: List of ReadableSpan objects from the workload execution
+        workload_output: The workload's own output. Omit it to render the tool
+            calls alone.
 
     Returns:
         String representation of the workload run history in platform format
@@ -704,5 +705,10 @@ def trace_to_str(workload_trace: Sequence[ReadableSpan]) -> str:
             )
             platform_history.append(f"{tool_result}")
             platform_history.append("")
+
+    if workload_output is not None:
+        platform_history.append("Agent Output:")
+        platform_history.append(_format_workload_output(workload_output))
+        platform_history.append("")
 
     return "\n".join(platform_history)

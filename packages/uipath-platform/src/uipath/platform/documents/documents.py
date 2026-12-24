@@ -280,7 +280,30 @@ class ClassificationResponse(BaseModel):
     )
 
 
-class StartOperationResponse(BaseModel):
+class _DocumentResponseBase(BaseModel):
+    """The root of the responses about one document: its ID and their alias configuration.
+
+    The start and the model-family bases both derive from it, so a response that
+    is both, like `StartModelExtractionResponse`, gets one configuration and one
+    `document_id`.
+    """
+
+    model_config = ConfigDict(
+        serialize_by_alias=True,
+        validate_by_alias=True,
+        validate_by_name=True,
+    )
+
+    document_id: str = Field(alias="documentId")
+
+
+class _StartOperationBase(_DocumentResponseBase):
+    """The fields that every started operation has, whatever addresses its model."""
+
+    operation_id: str = Field(alias="operationId")
+
+
+class StartOperationResponse(_StartOperationBase):
     """A model representing the response from starting an operation.
 
     Attributes:
@@ -291,14 +314,6 @@ class StartOperationResponse(BaseModel):
         api_version (str): The DU Framework API version that started the operation, `1.1` or `2.0`.
     """
 
-    model_config = ConfigDict(
-        serialize_by_alias=True,
-        validate_by_alias=True,
-        validate_by_name=True,
-    )
-
-    operation_id: str = Field(alias="operationId")
-    document_id: str = Field(alias="documentId")
     project_id: str = Field(alias="projectId")
     tag: str | None = Field(default=None)
     api_version: DocumentsApiVersion = Field(alias="apiVersion", default="1.1")
@@ -306,6 +321,69 @@ class StartOperationResponse(BaseModel):
 
 class StartExtractionResponse(StartOperationResponse):
     """A model representing the response from starting an extraction operation."""
+
+
+class ModelDocumentResponse(_DocumentResponseBase):
+    """The base of the responses about a document processed with a model deployed to a folder.
+
+    Each one identifies the document, the model and the folder, which is all
+    `DocumentsServiceV2.retrieve_model_digitization_result` needs.
+
+    Attributes:
+        document_id (str): The ID of the digitized document.
+        model_name (str): The name of the model deployed to the folder.
+        folder_key (str): The key of the folder the model is deployed to.
+    """
+
+    model_name: str = Field(alias="modelName")
+    folder_key: str = Field(alias="folderKey")
+
+
+class StartModelExtractionResponse(_StartOperationBase, ModelDocumentResponse):
+    """A model representing the response from starting an extraction with a model deployed to a folder.
+
+    Pass it to `DocumentsServiceV2.retrieve_model_extraction_result` to read the result.
+    It isn't a `StartOperationResponse`: a model deployed to a folder has no project or tag.
+
+    Attributes:
+        operation_id (str): The ID of the extraction operation, used to poll for results.
+        document_id (str): The ID of the digitized document.
+        model_name (str): The name of the model deployed to the folder.
+        folder_key (str): The key of the folder the model is deployed to.
+    """
+
+
+class ModelExtractionResponse(ModelDocumentResponse):
+    """A model representing the result of an extraction with a model deployed to a folder.
+
+    Unlike project extraction results, it has no data projection: DU Framework
+    doesn't return one for models deployed to a folder.
+
+    Attributes:
+        extraction_result (ExtractionResult): The result of the extraction process.
+        document_id (str): The ID of the digitized document.
+        model_name (str): The name of the model deployed to the folder.
+        folder_key (str): The key of the folder the model is deployed to.
+    """
+
+    extraction_result: ExtractionResult = Field(alias="extractionResult")
+
+
+class ModelDigitizationResponse(ModelDocumentResponse):
+    """A model representing the text DU read from a document digitized for a model deployed to a folder.
+
+    It doesn't include the document object model (the pages, words and their positions).
+
+    Attributes:
+        document_text (str): The text of the document, in reading order.
+        document_markdown (str, optional): The document rendered as Markdown. Only present when the document was digitized with a layout engine.
+        document_id (str): The ID of the digitized document.
+        model_name (str): The name of the model deployed to the folder.
+        folder_key (str): The key of the folder the model is deployed to.
+    """
+
+    document_text: str = Field(alias="documentText")
+    document_markdown: Optional[str] = Field(default=None, alias="documentMarkdown")
 
 
 class StartExtractionValidationResponse(StartOperationResponse):

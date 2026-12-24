@@ -70,7 +70,7 @@ class UiPath:
         scope: Optional[str] = None,
         debug: bool = False,
     ) -> None:
-        # A secret read from the environment is re-read on every request.
+        # A secret read from the environment follows the job's token on every request.
         secret_from_environment = False
         try:
             if _has_valid_client_credentials(
@@ -147,7 +147,9 @@ class UiPath:
 
     @property
     def documents_v2(self) -> DocumentsServiceV2:
-        return DocumentsServiceV2(self._config, self._execution_context)
+        return DocumentsServiceV2(
+            self._config, self._execution_context, folders_service=self.folders
+        )
 
     @property
     def queues(self) -> QueuesService:

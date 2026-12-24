@@ -2,6 +2,7 @@
 
 from pydantic import Field, model_validator
 
+from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -9,6 +10,7 @@ from ..models import (
     WorkloadExecution,
 )
 from ._aggregator_specs import AggregatorSpec
+from ._number_text import number_equals_text
 from .base_evaluator import BaseEvaluatorJustification
 from .output_evaluator import (
     OutputEvaluationCriteria,
@@ -94,8 +96,9 @@ class ExactMatchEvaluator(
     """Evaluator that performs exact structural matching between expected and actual outputs.
 
     This evaluator returns True if the actual output exactly matches the expected output
-    after canonical JSON normalization, and False otherwise. Numbers are normalized
-    to floats for consistent comparison.
+    after canonical JSON normalization, and False otherwise. Numbers are compared by
+    value, so 10 and 10.0 match. When the output itself is a single value, a number also
+    matches its text, such as "10"; inside an object or a list it does not.
     """
 
     @classmethod
@@ -129,7 +132,11 @@ class ExactMatchEvaluator(
             if not self.evaluator_config.case_sensitive:
                 actual_str = actual_str.lower()
                 expected_str = expected_str.lower()
-            is_exact_match = actual_str == expected_str
+            is_exact_match = (
+                actual_str == expected_str
+                or number_equals_text(actual_output, expected_output)
+                or number_equals_text(expected_output, actual_output)
+            )
         else:
             is_exact_match = actual_output == expected_output
 
@@ -138,8 +145,8 @@ class ExactMatchEvaluator(
 
         validated_justification = self.validate_justification(
             {
-                "expected": str(expected_output),
-                "actual": str(actual_output),
+                "expected": to_json_value(expected_output),
+                "actual": to_json_value(actual_output),
             }
         )
         return NumericEvaluationResult(

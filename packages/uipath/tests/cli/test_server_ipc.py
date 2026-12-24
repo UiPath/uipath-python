@@ -17,7 +17,8 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Awaitable, Callable, cast
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 import click
 import pytest
@@ -31,6 +32,7 @@ from uipath_ipc import (
 
 from uipath._cli import _server_core
 from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._server_contract import runtime_version
 from uipath._cli.cli_server import (
     IPythonRuntimeServer,
     PythonRuntimeService,
@@ -85,6 +87,19 @@ async def _with_proxy(pipe_name: str, fn: Callable[[Any], Awaitable[Any]]) -> An
         return await fn(proxy)
     finally:
         await client.aclose()
+
+
+async def _wait_until_entered(
+    entered: threading.Event, job: "asyncio.Task[Any]", timeout: float = 30.0
+) -> None:
+    """Wait for a job's command to start; fail if the job ends first or time runs out."""
+    deadline = time.monotonic() + timeout
+    while not entered.is_set():
+        if job.done():
+            pytest.fail(f"the job ended before its command started: {job.result()!r}")
+        if time.monotonic() > deadline:
+            pytest.fail(f"the command did not start within {timeout}s")
+        await asyncio.sleep(0.01)
 
 
 def _wait_until_ready(pipe_name: str, timeout: float = 10.0) -> None:
@@ -162,6 +177,7 @@ class TestIpcServer:
 
         assert result.exitCode == 0
         assert result.error is None
+        assert result.reason == "completed"
         assert os.path.exists(output_file)
         with open(output_file, "r") as f:
             assert "Hello" in f.read()
@@ -205,6 +221,227 @@ class TestIpcServer:
             )
         )
         assert result is True
+
+    @pytest.fixture
+    def quick_command(self, monkeypatch: pytest.MonkeyPatch) -> str:
+        @click.command()
+        def quick() -> None:
+            pass
+
+        monkeypatch.setitem(_server_core.COMMANDS, "quick", quick)
+        return "quick"
+
+    @pytest.mark.parametrize("version", [True, False, 1.0, "1"])
+    def test_bad_resume_version_cannot_stop_an_integer_attempt(
+        self, pipe, version, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            stopped = await proxy.StopJob({"jobKey": JOB_ID, "resumeVersion": version})
+            run = await proxy.RunJob(
+                {
+                    "jobKey": JOB_ID,
+                    "resumeVersion": int(version),
+                    "command": quick_command,
+                }
+            )
+            return stopped, run
+
+        stopped, run = asyncio.run(_with_proxy(pipe, drive))
+        assert stopped is False
+        assert run.reason == "completed"
+
+    def test_bad_start_cannot_consume_a_pending_stop(self, pipe):
+        async def drive(proxy: Any) -> Any:
+            attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
+            assert await proxy.StopJob(attempt)
+            invalid = await proxy.RunJob(
+                {"jobKey": JOB_ID, "resumeVersion": True, "command": "run"}
+            )
+            valid = await proxy.RunJob({**attempt, "command": "run"})
+            return invalid, valid
+
+        invalid, valid = asyncio.run(_with_proxy(pipe, drive))
+        assert invalid.reason == "failed"
+        assert "resumeVersion" in invalid.error
+        assert valid.reason == "stopped"
+
+    @pytest.mark.parametrize("fields", [{"forceStop": "false"}, {"jobKey": 1}])
+    def test_stop_rejects_malformed_fields(self, pipe, fields):
+        request = {"jobKey": JOB_ID, **fields}
+        assert asyncio.run(_with_proxy(pipe, lambda p: p.StopJob(request))) is False
+
+    @pytest.mark.parametrize("key", ["", None])
+    def test_stop_for_an_empty_key_cannot_cancel_an_anonymous_run(
+        self, pipe, key, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            assert await proxy.StopJob({"jobKey": key}) is True
+            return await proxy.RunJob({"jobKey": key, "command": quick_command})
+
+        assert asyncio.run(_with_proxy(pipe, drive)).reason == "completed"
+
+    def test_run_rejects_a_non_string_job_key(self, pipe):
+        request = {"jobKey": 1, "command": "run"}
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
+        assert result.reason == "failed"
+        assert "jobKey" in result.error
+
+    def test_get_server_info_describes_a_single_job_server(self, pipe):
+        info = asyncio.run(_with_proxy(pipe, lambda p: p.GetServerInfo()))
+
+        assert (info.protocolVersion, info.workerModel, info.maxConcurrentJobs) == (
+            2,
+            "inline",
+            1,
+        )
+        assert (info.runningJobs, info.readyWorkers) == (0, 1)
+        assert info.capabilities == ["completion-reason"]
+        assert info.runtimeVersion == runtime_version()
+
+    def test_run_job_names_the_reason_for_a_failure(self, pipe):
+        request = {"jobKey": "job-1", "command": "does_not_exist"}
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
+
+        assert result.exitCode == 1
+        assert result.reason == "failed"
+
+    def test_run_job_names_the_reason_for_a_missing_command(self, pipe):
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob({"jobKey": "job-1"})))
+
+        assert result.exitCode == 1
+        assert result.reason == "failed"
+
+    def test_run_job_names_the_reason_for_a_stop_before_the_start(self, pipe):
+        job_key = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+
+        async def stop_then_run(proxy: Any) -> Any:
+            await proxy.StopJob({"jobKey": job_key, "forceStop": True})
+            return await proxy.RunJob({"jobKey": job_key, "command": "run"})
+
+        result = asyncio.run(_with_proxy(pipe, stop_then_run))
+
+        assert (result.exitCode, result.reason) == (143, "stopped")
+
+    def test_a_job_that_exits_with_the_stop_code_by_itself_has_failed(self, pipe):
+        @click.command()
+        def exits_143() -> None:
+            raise SystemExit(143)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["exits_143"] = exits_143
+        try:
+            result = asyncio.run(
+                _with_proxy(pipe, lambda p: p.RunJob({"command": "exits_143"}))
+            )
+        finally:
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert (result.exitCode, result.reason) == (143, "failed")
+
+    def test_get_server_info_lists_the_job_scope_capability_only_with_a_provider(
+        self, pipe
+    ):
+        @asynccontextmanager
+        async def scope() -> AsyncIterator[None]:
+            yield
+
+        async def scenario(proxy: Any) -> tuple[Any, Any]:
+            without = await proxy.GetServerInfo()
+            _server_core.register_job_scope_provider(scope)
+            try:
+                with_provider = await proxy.GetServerInfo()
+            finally:
+                _server_core.register_job_scope_provider(None)
+            return without, with_provider
+
+        without, with_provider = asyncio.run(_with_proxy(pipe, scenario))
+
+        assert "job-scope" not in without.capabilities
+        assert with_provider.capabilities == ["completion-reason", "job-scope"]
+
+    @pytest.mark.timeout(120)
+    def test_get_server_info_keeps_the_version_the_server_started_with(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "start-label")
+        pipe_name = _unique_pipe()
+        _serve_in_background(pipe_name)
+        entered = threading.Event()
+        release = threading.Event()
+
+        @click.command()
+        def blocking_cmd() -> None:
+            entered.set()
+            release.wait(30)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["blocking"] = blocking_cmd
+
+        async def scenario(proxy: Any) -> tuple[Any, Any]:
+            job = asyncio.create_task(
+                proxy.RunJob(
+                    {
+                        "command": "blocking",
+                        "environmentVariables": {
+                            "UIPATH_SERVER_RUNTIME_VERSION": "job-label"
+                        },
+                    }
+                )
+            )
+            try:
+                await _wait_until_entered(entered, job)
+                during = await proxy.GetServerInfo()
+            finally:
+                release.set()
+            await job
+            after = await proxy.GetServerInfo()
+            return during, after
+
+        try:
+            during, after = asyncio.run(_with_proxy(pipe_name, scenario))
+        finally:
+            release.set()
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert during.runtimeVersion == "start-label"
+        assert after.runtimeVersion == "start-label"
+
+    @pytest.mark.timeout(120)
+    def test_get_server_info_counts_a_running_job_without_a_key(self, pipe):
+        entered = threading.Event()
+        release = threading.Event()
+
+        @click.command()
+        def blocking_cmd() -> None:
+            entered.set()
+            release.wait(30)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["blocking"] = blocking_cmd
+
+        async def scenario(proxy: Any) -> tuple[Any, Any, Any]:
+            job = asyncio.create_task(proxy.RunJob({"command": "blocking"}))
+            try:
+                await _wait_until_entered(entered, job)
+                during = await proxy.GetServerInfo()
+            finally:
+                release.set()
+            result = await job
+            after = await proxy.GetServerInfo()
+            return during, result, after
+
+        try:
+            during, result, after = asyncio.run(_with_proxy(pipe, scenario))
+        finally:
+            release.set()
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert (during.runningJobs, during.readyWorkers) == (1, 0)
+        assert result.exitCode == 0
+        assert (after.runningJobs, after.readyWorkers) == (0, 1)
 
 
 class TestIpcServerEnvIsolation:
@@ -655,7 +892,7 @@ class TestPooledSinks:
 
 
 class TestPooledTokenRefresh:
-    """Every job run over IPC with a real job key renews its token, unasked."""
+    """Every job run over IPC with a real job key asks the host for its token."""
 
     @staticmethod
     def _fake_run(events: list[Any]) -> Any:
@@ -681,17 +918,13 @@ class TestPooledTokenRefresh:
     def _spy_token_refresher(
         monkeypatch: pytest.MonkeyPatch, events: list[Any]
     ) -> None:
-        from uipath._cli import _job_token
+        from uipath._cli import _job_api
 
-        class _Refresher:
-            def stop(self) -> None:
-                events.append(("stop-token",))
-
-        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> _Refresher:
+        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> Any:
             events.append(("install-token", jid, rv, cb))
-            return _Refresher()
+            return lambda: events.append(("stop-token",))
 
-        monkeypatch.setattr(_job_token, "install_job_token_refresher", install)
+        monkeypatch.setattr(_job_api, "install_access_token_requests", install)
 
     def test_runjob_installs_the_refresher_inside_the_run_and_removes_it_after(
         self, monkeypatch: pytest.MonkeyPatch
@@ -779,6 +1012,133 @@ class TestPooledTokenRefresh:
             ("run",),
             ("clear",),
             ("stop-token",),
+        ]
+
+    @pytest.mark.parametrize(
+        ("job_key_variable", "job_key_seen"),
+        [({}, JOB_ID), ({"UIPATH_JOB_KEY": JOB_ID.upper()}, JOB_ID.upper())],
+        ids=["none", "upper"],
+    )
+    def test_a_job_gets_its_token_from_the_host_whatever_its_job_key_variable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_key_variable: dict[str, str],
+        job_key_seen: str,
+    ) -> None:
+        from uipath.platform.common import get_access_token
+
+        environment = {"UIPATH_ACCESS_TOKEN": "start-token", **job_key_variable}
+        tokens: list[tuple[str, str | None]] = []
+
+        @click.command()
+        def token_cmd() -> None:
+            tokens.append((get_access_token(), os.environ.get("UIPATH_JOB_KEY")))
+
+        monkeypatch.setitem(_server_core.COMMANDS, "token", token_cmd)
+        asked: list[str] = []
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                asked.append(request.jobKey)
+                return "fresh"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> Any:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return await proxy.RunJob(
+                    cast(
+                        Any,
+                        {
+                            "jobKey": JOB_ID,
+                            "command": "token",
+                            "args": [],
+                            "environmentVariables": environment,
+                        },
+                    )
+                )
+            finally:
+                await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert result.error is None, result.error
+        assert (tokens, asked) == ([("fresh", job_key_seen)], [JOB_ID])
+
+    @pytest.mark.parametrize(
+        "job_key_variable", [{}, {"UIPATH_JOB_KEY": ""}], ids=["none", "empty"]
+    )
+    def test_successive_jobs_without_a_job_key_variable_keep_their_clients_apart(
+        self, monkeypatch: pytest.MonkeyPatch, job_key_variable: dict[str, str]
+    ) -> None:
+        from uipath.platform import UiPath
+
+        second_job = "9b2d5c1a-7e3f-4a6b-8c9d-0e1f2a3b4c5d"
+        environment = {
+            "UIPATH_URL": "https://cloud.uipath.com/org/tenant",
+            "UIPATH_ACCESS_TOKEN": "start-token",
+            **job_key_variable,
+        }
+        kept: list[Any] = []
+        seen: list[tuple[str | None, str]] = []
+
+        def _see() -> None:
+            header = kept[0].api_client.auth_headers["Authorization"]
+            seen.append((os.environ.get("UIPATH_JOB_KEY"), header))
+
+        @click.command()
+        def first() -> None:
+            kept.append(UiPath())
+            _see()
+
+        @click.command()
+        def second() -> None:
+            _see()
+
+        monkeypatch.setitem(_server_core.COMMANDS, "first", first)
+        monkeypatch.setitem(_server_core.COMMANDS, "second", second)
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                return f"token-of-{request.jobKey}"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> list[Any]:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return [
+                    await proxy.RunJob(
+                        cast(
+                            Any,
+                            {
+                                "jobKey": job_key,
+                                "command": command,
+                                "args": [],
+                                "environmentVariables": environment,
+                            },
+                        )
+                    )
+                    for job_key, command in ((JOB_ID, "first"), (second_job, "second"))
+                ]
+            finally:
+                await client.aclose()
+
+        results = asyncio.run(scenario())
+        assert [result.error for result in results] == [None, None]
+        assert seen == [
+            (JOB_ID, f"Bearer token-of-{JOB_ID}"),
+            (second_job, f"Bearer token-of-{JOB_ID}"),
         ]
 
     @pytest.mark.parametrize(

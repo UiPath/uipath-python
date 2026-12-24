@@ -51,6 +51,7 @@ def is_tool_simulated(tool_name: str) -> bool:
     if ctx.components:
         return any(
             _normalize_tool_name(c.component_id) == normalized_tool_name
+            and not c.child_simulations
             for c in ctx.components
         )
 

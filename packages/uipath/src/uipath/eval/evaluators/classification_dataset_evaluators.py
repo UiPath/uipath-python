@@ -18,6 +18,7 @@ names or shapes here is a cross-repo breaking change.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
@@ -31,6 +32,7 @@ from ._aggregator_specs import (
     ConfusionMatrixAggregatorSpec,
     FScoreAggregatorSpec,
 )
+from ._number_text import is_number, number_value
 from .base_dataset_evaluator import BaseDatasetEvaluator
 from .base_evaluator import BaseEvaluatorJustification
 
@@ -120,9 +122,26 @@ def _build_confusion(
     skipped — there is no in-vocab true class to attribute the miss to. Labels
     are normalized to lowercase for the lookup index so a classifier returning
     "Book" vs configured "book" still matches, but the user-supplied casing is
-    preserved in the returned ``_ConfusionData.classes``.
+    preserved in the returned ``_ConfusionData.classes``. When one side is a
+    number, both labels also match a class that writes the same number, because
+    the evaluator scored them by value ("10" and 10.0 are one label).
     """
     index_of = {c.lower(): i for i, c in enumerate(classes)}
+    index_of_number = {
+        number: i
+        for i, c in enumerate(classes)
+        if (number := number_value(c)) is not None
+    }
+
+    def find_class(label: Any, by_value: bool) -> int | None:
+        # str() keeps the labels of non-string outputs (e.g. True -> "true")
+        # as they were when justifications held str() copies.
+        index = index_of.get(str(label).lower())
+        if index is None and by_value:
+            number = number_value(label)
+            index = None if number is None else index_of_number.get(number)
+        return index
+
     k = len(classes)
     matrix = [[0] * k for _ in range(k)]
     oov_fn = [0] * k
@@ -136,16 +155,17 @@ def _build_confusion(
         if j is None:
             n_skipped += 1
             continue
-        exp = j.expected.lower()
-        act = j.actual.lower()
-        if exp not in index_of:
+        by_value = is_number(j.expected) or is_number(j.actual)
+        exp = find_class(j.expected, by_value)
+        act = find_class(j.actual, by_value)
+        if exp is None:
             n_skipped += 1
             continue
-        if act not in index_of:
-            oov_fn[index_of[exp]] += 1
+        if act is None:
+            oov_fn[exp] += 1
             n_scored += 1
             continue
-        matrix[index_of[act]][index_of[exp]] += 1
+        matrix[act][exp] += 1
         n_scored += 1
 
     return _ConfusionData(
