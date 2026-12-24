@@ -75,8 +75,14 @@ async def test_another_failure_keeps_its_message(httpx_mock: HTTPXMock) -> None:
 
 @pytest.mark.parametrize(
     "body",
-    [{"text": "not json"}, {"json": {"title": "Not Found"}}, {"json": ["no"]}],
-    ids=["text", "other object", "list"],
+    [
+        {"text": "not json"},
+        {"json": {"title": "Not Found"}},
+        {"json": {"error": {"code": "NOT_FOUND", "message": "no route"}}},
+        {"json": {"status": 404, "error": {"message": "no route"}}},
+        {"json": ["no"]},
+    ],
+    ids=["text", "other object", "error object", "other status", "list"],
 )
 async def test_a_response_that_is_not_a_simulation_is_an_api_failure(
     httpx_mock: HTTPXMock, body: dict[str, Any]

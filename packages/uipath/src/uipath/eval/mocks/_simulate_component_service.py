@@ -14,6 +14,9 @@ from uipath.platform.constants import (
 )
 from uipath.platform.errors import EnrichedException
 
+# SimulationStatus.Failed on the wire.
+_FAILED = 2
+
 
 class SimulateComponentService(BaseService):
     async def simulate(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -50,9 +53,9 @@ def _failed_simulation(error: EnrichedException) -> dict[str, Any] | None:
         body = error.__cause__.response.json()
     except ValueError:
         return None
-    if isinstance(body, dict) and isinstance(body.get("error"), dict):
-        return body
-    return None
+    if not isinstance(body, dict) or body.get("status") != _FAILED:
+        return None
+    return body if isinstance(body.get("error"), dict) else None
 
 
 def _create_simulate_component_service() -> SimulateComponentService:
