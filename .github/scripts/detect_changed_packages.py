@@ -17,6 +17,7 @@ from pathlib import Path
 # External dependents (uipath-langchain, uipath-runtime, etc.) are
 # handled separately via labeler.yml auto-labels.
 DEPENDENTS: dict[str, list[str]] = {
+    "uipath-eval-core": ["uipath"],
     "uipath-core": ["uipath-platform", "uipath"],
     "uipath-platform": ["uipath"],
 }
