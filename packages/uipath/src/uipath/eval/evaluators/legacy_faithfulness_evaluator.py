@@ -1,9 +1,9 @@
 """Legacy Faithfulness evaluator for assessing whether workload output claims are grounded in context."""
 
-import json
 from typing import Any, Optional
 
 from pydantic import Field
+from uipath_eval_core.faithfulness import faithfulness, grounded, sources
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
@@ -26,9 +26,6 @@ from .base_legacy_evaluator import (
 from .legacy_evaluator_utils import (
     serialize_object,
 )
-
-# "toolCall" is what uipath-langchain sets on A2A and conversational agent tools.
-_EVIDENCE_KINDS = ("RETRIEVER", "TOOL", "TOOL_CALL", "toolCall")
 
 
 def _is_blank(value: Any) -> bool:
@@ -146,6 +143,15 @@ class LegacyFaithfulnessEvaluator(
         if _is_blank(actual):
             return _no_output()
 
+        # Stage 1: Extract verifiable claims from workload output
+        claims = await self._extract_claims(self._serialize_content(actual))
+
+        if not claims:
+            return NumericEvaluationResult(
+                score=100.0,
+                details="No verifiable claims found in workload output.",
+            )
+
         # Extract context sources from traces
         context_sources = self._extract_context_sources(
             workload_execution.workload_trace
@@ -164,28 +170,12 @@ class LegacyFaithfulnessEvaluator(
                 details="No context sources found in the workload execution trace.",
             )
 
-        # Stage 1: Extract verifiable claims from workload output
-        claims = await self._extract_claims(self._serialize_content(actual))
-
-        if not claims:
-            return NumericEvaluationResult(
-                score=100.0,
-                details="No verifiable claims found in workload output.",
-            )
-
         # Stage 2: Evaluate each claim against context sources
         claim_evaluations = await self._evaluate_claims_against_context(
             claims, context_sources
         )
 
-        # Calculate score
-        grounded_claims = [c for c in claim_evaluations if c["is_grounded"]]
-        score = (
-            (len(grounded_claims) / len(claim_evaluations)) * 100
-            if claim_evaluations
-            else 0.0
-        )
-        score = max(0, min(100, score))
+        score = faithfulness([c["is_grounded"] for c in claim_evaluations])
 
         # Build justification
         justification = self._format_justification(score, claim_evaluations)
@@ -198,57 +188,9 @@ class LegacyFaithfulnessEvaluator(
     def _extract_context_sources(
         self, workload_trace: list[Any]
     ) -> list[dict[str, str]]:
-        """Extract context sources from workload execution trace.
-
-        Looks for tool call outputs and context grounding spans that provide context.
-
-        Returns:
-            List of context source dicts with 'content' and 'source' keys
-        """
-        context_sources = []
-
-        for span in workload_trace:
-            if not hasattr(span, "attributes") or span.attributes is None:
-                continue
-
-            attrs = span.attributes
-
-            # LLM and AGENT spans hold the answer being judged, so they are not evidence.
-            tool_name = attrs.get("openinference.span.kind")
-            if tool_name not in _EVIDENCE_KINDS:
-                continue
-
-            output_value = attrs.get("output.value")
-            if not output_value:
-                continue
-
-            try:
-                output_data = (
-                    json.loads(output_value)
-                    if isinstance(output_value, str)
-                    else output_value
-                )
-            except ValueError:
-                output_data = output_value
-
-            # For RETRIEVER spans, extract individual documents
-            if tool_name == "RETRIEVER" and isinstance(output_data, dict):
-                for doc in output_data.get("documents") or []:
-                    context_sources.append(
-                        {
-                            "content": self._serialize_content(doc),
-                            "source": "Context Grounding",
-                        }
-                    )
-            else:
-                context_sources.append(
-                    {
-                        "content": self._serialize_content(output_data),
-                        "source": tool_name,
-                    }
-                )
-
-        return context_sources
+        return sources(
+            getattr(span, "attributes", None) or {} for span in workload_trace
+        )
 
     def _serialize_content(self, content: Any) -> str:
         """Serialize content to string format."""
@@ -465,9 +407,7 @@ Each object must have:
                     contradicting_sources.append(source_name)
 
             # A claim is grounded if it has supporting sources and no contradicting ones
-            is_grounded = (
-                len(supporting_sources) > 0 and len(contradicting_sources) == 0
-            )
+            is_grounded = grounded(supporting_sources, contradicting_sources)
 
             claim_evaluations.append(
                 {

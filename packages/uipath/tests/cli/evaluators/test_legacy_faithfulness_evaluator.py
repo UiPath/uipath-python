@@ -420,7 +420,9 @@ class TestLegacyFaithfulnessEvaluator:
             workload_output="The sky is blue.",
         )
 
-        with patch.object(evaluator, "_extract_context_sources", return_value=[]):
+        with patch.object(
+            evaluator, "_extract_claims", return_value=[{"text": "The sky is blue."}]
+        ):
             result = await evaluator.evaluate(
                 workload_execution,
                 evaluation_criteria=LegacyEvaluationCriteria(
@@ -882,3 +884,48 @@ class TestLegacyFaithfulnessEvaluator:
         assert "Ungrounded claim" in justification
         assert "Source A" in justification
         assert "Source C" in justification
+
+
+@pytest.mark.asyncio
+async def test_no_claims_takes_precedence_over_missing_evidence(
+    evaluator_with_mocked_llm,
+):
+    judge = evaluator_with_mocked_llm
+    with patch.object(judge, "_extract_claims", return_value=[]):
+        result = await judge.evaluate(
+            WorkloadExecution(
+                agent_input={}, workload_output="Hello", workload_trace=[]
+            ),
+            LegacyEvaluationCriteria(expected_output="", expected_agent_behavior=""),
+        )
+    assert result.score == 100
+
+
+def test_native_tool_attribution(evaluator_with_mocked_llm):
+    from types import SimpleNamespace
+
+    def tool(result):
+        return SimpleNamespace(
+            attributes={
+                "type": "toolCall",
+                "toolName": "KB",
+                "toolType": "context",
+                "result": result,
+            }
+        )
+
+    spans = [
+        tool(["first", "second"]),
+        tool([{"b": 2, "a": 1}]),
+        SimpleNamespace(
+            attributes={
+                "openinference.span.kind": "LLM",
+                "output.value": '{"answer":"self"}',
+            }
+        ),
+    ]
+    assert evaluator_with_mocked_llm._extract_context_sources(spans) == [
+        {"source": "KB [1]", "content": '"first"'},
+        {"source": "KB [1]", "content": '"second"'},
+        {"source": "KB [2]", "content": '{"a":1,"b":2}'},
+    ]
