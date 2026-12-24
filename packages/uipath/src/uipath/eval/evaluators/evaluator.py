@@ -21,6 +21,7 @@ from . import (
     LegacyFaithfulnessEvaluator,
     LegacyJsonSimilarityEvaluator,
     LegacyLlmAsAJudgeEvaluator,
+    LegacyPatternEvaluator,
     LegacyTrajectoryEvaluator,
     LLMJudgeOutputEvaluator,
     LLMJudgeStrictJSONSimilarityOutputEvaluator,
@@ -71,6 +72,8 @@ def legacy_evaluator_discriminator(data: Any) -> str:
                 return "LegacyTrajectoryEvaluator"
             case LegacyEvaluatorCategory.Deterministic:
                 match evaluator_type:
+                    case LegacyEvaluatorType.Contains | LegacyEvaluatorType.Regex:
+                        return "LegacyPatternEvaluator"
                     case LegacyEvaluatorType.Equals:
                         return "LegacyEqualsEvaluator"
                     case LegacyEvaluatorType.JsonSimilarity:
@@ -102,6 +105,10 @@ LegacyEvaluator = Annotated[
         Annotated[
             LegacyTrajectoryEvaluator,
             Tag("LegacyTrajectoryEvaluator"),
+        ],
+        Annotated[
+            LegacyPatternEvaluator,
+            Tag("LegacyPatternEvaluator"),
         ],
         Annotated[
             LegacyExactMatchEvaluator,

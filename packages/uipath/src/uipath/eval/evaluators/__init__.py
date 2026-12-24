@@ -22,6 +22,7 @@ from .legacy_exact_match_evaluator import LegacyExactMatchEvaluator
 from .legacy_faithfulness_evaluator import LegacyFaithfulnessEvaluator
 from .legacy_json_similarity_evaluator import LegacyJsonSimilarityEvaluator
 from .legacy_llm_as_judge_evaluator import LegacyLlmAsAJudgeEvaluator
+from .legacy_pattern_evaluator import LegacyPatternEvaluator
 from .legacy_trajectory_evaluator import LegacyTrajectoryEvaluator
 from .llm_as_judge_evaluator import LLMJudgeJustification
 from .llm_judge_output_evaluator import (
@@ -62,6 +63,7 @@ __all__ = [
     "LegacyContextPrecisionEvaluator",
     "LegacyCSVExactMatchEvaluator",
     "LegacyExactMatchEvaluator",
+    "LegacyPatternEvaluator",
     "LegacyFaithfulnessEvaluator",
     "LegacyLlmAsAJudgeEvaluator",
     "LegacyTrajectoryEvaluator",
