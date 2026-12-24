@@ -25,7 +25,7 @@ from .base_legacy_evaluator import (
     LegacyEvaluationCriteria,
     LegacyEvaluatorConfig,
 )
-from .legacy_llm_helpers import create_evaluation_tool, extract_tool_call_response
+from .legacy_llm_helpers import ask_judge, create_evaluation_tool
 
 logger = logging.getLogger(__name__)
 
@@ -207,5 +207,4 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
         }
 
         assert self.llm, "LLM should be initialized before calling this method."
-        response = await self.llm.chat_completions(**request_data)
-        return extract_tool_call_response(response, model)
+        return await ask_judge(self.llm, request_data)

@@ -660,9 +660,14 @@ class TestRunSimulation:
                 runner.invoke(
                     cli,
                     ["run", "main", "--simulation", json.dumps(_SIMULATION_JSON)],
+                    env={"UIPATH_JOB_KEY": "8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60"},
                 )
 
         assert mock_cls.called
+        assert (
+            mock_cls.call_args.kwargs["execution_id"]
+            == "8f14e45f-ceea-467f-a0e6-1b2c3d4e5f60"
+        )
         assert mock_cls.call_args.kwargs["mocking_context"] is not None
 
     def test_simulation_disabled_does_not_wrap_runtime(
