@@ -20,6 +20,7 @@ from ._mocker import (
     UiPathNoMockFoundError,
 )
 from ._simulate_component_service import _create_simulate_component_service
+from ._simulated_error import SIMULATED_ERROR, UiPathSimulatedToolError
 from ._types import ComponentSimulationConfig, MockingContext
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,8 @@ class SimulateComponentMocker(Mocker):
         error = result.get("error") or {}
         error_message = error.get("message", f"Simulation failed for '{tool_name}'")
         logger.error("simulate-component: '%s' failed — %s", tool_name, error_message)
+        if error.get("title") == SIMULATED_ERROR:
+            raise UiPathSimulatedToolError(tool_name, error_message)
         raise UiPathMockResponseGenerationError(error_message)
 
     def _build_execution_history(self) -> str | None:
