@@ -95,6 +95,63 @@ jobs:
         if: "!contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-core')"
         run: echo "uipath-core not being published — skipping wait"
 
+  # --- Tier 0: uipath-eval-core (no internal dependencies) ---
+  build-uipath-eval-core:
+    needs: detect-publishable-packages
+    if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-eval-core')
+    uses: ./.github/workflows/build-package.yml
+    with:
+      package: uipath-eval-core
+      needs-relock: false
+
+  publish-uipath-eval-core:
+    name: Publish uipath-eval-core
+    needs: [detect-publishable-packages, build-uipath-eval-core]
+    if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-eval-core')
+    runs-on: uipath-ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Retrieve release distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-dists-uipath-eval-core
+          path: dist/
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # release/v1
+        with:
+          verbose: true
+          skip-existing: true
+
+  wait-for-uipath-eval-core:
+    name: Wait for uipath-eval-core on PyPI
+    needs: [detect-publishable-packages, publish-uipath-eval-core]
+    if: |
+      always() &&
+      contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath')
+    runs-on: uipath-ubuntu-latest
+    steps:
+      - name: Checkout
+        if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-eval-core')
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Setup Python
+        if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-eval-core')
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.11'
+
+      - name: Wait for uipath-eval-core
+        if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-eval-core')
+        run: python .github/scripts/wait_for_pypi.py uipath-eval-core
+
+      - name: Skip
+        if: "!contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-eval-core')"
+        run: echo "uipath-eval-core not being published — skipping wait"
+
   # --- Tier 1: uipath-platform (depends on core) ---
   build-uipath-platform:
     needs: [detect-publishable-packages, wait-for-uipath-core]
@@ -158,9 +215,9 @@ jobs:
 
   # --- Tier 2: uipath (depends on core + platform) ---
   build-uipath:
-    needs: [detect-publishable-packages, wait-for-uipath-platform]
+    needs: [detect-publishable-packages, wait-for-uipath-platform, wait-for-uipath-eval-core]
     if: |
-      always() &&
+      always() && needs.wait-for-uipath-eval-core.result == 'success' &&
       contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath')
     uses: ./.github/workflows/build-package.yml
     with:

@@ -5,6 +5,7 @@ description = "Python SDK and CLI for UiPath Platform, enabling programmatic int
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 dependencies = [
+  "uipath-eval-core>=0.1.0,<0.2.0",
   "uipath-core>=0.5.36, <0.7.0",
   "uipath-runtime>=0.13.11, <0.14.0",
   "uipath-platform>=0.3.48, <0.4.0",
@@ -181,6 +182,7 @@ uipath-platform = false
 uipath-ipc = false
 
 [tool.uv.sources]
+uipath-eval-core = { path = "../uipath-eval-core", editable = true }
 uipath-core = { path = "../uipath-core", editable = true }
 uipath-platform = { path = "../uipath-platform", editable = true }
 
