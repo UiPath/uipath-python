@@ -9,7 +9,6 @@ from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
-from .._helpers.helpers import is_empty_value
 from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
@@ -27,6 +26,25 @@ from .base_legacy_evaluator import (
 from .legacy_evaluator_utils import (
     serialize_object,
 )
+
+# "toolCall" is what uipath-langchain sets on A2A and conversational agent tools.
+_EVIDENCE_KINDS = ("RETRIEVER", "TOOL", "TOOL_CALL", "toolCall")
+
+
+def _is_blank(value: Any) -> bool:
+    """Whether the output says nothing. False and 0 are answers."""
+    if isinstance(value, dict):
+        return all(map(_is_blank, value.values()))
+    if isinstance(value, list):
+        return all(map(_is_blank, value))
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _no_output() -> NumericEvaluationResult:
+    return NumericEvaluationResult(
+        score=0.0,
+        details="No workload output provided for faithfulness evaluation.",
+    )
 
 
 class LegacyFaithfulnessEvaluatorConfig(LegacyEvaluatorConfig):
@@ -75,7 +93,9 @@ class LegacyFaithfulnessEvaluator(
             try:
                 output = resolve_output_path(output, key)
             except (KeyError, IndexError, TypeError) as error:
-                raise ValueError("Faithfulness target output key is missing") from error
+                raise ValueError(
+                    f"Faithfulness target output key '{key}' is missing from the output"
+                ) from error
         if is_job_attachment_uri(output):
             return download_attachment_as_string(extract_attachment_id(output))
         return output
@@ -89,8 +109,12 @@ class LegacyFaithfulnessEvaluator(
         workload_execution: WorkloadExecution,
         evaluation_criteria: LegacyEvaluationCriteria,
     ) -> EvaluationResult:
+        if _is_blank(self._get_actual_output(workload_execution)):
+            return _no_output()
+        # Extra expected lines would each score 0, and the expected answer is not graded.
         return await super()._evaluate_line_by_line(
-            workload_execution, evaluation_criteria
+            workload_execution,
+            evaluation_criteria.model_copy(update={"expected_output": ""}),
         )
 
     @track_evaluation_metrics
@@ -114,11 +138,8 @@ class LegacyFaithfulnessEvaluator(
 
         # Faithfulness grades the generated claims against retrieved context.
         actual = self._get_actual_output(workload_execution)
-        if is_empty_value(actual):
-            return NumericEvaluationResult(
-                score=0.0,
-                details="No workload output provided for faithfulness evaluation.",
-            )
+        if _is_blank(actual):
+            return _no_output()
 
         # Extract context sources from traces
         context_sources = self._extract_context_sources(
@@ -182,7 +203,7 @@ class LegacyFaithfulnessEvaluator(
 
             # LLM and AGENT spans hold the answer being judged, so they are not evidence.
             tool_name = attrs.get("openinference.span.kind")
-            if tool_name not in ("RETRIEVER", "TOOL", "TOOL_CALL"):
+            if tool_name not in _EVIDENCE_KINDS:
                 continue
 
             output_value = attrs.get("output.value")
@@ -195,22 +216,25 @@ class LegacyFaithfulnessEvaluator(
                     if isinstance(output_value, str)
                     else output_value
                 )
+            except ValueError:
+                output_data = output_value
 
-                # For RETRIEVER spans, extract individual documents
-                if tool_name == "RETRIEVER":
-                    documents = output_data.get("documents", [])
-                    if documents:
-                        for doc in documents:
-                            content = self._serialize_content(doc)
-                            context_sources.append(
-                                {"content": content, "source": "Context Grounding"}
-                            )
-                else:
-                    # For other tool calls, extract the full output
-                    content = self._serialize_content(output_data)
-                    context_sources.append({"content": content, "source": tool_name})
-            except (ValueError, TypeError):
-                continue
+            # For RETRIEVER spans, extract individual documents
+            if tool_name == "RETRIEVER" and isinstance(output_data, dict):
+                for doc in output_data.get("documents") or []:
+                    context_sources.append(
+                        {
+                            "content": self._serialize_content(doc),
+                            "source": "Context Grounding",
+                        }
+                    )
+            else:
+                context_sources.append(
+                    {
+                        "content": self._serialize_content(output_data),
+                        "source": tool_name,
+                    }
+                )
 
         return context_sources
 
