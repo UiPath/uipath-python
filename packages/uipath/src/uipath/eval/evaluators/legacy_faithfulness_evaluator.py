@@ -106,11 +106,16 @@ class LegacyFaithfulnessEvaluator(
         workload_execution: WorkloadExecution,
         evaluation_criteria: LegacyEvaluationCriteria,
     ) -> EvaluationResult:
-        if _is_blank(self._get_actual_output(workload_execution)):
+        actual = self._get_actual_output(workload_execution)
+        if _is_blank(actual):
             return _no_output()
+        # The base class resolves the output again, which would download a file twice.
+        resolved = workload_execution.model_copy(
+            update={"workload_output": {self.target_output_key: actual}}
+        )
         # Extra expected lines would each score 0, and the expected answer is not graded.
         return await super()._evaluate_line_by_line(
-            workload_execution,
+            resolved,
             evaluation_criteria.model_copy(update={"expected_output": ""}),
         )
 
@@ -151,6 +156,13 @@ class LegacyFaithfulnessEvaluator(
         context_sources = self._extract_context_sources(
             workload_execution.workload_trace
         )
+        if not _is_blank(workload_execution.agent_input):
+            context_sources.append(
+                {
+                    "content": self._serialize_content(workload_execution.agent_input),
+                    "source": "Agent Input",
+                }
+            )
 
         if not context_sources:
             return NumericEvaluationResult(
