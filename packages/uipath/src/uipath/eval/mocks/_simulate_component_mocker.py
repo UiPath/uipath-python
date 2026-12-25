@@ -100,11 +100,17 @@ class SimulateComponentMocker(Mocker):
             raise UiPathNoMockFoundError(f"No simulation config for '{tool_name}'.")
 
         if component.child_simulations:
+            if params.get("passes_child_simulations"):
+                raise UiPathNoMockFoundError(
+                    f"'{tool_name}' runs for real and simulates its own tools."
+                )
             # Running it for real would also run the tools meant to be simulated.
             raise UiPathMockResponseGenerationError(
-                f"'{tool_name}' was not run: simulating only the tools of a called "
-                "agent is not supported yet. Simulate the whole agent, or remove "
-                "the simulations of its tools."
+                f"'{tool_name}' was not run: it doesn't pass the simulations of the "
+                "called agent's tools on to that agent. Simulate the whole agent, or "
+                "remove the simulations of its tools. In a coded tool, start the agent "
+                "with get_child_simulation() and declare "
+                "@mockable(passes_child_simulations=True)."
             )
 
         args, kwargs = invocation

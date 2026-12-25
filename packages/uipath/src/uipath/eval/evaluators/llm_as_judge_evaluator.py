@@ -26,6 +26,7 @@ from ..models.llm_judge_types import (
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
+from ._number_text import with_plain_numbers
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,
@@ -189,11 +190,11 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
 
         formatted_prompt = self.evaluator_config.prompt.replace(
             self.actual_output_placeholder,
-            str(self._get_actual_output(workload_execution)),
+            str(with_plain_numbers(self._get_actual_output(workload_execution))),
         )
         formatted_prompt = formatted_prompt.replace(
             self.expected_output_placeholder,
-            str(expected_output),
+            str(with_plain_numbers(expected_output)),
         )
 
         return formatted_prompt
