@@ -35,6 +35,19 @@ logger = logging.getLogger(__name__)
 _USER_ERROR = 0
 
 
+def _describes_output(schema: dict[str, Any] | None) -> bool:
+    """Return whether a schema says anything about the output.
+
+    A tool without a configured output is saved with an empty object schema.
+    """
+    if not schema:
+        return False
+    if schema.get("type", "object") != "object":
+        return True
+    labels = {"type", "title", "description", "$schema"}
+    return any(value for key, value in schema.items() if key not in labels)
+
+
 def _named_arguments(
     func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
@@ -119,7 +132,11 @@ class SimulateComponentMocker(Mocker):
         raw_output_schema = (
             params.get("output_schema") or TypeAdapter(return_type).json_schema()
         )
-        output_schema = component.output_schema or _cleanup_schema(raw_output_schema)
+        output_schema = (
+            component.output_schema
+            if _describes_output(component.output_schema)
+            else _cleanup_schema(raw_output_schema)
+        )
         input_payload = _named_arguments(func, args, kwargs)
         input_schema = component.input_schema or params.get("input_schema")
 
