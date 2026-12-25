@@ -4,6 +4,7 @@ import uuid
 import zipfile
 from contextlib import nullcontext
 from string import Template
+from xml.sax.saxutils import escape
 
 import click
 from pydantic import TypeAdapter
@@ -141,8 +142,8 @@ def generate_nuspec_content(projectName, packageVersion, description, authors):
     variables = {
         "packageName": projectName,
         "packageVersion": packageVersion,
-        "description": description,
-        "authors": authors,
+        "description": escape(description),
+        "authors": escape(authors),
     }
     templates_path = os.path.join(
         os.path.dirname(__file__), "_templates", "package.nuspec.template"
@@ -178,8 +179,8 @@ def generate_psmdcp_content(projectName, version, description, authors):
     token = str(uuid.uuid4()).replace("-", "")[:32]
     random_file_name = f"{uuid.uuid4().hex[:16]}.psmdcp"
     variables = {
-        "creator": authors,
-        "description": description,
+        "creator": escape(authors),
+        "description": escape(description),
         "packageVersion": version,
         "projectName": projectName,
         "publicKeyToken": token,

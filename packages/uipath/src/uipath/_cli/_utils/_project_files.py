@@ -180,7 +180,7 @@ def validate_project_files(directory: str) -> None:
 def validate_config(config: dict[str, str]) -> None:
     """Validate the combined project configuration.
 
-    Checks for required fields and invalid characters in project name and description.
+    Checks for required fields and invalid characters in the project name.
 
     Args:
         config: The combined configuration dictionary from uipath.json and pyproject.toml
@@ -208,12 +208,7 @@ def validate_config(config: dict[str, str]) -> None:
             "'requires-python' field cannot be empty. Please specify it in pyproject.toml:  requires-python = \">=3.11\""
         )
 
-    invalid_chars = ["&", "<", ">", '"', "'", ";"]
-    for char in invalid_chars:
-        if char in config["description"]:
-            console.error(f"Project description contains invalid character: '{char}'")
-
-    invalid_chars += [" "]
+    invalid_chars = ["&", "<", ">", '"', "'", ";", " "]
     for char in invalid_chars:
         if char in config["project_name"]:
             console.error(f"Project name contains invalid character: '{char}'")
