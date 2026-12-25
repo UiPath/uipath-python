@@ -7,7 +7,7 @@ import pytest
 from _pytest.monkeypatch import MonkeyPatch
 from pytest_httpx import HTTPXMock
 
-from uipath.eval.mocks._mock_context import is_tool_simulated
+from uipath.eval.mocks._mock_context import get_child_simulation, is_tool_simulated
 from uipath.eval.mocks._mock_runtime import (
     clear_execution_context,
     set_execution_context,
@@ -254,6 +254,43 @@ class TestSimulateComponentMockerResponse:
         finally:
             clear_execution_context()
         svc.simulate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_tool_that_passes_nested_simulations_on_runs_the_agent(self):
+        grandchild = {"componentId": "Deep_Tool", "mockValue": {"a": None}}
+        child = {
+            "componentId": "Inner Agent",
+            "simulationStrategy": 1,
+            "childSimulations": [grandchild],
+            "workloadId": "kept",
+        }
+        config = SimulationConfig.model_validate(
+            {"components": [{"componentId": "Sum_Agent", "childSimulations": [child]}]}
+        )
+        ctx = MockingContext(strategy=None, components=config.components)
+        svc = _make_service_mock({"status": 1, "simulatedOutput": "made up"})
+
+        @mockable(name="Sum Agent", passes_child_simulations=True)
+        async def sum_agent() -> Any:
+            return get_child_simulation("Sum Agent")
+
+        set_execution_context(ctx, _mock_span_collector, "x")
+        try:
+            with patch(_SIMULATE_PATH, return_value=svc):
+                passed_on = await sum_agent()
+            assert get_child_simulation("another tool") is None
+        finally:
+            clear_execution_context()
+
+        assert passed_on == {"enabled": True, "components": [child]}
+        inner = SimulationConfig.model_validate(passed_on).components[0]
+        assert inner.child_simulations and inner.child_simulations[0].mock_value == {
+            "a": None
+        }
+        svc.simulate.assert_not_called()
+
+    def test_no_nested_simulation_outside_a_simulated_run(self):
+        assert get_child_simulation("Sum Agent") is None
 
     @pytest.mark.asyncio
     async def test_raises_no_mock_found_for_unconfigured_tool(self):

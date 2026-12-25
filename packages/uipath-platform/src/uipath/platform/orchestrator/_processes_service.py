@@ -53,6 +53,7 @@ class ProcessesService(FolderContext, BaseService):
         parent_operation_id: Optional[str] = None,
         run_as_me: Optional[bool] = None,
         entry_point_path: Optional[str] = None,
+        simulation: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> Job:
         """Start execution of a process by its name.
@@ -68,6 +69,7 @@ class ProcessesService(FolderContext, BaseService):
             parent_operation_id (Optional[str]): The parent operation ID for BTS tracking correlation.
             run_as_me (Optional[bool]): If True, the job will run under the calling user's identity.
             entry_point_path (Optional[str]): The workflow to run, as a package-relative path. Omitted from the request when unset, which runs the release's configured entry point.
+            simulation (Optional[Dict[str, Any]]): The simulation config the started job runs with, in the simulation.json format. Omitted from the request when unset.
 
         Returns:
             Job: The job execution details.
@@ -107,6 +109,7 @@ class ProcessesService(FolderContext, BaseService):
             parent_operation_id=parent_operation_id,
             run_as_me=run_as_me,
             entry_point_path=entry_point_path,
+            simulation=simulation,
         )
         response = self.request(
             spec.method,
@@ -132,6 +135,7 @@ class ProcessesService(FolderContext, BaseService):
         parent_operation_id: Optional[str] = None,
         run_as_me: Optional[bool] = None,
         entry_point_path: Optional[str] = None,
+        simulation: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> Job:
         """Asynchronously start execution of a process by its name.
@@ -147,6 +151,7 @@ class ProcessesService(FolderContext, BaseService):
             parent_operation_id (Optional[str]): The parent operation ID for BTS tracking correlation.
             run_as_me (Optional[bool]): If True, the job will run under the calling user's identity.
             entry_point_path (Optional[str]): The workflow to run, as a package-relative path. Omitted from the request when unset, which runs the release's configured entry point.
+            simulation (Optional[Dict[str, Any]]): The simulation config the started job runs with, in the simulation.json format. Omitted from the request when unset.
 
         Returns:
             Job: The job execution details.
@@ -181,6 +186,7 @@ class ProcessesService(FolderContext, BaseService):
             parent_operation_id=parent_operation_id,
             run_as_me=run_as_me,
             entry_point_path=entry_point_path,
+            simulation=simulation,
         )
 
         response = await self.request_async(
@@ -328,6 +334,7 @@ class ProcessesService(FolderContext, BaseService):
         parent_operation_id: Optional[str] = None,
         run_as_me: Optional[bool] = None,
         entry_point_path: Optional[str] = None,
+        simulation: Optional[Dict[str, Any]] = None,
     ) -> RequestSpec:
         payload: Dict[str, Any] = {
             "ReleaseName": name,
@@ -346,6 +353,12 @@ class ProcessesService(FolderContext, BaseService):
         # point when the key is absent, and rejects a path that is not in the package.
         if entry_point_path:
             payload["EntryPointPath"] = entry_point_path
+
+        # The robot reads each property of the job as text, so the config is JSON in JSON.
+        if simulation:
+            payload["FpsProperties"] = json.dumps(
+                {"simulations": json.dumps(simulation)}
+            )
 
         request_spec = RequestSpec(
             method="POST",

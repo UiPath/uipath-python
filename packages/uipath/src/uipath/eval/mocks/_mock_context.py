@@ -72,6 +72,39 @@ def is_tool_simulated(tool_name: str) -> bool:
     return False
 
 
+def get_child_simulation(tool_name: str) -> dict[str, Any] | None:
+    """Return the simulation config for the agent a tool calls.
+
+    A tool that passes this on to the agent it starts declares it with
+    ``@mockable(..., passes_child_simulations=True)``.
+
+    Args:
+        tool_name: The name of the tool that calls the agent.
+
+    Returns:
+        A config in the simulation.json format, or None when no tool of the
+        called agent is to be simulated.
+    """
+    ctx = mocking_context.get()
+    if ctx is None:
+        return None
+
+    normalized_tool_name = _normalize_tool_name(tool_name)
+    for component in ctx.components or []:
+        if (
+            _normalize_tool_name(component.component_id) == normalized_tool_name
+            and component.child_simulations
+        ):
+            return {
+                "enabled": True,
+                "components": [
+                    child.model_dump(mode="json", by_alias=True, exclude_unset=True)
+                    for child in component.child_simulations
+                ],
+            }
+    return None
+
+
 async def get_mocked_response(
     func: Callable[[Any], Any],
     params: dict[str, Any],
