@@ -345,3 +345,21 @@ def test_empty_against_long_unicode_string_skips_buffer_allocation() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 32_768
+
+
+async def test_legacy_json_similarity_tells_long_integers_apart() -> None:
+    evaluator = LegacyJsonSimilarityEvaluator(**_make_base_params())
+
+    result = await evaluator.evaluate(
+        WorkloadExecution(
+            agent_input={},
+            workload_output={"id": 9007199254740993},
+            workload_trace=[],
+        ),
+        LegacyEvaluationCriteria(
+            expected_output={"id": 9007199254740992},
+            expected_agent_behavior="",
+        ),
+    )
+
+    assert 99.0 < result.score < 100.0

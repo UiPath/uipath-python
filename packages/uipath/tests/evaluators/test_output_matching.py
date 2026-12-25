@@ -159,3 +159,29 @@ def test_extra_tool_arguments_need_subset(
     )
 
     assert result == score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (9007199254740993, 9007199254740992, 1.0 - 1e-9),
+        (9007199254740993, 9007199254740993, 1.0),
+        ([9007199254740993, 1], [9007199254740992, 1], 1.0 - 5e-10),
+        (10**400 + 1, 10**400, 1.0 - 1e-9),
+        (10, 10.0, 1.0),
+        (9, 10, 0.9),
+        (25, 10, 0.0),
+        (0, 0, 1.0),
+        (1, 0, 0.0),
+        (-9, -10, 0.9),
+    ],
+)
+async def test_json_similarity_of_integers(
+    output: Any, expected: Any, score: float
+) -> None:
+    result = await _score(
+        JsonSimilarityEvaluator, output, {"expectedOutput": {"a": expected}}
+    )
+
+    assert result == pytest.approx(score, abs=1e-12)
+    assert (result == 1.0) is (output == expected)
