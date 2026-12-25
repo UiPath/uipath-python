@@ -841,9 +841,12 @@ class StudioWebProgressReporter:
                     return
                 # Get the is_coded flag for this execution
                 is_coded = self.is_coded_eval.get(payload.execution_id, False)
+                evaluator_scores = payload.evaluator_scores
+                if is_coded:
+                    evaluator_scores = self._coded_averages(evaluator_scores)
                 await self.update_eval_set_run(
                     eval_set_run_id,
-                    payload.evaluator_scores,
+                    evaluator_scores,
                     is_coded=is_coded,
                     success=payload.success,
                 )
@@ -1015,6 +1018,34 @@ class StudioWebProgressReporter:
         ):
             return ScoreType.NUMERICAL, float(result.score)
         return ScoreType.NUMERICAL, result.score / 100.0
+
+    def _coded_averages(self, evaluator_scores: dict[str, float]) -> dict[str, float]:
+        """Convert the average scores of legacy evaluators to the coded scale.
+
+        Averages count a boolean as 0 or 100, so all legacy averages go from 0 to 100,
+        except those of a line-by-line exact match, which go from 0 to 1.
+
+        Args:
+            evaluator_scores: The average score by evaluator name
+
+        Returns:
+            The average scores, all from 0 to 1
+        """
+        percent_names = {
+            evaluator.name
+            for evaluator in self.evaluators.values()
+            if isinstance(evaluator, BaseLegacyEvaluator)
+            and not (
+                evaluator.line_by_line_evaluation
+                and isinstance(
+                    evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
+                )
+            )
+        }
+        return {
+            name: score / 100.0 if name in percent_names else score
+            for name, score in evaluator_scores.items()
+        }
 
     @staticmethod
     def _build_evaluator_snapshot(

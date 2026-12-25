@@ -1163,8 +1163,10 @@ class TestCodedAgentWithLegacyEvaluators:
     RUN_ID = "7f1f0b0e-7c39-4a55-9d43-9c3f6b8f1f11"
 
     @staticmethod
-    def _legacy(cls: type[Any], evaluator_id: str = "legacy-1") -> Any:
-        return cls(
+    def _legacy(
+        cls: type[Any], evaluator_id: str = "legacy-1", **overrides: Any
+    ) -> Any:
+        params: dict[str, Any] = dict(
             id=evaluator_id,
             category=LegacyEvaluatorCategory.Deterministic,
             type=LegacyEvaluatorType.Equals,
@@ -1174,6 +1176,7 @@ class TestCodedAgentWithLegacyEvaluators:
             updatedAt="2025-01-01T00:00:00Z",
             targetOutputKey="*",
         )
+        return cls(**(params | overrides))
 
     @staticmethod
     def _coded(evaluator_id: str = "coded-1") -> ExactMatchEvaluator:
@@ -1378,3 +1381,55 @@ class TestCodedAgentWithLegacyEvaluators:
             self._coded(), NumericEvaluationResult(score=0.25)
         )
         assert (score_type, score) == (ScoreType.NUMERICAL, 0.25)
+
+    @pytest.mark.parametrize(
+        "first, expected",
+        [
+            # The reporter creates a coded run, so all averages use the coded scale
+            ("coded", {"Coded": 0.5, "Similar": 0.8, "Exact": 1.0, "Lines": 0.25}),
+            # It creates a legacy run, so nothing is converted
+            ("legacy", {"Coded": 0.5, "Similar": 80.0, "Exact": 100.0, "Lines": 0.25}),
+        ],
+    )
+    async def test_averages_of_a_created_run_use_the_scale_of_the_run(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        first: str,
+        expected: dict[str, float],
+    ) -> None:
+        coded = self._coded()
+        legacy = [
+            self._legacy(LegacyJsonSimilarityEvaluator, "similar", name="Similar"),
+            self._legacy(LegacyExactMatchEvaluator, "exact", name="Exact"),
+            self._legacy(
+                LegacyExactMatchEvaluator,
+                "lines",
+                name="Lines",
+                lineByLineEvaluation=True,
+            ),
+        ]
+        await self._run(
+            progress_reporter,
+            [coded, *legacy] if first == "coded" else [*legacy, coded],
+            [],
+            agent_type="uipath_coded",
+            eval_set_run_id=None,
+        )
+        with patch.object(
+            progress_reporter, "update_eval_set_run", new_callable=AsyncMock
+        ) as update:
+            await progress_reporter.handle_update_eval_set_run(
+                EvalSetRunUpdatedEvent(
+                    execution_id="set-execution",
+                    evaluator_scores={
+                        "Coded": 0.5,
+                        "Similar": 80.0,
+                        "Exact": 100.0,
+                        "Lines": 0.25,
+                    },
+                )
+            )
+
+        assert update.await_args is not None
+        assert update.await_args.args[1] == pytest.approx(expected)
+        assert update.await_args.kwargs["is_coded"] is (first == "coded")
