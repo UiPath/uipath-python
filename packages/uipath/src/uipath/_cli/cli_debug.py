@@ -1,10 +1,10 @@
 import asyncio
 import logging
 import os
-from typing import Any, cast, get_args
+from typing import Any, Final, Literal, cast, get_args
 
 import click
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import DebugAttachMode, get_debug_bridge
@@ -42,7 +42,8 @@ from .middlewares import Middlewares
 console = ConsoleLogger()
 logger = logging.getLogger(__name__)
 
-_SAME_AS_AGENT = "same-as-agent"
+_SAME_AS_AGENT: Final = "same-as-agent"
+_CODED_AGENT_TYPE = "uipath_coded"
 
 
 class _AgentMemoryOverride(BaseModel):
@@ -50,8 +51,10 @@ class _AgentMemoryOverride(BaseModel):
 
     enabled: bool
     search_mode: str = Field(default=_SAME_AS_AGENT, alias="searchMode")
-    result_count: int | str = Field(default=_SAME_AS_AGENT, alias="resultCount")
-    threshold: float | str = _SAME_AS_AGENT
+    result_count: int | Literal["same-as-agent"] = Field(
+        default=_SAME_AS_AGENT, alias="resultCount"
+    )
+    threshold: float | Literal["same-as-agent"] = _SAME_AS_AGENT
 
 
 class _RunOverrides(BaseModel):
@@ -62,6 +65,11 @@ class _RunOverrides(BaseModel):
     model: str | None = None
     temperature: float | None = None
     agent_memory: _AgentMemoryOverride | None = Field(default=None, alias="agentMemory")
+
+    @field_validator("model", "temperature", mode="before")
+    @classmethod
+    def _keep_agent_value(cls, value: Any) -> Any:
+        return None if value == _SAME_AS_AGENT else value
 
     def to_new_runtime_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
@@ -76,6 +84,23 @@ class _RunOverrides(BaseModel):
                 else {"enabled": False}
             )
         return kwargs
+
+
+def _reject_overrides_for_coded_agent(
+    agent_type: str | None, override_kwargs: dict[str, Any]
+) -> None:
+    """Stop a coded agent's run when it asks for overrides its runtime ignores.
+
+    Turning memory off is allowed: a coded agent has no agent memory to turn off.
+    """
+    if not agent_type or agent_type.strip().lower() != _CODED_AGENT_TYPE:
+        return
+    memory = override_kwargs.get("agent_memory_settings") or {}
+    if override_kwargs.get("settings") or memory.get("enabled"):
+        raise ValueError(
+            "--overrides can change the model, temperature and agent memory of "
+            "low-code agents only. This project is a coded agent or function."
+        )
 
 
 @click.command()
@@ -135,7 +160,7 @@ class _RunOverrides(BaseModel):
         "Per-run overrides as a JSON object: "
         '{"model": str, "temperature": number, "agentMemory": '
         '{"enabled": bool, "searchMode": str, "resultCount": int, "threshold": number}}. '
-        "All keys optional except agentMemory.enabled."
+        "All keys optional except agentMemory.enabled. Low-code agents only."
     ),
 )
 @track_command("debug")
@@ -167,7 +192,7 @@ def debug(
             return
 
     override_kwargs: dict[str, Any] = {}
-    if overrides:
+    if overrides is not None:
         try:
             override_kwargs = _RunOverrides.model_validate_json(
                 overrides
@@ -233,6 +258,7 @@ def debug(
                         agent_type = (
                             factory_settings.agent_type if factory_settings else None
                         )
+                        _reject_overrides_for_coded_agent(agent_type, override_kwargs)
                         agent_framework = (
                             factory_settings.agent_framework
                             if factory_settings

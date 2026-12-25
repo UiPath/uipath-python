@@ -494,24 +494,6 @@ Runs your project under the debug runtime, with a debug bridge attached. Locally
 `--attach` selects the **debug bridge**. It's unrelated to `--debug`, which starts a `debugpy` server for Python-level breakpoints in your IDE. The two can be combined.
 ///
 
-### Overrides
-
-`--overrides` runs the agent once with a different model, temperature or agent-memory setting, without editing the project. It takes a JSON object; every key is optional, and unknown keys are rejected:
-
-```json
-{
-  "model": "gpt-4o-2024-11-20",
-  "temperature": 0.2,
-  "agentMemory": {"enabled": true, "searchMode": "semantic", "resultCount": 5, "threshold": 0.7}
-}
-```
-
-`agentMemory.enabled` is required when `agentMemory` is given. `"enabled": false` runs without agent memory; with `"enabled": true`, any setting left out keeps the agent's own value. These are the same overrides `uipath eval` applies from an evaluation set's model and agent-memory settings. The runtime decides which ones it honors.
-
-```shell
-> uipath debug agent.json '{}' --attach none --overrides '{"temperature": 0, "agentMemory": {"enabled": false}}'
-```
-
 <!-- termynal -->
 
 ```shell
@@ -537,6 +519,27 @@ Next: analyze_sentiment
 > c
 ✓ Execution completed
 ```
+
+### Overrides
+
+`--overrides` runs a low-code agent once with a different model, temperature or agent-memory setting, without editing the project. It takes a JSON object; every key is optional, and unknown keys are rejected:
+
+```json
+{
+  "model": "gpt-4o-2024-11-20",
+  "temperature": 0.2,
+  "agentMemory": {"enabled": true, "searchMode": "semantic", "resultCount": 5, "threshold": 0.7}
+}
+```
+
+`agentMemory.enabled` is required when `agentMemory` is given. `"enabled": false` runs without agent memory; with `"enabled": true`, any setting left out keeps the agent's own value. `"same-as-agent"` also keeps the agent's own value, as in an evaluation set. These are the same overrides `uipath eval` applies from an evaluation set's model and agent-memory settings.
+
+Only low-code agents apply overrides. For a coded agent or function, the command stops with an error if you set a model, a temperature or `"enabled": true`.
+
+```shell
+> uipath debug agent.json '{}' --attach none --overrides '{"temperature": 0, "agentMemory": {"enabled": false}}'
+```
+
 ---
 
 ::: mkdocs-click
