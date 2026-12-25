@@ -211,7 +211,8 @@ class TestSimulateComponentMockerResponse:
         with patch(_SIMULATE_PATH, return_value=svc_mock):
             with pytest.raises(
                 UiPathMockResponseGenerationError,
-                match="simulate-component API call failed",
+                match="simulate-component API call failed for 'my_tool': "
+                "RuntimeError: network error",
             ):
                 await my_tool()
 

@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 from uipath.platform.chat._llm_gateway_service import _cleanup_schema
 from uipath.platform.common import UiPathConfig
+from uipath.platform.errors import EnrichedException
 
 from .._execution_context import execution_id_context, span_collector_context
 from ._llm_mocker import LLMMocker
@@ -20,6 +21,7 @@ from ._mocker import (
     T,
     UiPathMockResponseGenerationError,
     UiPathNoMockFoundError,
+    format_exception_message,
 )
 from ._simulate_component_service import _create_simulate_component_service
 from ._simulated_error import (
@@ -58,6 +60,13 @@ def _named_arguments(
             if extra := named.pop(name):
                 named[name] = list(extra)
     return named
+
+
+def _failure_reason(error: Exception) -> str:
+    """Return why the API call failed, on one line and without the response body."""
+    if isinstance(error, EnrichedException):
+        return f"HTTP {error.status_code}"
+    return format_exception_message(error)
 
 
 def _current_run_id() -> str | None:
@@ -177,7 +186,8 @@ class SimulateComponentMocker(Mocker):
                 "simulate-component: API call failed for '%s': %s", tool_name, e
             )
             raise UiPathMockResponseGenerationError(
-                f"simulate-component API call failed for '{tool_name}'"
+                f"simulate-component API call failed for '{tool_name}': "
+                f"{_failure_reason(e)}"
             ) from e
 
         status = result.get("status")
