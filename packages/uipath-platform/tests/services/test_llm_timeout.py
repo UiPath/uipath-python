@@ -117,6 +117,28 @@ class TestChatCompletionTimeout:
         assert exc_info.value.request is httpx_mock.get_requests()[0]
         assert type(exc_info.value.__cause__) is httpx.ReadTimeout
 
+    @pytest.mark.parametrize("status", [408, 504, 524])
+    async def test_does_not_resend_after_the_gateway_times_out(
+        self,
+        httpx_mock: HTTPXMock,
+        config: UiPathApiConfig,
+        execution_context: UiPathExecutionContext,
+        status: int,
+    ) -> None:
+        """The gateway caps the wait it is told, so it can give up first."""
+        httpx_mock.add_response(status_code=status)
+
+        with pytest.raises(httpx.ReadTimeout) as exc_info:
+            await _service(config, execution_context, 895.0).chat_completions(
+                MESSAGES, model=MODEL
+            )
+
+        assert len(httpx_mock.get_requests()) == 1
+        assert str(exc_info.value) == (
+            "LLM Gateway timed out waiting for the model "
+            f"(status {status}, model {MODEL})"
+        )
+
     async def test_still_retries_a_failed_connect(
         self,
         httpx_mock: HTTPXMock,
@@ -134,13 +156,15 @@ class TestChatCompletionTimeout:
         assert result.choices[0].message.content == "Hello"
         assert len(httpx_mock.get_requests()) == 2
 
+    @pytest.mark.parametrize("status", [429, 502, 503])
     async def test_still_retries_a_retryable_status(
         self,
         httpx_mock: HTTPXMock,
         config: UiPathApiConfig,
         execution_context: UiPathExecutionContext,
+        status: int,
     ) -> None:
-        httpx_mock.add_response(status_code=429, headers={"retry-after": "0"})
+        httpx_mock.add_response(status_code=status, headers={"retry-after": "0"})
         httpx_mock.add_response(status_code=200, json=COMPLETION)
 
         result = await _service(config, execution_context, 895.0).chat_completions(

@@ -36,6 +36,7 @@ from ..common._endpoints_manager import EndpointManager
 from ..common._execution_context import UiPathExecutionContext
 from ..common._models import Endpoint
 from ..common.retry import is_retryable_response, is_retryable_unless_read_timeout
+from ..errors import EnrichedException
 from ._model_capabilities import should_skip_temperature
 from .llm_gateway import (
     ChatCompletion,
@@ -66,12 +67,29 @@ TOOL_CALL_MODEL_REASONING_EFFORT = {"gpt-5.6-terra": "none"}
 # Connecting keeps the client's default wait when a caller sets the response wait.
 _CONNECT_TIMEOUT_SECONDS = 30.0
 
-# The retries of ``BaseService.request_async``, minus the one after a read
-# timeout: the gateway has the request, and sending it again makes the model
-# write the same answer over, under the same wait.
-_request_async_without_read_timeout_retry = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
+# Statuses that say the gateway, or a proxy in front of it, gave up waiting.
+_TIMEOUT_STATUS_CODES: frozenset[int] = frozenset({408, 504, 524})
+
+
+def _is_timeout_status(exception: BaseException) -> bool:
+    return (
+        isinstance(exception, EnrichedException)
+        and exception.status_code in _TIMEOUT_STATUS_CODES
+    )
+
+
+def _is_retryable_unless_timed_out(exception: BaseException) -> bool:
+    return not _is_timeout_status(exception) and is_retryable_unless_read_timeout(
+        exception
+    )
+
+
+# The retries of ``BaseService.request_async``, minus the ones after a timeout,
+# whether the client or the gateway stopped waiting: sending the request again
+# makes the model write the same answer over, under the same wait.
+_request_async_without_timeout_retry = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
     retry=(
-        retry_if_exception(is_retryable_unless_read_timeout)
+        retry_if_exception(_is_retryable_unless_timed_out)
         | retry_if_result(is_retryable_response)
     )
 )
@@ -441,9 +459,10 @@ class UiPathLlmChatService(BaseService):
             action_id: Sent as the LLM Gateway action id, when set.
             timeout: Seconds a chat completion waits for the model's answer.
                 The gateway is told the same wait, and a call that times out
-                waiting is not sent again: the gateway already has it, and a
-                resend has the model write the same answer over. Connect
-                failures and retryable statuses are still retried. ``None``
+                waiting, here or at the gateway (408, 504, 524), is not sent
+                again and raises ``httpx.ReadTimeout``: a resend has the model
+                write the same answer over. Connect failures and the other
+                retryable statuses are still retried. ``None``
                 keeps the client's default wait (30 s) and its retries.
         """
         super().__init__(config=config, execution_context=execution_context)
@@ -756,7 +775,7 @@ class UiPathLlmChatService(BaseService):
                     math.ceil(self._timeout)
                 )
                 try:
-                    response = await _request_async_without_read_timeout_retry(
+                    response = await _request_async_without_timeout_retry(
                         self,
                         "POST",
                         endpoint,
@@ -772,6 +791,15 @@ class UiPathLlmChatService(BaseService):
                         f"LLM Gateway did not answer within {self._timeout:g} s "
                         f"(model {model})",
                         request=e.request,
+                    ) from e
+                except EnrichedException as e:
+                    if not _is_timeout_status(e):
+                        raise
+                    # The gateway can stop waiting first: it caps the wait it
+                    # is told. Raise what a client timeout raises.
+                    raise ReadTimeout(
+                        f"LLM Gateway timed out waiting for the model "
+                        f"(status {e.status_code}, model {model})"
                     ) from e
 
         logger.info(f"✅ Response received with status: {response.status_code}")
