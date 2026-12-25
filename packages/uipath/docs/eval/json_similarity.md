@@ -113,6 +113,9 @@ result = await evaluator.validate_and_evaluate_criteria(
 print(f"Score: {result.score}")  # ~0.99 (very high similarity)
 ```
 
+!!! note "Ids"
+    Numbers are scored by how close they are, so a wrong long id scores just under 1 and is shown as 100% in reports that round the score. Use the [Exact Match Evaluator](exact_match.md) for ids.
+
 ### String Similarity
 
 ```python
