@@ -433,6 +433,7 @@ class TestPayloadConstruction:
         [
             (None, False),
             ({"type": "object", "properties": {}}, False),
+            ({"type": "object", "description": "The weather and city"}, True),
             ({"type": "object", "title": "Output", "required": []}, False),
             ({"type": "object", "properties": {"sum": {"type": "integer"}}}, True),
             ({"type": "object", "additionalProperties": {"type": "string"}}, True),
