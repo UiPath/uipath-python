@@ -4,7 +4,7 @@ import os
 from typing import Any, cast, get_args
 
 import click
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import DebugAttachMode, get_debug_bridge
@@ -41,6 +41,41 @@ from .middlewares import Middlewares
 
 console = ConsoleLogger()
 logger = logging.getLogger(__name__)
+
+_SAME_AS_AGENT = "same-as-agent"
+
+
+class _AgentMemoryOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    enabled: bool
+    search_mode: str = Field(default=_SAME_AS_AGENT, alias="searchMode")
+    result_count: int | str = Field(default=_SAME_AS_AGENT, alias="resultCount")
+    threshold: float | str = _SAME_AS_AGENT
+
+
+class _RunOverrides(BaseModel):
+    """Per-run overrides, mapped to the same factory kwargs `uipath eval` uses."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    model: str | None = None
+    temperature: float | None = None
+    agent_memory: _AgentMemoryOverride | None = Field(default=None, alias="agentMemory")
+
+    def to_new_runtime_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        settings = self.model_dump(include={"model", "temperature"}, exclude_none=True)
+        if settings:
+            kwargs["settings"] = settings
+        if self.agent_memory is not None:
+            # Same shape as cli_eval._resolve_agent_memory_settings_override.
+            kwargs["agent_memory_settings"] = (
+                self.agent_memory.model_dump(by_alias=True)
+                if self.agent_memory.enabled
+                else {"enabled": False}
+            )
+        return kwargs
 
 
 @click.command()
@@ -92,6 +127,17 @@ logger = logging.getLogger(__name__)
     default=None,
     help="Simulation config as a JSON object (same schema as simulation.json)",
 )
+@click.option(
+    "--overrides",
+    required=False,
+    default=None,
+    help=(
+        "Per-run overrides as a JSON object: "
+        '{"model": str, "temperature": number, "agentMemory": '
+        '{"enabled": bool, "searchMode": str, "resultCount": int, "threshold": number}}. '
+        "All keys optional except agentMemory.enabled."
+    ),
+)
 @track_command("debug")
 def debug(
     entrypoint: str | None,
@@ -104,6 +150,7 @@ def debug(
     debug_port: int,
     attach: str | None,
     simulation: str | None,
+    overrides: str | None,
 ) -> None:
     """Debug the project."""
     input_file = file or input_file
@@ -117,6 +164,16 @@ def debug(
             simulation_config = SimulationConfig.model_validate_json(simulation)
         except (ValidationError, ValueError) as e:
             console.error(f"Invalid --simulation config: {e}")
+            return
+
+    override_kwargs: dict[str, Any] = {}
+    if overrides:
+        try:
+            override_kwargs = _RunOverrides.model_validate_json(
+                overrides
+            ).to_new_runtime_kwargs()
+        except (ValidationError, ValueError) as e:
+            console.error(f"Invalid --overrides: {e}")
             return
 
     attach_mode: DebugAttachMode | None = (
@@ -216,7 +273,7 @@ def debug(
                             debug_bridge: UiPathDebugProtocol = get_debug_bridge(
                                 ctx, attach=attach_mode
                             )
-                            new_runtime_kwargs: dict[str, Any] = {}
+                            new_runtime_kwargs: dict[str, Any] = {**override_kwargs}
                             if governance_bootstrap is not None:
                                 new_runtime_kwargs["evaluator"] = (
                                     governance_bootstrap.evaluator
