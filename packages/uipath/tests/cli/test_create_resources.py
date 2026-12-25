@@ -537,6 +537,29 @@ async def test_create_resources_reads_the_bindings_of_the_given_root(
     studio_client.create_referenced_resource.assert_not_awaited()
 
 
+def test_event_trigger_binding_without_display_name_is_accepted(tmp_path):
+    """An EventTrigger entry without displayName must not fail bindings validation (#2014)."""
+    from uipath._cli.cli_push import _read_bindings
+
+    bindings = {
+        "version": "2.0",
+        "resources": [
+            {
+                "resource": "trigger",
+                "key": "EventTrigger",
+                "value": {
+                    "ConnectionId": {"defaultValue": "conn-1", "isExpression": False}
+                },
+            }
+        ],
+    }
+    (tmp_path / "bindings.json").write_text(json.dumps(bindings), encoding="utf-8")
+
+    result = _read_bindings(str(tmp_path))
+
+    assert result.resources[0].key == "EventTrigger"
+
+
 async def test_folder_not_found_falls_back_to_virtual(
     bindings_file, mock_uipath, studio_client
 ):
