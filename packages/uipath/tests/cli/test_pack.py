@@ -4,6 +4,7 @@ import json
 import os
 import zipfile
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import pytest
 from click.testing import CliRunner
@@ -215,13 +216,25 @@ class TestPack:
             assert result.exit_code == 1
             assert """Project name contains invalid character: '<'""" in result.output
 
-    def test_pyproject_invalid_description(
+    @pytest.mark.parametrize(
+        "description",
+        [
+            "Updates the invoice's status",
+            'Handles "urgent" invoices; skips the rest',
+            "Orders & returns < 30 days, > 10 EUR",
+        ],
+    )
+    def test_pack_escapes_description_and_authors(
         self,
         runner: CliRunner,
         temp_dir: str,
         project_details: ProjectDetails,
+        description: str,
     ) -> None:
-        project_details.description = "invalid project description &"
+        """The package XML holds the description and authors as they were written."""
+        authors = "Smith & Sons <R&D>"
+        project_details.description = description
+        project_details.authors = [{"name": authors}]
         with runner.isolated_filesystem(temp_dir=temp_dir):
             with open("uipath.json", "w") as f:
                 json.dump(create_uipath_json(), f)
@@ -230,19 +243,24 @@ class TestPack:
             with open("main.py", "w") as f:
                 f.write("def main(input): return input")
             create_bindings_file()
-
-            # Mock middleware and run init
-            with patch("uipath._cli.cli_init.Middlewares.next") as mock_middleware:
-                mock_middleware.return_value = MiddlewareResult(should_continue=True)
-                init_result = runner.invoke(cli, ["init"], env={})
-                assert init_result.exit_code == 0
+            create_entry_points_file()
 
             result = runner.invoke(cli, ["pack", "./"], env={})
-            assert result.exit_code == 1
-            assert (
-                """Project description contains invalid character: '&'"""
-                in result.output
-            )
+            assert result.exit_code == 0, result.output
+
+            with zipfile.ZipFile(
+                f".uipath/{project_details.name}.{project_details.version}.nupkg", "r"
+            ) as z:
+                psmdcp_name = next(n for n in z.namelist() if n.endswith(".psmdcp"))
+                nuspec = ElementTree.fromstring(
+                    z.read(f"{project_details.name}.nuspec")
+                )
+                psmdcp = ElementTree.fromstring(z.read(psmdcp_name))
+
+            assert nuspec.findtext(".//{*}description") == description
+            assert nuspec.findtext(".//{*}authors") == authors
+            assert psmdcp.findtext("{*}description") == description
+            assert psmdcp.findtext("{*}creator") == authors
 
     def test_pack_without_uipath_json(
         self, runner: CliRunner, temp_dir: str, project_details: ProjectDetails
