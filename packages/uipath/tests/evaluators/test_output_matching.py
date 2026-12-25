@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from uipath.eval._helpers._number_similarity import compare_numbers
 from uipath.eval._helpers.evaluators_helpers import (
     tool_calls_args_score,
     tool_calls_output_score,
@@ -185,3 +186,23 @@ async def test_json_similarity_of_integers(
 
     assert result == pytest.approx(score, abs=1e-12)
     assert (result == 1.0) is (output == expected)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (float("nan"), 5, 0.0),
+        (5.5, float("nan"), 0.0),
+        (float("nan"), float("nan"), 1.0),
+        (float("inf"), 5, 0.0),
+        (5.5, float("inf"), 0.0),
+        (float("inf"), float("inf"), 1.0),
+        (float("-inf"), float("inf"), 0.0),
+        (10**400, 1.5, 0.0),
+        (1.5, 10**400, 0.0),
+    ],
+)
+def test_compare_numbers_without_a_finite_float(
+    output: int | float, expected: int | float, score: float
+) -> None:
+    assert compare_numbers(expected, output) == score

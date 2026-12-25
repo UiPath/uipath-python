@@ -23,7 +23,14 @@ def compare_numbers(expected: int | float, actual: int | float) -> float:
     """
     if isinstance(expected, int) and isinstance(actual, int):
         return _compare_integers(expected, actual)
-    expected, actual = float(expected), float(actual)
+    try:
+        expected, actual = float(expected), float(actual)
+    except OverflowError:
+        # Only one of them is an integer, and it is larger than any float.
+        return 0.0
+    if not (math.isfinite(expected) and math.isfinite(actual)):
+        both_nan = math.isnan(expected) and math.isnan(actual)
+        return 1.0 if both_nan or expected == actual else 0.0
     if math.isclose(expected, 0.0, abs_tol=1e-12):
         return 1.0 if math.isclose(actual, 0.0, abs_tol=1e-12) else 0.0
     ratio = abs(expected - actual) / abs(expected)
