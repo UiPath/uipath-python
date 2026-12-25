@@ -234,12 +234,20 @@ class TestEvaluatorFactoryAcrossTypes:
         assert evaluator.name == f"Custom{evaluator_type_id}Name"
         assert evaluator.description == f"Custom {evaluator_type_id} description"
 
+    @pytest.mark.parametrize(
+        "evaluator_type_id",
+        [
+            "uipath-llm-judge-output",
+            "uipath-llm-judge-output-semantic-similarity",
+        ],
+    )
     def test_llm_judge_output_evaluator_field_handling(
-        self, mocker: "MockerFixture"
+        self, evaluator_type_id: str, mocker: "MockerFixture"
     ) -> None:
         """Test field handling for LLMJudgeOutputEvaluator.
 
         Args:
+            evaluator_type_id: The evaluator type ID to test
             mocker: Pytest mock fixture
         """
         # Mock the UiPath SDK to avoid needing credentials
@@ -254,7 +262,7 @@ class TestEvaluatorFactoryAcrossTypes:
             "id": "TestLLMJudgeOutput",
             "name": "CustomLLMJudgeName",
             "description": "Custom LLM judge description",
-            "evaluatorTypeId": "uipath-llm-judge-output-semantic-similarity",
+            "evaluatorTypeId": evaluator_type_id,
             "evaluatorConfig": {
                 "model": "gpt-4",
                 "temperature": 0.0,
@@ -264,15 +272,24 @@ class TestEvaluatorFactoryAcrossTypes:
         evaluator = EvaluatorFactory.create_evaluator(config)
 
         assert isinstance(evaluator, LLMJudgeOutputEvaluator)
+        assert evaluator.evaluator_type_id == evaluator_type_id
         assert evaluator.name == "CustomLLMJudgeName"
         assert evaluator.description == "Custom LLM judge description"
 
+    @pytest.mark.parametrize(
+        "evaluator_type_id",
+        [
+            "uipath-llm-judge-trajectory",
+            "uipath-llm-judge-trajectory-similarity",
+        ],
+    )
     def test_llm_judge_trajectory_evaluator_field_handling(
-        self, mocker: "MockerFixture"
+        self, evaluator_type_id: str, mocker: "MockerFixture"
     ) -> None:
         """Test field handling for LLMJudgeTrajectoryEvaluator.
 
         Args:
+            evaluator_type_id: The evaluator type ID to test
             mocker: Pytest mock fixture
         """
         # Mock the UiPath SDK to avoid needing credentials
@@ -287,7 +304,7 @@ class TestEvaluatorFactoryAcrossTypes:
             "id": "TestLLMJudgeTrajectory",
             "name": "CustomTrajectoryName",
             "description": "Custom trajectory description",
-            "evaluatorTypeId": "uipath-llm-judge-trajectory-similarity",
+            "evaluatorTypeId": evaluator_type_id,
             "evaluatorConfig": {
                 "model": "gpt-4",
                 "temperature": 0.0,
@@ -297,6 +314,7 @@ class TestEvaluatorFactoryAcrossTypes:
         evaluator = EvaluatorFactory.create_evaluator(config)
 
         assert isinstance(evaluator, LLMJudgeTrajectoryEvaluator)
+        assert evaluator.evaluator_type_id == evaluator_type_id
         assert evaluator.name == "CustomTrajectoryName"
         assert evaluator.description == "Custom trajectory description"
 
