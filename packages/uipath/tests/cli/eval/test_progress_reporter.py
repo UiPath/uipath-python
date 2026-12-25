@@ -16,7 +16,27 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 
 from uipath._cli._evals._progress_reporter import StudioWebProgressReporter
-from uipath.eval.runtime.events import EvalSetRunCreatedEvent, EvalSetRunUpdatedEvent
+from uipath.eval.evaluators import (
+    ExactMatchEvaluator,
+    LegacyExactMatchEvaluator,
+    LegacyJsonSimilarityEvaluator,
+)
+from uipath.eval.models import (
+    BooleanEvaluationResult,
+    ErrorEvaluationResult,
+    EvalItemResult,
+    EvaluationResult,
+    NumericEvaluationResult,
+    ScoreType,
+)
+from uipath.eval.models.evaluation_set import EvaluationItem
+from uipath.eval.models.models import LegacyEvaluatorCategory, LegacyEvaluatorType
+from uipath.eval.runtime.events import (
+    EvalRunCreatedEvent,
+    EvalRunUpdatedEvent,
+    EvalSetRunCreatedEvent,
+    EvalSetRunUpdatedEvent,
+)
 from uipath.tracing import LlmOpsHttpExporter
 
 # Test fixtures - simple mocks without full evaluator instantiation
@@ -1131,3 +1151,230 @@ class TestProjectFilesSourcePropagation:
             is_coded=False,
         )
         assert "projectFilesSource" not in spec.json
+
+
+class TestCodedAgentWithLegacyEvaluators:
+    """A coded agent's results are saved to its coded run, whatever its evaluators.
+
+    The backend creates the run of a provided ``eval_set_run_id`` by agent type, so
+    the legacy endpoints answer 404 for a coded agent's run.
+    """
+
+    RUN_ID = "7f1f0b0e-7c39-4a55-9d43-9c3f6b8f1f11"
+
+    @staticmethod
+    def _legacy(cls: type[Any], evaluator_id: str = "legacy-1") -> Any:
+        return cls(
+            id=evaluator_id,
+            category=LegacyEvaluatorCategory.Deterministic,
+            type=LegacyEvaluatorType.Equals,
+            name="Legacy",
+            description="Legacy",
+            createdAt="2025-01-01T00:00:00Z",
+            updatedAt="2025-01-01T00:00:00Z",
+            targetOutputKey="*",
+        )
+
+    @staticmethod
+    def _coded(evaluator_id: str = "coded-1") -> ExactMatchEvaluator:
+        return ExactMatchEvaluator.model_validate(
+            {"id": evaluator_id, "evaluatorConfig": {"name": "Coded"}}
+        )
+
+    async def _run(
+        self,
+        reporter: StudioWebProgressReporter,
+        evaluators: list[Any],
+        results: list[EvalItemResult],
+        agent_type: str | None,
+        eval_set_run_id: str | None = RUN_ID,
+    ) -> list[tuple[str, str, Any]]:
+        """Report one evaluation and return the requests that were sent."""
+        requests: list[tuple[str, str, Any]] = []
+
+        async def respond(method: str, url: Any, **kwargs: Any) -> Mock:
+            requests.append((method, str(url), kwargs.get("json")))
+            body: Any = [] if method == "GET" else {"id": "created-id"}
+            return Mock(status_code=200, content=json.dumps(body).encode())
+
+        item = EvaluationItem(
+            id="eval-1",
+            name="Eval 1",
+            inputs={"a": 1},
+            evaluation_criterias={e.id: {"expectedOutput": {}} for e in evaluators},
+        )
+        with patch.object(reporter._client, "request_async", side_effect=respond):
+            await reporter.handle_create_eval_set_run(
+                EvalSetRunCreatedEvent(
+                    execution_id="set-execution",
+                    entrypoint="main",
+                    eval_set_id="eval-set",
+                    eval_set_run_id=eval_set_run_id,
+                    no_of_evals=1,
+                    agent_type=agent_type,
+                    evaluators=evaluators,
+                )
+            )
+            await reporter.handle_create_eval_run(
+                EvalRunCreatedEvent(execution_id="run-execution", eval_item=item)
+            )
+            await reporter.handle_update_eval_run(
+                EvalRunUpdatedEvent(
+                    execution_id="run-execution",
+                    eval_item=item,
+                    eval_results=results,
+                    success=True,
+                    agent_output={"b": 2},
+                    agent_execution_time=1.0,
+                    spans=[],
+                    logs=[],
+                )
+            )
+        return requests
+
+    async def test_provided_run_of_coded_agent_uses_coded_endpoints(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        evaluator = self._legacy(LegacyExactMatchEvaluator)
+        requests = await self._run(
+            progress_reporter,
+            [evaluator],
+            [
+                EvalItemResult(
+                    evaluator_id="legacy-1", result=BooleanEvaluationResult(score=True)
+                )
+            ],
+            agent_type="uipath_coded",
+        )
+
+        assert [method for method, _, _ in requests] == ["GET", "GET", "POST", "PUT"]
+        assert all(
+            "/execution/agents/test-project-id/coded/" in url for _, url, _ in requests
+        )
+
+        created = requests[2][2]
+        assert created["evalSetRunId"] == self.RUN_ID
+        # The backend matches the run to the evaluation by this id
+        assert created["evalSnapshot"]["id"] == "eval-1"
+        assert "evaluationCriterias" in created["evalSnapshot"]
+
+        updated = requests[3][2]
+        assert "assertionRuns" not in updated
+        # The backend requires a result on every evaluator run
+        assert [run["evaluatorId"] for run in updated["evaluatorRuns"]] == ["legacy-1"]
+        assert updated["evaluatorRuns"][0]["result"]["score"] == {
+            "type": ScoreType.NUMERICAL.value,
+            "value": 1.0,
+        }
+        assert updated["result"]["scores"][0]["evaluatorId"] == "legacy-1"
+
+    async def test_mixed_evaluators_are_all_sent_in_coded_format(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        requests = await self._run(
+            progress_reporter,
+            [
+                self._legacy(LegacyJsonSimilarityEvaluator),
+                self._coded(),
+            ],
+            [
+                EvalItemResult(
+                    evaluator_id="legacy-1", result=NumericEvaluationResult(score=80.0)
+                ),
+                EvalItemResult(
+                    evaluator_id="coded-1", result=NumericEvaluationResult(score=0.5)
+                ),
+            ],
+            agent_type="uipath_coded",
+        )
+
+        _, url, payload = requests[-1]
+        assert "/coded/evalRun" in url
+        scores = {
+            run["evaluatorId"]: run["result"]["score"]["value"]
+            for run in payload["evaluatorRuns"]
+        }
+        assert scores == {"legacy-1": pytest.approx(0.8), "coded-1": 0.5}
+
+    @pytest.mark.parametrize(
+        "agent_type, eval_set_run_id",
+        [
+            # Low-code runs are stored under the legacy endpoints
+            ("uipath_lowcode", RUN_ID),
+            # The factory did not say what it runs
+            (None, RUN_ID),
+            # The reporter creates this run itself, in the format it then uses
+            ("uipath_coded", None),
+        ],
+    )
+    async def test_other_runs_with_legacy_evaluators_stay_on_legacy_endpoints(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        agent_type: str | None,
+        eval_set_run_id: str | None,
+    ) -> None:
+        requests = await self._run(
+            progress_reporter,
+            [self._legacy(LegacyJsonSimilarityEvaluator)],
+            [
+                EvalItemResult(
+                    evaluator_id="legacy-1", result=NumericEvaluationResult(score=80.0)
+                )
+            ],
+            agent_type=agent_type,
+            eval_set_run_id=eval_set_run_id,
+        )
+
+        assert not any("/coded/" in url for _, url, _ in requests)
+        payload = requests[-1][2]
+        assert len(payload["assertionRuns"]) == 1
+        # Legacy scores keep their 0 to 100 scale
+        assert payload["result"]["evaluatorScores"][0]["value"] == 80.0
+
+    @pytest.mark.parametrize(
+        "evaluator_class, result, expected",
+        [
+            (
+                LegacyExactMatchEvaluator,
+                BooleanEvaluationResult(score=False),
+                (ScoreType.NUMERICAL, 0.0),
+            ),
+            (
+                LegacyExactMatchEvaluator,
+                BooleanEvaluationResult(score=True),
+                (ScoreType.NUMERICAL, 1.0),
+            ),
+            # Line-by-line average of booleans, already from 0 to 1
+            (
+                LegacyExactMatchEvaluator,
+                NumericEvaluationResult(score=0.5),
+                (ScoreType.NUMERICAL, 0.5),
+            ),
+            (
+                LegacyJsonSimilarityEvaluator,
+                NumericEvaluationResult(score=100.0),
+                (ScoreType.NUMERICAL, 1.0),
+            ),
+            (
+                LegacyJsonSimilarityEvaluator,
+                ErrorEvaluationResult(),
+                (ScoreType.ERROR, 0.0),
+            ),
+        ],
+    )
+    def test_legacy_scores_are_converted_to_the_coded_scale(
+        self,
+        evaluator_class: type[Any],
+        result: EvaluationResult,
+        expected: tuple[ScoreType, float],
+    ) -> None:
+        score_type, score = StudioWebProgressReporter._coded_score(
+            self._legacy(evaluator_class), result
+        )
+        assert (score_type, score) == expected
+
+    def test_coded_scores_are_unchanged(self) -> None:
+        score_type, score = StudioWebProgressReporter._coded_score(
+            self._coded(), NumericEvaluationResult(score=0.25)
+        )
+        assert (score_type, score) == (ScoreType.NUMERICAL, 0.25)
