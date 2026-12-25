@@ -62,6 +62,7 @@ async def test_a_raise_rule_fails_the_tool_with_its_message(
     assert isinstance(raised.value, UiPathBaseRuntimeError)
     assert isinstance(raised.value, UiPathMockResponseGenerationError)
     assert str(raised.value) == "register offline"
+    assert raised.value.error_info.code == "Python.SIMULATED_ERROR"
     assert raised.value.error_info.title == "Simulated error from 'lookup'"
     assert raised.value.error_info.category is UiPathErrorCategory.USER
 
@@ -70,7 +71,7 @@ async def test_a_failure_the_user_can_fix_is_a_user_error(
     httpx_mock: HTTPXMock,
 ) -> None:
     httpx_mock.add_response(
-        status_code=422, json=_failed("NO_MATCHING_BEHAVIOR", "No behavior matched")
+        status_code=422, json=_failed("NO_RULE_MATCHED", "No behavior matched")
     )
 
     with pytest.raises(UiPathSimulationUserError) as raised:
@@ -79,6 +80,7 @@ async def test_a_failure_the_user_can_fix_is_a_user_error(
     assert not isinstance(raised.value, UiPathSimulatedToolError)
     assert isinstance(raised.value, UiPathMockResponseGenerationError)
     assert str(raised.value) == "No behavior matched"
+    assert raised.value.error_info.code == "Python.NO_RULE_MATCHED"
     assert raised.value.error_info.title == "Could not simulate 'lookup'"
     assert raised.value.error_info.category is UiPathErrorCategory.USER
 
