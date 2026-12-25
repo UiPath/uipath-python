@@ -76,7 +76,8 @@ def get_child_simulation(tool_name: str) -> dict[str, Any] | None:
     """Return the simulation config for the agent a tool calls.
 
     A tool that passes this on to the agent it starts declares it with
-    ``@mockable(..., passes_child_simulations=True)``.
+    ``@mockable(..., passes_child_simulations=True)``. Pass it as ``simulation`` to
+    ``processes.invoke``, ``processes.invoke_async`` or ``InvokeProcess``.
 
     Args:
         tool_name: The name of the tool that calls the agent.

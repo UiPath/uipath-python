@@ -1378,6 +1378,7 @@ class TestHitlProcessor:
                 folder_path=invoke_process.process_folder_path,
                 folder_key=None,
                 entry_point_path=None,
+                simulation=None,
             )
 
     @pytest.mark.anyio
@@ -1411,6 +1412,25 @@ class TestHitlProcessor:
                 mock_process_invoke_async.call_args.kwargs["entry_point_path"]
                 == "content/functions/get-purchase-order.ts"
             )
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("model", [InvokeProcess, InvokeProcessRaw])
+    async def test_create_resume_trigger_invoke_process_simulation(
+        self, setup_test_env: None, model: type[InvokeProcess]
+    ) -> None:
+        """A suspending caller can start an agent with the simulations of its tools."""
+        simulation = {"enabled": True, "components": [{"componentId": "AddNumbers"}]}
+        mock_invoke = AsyncMock(return_value=Job(id=1, key="k", folder_key="f"))
+
+        with patch(
+            "uipath.platform.orchestrator._processes_service.ProcessesService.invoke_async",
+            new=mock_invoke,
+        ):
+            await UiPathResumeTriggerCreator().create_trigger(
+                model(name="Inner", input_arguments=None, simulation=simulation)
+            )
+
+        assert mock_invoke.call_args.kwargs["simulation"] == simulation
 
     @pytest.mark.anyio
     async def test_create_resume_trigger_wait_job(

@@ -247,7 +247,8 @@ class TestSimulateComponentMockerResponse:
         try:
             with patch(_SIMULATE_PATH, return_value=svc):
                 with pytest.raises(
-                    UiPathMockResponseGenerationError, match="'SumAgent' was not run"
+                    UiPathMockResponseGenerationError,
+                    match="'SumAgent' was not run: it doesn't pass",
                 ):
                     await sum_agent()
             assert is_tool_simulated("SumAgent") is False
