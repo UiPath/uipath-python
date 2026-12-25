@@ -355,7 +355,7 @@ class ProcessesService(FolderContext, BaseService):
             payload["EntryPointPath"] = entry_point_path
 
         # The robot reads each property of the job as text, so the config is JSON in JSON.
-        if simulation:
+        if simulation is not None:
             payload["FpsProperties"] = json.dumps(
                 {"simulations": json.dumps(simulation)}
             )

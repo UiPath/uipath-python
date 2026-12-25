@@ -145,6 +145,7 @@ class TestProcessesService:
         service.invoke("InnerAgent", simulation=simulation)
         await service.invoke_async("InnerAgent", simulation=simulation)
         service.invoke("InnerAgent")
+        service.invoke("InnerAgent", simulation={})
 
         started = [
             json.loads(request.content)["startInfo"]
@@ -155,6 +156,7 @@ class TestProcessesService:
             assert list(properties) == ["simulations"]
             assert json.loads(properties["simulations"]) == simulation
         assert "FpsProperties" not in started[2]
+        assert json.loads(started[3]["FpsProperties"]) == {"simulations": "{}"}
 
     def test_invoke_omits_an_empty_entry_point_path(
         self,
