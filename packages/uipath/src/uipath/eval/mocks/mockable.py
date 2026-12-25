@@ -98,9 +98,23 @@ def mockable(
     input_schema: dict[str, Any] | None = None,
     output_schema: dict[str, Any] | None = None,
     example_calls: list[ExampleCall] | None = None,
+    passes_child_simulations: bool = False,
     **kwargs,
 ):
-    """Decorate a function to be a mockable."""
+    """Decorate a function to be a mockable.
+
+    Args:
+        name: The name that simulations match on. Defaults to the function's name.
+        description: What the function does. Defaults to its docstring.
+        input_schema: The JSON schema of the input. Defaults to the signature's.
+        output_schema: The JSON schema of the output. Defaults to the return type's.
+        example_calls: Example calls that a simulated answer can follow.
+        passes_child_simulations: Whether the function starts the agent it calls
+            with the config from ``get_child_simulation``. When only the tools of
+            that agent are simulated, the function then runs. Otherwise it fails,
+            so that those tools never run for real.
+        **kwargs: Further parameters for the mocker.
+    """
 
     def decorator(func):
         params = {
@@ -109,6 +123,7 @@ def mockable(
             "input_schema": input_schema or get_input_schema(func),
             "output_schema": output_schema or get_output_schema(func),
             "example_calls": example_calls,
+            "passes_child_simulations": passes_child_simulations,
             **kwargs,
         }
         return mocked_response_decorator(func, params)
