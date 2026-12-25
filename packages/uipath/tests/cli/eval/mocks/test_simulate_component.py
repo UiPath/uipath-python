@@ -428,6 +428,46 @@ class TestPayloadConstruction:
 
         clear_execution_context()
 
+    @pytest.mark.parametrize(
+        ("configured", "is_used"),
+        [
+            (None, False),
+            ({"type": "object", "properties": {}}, False),
+            ({"type": "object", "title": "Output", "required": []}, False),
+            ({"type": "object", "properties": {"sum": {"type": "integer"}}}, True),
+            ({"type": "object", "additionalProperties": {"type": "string"}}, True),
+            ({"type": "string"}, True),
+        ],
+    )
+    async def test_an_empty_output_schema_gives_way_to_the_tools_own(
+        self, configured: dict[str, Any] | None, is_used: bool
+    ):
+        ctx = _make_context()
+        assert ctx.components
+        ctx.components[0].output_schema = configured
+        set_execution_context(ctx, _mock_span_collector, "exec-1")
+        service = _make_service_mock({"status": 1, "simulatedOutput": {}})
+
+        @mockable(
+            name="my_tool",
+            output_schema={
+                "type": "object",
+                "properties": {"reply": {"type": "string"}},
+            },
+        )
+        async def my_tool() -> Any:
+            return "real"
+
+        with patch(_SIMULATE_PATH, return_value=service):
+            await my_tool()
+        clear_execution_context()
+
+        sent = service.simulate.call_args.args[0]["outputSchema"]
+        if is_used:
+            assert sent == configured
+        else:
+            assert list(sent["properties"]) == ["reply"]
+
     @pytest.mark.asyncio
     async def test_sync_mockable_also_works(self):
         ctx = _make_context("sync_tool")
