@@ -22,9 +22,17 @@ from ._mocker import (
     UiPathNoMockFoundError,
 )
 from ._simulate_component_service import _create_simulate_component_service
+from ._simulated_error import (
+    SIMULATED_ERROR,
+    UiPathSimulatedToolError,
+    UiPathSimulationUserError,
+)
 from ._types import ComponentSimulationConfig, MockingContext
 
 logger = logging.getLogger(__name__)
+
+# SimulationErrorType.User on the wire.
+_USER_ERROR = 0
 
 
 def _named_arguments(
@@ -172,9 +180,18 @@ class SimulateComponentMocker(Mocker):
             return cast(R, result.get("simulatedOutput"))
 
         error = result.get("error") or {}
-        error_message = error.get("message", f"Simulation failed for '{tool_name}'")
+        error_message = error.get("message") or "The simulator gave no reason."
         logger.error("simulate-component: '%s' failed — %s", tool_name, error_message)
-        raise UiPathMockResponseGenerationError(error_message)
+        code = error.get("title") or "SIMULATION_FAILED"
+        if code == SIMULATED_ERROR:
+            raise UiPathSimulatedToolError(tool_name, error_message)
+        if error.get("errorType") == _USER_ERROR:
+            raise UiPathSimulationUserError(
+                code, f"Could not simulate '{tool_name}'", error_message
+            )
+        raise UiPathMockResponseGenerationError(
+            f"Simulation of '{tool_name}' failed: {error_message}"
+        )
 
     def _build_execution_history(self) -> str | None:
         span_collector = span_collector_context.get()

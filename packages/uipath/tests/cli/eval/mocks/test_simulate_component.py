@@ -190,7 +190,8 @@ class TestSimulateComponentMockerResponse:
         set_execution_context(ctx, _mock_span_collector, "exec-3")
         with patch(_SIMULATE_PATH, return_value=svc_mock):
             with pytest.raises(
-                UiPathMockResponseGenerationError, match="Simulation failed"
+                UiPathMockResponseGenerationError,
+                match="Simulation of 'my_tool' failed",
             ):
                 await my_tool()
 

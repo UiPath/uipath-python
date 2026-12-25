@@ -626,6 +626,24 @@ class TestRunSimulation:
         assert result.exit_code == 1
         assert "Invalid JSON" in result.output
 
+    def test_simulated_tool_error_shows_its_title(
+        self, runner: CliRunner, temp_dir: str
+    ):
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("uipath.json", "w") as f:
+                json.dump({"functions": {"main": "main.py:main"}}, f)
+            with open("main.py", "w") as f:
+                f.write(
+                    "from uipath.eval.mocks._simulated_error import UiPathSimulatedToolError\n"
+                    "def main():\n"
+                    "    raise UiPathSimulatedToolError('lookup', 'register offline')\n"
+                )
+
+            result = runner.invoke(cli, ["run", "main", "{}"])
+        assert result.exit_code == 1
+        assert "Simulated error from 'lookup' - register offline" in result.output
+        assert "Unexpected error" not in result.output
+
     def test_simulation_wraps_runtime_with_mock_runtime(
         self, runner: CliRunner, temp_dir: str
     ):
