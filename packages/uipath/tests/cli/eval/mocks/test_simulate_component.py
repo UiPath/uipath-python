@@ -290,6 +290,25 @@ class TestSimulateComponentMockerResponse:
         }
         svc.simulate.assert_not_called()
 
+    def test_the_exact_name_wins_over_one_that_normalizes_the_same(self):
+        config = SimulationConfig.model_validate(
+            {
+                "components": [
+                    {"componentId": name, "childSimulations": [{"componentId": name}]}
+                    for name in ("Sum Agent", "Sum_Agent")
+                ]
+            }
+        )
+        ctx = MockingContext(strategy=None, components=config.components)
+        set_execution_context(ctx, _mock_span_collector, "x")
+        try:
+            passed_on = get_child_simulation("Sum_Agent")
+        finally:
+            clear_execution_context()
+
+        assert passed_on is not None
+        assert passed_on["components"][0]["componentId"] == "Sum_Agent"
+
     def test_no_nested_simulation_outside_a_simulated_run(self):
         assert get_child_simulation("Sum Agent") is None
 

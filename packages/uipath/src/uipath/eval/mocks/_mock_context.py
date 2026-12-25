@@ -91,7 +91,10 @@ def get_child_simulation(tool_name: str) -> dict[str, Any] | None:
         return None
 
     normalized_tool_name = _normalize_tool_name(tool_name)
-    for component in ctx.components or []:
+    # Exact name first, as the mocker does.
+    for component in sorted(
+        ctx.components or [], key=lambda c: c.component_id != tool_name
+    ):
         if (
             _normalize_tool_name(component.component_id) == normalized_tool_name
             and component.child_simulations
