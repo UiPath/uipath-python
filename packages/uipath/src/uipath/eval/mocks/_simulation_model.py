@@ -13,6 +13,11 @@ SIMULATION_MODEL_ENV = "UIPATH_SIMULATION_MODEL"
 # reasoning against it, so the chat service default (4096) is too low for long
 # simulated responses; the cap bounds a runaway reply.
 SIMULATION_MAX_TOKENS = 16384
+# Seconds a simulation call waits for the model's answer. Writing a long
+# simulated response can take well over the HTTP client's default 30 s, which
+# cut every attempt and failed the run; this is the wait the agent's own LLM
+# calls get. A call that outlasts it is not sent again.
+SIMULATION_TIMEOUT_SECONDS = 895.0
 
 
 def get_agent_max_tokens(schema: UiPathRuntimeSchema) -> int | None:

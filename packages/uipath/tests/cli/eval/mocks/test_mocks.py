@@ -347,7 +347,10 @@ def test_mockito_mockable_sync():
     assert foo() == "bar2"
     assert foo() == "bar2"
 
-    with pytest.raises(UiPathMockResponseGenerationError):
+    with pytest.raises(
+        UiPathMockResponseGenerationError,
+        match="The mock of 'foo' failed: InvocationError",
+    ):
         assert foo(x=1)
 
     with pytest.raises(NotImplementedError):
