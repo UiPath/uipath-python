@@ -114,5 +114,9 @@ async def test_a_response_that_is_not_a_simulation_is_an_api_failure(
 ) -> None:
     httpx_mock.add_response(status_code=404, **body)
 
-    with pytest.raises(UiPathMockResponseGenerationError, match="API call failed"):
+    with pytest.raises(UiPathMockResponseGenerationError) as raised:
         await lookup()
+
+    assert (
+        str(raised.value) == "simulate-component API call failed for 'lookup': HTTP 404"
+    )
