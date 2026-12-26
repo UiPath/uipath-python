@@ -66,8 +66,17 @@ MAX_CONCURRENT_DOWNLOADS = 4
 _INVOKE_TIMEOUT = Timeout(30.0, read=150.0)
 
 
+# Raised before the request is sent, so nothing can have been written.
+_NOT_SENT = (ConnectError, ConnectTimeout, PoolTimeout)
+
+
 def _nothing_ran(error: BaseException) -> bool:
-    """Whether the service promises, with ``retriable: true``, that nothing ran."""
+    """Whether the request was never sent, or the service promises that nothing ran.
+
+    The promise is ``retriable: true`` in the service's answer.
+    """
+    if isinstance(error, _NOT_SENT):
+        return True
     cause = error.__cause__
     if not isinstance(cause, HTTPStatusError):
         return False
@@ -89,16 +98,13 @@ def _failed_early(error: BaseException) -> bool:
 
 
 # ``BaseService.request`` with the retries an operation allows. A write sent again after
-# its answer was lost could write twice, so only the service's promise allows a retry.
+# its answer was lost could write twice, so it is retried only if nothing ran.
 _WRITE_RETRY = retry_if_exception(_nothing_ran)
 _READ_RETRY = retry_if_exception(_failed_early)
 _request_write = BaseService.request.retry_with(retry=_WRITE_RETRY)  # type: ignore[attr-defined]
 _request_read = BaseService.request.retry_with(retry=_READ_RETRY)  # type: ignore[attr-defined]
 _request_write_async = BaseService.request_async.retry_with(retry=_WRITE_RETRY)  # type: ignore[attr-defined]
 _request_read_async = BaseService.request_async.retry_with(retry=_READ_RETRY)  # type: ignore[attr-defined]
-
-# Raised before the request is sent, so nothing can have been written.
-_NOT_SENT = (ConnectError, ConnectTimeout, PoolTimeout)
 
 # ``params`` and the answer hold business data, so a trace keeps only these.
 _TRACED_INVOKE_INPUTS = {
@@ -668,9 +674,9 @@ class OntologyService(BaseService):
     ) -> Dict[str, Any]:
         """Run one operation with the caller's permissions.
 
-        A write is sent again only when the service says that nothing ran, for example
-        because it is busy. A read is also retried after a passing failure, but not
-        after a timeout.
+        A write is sent again only when nothing ran: the connection failed, or the
+        service says so, for example because it is busy. A read is also retried after
+        a passing failure, but not after a timeout.
 
         ``kind`` does not stop a write. It is what the caller expects, and it decides
         only how a failure is handled; the operation does what the ontology defines.
@@ -939,9 +945,9 @@ def _may_have_written(error: Exception) -> bool:
     service promises that nothing ran. So does an answer that never came or cannot
     be read.
     """
-    if not isinstance(error, EnrichedException):
-        return not isinstance(error, _NOT_SENT)
-    if error.status_code != 408 and error.status_code < 500:
+    if isinstance(error, EnrichedException) and (
+        error.status_code != 408 and error.status_code < 500
+    ):
         return False
     return not _nothing_ran(error)
 

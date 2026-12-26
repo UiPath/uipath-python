@@ -9,6 +9,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 from pytest_httpx import HTTPXMock
+from tenacity import wait_none
 
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.common._bindings import (
@@ -30,6 +31,7 @@ from uipath.platform.ontology import (
     OntologyOperationOutcomeUnknownError,
     OntologyService,
     SqlResult,
+    _ontology_service,
 )
 from uipath.platform.ontology._ontology_service import _checked_statement
 
@@ -513,11 +515,22 @@ def invoke(request: pytest.FixtureRequest, service: OntologyService) -> Invoke:
     return call
 
 
+@pytest.fixture
+def no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send a write again at once, because a failed connection names no wait."""
+    for send in (
+        _ontology_service._request_write,
+        _ontology_service._request_write_async,
+    ):
+        monkeypatch.setattr(send.retry, "wait", wait_none())
+
+
 class TestOperations:
-    async def test_list_reads_kind_and_inputs(
+    async def test_list_reads_what_each_operation_says(
         self, httpx_mock: HTTPXMock, service: OntologyService, api: str
     ) -> None:
         schema = {"type": "object", "properties": {"case_id": {"type": "string"}}}
+        answer = {"type": "object", "properties": {"rowsAffected": {"type": "integer"}}}
         httpx_mock.add_response(
             url=f"{api}/{ONTOLOGY_ID}/graph/operations",
             json=[
@@ -526,8 +539,11 @@ class TestOperations:
                     "kind": "WRITE",
                     "description": "Put a case on hold",
                     "input_schema": schema,
+                    "output_schema": answer,
+                    "targets": ["Case"],
                     "statement": "UPDATE ...",
-                }
+                },
+                {"name": "listCases", "kind": "READ"},
             ],
             is_reusable=True,
         )
@@ -535,8 +551,13 @@ class TestOperations:
         operations = await service.list_operations_async(ONTOLOGY_ID)
 
         assert service.list_operations(ONTOLOGY_ID) == operations
-        assert [(o.name, o.kind) for o in operations] == [("holdCase", "WRITE")]
+        assert [(o.name, o.kind) for o in operations] == [
+            ("holdCase", "WRITE"),
+            ("listCases", "READ"),
+        ]
         assert operations[0].input_schema == schema
+        assert [o.output_schema for o in operations] == [answer, None]
+        assert [o.targets for o in operations] == [["Case"], None]
 
     async def test_invoke_posts_params_and_waits_longer_than_the_route(
         self, httpx_mock: HTTPXMock, invoke: Invoke, api: str
@@ -604,13 +625,44 @@ class TestOperations:
 
         assert len(httpx_mock.get_requests()) == 1
 
-    async def test_write_that_was_never_sent_is_not_unknown(
-        self, httpx_mock: HTTPXMock, invoke: Invoke
+    @pytest.mark.parametrize(
+        "error", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout]
+    )
+    async def test_write_that_was_never_sent_is_sent_again(
+        self,
+        httpx_mock: HTTPXMock,
+        invoke: Invoke,
+        no_wait: None,
+        error: type[httpx.TransportError],
     ) -> None:
-        httpx_mock.add_exception(httpx.ConnectError("refused"))
+        httpx_mock.add_exception(error("not sent"))
+        httpx_mock.add_response(json={"rowsAffected": 1})
+
+        answer = await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert answer["rowsAffected"] == 1
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_write_that_can_never_be_sent_is_not_unknown(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, no_wait: None
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("refused"), is_reusable=True)
 
         with pytest.raises(httpx.ConnectError):
             await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 5
+
+    async def test_write_lost_after_a_failed_connection_is_not_sent_again(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, no_wait: None
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("refused"))
+        httpx_mock.add_exception(httpx.ReadTimeout("lost"))
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 2
 
     @pytest.mark.parametrize(
         ("status", "body"),

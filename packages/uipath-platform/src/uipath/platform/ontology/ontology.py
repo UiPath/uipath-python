@@ -153,7 +153,9 @@ class OntologyOperation(BaseModel):
     """One operation of an ontology: what it does, and the inputs it takes.
 
     ``kind`` is ``READ`` or ``WRITE``. ``input_schema`` is the JSON Schema of the
-    operation's parameters, in the form a model's tool call takes.
+    operation's parameters, in the form a model's tool call takes. ``output_schema``
+    describes its answer. ``targets`` names the objects it reads or writes. Both are
+    None when the service does not say.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -163,6 +165,8 @@ class OntologyOperation(BaseModel):
     label: Optional[str] = None
     description: Optional[str] = None
     input_schema: Dict[str, Any] = Field(default_factory=dict)
+    output_schema: Optional[Dict[str, Any]] = None
+    targets: Optional[List[str]] = None
 
 
 def _upper(value: Any) -> Any:
