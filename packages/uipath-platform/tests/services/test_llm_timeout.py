@@ -14,6 +14,7 @@ from pytest_httpx import HTTPXMock
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.chat import UiPathLlmChatService
+from uipath.platform.errors import EnrichedException
 
 MODEL = "gpt-4.1-mini-2025-04-14"
 
@@ -138,6 +139,22 @@ class TestChatCompletionTimeout:
             "LLM Gateway timed out waiting for the model "
             f"(status {status}, model {MODEL})"
         )
+
+    async def test_another_error_status_is_raised_as_it_is(
+        self,
+        httpx_mock: HTTPXMock,
+        config: UiPathApiConfig,
+        execution_context: UiPathExecutionContext,
+    ) -> None:
+        httpx_mock.add_response(status_code=400)
+
+        with pytest.raises(EnrichedException) as exc_info:
+            await _service(config, execution_context, 895.0).chat_completions(
+                MESSAGES, model=MODEL
+            )
+
+        assert exc_info.value.status_code == 400
+        assert len(httpx_mock.get_requests()) == 1
 
     async def test_still_retries_a_failed_connect(
         self,

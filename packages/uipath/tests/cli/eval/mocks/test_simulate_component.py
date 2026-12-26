@@ -369,6 +369,26 @@ class TestPayloadConstruction:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_call_that_does_not_fit_the_signature_is_sent_as_it_is(self):
+        svc_mock = _make_service_mock({"status": 1, "simulatedOutput": "ok"})
+
+        @mockable()
+        async def my_tool(city: str) -> str:
+            raise NotImplementedError()
+
+        set_execution_context(_make_context("my_tool"), _mock_span_collector, "x")
+        try:
+            with patch(_SIMULATE_PATH, return_value=svc_mock):
+                await my_tool("Paris", "Rome", days=3)
+        finally:
+            clear_execution_context()
+
+        assert svc_mock.simulate.call_args.args[0]["input"] == {
+            "args": ["Paris", "Rome"],
+            "kwargs": {"days": 3},
+        }
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("execution_id", "run_id"),
         [
