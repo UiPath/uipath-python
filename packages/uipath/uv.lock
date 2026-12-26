@@ -2919,7 +2919,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.52"
+version = "0.3.53"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },

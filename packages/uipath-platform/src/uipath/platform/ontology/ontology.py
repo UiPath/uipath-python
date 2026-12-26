@@ -7,9 +7,13 @@ was installed from, a graph view, and a SQL surface over its objects.
 """
 
 import hashlib
-from typing import Any, Dict, List, Optional
+import logging
+from functools import partial
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+logger = logging.getLogger(__name__)
 
 ONTOLOGY_DEPLOYED_STATE = "DEPLOYED"
 """The state an ontology must be in for the runtime to use it."""
@@ -139,3 +143,93 @@ class SqlResult(BaseModel):
         if self.columns:
             return [column.name for column in self.columns]
         return list(self.rows[0].keys()) if self.rows else []
+
+
+#: What an operation does to the data: a ``WRITE`` changes it.
+OntologyOperationKind = Literal["READ", "WRITE"]
+
+
+class OntologyOperation(BaseModel):
+    """One operation of an ontology: what it does, and the inputs it takes.
+
+    ``kind`` is ``READ`` or ``WRITE``. ``input_schema`` is the JSON Schema of the
+    operation's parameters, in the form a model's tool call takes. ``output_schema``
+    describes its answer. ``targets`` names the objects it reads or writes. Both are
+    None when the service does not say.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    kind: str
+    label: Optional[str] = None
+    description: Optional[str] = None
+    input_schema: Dict[str, Any] = Field(default_factory=dict)
+    output_schema: Optional[Dict[str, Any]] = None
+    targets: Optional[List[str]] = None
+
+
+def _upper(value: Any) -> Any:
+    return value.upper() if isinstance(value, str) else value
+
+
+class OntologyOperationItem(BaseModel):
+    """An operation the agent may call, as saved in the agent's configuration.
+
+    The service's own record of an operation is ``OntologyOperation``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    kind: Annotated[OntologyOperationKind, BeforeValidator(_upper)]
+
+
+class DataFabricOntologyItem(BaseModel):
+    """A single Data Fabric ontology reference from agent configuration."""
+
+    model_config = ConfigDict(
+        validate_by_name=True, validate_by_alias=True, extra="allow"
+    )
+
+    name: str
+    folder_key: str = Field(alias="folderId")
+    description: Optional[str] = None
+    id: Optional[str] = None
+    operations: Optional[List[OntologyOperationItem]] = None
+
+    @field_validator("operations", mode="before")
+    @classmethod
+    def _drop_unknown_kinds(cls, value: Any) -> Any:
+        """Leave out an operation of unknown kind, so the agent still loads."""
+        if not isinstance(value, list):
+            return value
+        known = []
+        for item in value:
+            get = item.get if isinstance(item, dict) else partial(getattr, item)
+            if _upper(get("kind", None)) in ("READ", "WRITE"):
+                known.append(item)
+            else:
+                logger.warning(
+                    "Ontology operation '%s' left out, its kind '%s' is unknown",
+                    get("name", None),
+                    get("kind", None),
+                )
+        return known
+
+
+class OntologyOperationOutcomeUnknownError(Exception):
+    """An operation was sent and no usable answer came back.
+
+    What it writes may or may not be saved. Sending it again can write twice, so
+    check the data first.
+    """
+
+    def __init__(self, operation: str, reason: str) -> None:
+        """Name the operation and why its outcome is unknown."""
+        self.operation = operation
+        self.reason = reason
+        super().__init__(
+            f"The outcome of operation '{operation}' is unknown ({reason}). "
+            "Its write may or may not be saved."
+        )

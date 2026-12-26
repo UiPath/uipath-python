@@ -1,9 +1,15 @@
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pytest_httpx import HTTPXMock
+from tenacity import wait_none
 
 from uipath.platform import UiPath, UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.common._bindings import (
@@ -17,12 +23,15 @@ from uipath.platform.constants import (
     HEADER_INTERNAL_TENANT_ID,
     HEADER_USER_AGENT,
 )
+from uipath.platform.errors import EnrichedException
 from uipath.platform.ontology import (
     ArtifactDownload,
     OntologyArtifact,
     OntologyArtifactIntegrityError,
+    OntologyOperationOutcomeUnknownError,
     OntologyService,
     SqlResult,
+    _ontology_service,
 )
 from uipath.platform.ontology._ontology_service import _checked_statement
 
@@ -489,3 +498,289 @@ class TestCheckedStatement:
     def test_rejects_a_blank_statement(self) -> None:
         with pytest.raises(ValueError, match="non-empty"):
             _checked_statement("  ")
+
+
+Invoke = Callable[..., Awaitable[dict[str, Any]]]
+
+
+@pytest.fixture(params=["sync", "async"])
+def invoke(request: pytest.FixtureRequest, service: OntologyService) -> Invoke:
+    """Run an operation through either client, so both keep the same write rules."""
+
+    async def call(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if request.param == "sync":
+            return service.invoke_operation(*args, **kwargs)
+        return await service.invoke_operation_async(*args, **kwargs)
+
+    return call
+
+
+@pytest.fixture
+def no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send a write again at once, because a failed connection names no wait."""
+    for send in (
+        _ontology_service._request_write,
+        _ontology_service._request_write_async,
+    ):
+        monkeypatch.setattr(send.retry, "wait", wait_none())
+
+
+class TestOperations:
+    async def test_list_reads_what_each_operation_says(
+        self, httpx_mock: HTTPXMock, service: OntologyService, api: str
+    ) -> None:
+        schema = {"type": "object", "properties": {"case_id": {"type": "string"}}}
+        answer = {"type": "object", "properties": {"rowsAffected": {"type": "integer"}}}
+        httpx_mock.add_response(
+            url=f"{api}/{ONTOLOGY_ID}/graph/operations",
+            json=[
+                {
+                    "name": "holdCase",
+                    "kind": "WRITE",
+                    "description": "Put a case on hold",
+                    "input_schema": schema,
+                    "output_schema": answer,
+                    "targets": ["Case"],
+                    "statement": "UPDATE ...",
+                },
+                {"name": "listCases", "kind": "READ"},
+            ],
+            is_reusable=True,
+        )
+
+        operations = await service.list_operations_async(ONTOLOGY_ID)
+
+        assert service.list_operations(ONTOLOGY_ID) == operations
+        assert [(o.name, o.kind) for o in operations] == [
+            ("holdCase", "WRITE"),
+            ("listCases", "READ"),
+        ]
+        assert operations[0].input_schema == schema
+        assert [o.output_schema for o in operations] == [answer, None]
+        assert [o.targets for o in operations] == [["Case"], None]
+
+    async def test_invoke_posts_params_and_waits_longer_than_the_route(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, api: str
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{api}/{ONTOLOGY_ID}/operations/holdCase/invoke",
+            json={"rowsAffected": 1, "traceId": "t"},
+        )
+
+        answer = await invoke(ONTOLOGY_ID, "holdCase", {"case_id": "42"}, kind="WRITE")
+
+        assert answer["rowsAffected"] == 1
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert request.method == "POST"
+        assert json.loads(request.content) == {"params": {"case_id": "42"}}
+        assert request.extensions["timeout"]["read"] > 140
+
+    async def test_operation_name_cannot_add_a_path(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, api: str
+    ) -> None:
+        httpx_mock.add_response(json={"rowsAffected": 0})
+
+        await invoke(ONTOLOGY_ID, "../x", kind="WRITE")
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b"/operations/..%2Fx/invoke" in request.url.raw_path
+
+    @pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
+    async def test_write_is_sent_once_and_reports_unknown(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, status: int
+    ) -> None:
+        httpx_mock.add_response(status_code=status, json={"retriable": False})
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError, match=str(status)):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize(
+        "error", [httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.DecodingError]
+    )
+    async def test_write_with_a_lost_answer_is_unknown(
+        self,
+        httpx_mock: HTTPXMock,
+        invoke: Invoke,
+        error: type[httpx.RequestError],
+    ) -> None:
+        httpx_mock.add_exception(error("lost"))
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("content", [b"", b"<html>", b"\xff"])
+    async def test_write_with_an_unreadable_answer_is_unknown(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, content: bytes
+    ) -> None:
+        httpx_mock.add_response(content=content)
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize(
+        "error", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout]
+    )
+    async def test_write_that_was_never_sent_is_sent_again(
+        self,
+        httpx_mock: HTTPXMock,
+        invoke: Invoke,
+        no_wait: None,
+        error: type[httpx.TransportError],
+    ) -> None:
+        httpx_mock.add_exception(error("not sent"))
+        httpx_mock.add_response(json={"rowsAffected": 1})
+
+        answer = await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert answer["rowsAffected"] == 1
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_write_that_can_never_be_sent_is_not_unknown(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, no_wait: None
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("refused"), is_reusable=True)
+
+        with pytest.raises(httpx.ConnectError):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 5
+
+    async def test_write_lost_after_a_failed_connection_is_not_sent_again(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, no_wait: None
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("refused"))
+        httpx_mock.add_exception(httpx.ReadTimeout("lost"))
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 2
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (400, {"code": "UNKNOWN_PARAMETER", "retriable": False}),
+            (422, {"code": "PRECHECK_FAILED", "retriable": False}),
+            (429, {"code": "TOO_MANY_SCRIPTS"}),
+        ],
+    )
+    async def test_write_the_service_did_not_run_is_a_plain_error(
+        self,
+        httpx_mock: HTTPXMock,
+        invoke: Invoke,
+        status: int,
+        body: dict[str, Any],
+    ) -> None:
+        httpx_mock.add_response(status_code=status, json=body)
+
+        with pytest.raises(EnrichedException) as raised:
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert raised.value.status_code == status
+        assert len(httpx_mock.get_requests()) == 1
+
+    @pytest.mark.parametrize("status", [429, 503])
+    async def test_write_is_sent_again_when_nothing_ran(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, status: int
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=status, json={"retriable": True}, headers={"retry-after": "0"}
+        )
+        httpx_mock.add_response(json={"rowsAffected": 1})
+
+        answer = await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert answer["rowsAffected"] == 1
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_write_that_stays_busy_is_a_plain_error(
+        self, httpx_mock: HTTPXMock, invoke: Invoke
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=503,
+            json={"retriable": True},
+            headers={"retry-after": "0"},
+            is_reusable=True,
+        )
+
+        with pytest.raises(EnrichedException) as raised:
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert raised.value.status_code == 503
+        assert len(httpx_mock.get_requests()) == 5
+
+    async def test_write_lost_after_a_busy_answer_is_not_sent_again(
+        self, httpx_mock: HTTPXMock, invoke: Invoke
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=429, json={"retriable": True}, headers={"retry-after": "0"}
+        )
+        httpx_mock.add_exception(httpx.ReadTimeout("lost"))
+
+        with pytest.raises(OntologyOperationOutcomeUnknownError):
+            await invoke(ONTOLOGY_ID, "holdCase", kind="WRITE")
+
+        assert len(httpx_mock.get_requests()) == 2
+
+    @pytest.mark.parametrize("kind", [{}, {"kind": "read"}, {"kind": "ACTION"}])
+    async def test_a_call_without_a_known_kind_is_not_sent(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, kind: dict[str, str]
+    ) -> None:
+        with pytest.raises((TypeError, ValueError), match="kind"):
+            await invoke(ONTOLOGY_ID, "holdCase", **kind)
+
+        assert httpx_mock.get_requests() == []
+
+    async def test_read_is_retried(self, httpx_mock: HTTPXMock, invoke: Invoke) -> None:
+        httpx_mock.add_response(status_code=503, headers={"retry-after": "0"})
+        httpx_mock.add_response(json={"rows": [], "rowCount": 0})
+
+        answer = await invoke(ONTOLOGY_ID, "listOpenCases", kind="READ")
+
+        assert answer["rows"] == []
+        assert len(httpx_mock.get_requests()) == 2
+
+    @pytest.mark.parametrize("status", [504, 524])
+    async def test_read_that_ran_out_of_time_is_not_retried(
+        self, httpx_mock: HTTPXMock, invoke: Invoke, status: int
+    ) -> None:
+        httpx_mock.add_response(status_code=status)
+
+        with pytest.raises(EnrichedException):
+            await invoke(ONTOLOGY_ID, "listOpenCases", kind="READ")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_read_whose_answer_timed_out_is_not_retried(
+        self, httpx_mock: HTTPXMock, invoke: Invoke
+    ) -> None:
+        httpx_mock.add_exception(httpx.ReadTimeout("slow"))
+
+        with pytest.raises(httpx.ReadTimeout):
+            await invoke(ONTOLOGY_ID, "listOpenCases", kind="READ")
+
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_trace_leaves_out_params_and_answer(
+        self,
+        httpx_mock: HTTPXMock,
+        invoke: Invoke,
+        recorded_spans: InMemorySpanExporter,
+    ) -> None:
+        httpx_mock.add_response(json={"row": {"iban": "secret-out"}})
+
+        await invoke(ONTOLOGY_ID, "getCase", {"case_id": "secret-in"}, kind="READ")
+
+        (span,) = recorded_spans.get_finished_spans()
+        recorded = json.dumps(dict(span.attributes or {}))
+        assert "getCase" in recorded
+        assert "secret-in" not in recorded
+        assert "secret-out" not in recorded
