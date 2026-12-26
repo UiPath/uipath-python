@@ -199,19 +199,16 @@ class ConsoleProgressReporter:
 
                 # Get score for each evaluator
                 for evaluator_name in evaluator_names:
-                    score_found = False
-                    for eval_result in eval_results:
-                        if (
-                            self._get_evaluator_name(eval_result.evaluator_id)
-                            == evaluator_name
-                        ):
-                            score_value = self._convert_score_to_numeric(eval_result)
-                            row_values.append(f"{score_value:.1f}")
-                            score_found = True
-                            break
-
-                    if not score_found:
-                        row_values.append("-")
+                    # The average merges the scores of evaluators that share a name
+                    scores = [
+                        self._convert_score_to_numeric(eval_result)
+                        for eval_result in eval_results
+                        if self._get_evaluator_name(eval_result.evaluator_id)
+                        == evaluator_name
+                    ]
+                    row_values.append(
+                        f"{sum(scores) / len(scores):.1f}" if scores else "-"
+                    )
 
                 summary_table.add_row(*row_values)
 

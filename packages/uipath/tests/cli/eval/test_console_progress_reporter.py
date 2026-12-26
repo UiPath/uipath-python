@@ -34,6 +34,7 @@ async def test_results_table_shows_each_score_under_its_evaluator() -> None:
             evaluators=[
                 _evaluator("id-1", "Exact Match"),
                 _evaluator("id-2", "Tone Check"),
+                _evaluator("id-3", "Tone Check"),
             ],
         )
     )
@@ -50,6 +51,9 @@ async def test_results_table_shows_each_score_under_its_evaluator() -> None:
                 EvalItemResult(
                     evaluator_id="id-1", result=NumericEvaluationResult(score=0.75)
                 ),
+                EvalItemResult(
+                    evaluator_id="id-3", result=NumericEvaluationResult(score=0.95)
+                ),
             ],
             success=True,
             agent_output={},
@@ -63,7 +67,7 @@ async def test_results_table_shows_each_score_under_its_evaluator() -> None:
     await reporter.handle_update_eval_set_run(
         EvalSetRunUpdatedEvent(
             execution_id="set-execution",
-            evaluator_scores={"Exact Match": 0.75, "Tone Check": 0.25},
+            evaluator_scores={"Exact Match": 0.75, "Tone Check": 0.6},
         )
     )
 
@@ -74,6 +78,6 @@ async def test_results_table_shows_each_score_under_its_evaluator() -> None:
     ]
     assert rows == [
         ["Evaluation", "Exact Match", "Tone Check"],
-        ["Refund", "0.8", "0.2"],
-        ["Average", "0.8", "0.2"],
+        ["Refund", "0.8", "0.6"],
+        ["Average", "0.8", "0.6"],
     ]
