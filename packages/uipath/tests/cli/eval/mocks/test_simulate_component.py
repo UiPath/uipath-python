@@ -211,7 +211,8 @@ class TestSimulateComponentMockerResponse:
         with patch(_SIMULATE_PATH, return_value=svc_mock):
             with pytest.raises(
                 UiPathMockResponseGenerationError,
-                match="simulate-component API call failed",
+                match="simulate-component API call failed for 'my_tool': "
+                "RuntimeError: network error",
             ):
                 await my_tool()
 
@@ -368,6 +369,26 @@ class TestPayloadConstruction:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_call_that_does_not_fit_the_signature_is_sent_as_it_is(self):
+        svc_mock = _make_service_mock({"status": 1, "simulatedOutput": "ok"})
+
+        @mockable()
+        async def my_tool(city: str) -> str:
+            raise NotImplementedError()
+
+        set_execution_context(_make_context("my_tool"), _mock_span_collector, "x")
+        try:
+            with patch(_SIMULATE_PATH, return_value=svc_mock):
+                await my_tool("Paris", "Rome", days=3)
+        finally:
+            clear_execution_context()
+
+        assert svc_mock.simulate.call_args.args[0]["input"] == {
+            "args": ["Paris", "Rome"],
+            "kwargs": {"days": 3},
+        }
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("execution_id", "run_id"),
         [
@@ -426,6 +447,47 @@ class TestPayloadConstruction:
         assert p["workloadInfo"] == {"name": "test-run", "userInput": {"q": "hello"}}
 
         clear_execution_context()
+
+    @pytest.mark.parametrize(
+        ("configured", "is_used"),
+        [
+            (None, False),
+            ({"type": "object", "properties": {}}, False),
+            ({"type": "object", "description": "The weather and city"}, True),
+            ({"type": "object", "title": "Output", "required": []}, False),
+            ({"type": "object", "properties": {"sum": {"type": "integer"}}}, True),
+            ({"type": "object", "additionalProperties": {"type": "string"}}, True),
+            ({"type": "string"}, True),
+        ],
+    )
+    async def test_an_empty_output_schema_gives_way_to_the_tools_own(
+        self, configured: dict[str, Any] | None, is_used: bool
+    ):
+        ctx = _make_context()
+        assert ctx.components
+        ctx.components[0].output_schema = configured
+        set_execution_context(ctx, _mock_span_collector, "exec-1")
+        service = _make_service_mock({"status": 1, "simulatedOutput": {}})
+
+        @mockable(
+            name="my_tool",
+            output_schema={
+                "type": "object",
+                "properties": {"reply": {"type": "string"}},
+            },
+        )
+        async def my_tool() -> Any:
+            return "real"
+
+        with patch(_SIMULATE_PATH, return_value=service):
+            await my_tool()
+        clear_execution_context()
+
+        sent = service.simulate.call_args.args[0]["outputSchema"]
+        if is_used:
+            assert sent == configured
+        else:
+            assert list(sent["properties"]) == ["reply"]
 
     @pytest.mark.asyncio
     async def test_sync_mockable_also_works(self):

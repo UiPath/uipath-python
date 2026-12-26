@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 from uipath.platform.chat._llm_gateway_service import _cleanup_schema
 from uipath.platform.common import UiPathConfig
+from uipath.platform.errors import EnrichedException
 
 from .._execution_context import execution_id_context, span_collector_context
 from ._llm_mocker import LLMMocker
@@ -20,6 +21,7 @@ from ._mocker import (
     T,
     UiPathMockResponseGenerationError,
     UiPathNoMockFoundError,
+    format_exception_message,
 )
 from ._simulate_component_service import _create_simulate_component_service
 from ._simulated_error import (
@@ -33,6 +35,19 @@ logger = logging.getLogger(__name__)
 
 # SimulationErrorType.User on the wire.
 _USER_ERROR = 0
+
+
+def _describes_output(schema: dict[str, Any] | None) -> bool:
+    """Return whether a schema says anything about the output.
+
+    A tool without a configured output is saved with an empty object schema.
+    """
+    if not schema:
+        return False
+    if schema.get("type", "object") != "object":
+        return True
+    labels = {"type", "title", "$schema"}
+    return any(value for key, value in schema.items() if key not in labels)
 
 
 def _named_arguments(
@@ -58,6 +73,13 @@ def _named_arguments(
             if extra := named.pop(name):
                 named[name] = list(extra)
     return named
+
+
+def _failure_reason(error: Exception) -> str:
+    """Return why the API call failed, on one line and without the response body."""
+    if isinstance(error, EnrichedException):
+        return f"HTTP {error.status_code}"
+    return format_exception_message(error)
 
 
 def _current_run_id() -> str | None:
@@ -119,7 +141,11 @@ class SimulateComponentMocker(Mocker):
         raw_output_schema = (
             params.get("output_schema") or TypeAdapter(return_type).json_schema()
         )
-        output_schema = component.output_schema or _cleanup_schema(raw_output_schema)
+        output_schema = (
+            component.output_schema
+            if _describes_output(component.output_schema)
+            else _cleanup_schema(raw_output_schema)
+        )
         input_payload = _named_arguments(func, args, kwargs)
         input_schema = component.input_schema or params.get("input_schema")
 
@@ -177,7 +203,8 @@ class SimulateComponentMocker(Mocker):
                 "simulate-component: API call failed for '%s': %s", tool_name, e
             )
             raise UiPathMockResponseGenerationError(
-                f"simulate-component API call failed for '{tool_name}'"
+                f"simulate-component API call failed for '{tool_name}': "
+                f"{_failure_reason(e)}"
             ) from e
 
         status = result.get("status")
