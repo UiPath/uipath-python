@@ -1326,3 +1326,57 @@ class TestTraceToStrAgentOutput:
 
         assert "Agent Output:" in history
         assert repr(sentinel) in history
+
+    @staticmethod
+    def _low_code_spans(name: str, second: int) -> list[Any]:
+        """Return the two spans that a low-code agent writes for one tool call."""
+        from opentelemetry.sdk.trace import ReadableSpan
+
+        start = (1_756_233_000 + second) * 1_000_000_000
+        end = start + 5_000_000_000
+        return [
+            ReadableSpan(
+                name=f"Tool call - {name}",
+                start_time=start,
+                end_time=end,
+                attributes={
+                    "tool.name": name,
+                    "uipath.custom_instrumentation": True,
+                    "input": '{"item": "apple"}',
+                    "output": '{"price": 3}',
+                },
+            ),
+            ReadableSpan(
+                name=name,
+                start_time=start + 1,
+                end_time=end + 1,
+                attributes={
+                    "tool.name": name,
+                    "openinference.span.kind": "TOOL",
+                    "input.value": '{"item": "apple"}',
+                    "output.value": '{"content": "3"}',
+                },
+            ),
+        ]
+
+    def test_a_call_with_two_spans_is_rendered_once(self) -> None:
+        spans = [
+            *self._low_code_spans("GetPrice", 10),
+            *self._low_code_spans("GetPrice", 30),
+        ]
+
+        history = trace_to_str(spans)
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 2
+        assert "Arguments: {}" not in history
+
+    def test_a_call_with_only_a_uipath_span_keeps_its_arguments(self) -> None:
+        uipath_span, _ = self._low_code_spans("GetPrice", 10)
+        _, later_call = self._low_code_spans("GetPrice", 30)
+
+        history = trace_to_str([uipath_span, later_call])
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 2
+        assert '{"price": 3}' in history

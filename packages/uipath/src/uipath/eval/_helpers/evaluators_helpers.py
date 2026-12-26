@@ -48,6 +48,27 @@ def _unsynthesized_tool_attrs(span: ReadableSpan) -> Mapping[str, Any] | None:
     return attrs
 
 
+def _is_reported_by_framework(
+    span: ReadableSpan, spans: Sequence[ReadableSpan]
+) -> bool:
+    """Whether a framework's own tool span reports the same call as this UiPath span.
+
+    Low-code agents trace each tool call twice: in a UiPath span, and in the
+    span of the framework (OpenInference), which holds `input.value`.
+    """
+    attrs = span.attributes or {}
+    if not attrs.get("uipath.custom_instrumentation") or "input.value" in attrs:
+        return False
+    return any(
+        other.attributes
+        and other.attributes.get("openinference.span.kind") == "TOOL"
+        and other.attributes.get(TOOL_NAME_ATTR) == attrs.get(TOOL_NAME_ATTR)
+        and (other.start_time or 0) <= (span.end_time or 0)
+        and (span.start_time or 0) <= (other.end_time or 0)
+        for other in spans
+    )
+
+
 def _match_key(actual_name: str, actual_id: str | None, expected_key: str) -> bool:
     """Strict per-call kind: id-only when actual has one, sanitised-name otherwise — never cross-kind."""
     if actual_id is not None:
@@ -652,6 +673,9 @@ def trace_to_str(
 
     for span in workload_trace:
         if span.attributes and (tool_name := span.attributes.get(TOOL_NAME_ATTR)):
+            if _is_reported_by_framework(span, workload_trace):
+                continue
+
             # Get span timing information
             start_time = span.start_time
             end_time = span.end_time
@@ -672,8 +696,13 @@ def trace_to_str(
             )
 
             # Get tool call information
-            tool_args: Any = span.attributes.get("input.value", {})
-            tool_result = str(span.attributes.get("output.value", {})).strip()
+            # UiPath's own spans name these without ".value".
+            tool_args: Any = span.attributes.get(
+                "input.value", span.attributes.get("input", {})
+            )
+            tool_result = str(
+                span.attributes.get("output.value", span.attributes.get("output", {}))
+            ).strip()
 
             span_id = (
                 span.context.span_id
