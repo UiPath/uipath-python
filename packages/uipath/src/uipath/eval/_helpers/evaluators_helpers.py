@@ -48,6 +48,49 @@ def _unsynthesized_tool_attrs(span: ReadableSpan) -> Mapping[str, Any] | None:
     return attrs
 
 
+def _same_arguments(uipath_span: ReadableSpan, framework_span: ReadableSpan) -> bool:
+    """Whether both spans of a pair hold the same tool arguments."""
+    args = _parse_tool_args((uipath_span.attributes or {}).get("input"))
+    raw = (framework_span.attributes or {}).get("input.value")
+    # The framework reports a single text argument as the bare text.
+    return args == _parse_tool_args(raw) or list(args.values()) == [raw]
+
+
+def _pair_with_framework_spans(
+    spans: Sequence[ReadableSpan],
+) -> list[tuple[ReadableSpan, ReadableSpan]]:
+    """Pair each UiPath tool span with the framework span of the same call.
+
+    Low-code agents trace each tool call twice: in a UiPath span, and in the
+    span of the framework (OpenInference), which holds `input.value`. A span is
+    in at most one pair, so a call that has only one span is in none.
+    """
+    candidates = []
+    for span in spans:
+        attrs = span.attributes or {}
+        if not attrs.get("uipath.custom_instrumentation") or "input.value" in attrs:
+            continue
+        for other in spans:
+            other_attrs = other.attributes or {}
+            if (
+                other_attrs.get("openinference.span.kind") == "TOOL"
+                and other_attrs.get(TOOL_NAME_ATTR) == attrs.get(TOOL_NAME_ATTR)
+                and (other.start_time or 0) <= (span.end_time or 0)
+                and (span.start_time or 0) <= (other.end_time or 0)
+            ):
+                distance = abs((other.start_time or 0) - (span.start_time or 0))
+                rank = (not _same_arguments(span, other), distance)
+                candidates.append((rank, span, other))
+
+    pairs = []
+    paired: set[int] = set()
+    for _, span, other in sorted(candidates, key=lambda candidate: candidate[0]):
+        if id(span) not in paired and id(other) not in paired:
+            paired.update((id(span), id(other)))
+            pairs.append((span, other))
+    return pairs
+
+
 def _match_key(actual_name: str, actual_id: str | None, expected_key: str) -> bool:
     """Strict per-call kind: id-only when actual has one, sanitised-name otherwise — never cross-kind."""
     if actual_id is not None:
@@ -650,8 +693,20 @@ def trace_to_str(
     platform_history = []
     seen_tool_calls = set()
 
+    pairs = _pair_with_framework_spans(workload_trace)
+    reported_by_framework = {id(span) for span, _ in pairs}
+    # The UiPath span names every argument, the framework's may hold only a value.
+    arguments_by_span = {
+        id(other): span.attributes["input"]
+        for span, other in pairs
+        if span.attributes and span.attributes.get("input")
+    }
+
     for span in workload_trace:
         if span.attributes and (tool_name := span.attributes.get(TOOL_NAME_ATTR)):
+            if id(span) in reported_by_framework:
+                continue
+
             # Get span timing information
             start_time = span.start_time
             end_time = span.end_time
@@ -672,8 +727,14 @@ def trace_to_str(
             )
 
             # Get tool call information
-            tool_args: Any = span.attributes.get("input.value", {})
-            tool_result = str(span.attributes.get("output.value", {})).strip()
+            # UiPath's own spans name these without ".value".
+            tool_args: Any = arguments_by_span.get(
+                id(span),
+                span.attributes.get("input.value", span.attributes.get("input", {})),
+            )
+            tool_result = str(
+                span.attributes.get("output.value", span.attributes.get("output", {}))
+            ).strip()
 
             span_id = (
                 span.context.span_id
