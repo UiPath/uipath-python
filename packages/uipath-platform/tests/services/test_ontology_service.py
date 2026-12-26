@@ -748,17 +748,6 @@ class TestOperations:
         assert answer["rows"] == []
         assert len(httpx_mock.get_requests()) == 2
 
-    async def test_read_is_not_retried_when_the_service_says_not_to(
-        self, httpx_mock: HTTPXMock, invoke: Invoke
-    ) -> None:
-        # The operation may have become a WRITE since the caller read its kind.
-        httpx_mock.add_response(status_code=502, json={"retriable": False})
-
-        with pytest.raises(EnrichedException):
-            await invoke(ONTOLOGY_ID, "listOpenCases", kind="READ")
-
-        assert len(httpx_mock.get_requests()) == 1
-
     @pytest.mark.parametrize("status", [504, 524])
     async def test_read_that_ran_out_of_time_is_not_retried(
         self, httpx_mock: HTTPXMock, invoke: Invoke, status: int

@@ -70,35 +70,28 @@ _INVOKE_TIMEOUT = Timeout(30.0, read=150.0)
 _NOT_SENT = (ConnectError, ConnectTimeout, PoolTimeout)
 
 
-def _retriable(error: BaseException) -> Any:
-    """What the service's answer says about sending the request again, if anything.
+def _nothing_ran(error: BaseException) -> bool:
+    """Whether the request was never sent, or the service promises that nothing ran.
 
-    ``True`` promises that nothing ran. ``False`` warns that a write may have.
+    The promise is ``retriable: true`` in the service's answer.
     """
+    if isinstance(error, _NOT_SENT):
+        return True
     cause = error.__cause__
     if not isinstance(cause, HTTPStatusError):
-        return None
+        return False
     try:
         body = cause.response.json()
     except ValueError:
-        return None
-    return body.get("retriable") if isinstance(body, dict) else None
-
-
-def _nothing_ran(error: BaseException) -> bool:
-    """Whether the request was never sent, or the service promises that nothing ran."""
-    return isinstance(error, _NOT_SENT) or _retriable(error) is True
+        return False
+    return isinstance(body, dict) and body.get("retriable") is True
 
 
 def _failed_early(error: BaseException) -> bool:
     """Whether a READ failed for a passing reason before its time ran out.
 
-    One that used up the time limit would most likely do so again. The service's "do
-    not send again" also holds: the operation may have become a WRITE since the caller
-    read its kind.
+    One that used up the time limit would most likely do so again.
     """
-    if _retriable(error) is False:
-        return False
     if isinstance(error, EnrichedException) and error.status_code in (504, 524):
         return False
     return is_retryable_unless_read_timeout(error)
@@ -683,7 +676,7 @@ class OntologyService(BaseService):
 
         A write is sent again only when nothing ran: the connection failed, or the
         service says so, for example because it is busy. A read is also retried after
-        a passing failure, but not after a timeout or when the service says not to.
+        a passing failure, but not after a timeout.
 
         ``kind`` does not stop a write. It is what the caller expects, and it decides
         only how a failure is handled; the operation does what the ontology defines.
