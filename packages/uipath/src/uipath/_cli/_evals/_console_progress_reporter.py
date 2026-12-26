@@ -178,8 +178,8 @@ class ConsoleProgressReporter:
         if hasattr(self, "final_results") and self.final_results:
             from rich.table import Table
 
-            # Group evaluators by ID to organize display
-            evaluator_ids = list(self.final_results.keys())
+            # Averages are by evaluator name, the results of each evaluation by id
+            evaluator_names = list(self.final_results.keys())
 
             # Print title
             self.console.print("[bold]Evaluation Results[/bold]")
@@ -190,8 +190,7 @@ class ConsoleProgressReporter:
             summary_table.add_column("Evaluation", style="cyan")
 
             # Add column for each evaluator
-            for evaluator_id in evaluator_ids:
-                evaluator_name = self._get_evaluator_name(evaluator_id)
+            for evaluator_name in evaluator_names:
                 summary_table.add_column(evaluator_name, justify="right")
 
             # Add row for each evaluation
@@ -199,10 +198,13 @@ class ConsoleProgressReporter:
                 row_values = [eval_name]
 
                 # Get score for each evaluator
-                for evaluator_id in evaluator_ids:
+                for evaluator_name in evaluator_names:
                     score_found = False
                     for eval_result in eval_results:
-                        if eval_result.evaluator_id == evaluator_id:
+                        if (
+                            self._get_evaluator_name(eval_result.evaluator_id)
+                            == evaluator_name
+                        ):
                             score_value = self._convert_score_to_numeric(eval_result)
                             row_values.append(f"{score_value:.1f}")
                             score_found = True
@@ -218,8 +220,8 @@ class ConsoleProgressReporter:
 
             # Add average row
             avg_row_values = ["[bold]Average[/bold]"]
-            for evaluator_id in evaluator_ids:
-                avg_score = self.final_results[evaluator_id]
+            for evaluator_name in evaluator_names:
+                avg_score = self.final_results[evaluator_name]
                 avg_row_values.append(f"[bold]{avg_score:.1f}[/bold]")
 
             summary_table.add_row(*avg_row_values)
