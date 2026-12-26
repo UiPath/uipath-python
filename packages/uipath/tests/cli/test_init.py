@@ -963,3 +963,137 @@ class TestWriteMermaidFiles:
             assert contents.startswith(MERMAID_FILE_HEADER)
             assert "AUTO-GENERATED" in contents
             assert "uipath init" in contents
+
+
+class TestEntryPointUniqueIdStability:
+    def _entry_point_schema(self, file_path: str, unique_id: str) -> Any:
+        from uipath.runtime.schema import UiPathRuntimeSchema
+
+        return UiPathRuntimeSchema(
+            filePath=file_path,
+            uniqueId=unique_id,
+            type="function",
+            input={},
+            output={},
+        )
+
+    def _write_project_files(self) -> None:
+        with open("pyproject.toml", "w") as f:
+            f.write(
+                '[project]\nname = "test-project"\nversion = "0.1.0"\n'
+                'description = "Test"\nauthors = [{name = "Test"}]\n'
+                'requires-python = ">=3.11"\n'
+            )
+        with open("main.py", "w") as f:
+            f.write("def main(input: str) -> str: return input")
+        with open("uipath.json", "w") as f:
+            json.dump({"functions": {"main": "main.py:main"}}, f)
+
+    def test_init_keeps_entry_point_unique_id_across_runs(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """A second `uipath init` on an unchanged project keeps entry point ids."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            self._write_project_files()
+            result = runner.invoke(cli, ["init"], env={})
+            assert result.exit_code == 0
+
+            with open("entry-points.json", "r") as f:
+                first = json.load(f)["entryPoints"][0]["uniqueId"]
+
+            result = runner.invoke(cli, ["init"], env={})
+            assert result.exit_code == 0
+
+            with open("entry-points.json", "r") as f:
+                second = json.load(f)["entryPoints"][0]["uniqueId"]
+
+            assert first == second
+
+    def test_write_entry_points_file_reuses_existing_unique_id(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """An entry point already in entry-points.json keeps its uniqueId."""
+        from uipath._cli.cli_init import write_entry_points_file
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            existing = {
+                "$schema": "https://cloud.uipath.com/draft/2024-12/entry-point",
+                "$id": "entry-points.json",
+                "entryPoints": [
+                    {
+                        "filePath": "main",
+                        "uniqueId": "6e72953c-4edb-4d79-8916-a0346c2fd91a",
+                        "type": "function",
+                        "input": {},
+                        "output": {},
+                    }
+                ],
+            }
+            with open("entry-points.json", "w") as f:
+                json.dump(existing, f)
+
+            write_entry_points_file(
+                [self._entry_point_schema("main", str(uuid.uuid4()))]
+            )
+
+            with open("entry-points.json", "r") as f:
+                entry_points = json.load(f)["entryPoints"]
+            assert entry_points[0]["uniqueId"] == "6e72953c-4edb-4d79-8916-a0346c2fd91a"
+
+    def test_write_entry_points_file_keeps_fresh_ids_for_new_entry_points(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """Entry points without an existing id get the schema's fresh uniqueId."""
+        from uipath._cli.cli_init import write_entry_points_file
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            existing = {
+                "$schema": "https://cloud.uipath.com/draft/2024-12/entry-point",
+                "$id": "entry-points.json",
+                "entryPoints": [
+                    {
+                        "filePath": "other",
+                        "uniqueId": "0c34d779-78b1-4902-8657-a0ebf65d66af",
+                        "type": "function",
+                        "input": {},
+                        "output": {},
+                    }
+                ],
+            }
+            with open("entry-points.json", "w") as f:
+                json.dump(existing, f)
+
+            fresh = str(uuid.uuid4())
+            write_entry_points_file(
+                [
+                    self._entry_point_schema("main", fresh),
+                    self._entry_point_schema("other", str(uuid.uuid4())),
+                ]
+            )
+
+            with open("entry-points.json", "r") as f:
+                entry_points = json.load(f)["entryPoints"]
+            by_file_path = {ep["filePath"]: ep for ep in entry_points}
+            assert by_file_path["main"]["uniqueId"] == fresh
+            assert (
+                by_file_path["other"]["uniqueId"]
+                == "0c34d779-78b1-4902-8657-a0ebf65d66af"
+            )
+
+    def test_write_entry_points_file_tolerates_corrupt_existing_file(
+        self, runner: CliRunner, temp_dir: str
+    ) -> None:
+        """A broken entry-points.json does not break init; ids are regenerated."""
+        from uipath._cli.cli_init import write_entry_points_file
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("entry-points.json", "w") as f:
+                f.write("{not json")
+
+            fresh = str(uuid.uuid4())
+            path = write_entry_points_file([self._entry_point_schema("main", fresh)])
+
+            assert path.name == "entry-points.json"
+            with open("entry-points.json", "r") as f:
+                entry_points = json.load(f)["entryPoints"]
+            assert entry_points[0]["uniqueId"] == fresh
