@@ -46,7 +46,7 @@ def _describes_output(schema: dict[str, Any] | None) -> bool:
         return False
     if schema.get("type", "object") != "object":
         return True
-    labels = {"type", "title", "description", "$schema"}
+    labels = {"type", "title", "$schema"}
     return any(value for key, value in schema.items() if key not in labels)
 
 
