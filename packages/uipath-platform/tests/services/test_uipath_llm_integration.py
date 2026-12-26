@@ -1,5 +1,5 @@
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -203,6 +203,14 @@ class TestUiPathLLMIntegration:
 
 
 class TestUiPathLLMServiceMocked:
+    @pytest.fixture(autouse=True)
+    def no_model_discovery(self, monkeypatch):
+        """Its result is cached for the whole test run, so these would pass or fail by what ran before them."""
+        monkeypatch.setattr(
+            "uipath.platform.chat._llm_gateway_service.should_skip_temperature",
+            AsyncMock(return_value=False),
+        )
+
     @pytest.fixture
     def config(self):
         return UiPathApiConfig(base_url="https://example.com", secret="test_secret")

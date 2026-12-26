@@ -1,9 +1,9 @@
 """JSON similarity evaluator for flexible structural comparison of outputs."""
 
-import math
 from typing import Any, Tuple, TypeVar
 
 from .._helpers._edit_distance import levenshtein_distance
+from .._helpers._number_similarity import compare_numbers
 from .._helpers.output_path import resolve_output_path
 from ..models import EvaluationResult, NumericEvaluationResult
 from ..models.models import WorkloadExecution
@@ -81,7 +81,7 @@ class LegacyJsonSimilarityEvaluator(
         self, expected_token: Any, actual_token: Any
     ) -> Tuple[float, float]:
         if self._is_number(expected_token) and self._is_number(actual_token):
-            return self._compare_numbers(float(expected_token), float(actual_token))
+            return compare_numbers(expected_token, actual_token), 1.0
 
         if type(expected_token) is not type(actual_token):
             return 0.0, self._count_leaves(expected_token)
@@ -120,17 +120,6 @@ class LegacyJsonSimilarityEvaluator(
             return self._compare_strings(expected_token, actual_token)
 
         return (1.0, 1.0) if str(expected_token) == str(actual_token) else (0.0, 1.0)
-
-    def _compare_numbers(
-        self, expected_number: float, actual_number: float
-    ) -> Tuple[float, float]:
-        total = 1.0
-        if math.isclose(expected_number, 0.0, abs_tol=1e-12):
-            matched = 1.0 if math.isclose(actual_number, 0.0, abs_tol=1e-12) else 0.0
-        else:
-            ratio = abs(expected_number - actual_number) / abs(expected_number)
-            matched = max(0.0, min(1.0, 1.0 - ratio))
-        return matched, total
 
     def _compare_strings(
         self, expected_string: str, actual_string: str

@@ -40,6 +40,7 @@ class InvokeProcess(BaseModel):
     input_arguments: dict[str, Any] | None
     entry_point_path: str | None = None
     attachments: list[Attachment] | None = None
+    simulation: dict[str, Any] | None = None
 
 
 class WaitJob(BaseModel):
