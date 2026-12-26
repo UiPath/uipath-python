@@ -1369,7 +1369,7 @@ class TestTraceToStrAgentOutput:
 
         assert history.count("Tool: GetPrice") == 2
         assert history.count('Arguments: {"item": "apple"}') == 2
-        assert "Arguments: {}" not in history
+        assert history.count('{"content": "3"}') == 2
 
     def test_a_call_with_only_a_uipath_span_keeps_its_arguments(self) -> None:
         uipath_span, _ = self._low_code_spans("GetPrice", 10)
@@ -1380,3 +1380,22 @@ class TestTraceToStrAgentOutput:
         assert history.count("Tool: GetPrice") == 2
         assert history.count('Arguments: {"item": "apple"}') == 2
         assert '{"price": 3}' in history
+
+    def test_parallel_calls_are_paired_one_to_one(self) -> None:
+        """A framework span accounts for one call, even when both calls overlap."""
+        apple, _ = self._low_code_spans("GetPrice", 10)
+        pear, pear_framework = self._low_code_spans("GetPrice", 11)
+        pear._attributes = {**pear.attributes, "input": '{"item": "pear"}'}
+        # The framework reports a tool's only text argument without its name.
+        pear_framework._attributes = {
+            **pear_framework.attributes,
+            "input.value": "pear",
+        }
+
+        history = trace_to_str([apple, pear, pear_framework])
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 1
+        assert history.count('Arguments: {"item": "pear"}') == 1
+        assert history.count('{"price": 3}') == 1
+        assert history.count('{"content": "3"}') == 1
