@@ -318,7 +318,7 @@ def pack_fn(
     }
     if bindings_data:
         metadata_files["content/bindings_v2.json"] = json.dumps(
-            bindings_data.model_dump(by_alias=True), indent=4
+            bindings_data.model_dump(by_alias=True, exclude_none=True), indent=4
         )
     metadata_files[f"{project_name}.nuspec"] = nuspec_content
     metadata_files["_rels/.rels"] = rels_content
