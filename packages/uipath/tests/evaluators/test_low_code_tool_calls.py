@@ -119,6 +119,33 @@ async def test_a_criterion_with_another_id_does_not_match_by_name() -> None:
         assert await _score(ToolCallArgsEvaluator, criteria, spans) == score
 
 
+class TestCriteriaThatUseBothTheNameAndTheId:
+    """An older eval set can hold names, and an entry added later the id."""
+
+    spans = [*_call("GetPrice", 0, "id1"), *_call("GetPrice", 20, "id1")]
+
+    @pytest.mark.parametrize("order", [["GetPrice", "id1"], ["id1", "GetPrice"]])
+    async def test_order(self, order: list[str]) -> None:
+        criteria = {"toolCallsOrder": order}
+        assert await _score(ToolCallOrderEvaluator, criteria, self.spans) == 1.0
+
+    async def test_count(self) -> None:
+        for expected, score in ((2, 1.0), (4, 0.0)):
+            count = ("==", expected)
+            criteria = {"toolCallsCount": {"GetPrice": count, "id1": count}}
+            assert await _score(ToolCallCountEvaluator, criteria, self.spans) == score
+
+    @pytest.mark.parametrize("by_id", [{"name": "id1"}, {"name": "Old", "id": "id1"}])
+    async def test_args_and_output(self, by_id: dict[str, str]) -> None:
+        keys = [{"name": "GetPrice"}, by_id]
+        criteria: dict[str, Any] = {
+            "toolCalls": [{**key, "args": {"item": "apple"}} for key in keys]
+        }
+        assert await _score(ToolCallArgsEvaluator, criteria, self.spans) == 1.0
+        criteria = {"toolOutputs": [{**key, "output": '{"price": 3}'} for key in keys]}
+        assert await _score(ToolCallOutputEvaluator, criteria, self.spans) == 1.0
+
+
 async def test_two_real_calls_are_counted_twice() -> None:
     spans = [*_call("GetPrice", 0, "id1"), *_call("GetPrice", 2, "id1")]
     for key in ("id1", "GetPrice"):
