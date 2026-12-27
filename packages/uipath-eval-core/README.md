@@ -15,6 +15,7 @@ matched, total = compare_tokens(
 | `json_similarity`, `edit_distance`, `number_similarity` | How close two values are |
 | `number_text` | Whether a text writes the same number |
 | `csv_match` | Chosen columns of two CSV texts |
+| `tool_match`, `tool_order`, `tool_scores` | Tool calls: which ones, in what order, how often, with which arguments and outputs |
 | `output_path`, `lines` | Picking a value out of an output, and splitting it into lines |
 
 Reading traces, resolving attachments, calling a judge model and the result types stay in `uipath`.

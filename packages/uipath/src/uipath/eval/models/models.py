@@ -373,6 +373,11 @@ class ToolCall(BaseModel):
     # Set on an actual call that criteria can name by its id or by its name.
     _id_or_name: bool = PrivateAttr(default=False)
 
+    @property
+    def id_or_name(self) -> bool:
+        """Whether criteria can name this call by its id or by its name."""
+        return self._id_or_name
+
 
 class ToolOutput(BaseModel):
     """Represents a tool output with its output.
@@ -385,6 +390,11 @@ class ToolOutput(BaseModel):
     id: str | None = None
     # See `ToolCall._id_or_name`.
     _id_or_name: bool = PrivateAttr(default=False)
+
+    @property
+    def id_or_name(self) -> bool:
+        """Whether criteria can name this call by its id or by its name."""
+        return self._id_or_name
 
 
 class UiPathEvaluationError(Exception):
