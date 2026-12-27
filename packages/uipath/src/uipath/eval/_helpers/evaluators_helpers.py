@@ -100,13 +100,14 @@ def _tool_call_attributes(
     The two spans of a low-code agent's call become one entry, with the id and
     the named arguments of the UiPath span and the output of the framework span.
     Criteria can name such a call by id or by name, so the id is left out when
-    `expected_keys` is given and does not contain it.
+    `expected_keys` contains the name of the tool and not the id.
     """
     tool_spans = [s for s in spans if _unsynthesized_tool_attrs(s) is not None]
     pairs = _pair_with_framework_spans(tool_spans)
     reported_by_framework = {id(span) for span, _ in pairs}
     uipath_span_of = {id(other): span for span, other in pairs}
 
+    expected_names = {_sanitize_tool_name(key) for key in expected_keys or ()}
     calls: list[Mapping[str, Any]] = []
     for span in tool_spans:
         if id(span) in reported_by_framework:
@@ -117,9 +118,9 @@ def _tool_call_attributes(
             if uipath_attrs.get("input"):
                 attrs["input.value"] = uipath_attrs["input"]
             tool_id = _tool_id_from(uipath_attrs)
-            if tool_id is not None and (
-                expected_keys is None or tool_id in expected_keys
-            ):
+            named_by_id = tool_id in (expected_keys or ())
+            tool_name = _sanitize_tool_name(str(attrs[TOOL_NAME_ATTR]))
+            if tool_id is not None and (named_by_id or tool_name not in expected_names):
                 attrs["tool.id"] = tool_id
         calls.append(attrs)
     return calls
@@ -222,7 +223,7 @@ def extract_tool_calls(
             need name/id (count, order) — avoids a parse per span on large
             traces.
         expected_keys: The ids or names in the evaluation criteria. A call that
-            is traced by two spans gets its id only when the id is one of them.
+            is traced by two spans has no id when only its name is one of them.
 
     Returns:
         List of tool calls with their arguments.
@@ -262,7 +263,7 @@ def extract_tool_calls_outputs(
     Args:
         spans: List of ReadableSpan objects from workload execution.
         expected_keys: The ids or names in the evaluation criteria. A call that
-            is traced by two spans gets its id only when the id is one of them.
+            is traced by two spans has no id when only its name is one of them.
 
     Returns:
         List of tool calls outputs.

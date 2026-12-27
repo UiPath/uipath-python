@@ -111,6 +111,14 @@ class TestOneCallWithTwoSpans:
             assert await _score(ToolCallOutputEvaluator, criteria, spans) == score
 
 
+async def test_a_criterion_with_another_id_does_not_match_by_name() -> None:
+    spans = _call("GetPrice", 0, "id1")
+    call = {"name": "GetPrice", "args": {"item": "apple"}}
+    for tool_id, score in (("id1", 1.0), ("id2", 0.0)):
+        criteria = {"toolCalls": [{**call, "id": tool_id}]}
+        assert await _score(ToolCallArgsEvaluator, criteria, spans) == score
+
+
 async def test_two_real_calls_are_counted_twice() -> None:
     spans = [*_call("GetPrice", 0, "id1"), *_call("GetPrice", 2, "id1")]
     for key in ("id1", "GetPrice"):
