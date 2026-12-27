@@ -1,0 +1,120 @@
+import math
+
+import pytest
+
+from uipath_eval_core.edit_distance import levenshtein_distance
+from uipath_eval_core.json_similarity import (
+    compare_strings,
+    compare_tokens,
+    count_leaves,
+)
+from uipath_eval_core.lines import (
+    split_into_lines,
+    wrap_line_in_structure,
+)
+from uipath_eval_core.number_similarity import compare_numbers
+from uipath_eval_core.number_text import (
+    is_number,
+    number_equals_text,
+    number_value,
+    text_to_number,
+    with_plain_numbers,
+)
+from uipath_eval_core.output_path import resolve_output_path
+
+
+@pytest.mark.parametrize(
+    "source,target,distance",
+    [
+        ("", "", 0),
+        ("abc", "", 3),
+        ("same", "same", 0),
+        ("kitten", "sitting", 3),
+        ("ab", "xaby", 2),
+        ("flaw", "lawn", 2),
+    ],
+)
+def test_edit_distance(source: str, target: str, distance: int) -> None:
+    assert levenshtein_distance(source, target) == distance
+    assert levenshtein_distance(target, source) == distance
+
+
+@pytest.mark.parametrize(
+    "expected,actual,score",
+    [
+        (10, 10.0, 1.0),
+        (10, 9, 0.9),
+        (10, 30, 0.0),
+        (0, 1, 0.0),
+        (0.0, 0.0, 1.0),
+        (0.0, 0.5, 0.0),
+        (math.nan, math.nan, 1.0),
+        (math.inf, 1.0, 0.0),
+        (10**400, 1.0, 0.0),
+    ],
+)
+def test_number_similarity(expected: float, actual: float, score: float) -> None:
+    assert compare_numbers(expected, actual) == pytest.approx(score)
+
+
+def test_long_integers_that_share_a_float_differ() -> None:
+    assert compare_numbers(9007199254740992, 9007199254740993) < 1.0
+
+
+def test_numbers_written_as_text() -> None:
+    assert not is_number(True)
+    assert number_value("02134") is None
+    assert number_equals_text(10, "10.0")
+    assert not number_equals_text("10", "10")
+    assert text_to_number("1.5") == 1.5
+    assert text_to_number("7") == 7
+    assert text_to_number("n/a") == "n/a"
+    assert repr(with_plain_numbers({"a": [10.0, 1.5]})) == "{'a': [10, 1.5]}"
+
+
+@pytest.mark.parametrize(
+    "expected,actual,leaves",
+    [
+        ({"a": 1, "b": "x"}, {"a": 1, "b": "x", "extra": 2}, (2.0, 2.0)),
+        ({"a": 1, "b": {"c": 1, "d": 2}}, {"a": 1}, (1.0, 3.0)),
+        ([1, 2, 3], [1, 2], (2.0, 3.0)),
+        ([1, 2], [1, 2, 3], (2.0, 2.0)),
+        ({"a": [1, 2]}, "text", (0.0, 2.0)),
+        (True, False, (0.0, 1.0)),
+        (True, True, (1.0, 1.0)),
+        (None, None, (1.0, 1.0)),
+        ("abcd", "abcx", (0.75, 1.0)),
+    ],
+)
+def test_json_similarity(
+    expected: object, actual: object, leaves: tuple[float, float]
+) -> None:
+    assert compare_tokens(expected, actual) == leaves
+
+
+def test_empty_strings_match_and_empty_containers_have_no_leaves() -> None:
+    assert compare_strings("", "") == (1.0, 1.0)
+    assert count_leaves({"a": [], "b": 1}) == 1.0
+
+
+def test_output_path() -> None:
+    output = {"items": [{"name": "a"}, {"name": "b"}]}
+    assert resolve_output_path(output, "*") is output
+    assert resolve_output_path(output, "items[1].name") == "b"
+    with pytest.raises(KeyError):
+        resolve_output_path(output, "missing")
+    with pytest.raises(IndexError):
+        resolve_output_path(output, "items[5]")
+    with pytest.raises(TypeError):
+        resolve_output_path(output, "items.name")
+    with pytest.raises(TypeError):
+        resolve_output_path({"a": 1}, "a[0]")
+    with pytest.raises(ValueError):
+        resolve_output_path(output, "")
+
+
+def test_lines() -> None:
+    assert split_into_lines({"out": "a\n\nb"}, "\n", "out") == ["a", "b"]
+    assert split_into_lines(12, "\n") == ["12"]
+    assert wrap_line_in_structure("a", "*") == "a"
+    assert wrap_line_in_structure("a", "out") == {"out": "a"}
