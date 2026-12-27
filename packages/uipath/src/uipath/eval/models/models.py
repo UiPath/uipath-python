@@ -6,7 +6,7 @@ from enum import Enum, IntEnum
 from typing import Annotated, Any, Literal, Union
 
 from opentelemetry.sdk.trace import ReadableSpan
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_serializer
 from pydantic.alias_generators import to_camel
 from pydantic_core import core_schema
 
@@ -370,6 +370,8 @@ class ToolCall(BaseModel):
     name: str
     args: dict[str, Any]
     id: str | None = None
+    # Set on an actual call that criteria can name by its id or by its name.
+    _id_or_name: bool = PrivateAttr(default=False)
 
 
 class ToolOutput(BaseModel):
@@ -381,6 +383,8 @@ class ToolOutput(BaseModel):
     name: str
     output: str
     id: str | None = None
+    # See `ToolCall._id_or_name`.
+    _id_or_name: bool = PrivateAttr(default=False)
 
 
 class UiPathEvaluationError(Exception):

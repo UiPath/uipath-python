@@ -70,9 +70,7 @@ class ToolCallOrderEvaluator(
             EvaluationResult: Boolean result indicating correct tool call order (True/False)
         """
         actual_calls = extract_tool_calls(
-            workload_execution.workload_trace,
-            include_args=False,
-            expected_keys=evaluation_criteria.tool_calls_order,
+            workload_execution.workload_trace, include_args=False
         )
         score, justification = tool_calls_order_score_with_ids(
             actual_calls,
