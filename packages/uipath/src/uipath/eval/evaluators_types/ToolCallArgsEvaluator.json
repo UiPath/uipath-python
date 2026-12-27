@@ -3,7 +3,7 @@
   "evaluatorConfigSchema": {
     "$defs": {
       "ToolCall": {
-        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When present on both the actual call and the\nexpected criterion, scorers match by `id` so a rename of `name` does not\nbreak eval sets. When `id` is absent on either side, scorers fall back to\nmatching by `name` (the legacy behavior).",
+        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When the expected criterion has an `id`,\nscorers match by `id` only, so a rename of `name` does not break eval sets\nand a call without an `id` does not match. When the criterion has no `id`,\nits `name` is matched with the `id` or the `name` of the call.",
         "properties": {
           "name": {
             "title": "Name",
@@ -93,7 +93,7 @@
   "evaluationCriteriaSchema": {
     "$defs": {
       "ToolCall": {
-        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When present on both the actual call and the\nexpected criterion, scorers match by `id` so a rename of `name` does not\nbreak eval sets. When `id` is absent on either side, scorers fall back to\nmatching by `name` (the legacy behavior).",
+        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When the expected criterion has an `id`,\nscorers match by `id` only, so a rename of `name` does not break eval sets\nand a call without an `id` does not match. When the criterion has no `id`,\nits `name` is matched with the `id` or the `name` of the call.",
         "properties": {
           "name": {
             "title": "Name",

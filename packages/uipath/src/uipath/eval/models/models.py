@@ -361,10 +361,10 @@ class ToolCall(BaseModel):
     """Represents a tool call with its arguments.
 
     `id` is the stable identifier from the tool's resource definition (e.g. a
-    UUID from `bindings.json`). When present on both the actual call and the
-    expected criterion, scorers match by `id` so a rename of `name` does not
-    break eval sets. When `id` is absent on either side, scorers fall back to
-    matching by `name` (the legacy behavior).
+    UUID from `bindings.json`). When the expected criterion has an `id`,
+    scorers match by `id` only, so a rename of `name` does not break eval sets
+    and a call without an `id` does not match. When the criterion has no `id`,
+    its `name` is matched with the `id` or the `name` of the call.
     """
 
     name: str
