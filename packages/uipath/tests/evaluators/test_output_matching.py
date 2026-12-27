@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from uipath.eval._helpers._number_similarity import compare_numbers
 from uipath.eval._helpers.evaluators_helpers import (
     tool_calls_args_score,
     tool_calls_output_score,
@@ -159,3 +160,50 @@ def test_extra_tool_arguments_need_subset(
     )
 
     assert result == score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (9007199254740993, 9007199254740992, 1.0 - 1e-9),
+        (9007199254740993, 9007199254740993, 1.0),
+        ([9007199254740993, 1], [9007199254740992, 1], 1.0 - 5e-10),
+        (10**400 + 1, 10**400, 1.0 - 1e-9),
+        (10, 10.0, 1.0),
+        (9, 10, 0.9),
+        (25, 10, 0.0),
+        ([25, 1], [10, 1], 0.5),
+        (0, 0, 1.0),
+        (1, 0, 0.0),
+        (-9, -10, 0.9),
+    ],
+)
+async def test_json_similarity_of_integers(
+    output: Any, expected: Any, score: float
+) -> None:
+    result = await _score(
+        JsonSimilarityEvaluator, output, {"expectedOutput": {"a": expected}}
+    )
+
+    assert result == pytest.approx(score, abs=1e-12)
+    assert (result == 1.0) is (output == expected)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (float("nan"), 5, 0.0),
+        (5.5, float("nan"), 0.0),
+        (float("nan"), float("nan"), 1.0),
+        (float("inf"), 5, 0.0),
+        (5.5, float("inf"), 0.0),
+        (float("inf"), float("inf"), 1.0),
+        (float("-inf"), float("inf"), 0.0),
+        (10**400, 1.5, 0.0),
+        (1.5, 10**400, 0.0),
+    ],
+)
+def test_compare_numbers_without_a_finite_float(
+    output: int | float, expected: int | float, score: float
+) -> None:
+    assert compare_numbers(expected, output) == score

@@ -28,7 +28,7 @@ from uipath.runtime import (
 from uipath.runtime.chat import UiPathChatProtocol, UiPathChatRuntime
 from uipath.runtime.context import UiPathRuntimeContext
 from uipath.runtime.debug import UiPathDebugProtocol
-from uipath.runtime.errors import UiPathRuntimeError
+from uipath.runtime.errors import UiPathBaseRuntimeError
 from uipath.runtime.events import UiPathRuntimeStateEvent, UiPathRuntimeStatePhase
 from uipath.tracing import (
     JsonLinesFileExporter,
@@ -407,7 +407,7 @@ def run(  # NOSONAR: one parameter per click option
                     "https://github.com/UiPath/uipath-python/blob/main/packages/uipath/specs/uipath.spec.md",
                 )
             click.get_current_context().exit(1)
-        except UiPathRuntimeError as e:
+        except UiPathBaseRuntimeError as e:
             console.error(f"{e.error_info.title} - {e.error_info.detail}")
         except Exception as e:
             console.error(

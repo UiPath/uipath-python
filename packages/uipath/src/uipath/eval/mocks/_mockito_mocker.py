@@ -16,6 +16,7 @@ from ._mocker import (
     R,
     T,
     UiPathMockResponseGenerationError,
+    format_exception_message,
 )
 from ._types import (
     MockingAnswerType,
@@ -131,4 +132,6 @@ class MockitoMocker(Mocker):
             raise
 
         except Exception as e:
-            raise UiPathMockResponseGenerationError() from e
+            raise UiPathMockResponseGenerationError(
+                f"The mock of '{params['name']}' failed: {format_exception_message(e)}"
+            ) from e
