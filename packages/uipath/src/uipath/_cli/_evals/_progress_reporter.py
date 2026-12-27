@@ -846,7 +846,7 @@ class StudioWebProgressReporter:
                     evaluator_scores = self._coded_averages(evaluator_scores)
                 await self.update_eval_set_run(
                     eval_set_run_id,
-                    evaluator_scores,
+                    self._averages_by_id(evaluator_scores),
                     is_coded=is_coded,
                     success=payload.success,
                 )
@@ -1018,6 +1018,22 @@ class StudioWebProgressReporter:
         ):
             return ScoreType.NUMERICAL, float(result.score)
         return ScoreType.NUMERICAL, result.score / 100.0
+
+    def _averages_by_id(self, evaluator_scores: dict[str, float]) -> dict[str, float]:
+        """Key the average scores by evaluator id, as the backend expects.
+
+        Args:
+            evaluator_scores: The average score by evaluator name
+
+        Returns:
+            The average score by evaluator id. Evaluators that share a name share
+            their average, and a name of no known evaluator stays as it is.
+        """
+        averages: dict[str, float] = {}
+        for name, score in evaluator_scores.items():
+            ids = [e.id for e in self.evaluators.values() if e.name == name]
+            averages.update(dict.fromkeys(ids or [name], score))
+        return averages
 
     def _coded_averages(self, evaluator_scores: dict[str, float]) -> dict[str, float]:
         """Convert the average scores of legacy evaluators to the coded scale.

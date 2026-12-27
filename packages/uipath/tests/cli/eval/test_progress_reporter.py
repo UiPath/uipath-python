@@ -1386,9 +1386,12 @@ class TestCodedAgentWithLegacyEvaluators:
         "first, expected",
         [
             # The reporter creates a coded run, so all averages use the coded scale
-            ("coded", {"Coded": 0.5, "Similar": 0.8, "Exact": 1.0, "Lines": 0.25}),
+            ("coded", {"coded-1": 0.5, "similar": 0.8, "exact": 1.0, "lines": 0.25}),
             # It creates a legacy run, so nothing is converted
-            ("legacy", {"Coded": 0.5, "Similar": 80.0, "Exact": 100.0, "Lines": 0.25}),
+            (
+                "legacy",
+                {"coded-1": 0.5, "similar": 80.0, "exact": 100.0, "lines": 0.25},
+            ),
         ],
     )
     async def test_averages_of_a_created_run_use_the_scale_of_the_run(
