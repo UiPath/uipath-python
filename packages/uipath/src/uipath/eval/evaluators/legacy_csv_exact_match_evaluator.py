@@ -3,7 +3,7 @@
 from typing import Any
 
 from pydantic import Field, field_validator
-from uipath_eval_core.csv_match import (
+from uipath_evals.scoring.csv_match import (
     extract_csv_content,
     extract_single_record,
     parse_target_columns,

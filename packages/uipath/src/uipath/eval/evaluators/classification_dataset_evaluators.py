@@ -22,7 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
-from uipath_eval_core.number_text import is_number, number_value
+from uipath_evals.scoring.number_text import is_number, number_value
 
 from ..models.models import (
     EvaluationResult,

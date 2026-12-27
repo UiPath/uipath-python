@@ -108,8 +108,8 @@ jobs:
           path: packages/uipath-core/coverage.xml
           retention-days: 30
 
-  test-uipath-eval-core:
-    name: Test (uipath-eval-core, ${{ matrix.python-version }}, ${{ matrix.os }})
+  test-uipath-evals:
+    name: Test (uipath-evals, ${{ matrix.python-version }}, ${{ matrix.os }})
     needs: detect-changed-packages
     runs-on: ${{ matrix.os }}
     strategy:
@@ -122,7 +122,7 @@ jobs:
         id: check
         shell: bash
         run: |
-          if echo '${{ needs.detect-changed-packages.outputs.packages }}' | jq -e 'index("uipath-eval-core")' > /dev/null; then
+          if echo '${{ needs.detect-changed-packages.outputs.packages }}' | jq -e 'index("uipath-evals")' > /dev/null; then
             echo "skip=false" >> $GITHUB_OUTPUT
           else
             echo "skip=true" >> $GITHUB_OUTPUT
@@ -131,7 +131,7 @@ jobs:
       - name: Skip
         if: steps.check.outputs.skip == 'true'
         shell: bash
-        run: echo "Skipping - no changes to uipath-eval-core"
+        run: echo "Skipping - no changes to uipath-evals"
 
       - name: Checkout
         if: steps.check.outputs.skip != 'true'
@@ -149,33 +149,33 @@ jobs:
 
       - name: Install dependencies
         if: steps.check.outputs.skip != 'true'
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv sync --all-extras --python ${{ matrix.python-version }}
 
       - name: Run tests
         if: steps.check.outputs.skip != 'true' && !(matrix.os == 'uipath-ubuntu-latest' && matrix.python-version == '3.13')
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv run pytest
 
       - name: Run tests with coverage
         if: steps.check.outputs.skip != 'true' && matrix.os == 'uipath-ubuntu-latest' && matrix.python-version == '3.13'
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv run pytest --cov-report=xml --cov-report=html --tb=short
 
       - name: Upload coverage HTML report
         if: steps.check.outputs.skip != 'true' && matrix.os == 'uipath-ubuntu-latest' && matrix.python-version == '3.13' && always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: coverage-html-uipath-eval-core
-          path: packages/uipath-eval-core/htmlcov/
+          name: coverage-html-uipath-evals
+          path: packages/uipath-evals/htmlcov/
           retention-days: 30
 
       - name: Upload coverage XML report
         if: steps.check.outputs.skip != 'true' && matrix.os == 'uipath-ubuntu-latest' && matrix.python-version == '3.13' && always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: coverage-xml-uipath-eval-core
-          path: packages/uipath-eval-core/coverage.xml
+          name: coverage-xml-uipath-evals
+          path: packages/uipath-evals/coverage.xml
           retention-days: 30
 
   test-uipath-platform:
@@ -372,9 +372,9 @@ jobs:
 
   sonarcloud:
     name: SonarCloud
-    needs: [test-uipath-core, test-uipath-eval-core, test-uipath-platform, test-uipath]
+    needs: [test-uipath-core, test-uipath-evals, test-uipath-platform, test-uipath]
     runs-on: uipath-ubuntu-latest
-    if: always() && needs.test-uipath-core.result != 'failure' && needs.test-uipath-eval-core.result != 'failure' && needs.test-uipath-platform.result != 'failure' && needs.test-uipath.result != 'failure'
+    if: always() && needs.test-uipath-core.result != 'failure' && needs.test-uipath-evals.result != 'failure' && needs.test-uipath-platform.result != 'failure' && needs.test-uipath.result != 'failure'
     permissions:
       contents: read
     steps:
@@ -390,12 +390,12 @@ jobs:
           name: coverage-xml-uipath-core
           path: packages/uipath-core
 
-      - name: Download uipath-eval-core coverage
+      - name: Download uipath-evals coverage
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         continue-on-error: true
         with:
-          name: coverage-xml-uipath-eval-core
-          path: packages/uipath-eval-core
+          name: coverage-xml-uipath-evals
+          path: packages/uipath-evals
 
       - name: Download uipath-platform coverage
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
@@ -414,7 +414,7 @@ jobs:
       - name: Rewrite coverage XML <source> to repo-relative paths
         run: |
           sed -i 's|<source>src</source>|<source>packages/uipath-core/src</source>|g' packages/uipath-core/coverage.xml || true
-          sed -i 's|<source>src</source>|<source>packages/uipath-eval-core/src</source>|g' packages/uipath-eval-core/coverage.xml || true
+          sed -i 's|<source>src</source>|<source>packages/uipath-evals/src</source>|g' packages/uipath-evals/coverage.xml || true
           sed -i 's|<source>src</source>|<source>packages/uipath-platform/src</source>|g' packages/uipath-platform/coverage.xml || true
           sed -i 's|<source>src</source>|<source>packages/uipath/src</source>|g' packages/uipath/coverage.xml || true
 
@@ -425,14 +425,14 @@ jobs:
 
   test-gate:
     name: Test
-    needs: [test-uipath-core, test-uipath-eval-core, test-uipath-platform, test-uipath, e2e-uipath-platform]
+    needs: [test-uipath-core, test-uipath-evals, test-uipath-platform, test-uipath, e2e-uipath-platform]
     runs-on: uipath-ubuntu-latest
     if: always()
     steps:
       - name: Check test results
         run: |
           if [[ "${{ needs.test-uipath-core.result }}" == "failure" || \
-                "${{ needs.test-uipath-eval-core.result }}" == "failure" || \
+                "${{ needs.test-uipath-evals.result }}" == "failure" || \
                 "${{ needs.test-uipath-platform.result }}" == "failure" || \
                 "${{ needs.test-uipath.result }}" == "failure" ]]; then
             echo "Tests failed"

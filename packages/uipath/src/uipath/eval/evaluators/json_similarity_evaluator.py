@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from uipath_eval_core.json_similarity import compare_strings, compare_tokens
+from uipath_evals.scoring.json_similarity import compare_strings, compare_tokens
 
 from .._helpers.helpers import to_json_value
 from ..models import (

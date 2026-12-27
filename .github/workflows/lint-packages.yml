@@ -88,15 +88,15 @@ jobs:
         working-directory: packages/uipath-core
         run: uv run ruff format --check .
 
-  lint-uipath-eval-core:
-    name: Lint uipath-eval-core
+  lint-uipath-evals:
+    name: Lint uipath-evals
     needs: detect-changed-packages
     runs-on: uipath-ubuntu-latest
     steps:
       - name: Check if package changed
         id: check
         run: |
-          if echo '${{ needs.detect-changed-packages.outputs.packages }}' | jq -e 'index("uipath-eval-core")' > /dev/null; then
+          if echo '${{ needs.detect-changed-packages.outputs.packages }}' | jq -e 'index("uipath-evals")' > /dev/null; then
             echo "skip=false" >> $GITHUB_OUTPUT
           else
             echo "skip=true" >> $GITHUB_OUTPUT
@@ -104,7 +104,7 @@ jobs:
 
       - name: Skip
         if: steps.check.outputs.skip == 'true'
-        run: echo "Skipping - no changes to uipath-eval-core"
+        run: echo "Skipping - no changes to uipath-evals"
 
       - name: Checkout
         if: steps.check.outputs.skip != 'true'
@@ -120,26 +120,26 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
-          python-version-file: "packages/uipath-eval-core/.python-version"
+          python-version-file: "packages/uipath-evals/.python-version"
 
       - name: Install dependencies
         if: steps.check.outputs.skip != 'true'
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv sync --locked --all-extras
 
       - name: Check static types
         if: steps.check.outputs.skip != 'true'
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv run mypy --config-file pyproject.toml .
 
       - name: Check linting
         if: steps.check.outputs.skip != 'true'
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv run ruff check .
 
       - name: Check formatting
         if: steps.check.outputs.skip != 'true'
-        working-directory: packages/uipath-eval-core
+        working-directory: packages/uipath-evals
         run: uv run ruff format --check .
 
   lint-uipath-platform:
@@ -257,14 +257,14 @@ jobs:
 
   lint-gate:
     name: Lint
-    needs: [lint-uipath-core, lint-uipath-eval-core, lint-uipath-platform, lint-uipath]
+    needs: [lint-uipath-core, lint-uipath-evals, lint-uipath-platform, lint-uipath]
     runs-on: uipath-ubuntu-latest
     if: always()
     steps:
       - name: Check lint results
         run: |
           if [[ "${{ needs.lint-uipath-core.result }}" == "failure" || \
-                "${{ needs.lint-uipath-eval-core.result }}" == "failure" || \
+                "${{ needs.lint-uipath-evals.result }}" == "failure" || \
                 "${{ needs.lint-uipath-platform.result }}" == "failure" || \
                 "${{ needs.lint-uipath.result }}" == "failure" ]]; then
             echo "Lint failed"

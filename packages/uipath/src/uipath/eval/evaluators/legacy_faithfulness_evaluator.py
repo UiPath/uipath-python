@@ -4,7 +4,7 @@ import json
 from typing import Any, Optional
 
 from pydantic import Field
-from uipath_eval_core.output_path import resolve_output_path
+from uipath_evals.scoring.output_path import resolve_output_path
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService

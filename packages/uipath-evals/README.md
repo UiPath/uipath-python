@@ -1,9 +1,13 @@
-# uipath-eval-core
+# uipath-evals
 
-The scoring that UiPath evaluations share. It takes plain values and returns plain scores, and it depends only on the standard library, so a worker can score a result without the SDK, a trace or a network call.
+Evaluation of UiPath agents and workflows. It never imports the `uipath` SDK, so a worker can score a result without the platform, a trace or a network call.
+
+## Scoring
+
+`uipath_evals.scoring` takes plain values, returns plain scores and depends only on the standard library.
 
 ```python
-from uipath_eval_core.json_similarity import compare_tokens
+from uipath_evals.scoring.json_similarity import compare_tokens
 
 matched, total = compare_tokens(
     {"city": "Paris", "zip": 75001}, {"city": "Pariz", "zip": 75001}
