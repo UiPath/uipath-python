@@ -1,8 +1,9 @@
 """Exact match evaluator for binary pass/fail evaluation of workload outputs."""
 
+from uipath_eval_core.output_path import resolve_output_path
+
 from uipath.eval.models import BooleanEvaluationResult, EvaluationResult
 
-from .._helpers.output_path import resolve_output_path
 from ..models.models import WorkloadExecution
 from .base_legacy_evaluator import LegacyEvaluationCriteria, LegacyEvaluatorConfig
 from .legacy_deterministic_evaluator_base import BaseLegacyDeterministicEvaluator

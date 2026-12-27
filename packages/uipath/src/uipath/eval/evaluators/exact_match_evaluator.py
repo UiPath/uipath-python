@@ -1,6 +1,7 @@
 """Exact match evaluator for workload outputs."""
 
 from pydantic import Field, model_validator
+from uipath_eval_core.number_text import number_equals_text
 
 from .._helpers.helpers import to_json_value
 from ..models import (
@@ -10,7 +11,6 @@ from ..models import (
     WorkloadExecution,
 )
 from ._aggregator_specs import AggregatorSpec
-from ._number_text import number_equals_text
 from .base_evaluator import BaseEvaluatorJustification
 from .output_evaluator import (
     OutputEvaluationCriteria,

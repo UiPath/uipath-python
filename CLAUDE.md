@@ -15,7 +15,7 @@ The repo contains four packages under `packages/`, each with its own `pyproject.
 - **`packages/uipath-eval-core`** — Evaluation scoring that needs no platform, trace or network access. Standard library only, imported as `uipath_eval_core`.
 - **`packages/uipath-platform`** — HTTP client layer for UiPath Platform APIs. Contains service classes for orchestrator resources (assets, buckets, jobs, processes, queues), action center, context grounding, documents, connections, chat, and guardrails. Depends on `uipath-core`, httpx, and tenacity.
 
-Dependency chain: `uipath` → `uipath-platform` → `uipath-core`. Local editable links are configured via `[tool.uv.sources]`.
+Dependency chain: `uipath` → `uipath-platform` → `uipath-core`, and `uipath` → `uipath-eval-core`. Local editable links are configured via `[tool.uv.sources]`.
 
 ## Build & Development Commands
 

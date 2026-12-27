@@ -118,9 +118,10 @@ jobs:
           # base version (PEP 440 pre-release), so it falls outside the published ">=base"
           # constraint and must be forced in via [tool.uv] override-dependencies.
           $internalDepsMap = @{
-            "uipath"          = @("uipath-platform", "uipath-core")
+            "uipath"          = @("uipath-platform", "uipath-core", "uipath-eval-core")
             "uipath-platform" = @("uipath-core")
             "uipath-core"     = @()
+            "uipath-eval-core" = @()
           }
 
           # Packages also published in this run (their dev builds exist on testpypi)

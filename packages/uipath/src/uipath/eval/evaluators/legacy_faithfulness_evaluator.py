@@ -4,12 +4,12 @@ import json
 from typing import Any, Optional
 
 from pydantic import Field
+from uipath_eval_core.output_path import resolve_output_path
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
-from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
 from .attachment_utils import (

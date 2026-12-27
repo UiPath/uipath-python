@@ -7,10 +7,11 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
-uipath-ipc = false
-uipath-runtime = false
-uipath-platform = false
 uipath-core = false
+uipath-eval-core = false
+uipath-ipc = false
+uipath-platform = false
+uipath-runtime = false
 
 [[package]]
 name = "aiohappyeyeballs"
@@ -2752,7 +2753,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.17.20"
+version = "2.17.21"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },
@@ -2775,6 +2776,7 @@ dependencies = [
     { name = "tenacity" },
     { name = "truststore" },
     { name = "uipath-core" },
+    { name = "uipath-eval-core" },
     { name = "uipath-ipc" },
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
@@ -2838,6 +2840,7 @@ requires-dist = [
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "truststore", specifier = ">=0.10.1" },
     { name = "uipath-core", editable = "../uipath-core" },
+    { name = "uipath-eval-core", editable = "../uipath-eval-core" },
     { name = "uipath-ipc", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-ipc", marker = "extra == 'ipc'", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-platform", editable = "../uipath-platform" },
@@ -2906,6 +2909,21 @@ dev = [
     { name = "pytest-trio", specifier = ">=0.8.0" },
     { name = "ruff", specifier = ">=0.9.4" },
     { name = "rust-just", specifier = ">=1.39.0" },
+]
+
+[[package]]
+name = "uipath-eval-core"
+version = "0.1.0"
+source = { editable = "../uipath-eval-core" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=1.14.1" },
+    { name = "pytest", specifier = ">=7.4.0" },
+    { name = "pytest-cov", specifier = ">=4.1.0" },
+    { name = "ruff", specifier = ">=0.9.4" },
 ]
 
 [[package]]

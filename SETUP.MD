@@ -1,6 +1,6 @@
 # SETUP.MD
 
-This file documents how to provision a clean development environment for the three packages in this repo (`uipath-core`, `uipath-platform`, `uipath`), run the build, execute the tests, and validate a sample code change end-to-end. It is intended both as a quick reference for human contributors and as a structured guide for automated environment-setup tooling.
+This file documents how to provision a clean development environment for the four packages in this repo (`uipath-core`, `uipath-eval-core`, `uipath-platform`, `uipath`), run the build, execute the tests, and validate a sample code change end-to-end. It is intended both as a quick reference for human contributors and as a structured guide for automated environment-setup tooling.
 
 ## Prerequisites
 
@@ -27,8 +27,9 @@ None required for environment setup, build, or unit tests. The suites under the 
 cd "$(git rev-parse --show-toplevel)"
 python3 -m pip install --upgrade uv
 
-# Sync all three packages (dependency order: core → platform → main)
+# Sync all four packages (dependency order: core → eval-core → platform → main)
 uv --directory packages/uipath-core sync --all-extras
+uv --directory packages/uipath-eval-core sync --all-extras
 uv --directory packages/uipath-platform sync --all-extras
 uv --directory packages/uipath sync --all-extras
 ```
@@ -51,6 +52,7 @@ N/A
 
 ```bash
 uv --directory packages/uipath-core run pytest
+uv --directory packages/uipath-eval-core run pytest
 uv --directory packages/uipath-platform run pytest
 uv --directory packages/uipath run pytest
 ```
