@@ -1,0 +1,125 @@
+"""Tool call evaluators on low-code agent traces, where one call has two spans."""
+
+from typing import Any
+
+import pytest
+from opentelemetry.sdk.trace import ReadableSpan
+
+from uipath.eval._helpers.evaluators_helpers import (
+    extract_tool_calls,
+    extract_tool_calls_names,
+)
+from uipath.eval.evaluators.base_evaluator import BaseEvaluator
+from uipath.eval.evaluators.tool_call_args_evaluator import ToolCallArgsEvaluator
+from uipath.eval.evaluators.tool_call_count_evaluator import ToolCallCountEvaluator
+from uipath.eval.evaluators.tool_call_order_evaluator import ToolCallOrderEvaluator
+from uipath.eval.evaluators.tool_call_output_evaluator import ToolCallOutputEvaluator
+from uipath.eval.models import WorkloadExecution
+
+
+def _call(
+    name: str,
+    start: int,
+    tool_id: str | None = None,
+    framework_input: str = '{"item": "apple"}',
+) -> list[ReadableSpan]:
+    """The UiPath span and the framework span of one tool call."""
+    uipath: dict[str, Any] = {
+        "uipath.custom_instrumentation": True,
+        "tool.name": name,
+        "input": '{"item": "apple"}',
+        "output": '{"content": "3"}',
+    }
+    if tool_id:
+        uipath["tool.id"] = tool_id
+    framework = {
+        "openinference.span.kind": "TOOL",
+        "tool.name": name,
+        "input.value": framework_input,
+        "output.value": '{"content": "3"}',
+    }
+    return [
+        ReadableSpan(
+            name=name, start_time=start + 1, end_time=start + 8, attributes=framework
+        ),
+        ReadableSpan(
+            name=f"Tool call - {name}",
+            start_time=start,
+            end_time=start + 9,
+            attributes=uipath,
+        ),
+    ]
+
+
+async def _score(
+    evaluator: type[BaseEvaluator[Any, Any, Any]],
+    criteria: dict[str, Any],
+    spans: list[ReadableSpan],
+) -> float:
+    instance = evaluator.model_validate(
+        {"id": "e", "evaluatorConfig": {"name": "e", "strict": True}}
+    )
+    result = await instance.validate_and_evaluate_criteria(
+        WorkloadExecution(agent_input={}, workload_output={}, workload_trace=spans),
+        criteria,
+    )
+    assert isinstance(result.score, float)
+    return result.score
+
+
+@pytest.mark.parametrize(
+    ("tool_id", "key"),
+    [(None, "GetPrice"), ("id1", "id1"), ("id1", "GetPrice")],
+    ids=["no id", "by id", "by name"],
+)
+class TestOneCallWithTwoSpans:
+    async def test_count(self, tool_id: str | None, key: str) -> None:
+        spans = _call("GetPrice", 0, tool_id)
+        for expected, score in ((1, 1.0), (2, 0.0)):
+            criteria = {"toolCallsCount": {key: ("==", expected)}}
+            assert await _score(ToolCallCountEvaluator, criteria, spans) == score
+
+    async def test_order(self, tool_id: str | None, key: str) -> None:
+        spans = [*_call("GetPrice", 0, tool_id), *_call("GetStock", 20)]
+        for order, score in (([key, "GetStock"], 1.0), (["GetStock", key], 0.0)):
+            criteria = {"toolCallsOrder": order}
+            assert await _score(ToolCallOrderEvaluator, criteria, spans) == score
+
+    @pytest.mark.parametrize("framework_input", ['{"item": "apple"}', "apple"])
+    async def test_args(
+        self, tool_id: str | None, key: str, framework_input: str
+    ) -> None:
+        spans = _call("GetPrice", 0, tool_id, framework_input)
+        for calls, score in ((1, 1.0), (2, 0.0)):
+            criteria = {"toolCalls": [{"name": key, "args": {"item": "apple"}}] * calls}
+            assert await _score(ToolCallArgsEvaluator, criteria, spans) == score
+
+    async def test_output(self, tool_id: str | None, key: str) -> None:
+        spans = _call("GetPrice", 0, tool_id)
+        for calls, score in ((1, 1.0), (2, 0.0)):
+            criteria = {"toolOutputs": [{"name": key, "output": "3"}] * calls}
+            assert await _score(ToolCallOutputEvaluator, criteria, spans) == score
+
+
+async def test_two_real_calls_are_counted_twice() -> None:
+    spans = [*_call("GetPrice", 0, "id1"), *_call("GetPrice", 2, "id1")]
+    for key in ("id1", "GetPrice"):
+        criteria = {"toolCallsCount": {key: ("==", 2)}}
+        assert await _score(ToolCallCountEvaluator, criteria, spans) == 1.0
+
+
+async def test_call_with_only_the_uipath_span_has_its_args_and_output() -> None:
+    spans = _call("GetPrice", 0, "id1")[1:]
+    criteria: dict[str, Any] = {
+        "toolCalls": [{"name": "id1", "args": {"item": "apple"}}]
+    }
+    assert await _score(ToolCallArgsEvaluator, criteria, spans) == 1.0
+    criteria = {"toolOutputs": [{"name": "id1", "output": "3"}]}
+    assert await _score(ToolCallOutputEvaluator, criteria, spans) == 1.0
+
+
+def test_extractors_return_the_call_once_with_its_id() -> None:
+    spans = _call("GetPrice", 0, "id1")
+    assert extract_tool_calls_names(spans) == ["GetPrice"]
+    (call,) = extract_tool_calls(spans)
+    assert (call.id, call.args) == ("id1", {"item": "apple"})

@@ -72,7 +72,11 @@ class ToolCallCountEvaluator(
             EvaluationResult: Boolean result indicating correct tool call order (True/False)
         """
         tool_calls_count = count_tool_calls_by_name_and_id(
-            extract_tool_calls(workload_execution.workload_trace, include_args=False)
+            extract_tool_calls(
+                workload_execution.workload_trace,
+                include_args=False,
+                expected_keys=evaluation_criteria.tool_calls_count,
+            )
         )
         score, justification = tool_calls_count_score(
             tool_calls_count,
