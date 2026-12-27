@@ -20,6 +20,7 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
+from ._number_text import with_plain_numbers
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -174,11 +175,11 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
 
         formatted_prompt = self.prompt.replace(
             self.actual_output_placeholder,
-            str(actual_output),
+            str(with_plain_numbers(actual_output)),
         )
         formatted_prompt = formatted_prompt.replace(
             self.expected_output_placeholder,
-            str(expected_output),
+            str(with_plain_numbers(expected_output)),
         )
 
         return formatted_prompt
