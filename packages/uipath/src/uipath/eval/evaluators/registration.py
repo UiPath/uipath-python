@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -64,30 +65,50 @@ def find_base_evaluator_class(file_path: Path) -> str | None:
 
 
 def load_evaluator_class(file_path: Path, class_name: str) -> Any | None:
-    """Dynamically load the evaluator class from the file."""
+    """Dynamically load the evaluator class from the file.
+
+    The module stays in sys.modules under a unique name so pydantic can
+    resolve forward references when the classes are used later. The caller
+    removes it with unload_evaluator_module once it is done with the class.
+    """
+    module_name = f"_custom_evaluator_{file_path.stem}_{uuid.uuid4().hex}"
+    loaded = False
     try:
         parent_dir = str(file_path.parent)
         if parent_dir not in sys.path:
             sys.path.insert(0, parent_dir)
 
-        spec = importlib.util.spec_from_file_location("custom_evaluator", file_path)
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
         if spec is None or spec.loader is None:
             return None
 
         module = importlib.util.module_from_spec(spec)
+        # Pydantic resolves generic models and annotations through
+        # sys.modules, so the module must be registered before it executes.
+        sys.modules[module_name] = module
         spec.loader.exec_module(module)
 
         if hasattr(module, class_name):
+            loaded = True
             return getattr(module, class_name)
 
         return None
     except Exception as e:
-        logger.error(f"Error loading class: {e}")
+        logger.error(f"Error loading class: {type(e).__name__}: {e}")
         return None
     finally:
+        if not loaded:
+            sys.modules.pop(module_name, None)
         # Remove from sys.path
         if parent_dir in sys.path:
             sys.path.remove(parent_dir)
+
+
+def unload_evaluator_module(evaluator_class: Any) -> None:
+    """Remove the module installed by load_evaluator_class from sys.modules."""
+    module_name = getattr(evaluator_class, "__module__", "")
+    if module_name.startswith("_custom_evaluator_"):
+        sys.modules.pop(module_name, None)
 
 
 def generate_evaluator_config(evaluator_class: Any, class_name: str) -> dict[str, Any]:
@@ -139,6 +160,16 @@ def register_evaluator(filename: str) -> tuple[str, str]:
             f"Could not load class {class_name} from {filename}"
         )
 
+    try:
+        return _write_evaluator_files(evaluator_class, class_name, filename, file_path)
+    finally:
+        unload_evaluator_module(evaluator_class)
+
+
+def _write_evaluator_files(
+    evaluator_class: Any, class_name: str, filename: str, file_path: Path
+) -> tuple[str, str]:
+    """Generate the spec and types files for a loaded evaluator class."""
     try:
         evaluator_id = evaluator_class.get_evaluator_id()
     except Exception as e:
