@@ -233,6 +233,26 @@ def extract_tool_calls(
     ]
 
 
+def _framework_tool_output(output: Any) -> Any:
+    """Return the result of a tool from the `output.value` of a framework span.
+
+    An object holds the result in `content`, at the top level or, in a serialized
+    LangChain message, under `data`. Any other value is the result itself.
+    """
+    parsed = output
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except ValueError:  # JSONDecodeError is a ValueError
+            return output
+    if not isinstance(parsed, dict):
+        return output
+    if "content" in parsed:
+        return parsed["content"]
+    message = parsed.get("data")
+    return message.get("content", "") if isinstance(message, dict) else ""
+
+
 def extract_tool_calls_outputs(
     spans: Sequence[ReadableSpan],
     expected_keys: Collection[str] | None = None,
@@ -247,40 +267,15 @@ def extract_tool_calls_outputs(
     Returns:
         List of tool calls outputs.
     """
-    # After span normalization, the output.value should always be a dict with a content field
-    # We keep this list of potential output keys for extensibility purposes (e.g. frameworks without span normalization)
-    potential_output_keys = ["content"]
     tool_calls_outputs = []
     for attrs in _tool_call_attributes(spans, expected_keys):
         tool_name = str(attrs[TOOL_NAME_ATTR])
         tool_id = _tool_id_from(attrs)
-        output = attrs.get("output.value", attrs.get("output", ""))
-        final_output = ""
-
-        # Handle different output formats
-        if isinstance(output, str):
-            try:
-                # Try to parse as JSON and extract content field
-                parsed_output = json.loads(output)
-                if isinstance(parsed_output, dict):
-                    for key in potential_output_keys:
-                        if key in parsed_output:
-                            final_output = parsed_output[key]
-                            break
-                else:
-                    # If parsed JSON is not a dict, use the original string
-                    final_output = output
-            except (json.JSONDecodeError, ValueError):
-                # If parsing fails, use the string as-is
-                final_output = output
-        elif isinstance(output, dict):
-            # If output is already a dict, extract content field
-            for key in potential_output_keys:
-                if key in output:
-                    final_output = output.get(key, "")
-                    break
+        if "output.value" in attrs:
+            final_output = _framework_tool_output(attrs["output.value"])
         else:
-            final_output = str(output)
+            # UiPath's own spans hold the plain result, without ".value".
+            final_output = attrs.get("output", "")
 
         tool_calls_outputs.append(
             ToolOutput(

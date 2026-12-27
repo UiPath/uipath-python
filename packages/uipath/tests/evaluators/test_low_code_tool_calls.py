@@ -1,5 +1,6 @@
 """Tool call evaluators on low-code agent traces, where one call has two spans."""
 
+import json
 from typing import Any
 
 import pytest
@@ -22,13 +23,14 @@ def _call(
     start: int,
     tool_id: str | None = None,
     framework_input: str = '{"item": "apple"}',
+    result: str = '{"price": 3}',
 ) -> list[ReadableSpan]:
     """The UiPath span and the framework span of one tool call."""
     uipath: dict[str, Any] = {
         "uipath.custom_instrumentation": True,
         "tool.name": name,
         "input": '{"item": "apple"}',
-        "output": '{"content": "3"}',
+        "output": result,
     }
     if tool_id:
         uipath["tool.id"] = tool_id
@@ -36,7 +38,13 @@ def _call(
         "openinference.span.kind": "TOOL",
         "tool.name": name,
         "input.value": framework_input,
-        "output.value": '{"content": "3"}',
+        # A LangChain tool message, as openinference writes it since 0.1.62.
+        "output.value": json.dumps(
+            {
+                "type": "tool",
+                "data": {"content": result, "type": "tool", "status": "success"},
+            }
+        ),
     }
     return [
         ReadableSpan(
@@ -97,7 +105,9 @@ class TestOneCallWithTwoSpans:
     async def test_output(self, tool_id: str | None, key: str) -> None:
         spans = _call("GetPrice", 0, tool_id)
         for calls, score in ((1, 1.0), (2, 0.0)):
-            criteria = {"toolOutputs": [{"name": key, "output": "3"}] * calls}
+            criteria = {
+                "toolOutputs": [{"name": key, "output": '{"price": 3}'}] * calls
+            }
             assert await _score(ToolCallOutputEvaluator, criteria, spans) == score
 
 
@@ -114,7 +124,20 @@ async def test_call_with_only_the_uipath_span_has_its_args_and_output() -> None:
         "toolCalls": [{"name": "id1", "args": {"item": "apple"}}]
     }
     assert await _score(ToolCallArgsEvaluator, criteria, spans) == 1.0
-    criteria = {"toolOutputs": [{"name": "id1", "output": "3"}]}
+    criteria = {"toolOutputs": [{"name": "id1", "output": '{"price": 3}'}]}
+    assert await _score(ToolCallOutputEvaluator, criteria, spans) == 1.0
+
+
+@pytest.mark.parametrize("result", ["ok", "3", '{"content": "q"}', '{"data": {}}'])
+@pytest.mark.parametrize("traced_by", ["both spans", "uipath", "framework"])
+async def test_output_is_the_result_of_the_tool(result: str, traced_by: str) -> None:
+    framework, uipath = _call("GetPrice", 0, result=result)
+    spans = {
+        "both spans": [framework, uipath],
+        "uipath": [uipath],
+        "framework": [framework],
+    }[traced_by]
+    criteria = {"toolOutputs": [{"name": "GetPrice", "output": result}]}
     assert await _score(ToolCallOutputEvaluator, criteria, spans) == 1.0
 
 
