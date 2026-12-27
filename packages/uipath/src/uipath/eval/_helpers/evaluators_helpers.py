@@ -5,12 +5,12 @@ from datetime import datetime
 from typing import Any
 
 from opentelemetry.sdk.trace import ReadableSpan
-from uipath_eval_core.tool_match import calls_match as _calls_match
-from uipath_eval_core.tool_match import count_tool_calls_by_name_and_id
-from uipath_eval_core.tool_match import match_key as _match_key
-from uipath_eval_core.tool_match import sanitize_tool_name as _sanitize_tool_name
-from uipath_eval_core.tool_order import tool_calls_order_score_with_ids
-from uipath_eval_core.tool_scores import (
+from uipath_evals.scoring.tool_match import calls_match as _calls_match
+from uipath_evals.scoring.tool_match import count_tool_calls_by_name_and_id
+from uipath_evals.scoring.tool_match import match_key as _match_key
+from uipath_evals.scoring.tool_match import sanitize_tool_name as _sanitize_tool_name
+from uipath_evals.scoring.tool_order import tool_calls_order_score_with_ids
+from uipath_evals.scoring.tool_scores import (
     tool_calls_args_score,
     tool_calls_count_score,
     tool_calls_output_score,

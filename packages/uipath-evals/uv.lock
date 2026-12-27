@@ -507,7 +507,7 @@ wheels = [
 ]
 
 [[package]]
-name = "uipath-eval-core"
+name = "uipath-evals"
 version = "0.1.1"
 source = { editable = "." }
 

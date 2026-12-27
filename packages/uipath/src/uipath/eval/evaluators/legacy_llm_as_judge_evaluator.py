@@ -4,8 +4,8 @@ import logging
 from typing import Any, Optional
 
 from pydantic import Field, field_validator
-from uipath_eval_core.number_text import with_plain_numbers
-from uipath_eval_core.output_path import resolve_output_path
+from uipath_evals.scoring.number_text import with_plain_numbers
+from uipath_evals.scoring.output_path import resolve_output_path
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService

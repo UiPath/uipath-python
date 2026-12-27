@@ -6,7 +6,7 @@ test:uipath-langchain:
   - changed-files:
     - any-glob-to-any-file: ['packages/uipath-core/src/**/*.py']
   - changed-files:
-    - any-glob-to-any-file: ['packages/uipath-eval-core/src/**/*.py']
+    - any-glob-to-any-file: ['packages/uipath-evals/src/**/*.py']
 
 test:uipath-integrations:
   - changed-files:
@@ -16,7 +16,7 @@ test:uipath-integrations:
   - changed-files:
     - any-glob-to-any-file: ['packages/uipath-core/src/**/*.py']
   - changed-files:
-    - any-glob-to-any-file: ['packages/uipath-eval-core/src/**/*.py']
+    - any-glob-to-any-file: ['packages/uipath-evals/src/**/*.py']
 
 test:uipath-runtime:
   - changed-files:

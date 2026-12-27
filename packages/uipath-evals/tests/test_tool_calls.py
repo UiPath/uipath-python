@@ -3,14 +3,14 @@ from typing import Any
 
 import pytest
 
-from uipath_eval_core.tool_match import (
+from uipath_evals.scoring.tool_match import (
     calls_match,
     count_tool_calls_by_name_and_id,
     match_key,
     sanitize_tool_name,
 )
-from uipath_eval_core.tool_order import tool_calls_order_score_with_ids
-from uipath_eval_core.tool_scores import (
+from uipath_evals.scoring.tool_order import tool_calls_order_score_with_ids
+from uipath_evals.scoring.tool_scores import (
     tool_calls_args_score,
     tool_calls_count_score,
     tool_calls_output_score,

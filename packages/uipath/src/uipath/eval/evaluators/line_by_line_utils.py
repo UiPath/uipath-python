@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from uipath_eval_core.lines import split_into_lines, wrap_line_in_structure
+from uipath_evals.scoring.lines import split_into_lines, wrap_line_in_structure
 
 if TYPE_CHECKING:
     from ..models import EvaluationResult, WorkloadExecution

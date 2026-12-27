@@ -26,8 +26,8 @@ jobs:
         working-directory: packages/uipath-core
         run: uv build
 
-      - name: Build uipath-eval-core package
-        working-directory: packages/uipath-eval-core
+      - name: Build uipath-evals package
+        working-directory: packages/uipath-evals
         run: uv build
 
       - name: Build uipath-platform package

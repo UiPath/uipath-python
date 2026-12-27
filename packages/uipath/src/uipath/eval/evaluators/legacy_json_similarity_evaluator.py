@@ -2,8 +2,8 @@
 
 from typing import Any, TypeVar
 
-from uipath_eval_core.json_similarity import compare_strings, compare_tokens
-from uipath_eval_core.output_path import resolve_output_path
+from uipath_evals.scoring.json_similarity import compare_strings, compare_tokens
+from uipath_evals.scoring.output_path import resolve_output_path
 
 from ..models import EvaluationResult, NumericEvaluationResult
 from ..models.models import WorkloadExecution

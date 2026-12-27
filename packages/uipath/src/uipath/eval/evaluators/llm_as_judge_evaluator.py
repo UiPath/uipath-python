@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field, model_validator
-from uipath_eval_core.number_text import with_plain_numbers
+from uipath_evals.scoring.number_text import with_plain_numbers
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
