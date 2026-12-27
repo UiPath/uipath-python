@@ -1,7 +1,7 @@
 import ast
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -91,6 +91,46 @@ def _pair_with_framework_spans(
     return pairs
 
 
+def _tool_call_attributes(
+    spans: Sequence[ReadableSpan],
+    expected_keys: Collection[str] | None = None,
+) -> list[Mapping[str, Any]]:
+    """Return the attributes of each tool call, one entry per call.
+
+    The two spans of a low-code agent's call become one entry, with the id and
+    the named arguments of the UiPath span and the output of the framework span.
+    Criteria can name such a call by id or by name, so the id is left out when
+    `expected_keys` contains the name of the tool and not the id.
+    """
+    tool_spans = [s for s in spans if _unsynthesized_tool_attrs(s) is not None]
+    pairs = _pair_with_framework_spans(tool_spans)
+    reported_by_framework = {id(span) for span, _ in pairs}
+    uipath_span_of = {id(other): span for span, other in pairs}
+
+    expected_names = {_sanitize_tool_name(key) for key in expected_keys or ()}
+    calls: list[Mapping[str, Any]] = []
+    for span in tool_spans:
+        if id(span) in reported_by_framework:
+            continue
+        attrs = dict(span.attributes or {})
+        if (uipath_span := uipath_span_of.get(id(span))) is not None:
+            uipath_attrs = uipath_span.attributes or {}
+            if uipath_attrs.get("input"):
+                attrs["input.value"] = uipath_attrs["input"]
+            tool_id = _tool_id_from(uipath_attrs)
+            named_by_id = tool_id in (expected_keys or ())
+            tool_name = _sanitize_tool_name(str(attrs[TOOL_NAME_ATTR]))
+            if tool_id is not None and (named_by_id or tool_name not in expected_names):
+                attrs["tool.id"] = tool_id
+        calls.append(attrs)
+    return calls
+
+
+def expected_call_keys(expected: Iterable[ToolCall | ToolOutput]) -> set[str]:
+    """Return the id, or else the name, that each expected call is matched by."""
+    return {e.id if e.id is not None else e.name for e in expected}
+
+
 def _match_key(actual_name: str, actual_id: str | None, expected_key: str) -> bool:
     """Strict per-call kind: id-only when actual has one, sanitised-name otherwise — never cross-kind."""
     if actual_id is not None:
@@ -137,15 +177,15 @@ def _tool_id_from(attrs: Mapping[str, Any]) -> str | None:
     return str(tool_id) if tool_id is not None else None
 
 
-def _build_tool_call(span: ReadableSpan, include_args: bool) -> ToolCall | None:
-    """Build a ToolCall from a span, or None for synthesized / non-tool spans."""
-    attrs = _unsynthesized_tool_attrs(span)
-    if attrs is None:
-        return None
-    tool_name = str(attrs[TOOL_NAME_ATTR])
-    tool_id = _tool_id_from(attrs)
-    args = _parse_tool_args(attrs.get("input.value", {})) if include_args else {}
-    return ToolCall(name=tool_name, args=args, id=tool_id)
+def _build_tool_call(attrs: Mapping[str, Any], include_args: bool) -> ToolCall:
+    """Build a ToolCall from the attributes of a tool call."""
+    # UiPath's own spans name the arguments without ".value".
+    raw_args = attrs.get("input.value", attrs.get("input", {}))
+    return ToolCall(
+        name=str(attrs[TOOL_NAME_ATTR]),
+        args=_parse_tool_args(raw_args) if include_args else {},
+        id=_tool_id_from(attrs),
+    )
 
 
 def count_tool_calls_by_name_and_id(tool_calls: Sequence[ToolCall]) -> dict[str, int]:
@@ -166,18 +206,13 @@ def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
     Returns:
         List of tool names in the order they were called.
     """
-    tool_calls_names = []
-
-    for span in spans:
-        if (attrs := _unsynthesized_tool_attrs(span)) is not None:
-            tool_calls_names.append(str(attrs[TOOL_NAME_ATTR]))
-
-    return tool_calls_names
+    return [str(attrs[TOOL_NAME_ATTR]) for attrs in _tool_call_attributes(spans)]
 
 
 def extract_tool_calls(
     spans: Sequence[ReadableSpan],
     include_args: bool = True,
+    expected_keys: Collection[str] | None = None,
 ) -> list[ToolCall]:
     """Extract the tool calls from execution spans.
 
@@ -187,65 +222,69 @@ def extract_tool_calls(
             ToolCall objects with `args={}`. Use for evaluators that only
             need name/id (count, order) — avoids a parse per span on large
             traces.
+        expected_keys: The ids or names in the evaluation criteria. A call that
+            is traced by two spans has no id when only its name is one of them.
 
     Returns:
         List of tool calls with their arguments.
     """
-    return [c for s in spans if (c := _build_tool_call(s, include_args)) is not None]
+    return [
+        _build_tool_call(attrs, include_args)
+        for attrs in _tool_call_attributes(spans, expected_keys)
+    ]
 
 
-def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput]:
+def _framework_tool_output(output: Any) -> Any:
+    """Return the result of a tool from the `output.value` of a framework span.
+
+    An object holds the result in `content`, at the top level or, in a serialized
+    LangChain message, under `data`. Any other value is the result itself.
+    """
+    parsed = output
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except ValueError:  # JSONDecodeError is a ValueError
+            return output
+    if not isinstance(parsed, dict):
+        return output
+    if "content" in parsed:
+        return parsed["content"]
+    message = parsed.get("data")
+    return message.get("content", "") if isinstance(message, dict) else ""
+
+
+def extract_tool_calls_outputs(
+    spans: Sequence[ReadableSpan],
+    expected_keys: Collection[str] | None = None,
+) -> list[ToolOutput]:
     """Extract the outputs of the tool calls from execution spans.
 
     Args:
         spans: List of ReadableSpan objects from workload execution.
+        expected_keys: The ids or names in the evaluation criteria. A call that
+            is traced by two spans has no id when only its name is one of them.
 
     Returns:
         List of tool calls outputs.
     """
-    # After span normalization, the output.value should always be a dict with a content field
-    # We keep this list of potential output keys for extensibility purposes (e.g. frameworks without span normalization)
-    potential_output_keys = ["content"]
     tool_calls_outputs = []
-    for span in spans:
-        if (attrs := _unsynthesized_tool_attrs(span)) is not None:
-            tool_name = str(attrs[TOOL_NAME_ATTR])
-            tool_id = _tool_id_from(attrs)
-            output = attrs.get("output.value", "")
-            final_output = ""
+    for attrs in _tool_call_attributes(spans, expected_keys):
+        tool_name = str(attrs[TOOL_NAME_ATTR])
+        tool_id = _tool_id_from(attrs)
+        if "output.value" in attrs:
+            final_output = _framework_tool_output(attrs["output.value"])
+        else:
+            # UiPath's own spans hold the plain result, without ".value".
+            final_output = attrs.get("output", "")
 
-            # Handle different output formats
-            if isinstance(output, str):
-                try:
-                    # Try to parse as JSON and extract content field
-                    parsed_output = json.loads(output)
-                    if isinstance(parsed_output, dict):
-                        for key in potential_output_keys:
-                            if key in parsed_output:
-                                final_output = parsed_output[key]
-                                break
-                    else:
-                        # If parsed JSON is not a dict, use the original string
-                        final_output = output
-                except (json.JSONDecodeError, ValueError):
-                    # If parsing fails, use the string as-is
-                    final_output = output
-            elif isinstance(output, dict):
-                # If output is already a dict, extract content field
-                for key in potential_output_keys:
-                    if key in output:
-                        final_output = output.get(key, "")
-                        break
-            else:
-                final_output = str(output)
-
-            tool_calls_outputs.append(
-                ToolOutput(
-                    name=tool_name,
-                    output=str(final_output) if final_output else "",
-                    id=tool_id,
-                )
+        tool_calls_outputs.append(
+            ToolOutput(
+                name=tool_name,
+                output=str(final_output) if final_output else "",
+                id=tool_id,
             )
+        )
     return tool_calls_outputs
 
 

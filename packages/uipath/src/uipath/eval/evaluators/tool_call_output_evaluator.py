@@ -1,6 +1,7 @@
 """Tool call order evaluator for validating correct sequence of tool calls."""
 
 from .._helpers.evaluators_helpers import (
+    expected_call_keys,
     extract_tool_calls_outputs,
     tool_calls_output_score,
 )
@@ -75,7 +76,8 @@ class ToolCallOutputEvaluator(
             EvaluationResult: Boolean result indicating correct tool call order (True/False)
         """
         tool_calls_outputs = extract_tool_calls_outputs(
-            workload_execution.workload_trace
+            workload_execution.workload_trace,
+            expected_keys=expected_call_keys(evaluation_criteria.tool_outputs),
         )
         score, justification = tool_calls_output_score(
             tool_calls_outputs,
