@@ -576,28 +576,16 @@ The stance must be exactly one of: "SUPPORTS", "CONTRADICTS", or "IRRELEVANT".""
         schema: dict[str, Any],
     ) -> dict[str, Any]:
         """Get structured LLM response using function calling."""
-        from uipath.platform.chat.llm_gateway import (
-            RequiredToolChoice,
-            ToolDefinition,
-            ToolFunctionDefinition,
-            ToolParametersDefinition,
-        )
+        from uipath.platform.chat.llm_gateway import RequiredToolChoice
 
         model = self.model
 
-        # Create a dynamic tool definition based on the schema
-        tool = ToolDefinition(
-            type="function",
-            function=ToolFunctionDefinition(
-                name=schema_name,
-                description=f"Submit the structured response for {schema_name}",
-                parameters=ToolParametersDefinition(
-                    type=schema.get("type", "object"),
-                    properties=schema.get("properties", {}),
-                    required=schema.get("required", []),
-                ),
-            ),
-        )
+        # A dict keeps "items"; ToolDefinition drops it and Gemini rejects the request.
+        tool = {
+            "name": schema_name,
+            "description": f"Submit the structured response for {schema_name}",
+            "parameters": schema,
+        }
 
         tool_choice = RequiredToolChoice()
 
