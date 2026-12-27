@@ -2,25 +2,25 @@ import math
 
 import pytest
 
-from uipath_eval_core.edit_distance import levenshtein_distance
-from uipath_eval_core.json_similarity import (
+from uipath_evals.scoring.edit_distance import levenshtein_distance
+from uipath_evals.scoring.json_similarity import (
     compare_strings,
     compare_tokens,
     count_leaves,
 )
-from uipath_eval_core.lines import (
+from uipath_evals.scoring.lines import (
     split_into_lines,
     wrap_line_in_structure,
 )
-from uipath_eval_core.number_similarity import compare_numbers
-from uipath_eval_core.number_text import (
+from uipath_evals.scoring.number_similarity import compare_numbers
+from uipath_evals.scoring.number_text import (
     is_number,
     number_equals_text,
     number_value,
     text_to_number,
     with_plain_numbers,
 )
-from uipath_eval_core.output_path import resolve_output_path
+from uipath_evals.scoring.output_path import resolve_output_path
 
 
 @pytest.mark.parametrize(
