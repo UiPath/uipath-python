@@ -428,8 +428,9 @@ def tool_calls_order_score_with_ids(
 
     Returns:
         Same shape as `tool_calls_order_score`. The "actual" justification
-        renders the resolved match-key sequence (id when available, else name)
-        so the LCS reconstruction reads clearly.
+        shows each call by its id, or by its name when it has no id or when it
+        can be named by either and the criteria do not contain its id. "lcs"
+        uses the keys from the criteria, so it can show a call differently.
     """
     actual_keys: list[str] = [
         c.name
