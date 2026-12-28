@@ -1,6 +1,7 @@
 """A search whose documents were not stored can't be scored, and must not look like a 0."""
 
 import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -110,9 +111,11 @@ async def test_one_missing_search_among_others_is_an_error(kind: int) -> None:
 
 @pytest.mark.parametrize("kind", [8, 9])
 async def test_the_error_and_the_logs_hold_no_customer_text(
-    kind: int, caplog: pytest.LogCaptureFixture
+    kind: int, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    caplog.set_level("DEBUG")
+    # Direct, because CLI tests replace the root handlers.
+    logger = logging.getLogger("uipath.eval.evaluators.base_legacy_evaluator")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
     missing = {**SEMANTIC, "query": "salary of Jane Doe", "output": "cut off docu"}
     other = {**SEMANTIC, "query": "due date", "output": DOCUMENTS}
     result, _ = await score(kind, other, missing)
