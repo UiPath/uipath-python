@@ -1,14 +1,15 @@
 """Tests for the ``AgentExecution`` -> ``WorkloadExecution`` rename (v2.12.0).
 
-Covers the soft-deprecated class-name shim, the intentional hard break on the
-renamed model fields, and the positional-dispatch contract that keeps custom
-evaluators using the old ``agent_execution`` parameter name working.
+Covers the deprecated class and field names, and the positional-dispatch contract
+that keeps custom evaluators using the old ``agent_execution`` parameter name working.
 """
 
 import importlib
 import uuid
+from typing import Any
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
 from pydantic import ValidationError
 
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
@@ -41,18 +42,124 @@ def test_unknown_attribute_raises(module_path: str) -> None:
         _ = module.does_not_exist
 
 
-def test_old_field_names_are_a_hard_break() -> None:
-    """The renamed fields are NOT aliased — old field names raise ValidationError.
+SPAN = ReadableSpan(name="get_price")
 
-    This is the intentional breaking change in v2.12.0 (no field-level back-compat
-    shim); only the class *name* is soft-deprecated.
-    """
-    with pytest.raises(ValidationError):
+
+def test_old_field_names_read_the_new_fields() -> None:
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"result": "ok"}, workload_trace=[SPAN]
+    )
+
+    with pytest.warns(DeprecationWarning, match="use workload_output instead") as seen:
+        assert execution.agent_output == {"result": "ok"}
+    # The warning points at the evaluator's own line.
+    assert seen[0].filename == __file__
+    with pytest.warns(DeprecationWarning, match="use workload_trace instead"):
+        assert execution.agent_trace == [SPAN]
+
+
+@pytest.mark.parametrize("trace", [[SPAN], (SPAN,)])
+def test_old_field_names_build_an_execution(trace: Any) -> None:
+    old_names: dict[str, Any] = {"agent_output": "ok", "agent_trace": trace}
+
+    with pytest.warns(DeprecationWarning, match="agent_(output|trace)") as seen:
+        execution = WorkloadExecution(agent_input={}, **old_names)
+
+    assert [w.filename for w in seen] == [__file__, __file__]
+    assert execution.workload_output == "ok"
+    assert execution.workload_trace == [SPAN]
+
+
+def test_old_field_names_change_a_copy() -> None:
+    execution = WorkloadExecution(
+        agent_input={}, workload_output="first", workload_trace=[SPAN]
+    )
+
+    with pytest.warns(DeprecationWarning, match="agent_output") as seen:
+        copied = execution.model_copy(update={"agent_output": "second"})
+
+    assert seen[0].filename == __file__
+    assert copied.workload_output == "second"
+    assert copied.workload_trace == [SPAN]
+    assert execution.workload_output == "first"
+
+
+def test_an_old_and_a_new_name_together_are_refused() -> None:
+    old_names: dict[str, Any] = {"agent_output": "old"}
+    with pytest.raises(ValidationError, match="not both"):
         WorkloadExecution(
-            agent_input={},
-            agent_output={"result": "ok"},  # type: ignore[call-arg]
-            agent_trace=[],
+            agent_input={}, workload_output="new", workload_trace=[], **old_names
         )
+
+
+def test_old_field_names_stay_out_of_the_dump_and_the_schema() -> None:
+    execution = WorkloadExecution(
+        agent_input={}, workload_output="ok", workload_trace=[]
+    )
+
+    fields = {
+        "agent_input",
+        "workload_output",
+        "workload_trace",
+        "expected_agent_behavior",
+        "simulation_instructions",
+    }
+    assert set(execution.model_dump()) == fields
+    assert set(WorkloadExecution.model_fields) == fields
+
+
+async def test_an_evaluator_with_the_old_names_still_scores() -> None:
+    class OldEvaluator(ExactMatchEvaluator):
+        async def evaluate(self, agent_execution, evaluation_criteria):
+            called = [span.name for span in agent_execution.agent_trace]
+            done = agent_execution.agent_output["output"] == "done"
+            return NumericEvaluationResult(
+                score=float(done and called == ["get_price"])
+            )
+
+    evaluator = OldEvaluator.model_validate(
+        {"evaluatorConfig": {"name": "Old"}, "id": str(uuid.uuid4())}
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"output": "done"}, workload_trace=[SPAN]
+    )
+
+    with pytest.warns(DeprecationWarning):
+        result = await evaluator.validate_and_evaluate_criteria(
+            execution, {"expected_output": {}}
+        )
+
+    assert isinstance(result, NumericEvaluationResult)
+    assert result.score == 1.0
+
+
+async def test_old_keyword_reaches_the_built_in_evaluator() -> None:
+    class CustomEvaluator(ExactMatchEvaluator):
+        async def evaluate(self, agent_execution, evaluation_criteria):
+            arguments: dict[str, Any] = {
+                "agent_execution": agent_execution,
+                "evaluation_criteria": evaluation_criteria,
+            }
+            return await super().evaluate(**arguments)
+
+    evaluator = CustomEvaluator.model_validate(
+        {"evaluatorConfig": {"name": "Custom"}, "id": str(uuid.uuid4())}
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"output": "ok"}, workload_trace=[]
+    )
+    old_keyword: dict[str, Any] = {
+        "agent_execution": execution,
+        "evaluation_criteria": {"expected_output": {"output": "ok"}},
+    }
+
+    with pytest.warns(DeprecationWarning, match="use workload_execution=") as seen:
+        result = await evaluator.validate_and_evaluate_criteria(**old_keyword)
+
+    assert {w.filename for w in seen} == {__file__}
+    assert len(seen) == 2
+    assert isinstance(result, NumericEvaluationResult), result
+    assert result.score == 1.0
 
 
 async def test_old_param_name_still_dispatches_positionally() -> None:

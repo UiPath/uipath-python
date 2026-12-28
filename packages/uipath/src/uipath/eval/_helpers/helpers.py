@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json
 
 from ..models import ErrorEvaluationResult, EvaluationResult
+from .renamed_keyword import with_new_keyword
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> EvaluationResult:
         start_time = time.time()
+        kwargs = with_new_keyword(func, kwargs)
         try:
             result = await func(*args, **kwargs)
         except Exception as e:

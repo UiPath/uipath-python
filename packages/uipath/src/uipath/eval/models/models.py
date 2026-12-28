@@ -1,14 +1,49 @@
 """Models for evaluation framework including execution data and evaluation results."""
 
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, Self, Union
 
 from opentelemetry.sdk.trace import ReadableSpan
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 from pydantic_core import core_schema
+
+# Field names before uipath 2.12, kept for existing custom evaluators until 3.0.
+_RENAMED_EXECUTION_FIELDS = {
+    "agent_output": "workload_output",
+    "agent_trace": "workload_trace",
+}
+
+
+def _warn_renamed_field(old_name: str, stacklevel: int) -> None:
+    warnings.warn(
+        f"{old_name} is deprecated and will be removed in uipath 3.0; "
+        f"use {_RENAMED_EXECUTION_FIELDS[old_name]} instead.",
+        DeprecationWarning,
+        stacklevel=stacklevel + 1,
+    )
+
+
+def _with_new_names(values: Mapping[str, Any], stacklevel: int) -> dict[str, Any]:
+    renamed = dict(values)
+    for old_name, new_name in _RENAMED_EXECUTION_FIELDS.items():
+        if old_name not in renamed:
+            continue
+        if new_name in renamed:
+            raise ValueError(f"set {new_name} or its old name {old_name}, not both")
+        _warn_renamed_field(old_name, stacklevel=stacklevel + 1)
+        renamed[new_name] = renamed.pop(old_name)
+    return renamed
 
 
 class WorkloadExecution(BaseModel):
@@ -21,6 +56,31 @@ class WorkloadExecution(BaseModel):
     workload_trace: list[ReadableSpan]
     expected_agent_behavior: str | None = None
     simulation_instructions: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_renamed_fields(cls, data: Any) -> Any:
+        return _with_new_names(data, stacklevel=3) if isinstance(data, dict) else data
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Self:
+        """Copy the execution. ``update`` also takes the deprecated field names."""
+        return super().model_copy(
+            update=_with_new_names(update, stacklevel=2) if update else None, deep=deep
+        )
+
+    @property
+    def agent_output(self) -> dict[str, Any] | str:
+        """Deprecated name of ``workload_output``."""
+        _warn_renamed_field("agent_output", stacklevel=2)
+        return self.workload_output
+
+    @property
+    def agent_trace(self) -> list[ReadableSpan]:
+        """Deprecated name of ``workload_trace``."""
+        _warn_renamed_field("agent_trace", stacklevel=2)
+        return self.workload_trace
 
 
 class LLMResponse(BaseModel):

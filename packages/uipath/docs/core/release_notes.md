@@ -10,6 +10,7 @@ A catalog of the releases most relevant to UiPath Python SDK users (breaking cha
 
 | Release | Date | What's relevant | Notes |
 |---------|------|-----------------|-------|
+| [v2.17.22](https://github.com/UiPath/uipath-python/releases/tag/v2.17.22) | 2026-12-28 | Custom evaluators written for v2.11 or earlier work again without a change. From v2.12.0 to v2.17.21 they scored 0 with `'WorkloadExecution' object has no attribute 'agent_output'` or `'agent_trace'` | Fix |
 | [v2.12.0](https://github.com/UiPath/uipath-python/releases/tag/v2.12.0) | 2026-06-30 | Eval framework: `AgentExecution` → `WorkloadExecution`; fields `agent_trace`/`agent_output` → `workload_trace`/`workload_output`; `evaluate()`/`validate_and_evaluate_criteria()` keyword `agent_execution` → `workload_execution` | 🚨 Breaking — see [migration](#migration-v2120-eval-workloadexecution-rename) |
 | [v2.10.0](https://github.com/UiPath/uipath-python/releases/tag/v2.10.0) | 2026-02-27 | Coded function schema `type` changed from `"agent"` to `"function"` | 🚨 Breaking |
 | [v2.9.0](https://github.com/UiPath/uipath-python/releases/tag/v2.9.0) | 2026-02-23 | `platform` extracted to `uipath-platform`, context grounding contract changes, `uipath dev` defaults to `web` | 🚨 Breaking |
@@ -47,12 +48,14 @@ These are breaking changes for code that uses the affected public names. Update 
 What still works:
 
 - **`AgentExecution` (the class name)** is soft-deprecated: importing it still resolves to
-  `WorkloadExecution` and emits a `DeprecationWarning` (removed in **uipath 3.0**). Note the
-  *fields* are not aliased — constructing `AgentExecution(agent_output=..., agent_trace=...)`
-  now raises a `ValidationError`; rename the fields as above.
+  `WorkloadExecution` and emits a `DeprecationWarning` (removed in **uipath 3.0**).
+- **`agent_output` and `agent_trace` (the field names)** work again from **v2.17.22**, for reading
+  and for constructing, with a `DeprecationWarning` (removed in **uipath 3.0**). In v2.12.0 to
+  v2.17.21 a custom evaluator that reads them scores 0. Upgrade and it needs no change.
+- **`agent_execution=` (the keyword)** works again from **v2.17.22** on `evaluate` and
+  `validate_and_evaluate_criteria`, with a `DeprecationWarning` (removed in **uipath 3.0**).
 - **Custom evaluators that override `evaluate` / `validate_and_evaluate_criteria` with the old
   `agent_execution` parameter name** keep running, because the runtime dispatches positionally.
-  Only *callers* passing `agent_execution=` by keyword are affected.
 
 Unchanged (intentionally): the `WorkloadExecution.agent_input` and
 `expected_agent_behavior` fields, and the `agent_output` / `agent_execution_time` fields on
