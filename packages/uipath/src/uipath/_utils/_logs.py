@@ -14,8 +14,10 @@ def setup_logging(should_debug: Optional[bool] = None) -> None:
                 datefmt="%Y-%m-%d %H:%M:%S",
             )
         )
-        logger.addHandler(handler)
-        logger.setLevel(logging.DEBUG if should_debug else logging.INFO)
+        for name in ("uipath", "uipath_evals"):
+            package = logging.getLogger(name)
+            package.addHandler(handler)
+            package.setLevel(logging.DEBUG if should_debug else logging.INFO)
 
-        # Prevent propagation to root logger to avoid duplicate logs
-        logger.propagate = False
+            # Prevent propagation to root logger to avoid duplicate logs
+            package.propagate = False

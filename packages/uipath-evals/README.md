@@ -29,7 +29,29 @@ matched, total = compare_tokens(
 | `execution` | What an evaluator gets: the input, output and trace of one execution, and its tool calls |
 | `results`, `errors` | What an evaluator returns or raises |
 | `aggregators` | The settings of the metrics over a whole run |
+| `evaluators.base`, `evaluators.models` | The base class of an evaluator, and its settings, criteria and justification |
+
+A new evaluator needs only this package:
+
+```python
+class LengthCriteria(BaseEvaluationCriteria):
+    longest: int
+
+
+class LengthConfig(BaseEvaluatorConfig[LengthCriteria]):
+    name: str = "Length"
+
+
+class LengthEvaluator(BaseEvaluator[LengthCriteria, LengthConfig, str]):
+    @classmethod
+    def get_evaluator_id(cls) -> str:
+        return "length"
+
+    async def evaluate(self, workload_execution, evaluation_criteria):
+        length = len(str(workload_execution.workload_output))
+        return BooleanEvaluationResult(score=length <= evaluation_criteria.longest)
+```
 
 A trace is a list of spans. OpenTelemetry spans work as they are, and so does any object with the same fields.
 
-The evaluators themselves, reading tool calls from a trace, attachments and judge models are still in `uipath`.
+The built-in evaluators, reading tool calls from a trace, attachments and judge models are still in `uipath`.
