@@ -186,6 +186,7 @@ class BaseLegacyEvaluator(
             expected_lines=expected_lines,
         )
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Extract actual output from workload execution.
 

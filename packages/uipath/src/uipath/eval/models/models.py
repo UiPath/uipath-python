@@ -29,7 +29,7 @@ def _warn_renamed_field(old_name: str, stacklevel: int) -> None:
     warnings.warn(
         f"{old_name} is deprecated and will be removed in uipath 3.0; "
         f"use {_RENAMED_EXECUTION_FIELDS[old_name]} instead.",
-        DeprecationWarning,
+        FutureWarning,
         stacklevel=stacklevel + 1,
     )
 
@@ -494,7 +494,7 @@ class UiPathEvaluationError(Exception):
 # ── Backward-compatibility shim ──────────────────────────────────────────────
 # ``AgentExecution`` was renamed to ``WorkloadExecution`` (unified-evals naming).
 # Per the release policy's deprecation requirements, the old name keeps working
-# but emits a DeprecationWarning when accessed. Remove this shim in uipath 3.0.
+# but emits a FutureWarning when accessed. Remove this shim in uipath 3.0.
 _DEPRECATED_NAMES = {"AgentExecution": "WorkloadExecution"}
 
 
@@ -504,7 +504,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"{name} is deprecated and will be removed in uipath 3.0; "
             f"use {new_name} instead.",
-            DeprecationWarning,
+            FutureWarning,
             stacklevel=2,
         )
         return globals()[new_name]

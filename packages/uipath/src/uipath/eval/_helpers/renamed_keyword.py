@@ -1,4 +1,4 @@
-"""Keeps the pre-2.12 ``agent_execution`` keyword working until uipath 3.0."""
+"""Keeps the pre-2.12 ``agent_execution`` and ``agent_trace`` keywords working until uipath 3.0."""
 
 import functools
 import inspect
@@ -9,29 +9,48 @@ from typing import Any, ParamSpec, TypeVar, cast
 P = ParamSpec("P")
 R = TypeVar("R")
 
-_OLD_NAME = "agent_execution"
-_NEW_NAME = "workload_execution"
+_NEW_NAMES = {
+    "agent_execution": "workload_execution",
+    "agent_trace": "workload_trace",
+}
 
 
 def with_new_keyword(
     func: Callable[..., Any], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
-    """Rename ``agent_execution`` in kwargs, unless func still names it that way."""
-    if _OLD_NAME not in kwargs or _NEW_NAME in kwargs:
+    """Rename the old keywords in kwargs, unless func still names them that way."""
+    old_names = [k for k in kwargs if k in _NEW_NAMES and _NEW_NAMES[k] not in kwargs]
+    if not old_names:
         return kwargs
-    if _OLD_NAME in inspect.signature(func).parameters:
-        return kwargs
-    warnings.warn(
-        f"{_OLD_NAME}= is deprecated and will be removed in uipath 3.0; "
-        f"use {_NEW_NAME}= instead.",
-        DeprecationWarning,
-        stacklevel=3,
+    parameters = inspect.signature(func).parameters
+    renamed = dict(kwargs)
+    for old_name in old_names:
+        if old_name in parameters:
+            continue
+        new_name = _NEW_NAMES[old_name]
+        # FutureWarning, because Python hides a DeprecationWarning raised in an imported evaluator.
+        warnings.warn(
+            f"{old_name}= is deprecated and will be removed in uipath 3.0; "
+            f"use {new_name}= instead.",
+            FutureWarning,
+            stacklevel=3,
+        )
+        renamed[new_name] = renamed.pop(old_name)
+    return renamed
+
+
+def execution_keyword(func: Callable[..., Any]) -> str:
+    """The name an overridden method gives the execution."""
+    old_name = "agent_execution"
+    return (
+        old_name
+        if old_name in inspect.signature(func).parameters
+        else _NEW_NAMES[old_name]
     )
-    return {_NEW_NAME if k == _OLD_NAME else k: v for k, v in kwargs.items()}
 
 
 def accepts_old_keyword(func: Callable[P, R]) -> Callable[P, R]:
-    """Let callers of a method, async or not, still pass ``agent_execution=``."""
+    """Let callers of a function, async or not, still pass the old keyword."""
     if inspect.iscoroutinefunction(func):
         # Stays a coroutine function, so patch() still replaces it with an AsyncMock.
         @functools.wraps(func)

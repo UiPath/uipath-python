@@ -4,16 +4,19 @@ Covers the deprecated class and field names, and the positional-dispatch contrac
 that keeps custom evaluators using the old ``agent_execution`` parameter name working.
 """
 
-import asyncio
 import importlib
 import inspect
+import subprocess
+import sys
 import uuid
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 
+from uipath.eval._helpers.evaluators_helpers import trace_to_str
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
 from uipath.eval.evaluators.llm_judge_output_evaluator import LLMJudgeOutputEvaluator
 from uipath.eval.models import (
@@ -31,7 +34,7 @@ def test_agent_execution_alias_warns_and_resolves(module_path: str) -> None:
     """Accessing the legacy ``AgentExecution`` name warns and returns the new class."""
     module = importlib.import_module(module_path)
 
-    with pytest.warns(DeprecationWarning, match="AgentExecution is deprecated"):
+    with pytest.warns(FutureWarning, match="AgentExecution is deprecated"):
         legacy = module.AgentExecution
 
     assert legacy is WorkloadExecution
@@ -57,11 +60,11 @@ def test_old_field_names_read_the_new_fields() -> None:
         agent_input={}, workload_output={"result": "ok"}, workload_trace=[SPAN]
     )
 
-    with pytest.warns(DeprecationWarning, match="use workload_output instead") as seen:
+    with pytest.warns(FutureWarning, match="use workload_output instead") as seen:
         assert execution.agent_output == {"result": "ok"}
     # The warning points at the evaluator's own line.
     assert seen[0].filename == __file__
-    with pytest.warns(DeprecationWarning, match="use workload_trace instead"):
+    with pytest.warns(FutureWarning, match="use workload_trace instead"):
         assert execution.agent_trace == [SPAN]
 
 
@@ -69,7 +72,7 @@ def test_old_field_names_read_the_new_fields() -> None:
 def test_old_field_names_build_an_execution(trace: Any) -> None:
     old_names: dict[str, Any] = {"agent_output": "ok", "agent_trace": trace}
 
-    with pytest.warns(DeprecationWarning, match="agent_(output|trace)") as seen:
+    with pytest.warns(FutureWarning, match="agent_(output|trace)") as seen:
         execution = WorkloadExecution(agent_input={}, **old_names)
 
     assert [w.filename for w in seen] == [__file__, __file__]
@@ -82,7 +85,7 @@ def test_old_field_names_change_a_copy() -> None:
         agent_input={}, workload_output="first", workload_trace=[SPAN]
     )
 
-    with pytest.warns(DeprecationWarning, match="agent_output") as seen:
+    with pytest.warns(FutureWarning, match="agent_output") as seen:
         copied = execution.model_copy(update={"agent_output": "second"})
 
     assert seen[0].filename == __file__
@@ -96,7 +99,7 @@ def test_old_field_names_can_be_assigned() -> None:
         agent_input={}, workload_output="first", workload_trace=[]
     )
 
-    with pytest.warns(DeprecationWarning, match="agent_(output|trace)") as seen:
+    with pytest.warns(FutureWarning, match="agent_(output|trace)") as seen:
         execution.agent_output = "second"
         execution.agent_trace = [SPAN]
 
@@ -107,7 +110,7 @@ def test_old_field_names_can_be_assigned() -> None:
 
 def test_the_new_name_wins_over_the_old_one() -> None:
     old_names: dict[str, Any] = {"agent_output": "old"}
-    with pytest.warns(DeprecationWarning, match="agent_output"):
+    with pytest.warns(FutureWarning, match="agent_output"):
         execution = WorkloadExecution(
             agent_input={}, workload_output="new", workload_trace=[], **old_names
         )
@@ -146,7 +149,7 @@ async def test_an_evaluator_with_the_old_names_still_scores() -> None:
         agent_input={}, workload_output={"output": "done"}, workload_trace=[SPAN]
     )
 
-    with pytest.warns(DeprecationWarning):
+    with pytest.warns(FutureWarning):
         result = await evaluator.validate_and_evaluate_criteria(
             execution, {"expected_output": {}}
         )
@@ -175,7 +178,7 @@ async def test_old_keyword_reaches_the_built_in_evaluator() -> None:
         "evaluation_criteria": {"expected_output": {"output": "ok"}},
     }
 
-    with pytest.warns(DeprecationWarning, match="use workload_execution=") as seen:
+    with pytest.warns(FutureWarning, match="use workload_execution=") as seen:
         result = await evaluator.validate_and_evaluate_criteria(**old_keyword)
 
     assert {w.filename for w in seen} == {__file__}
@@ -192,17 +195,13 @@ async def test_async_methods_can_still_be_patched() -> None:
         assert isinstance(patched, AsyncMock)
 
 
-@pytest.mark.parametrize("by_keyword", [True, False])
-def test_an_overridden_judge_prompt_keeps_the_old_name(by_keyword: bool) -> None:
-    class Judge(LLMJudgeOutputEvaluator):
-        def _create_evaluation_prompt(self, agent_execution, evaluation_criteria):
-            arguments: dict[str, Any] = {
-                "evaluation_criteria": evaluation_criteria,
-                ("agent" if by_keyword else "workload") + "_execution": agent_execution,
-            }
-            return "Mine. " + super()._create_evaluation_prompt(**arguments)
-
-    judge = Judge.model_validate(
+def judge_with(prompt_method: Any) -> LLMJudgeOutputEvaluator:
+    judge_class: Any = type(
+        "Judge",
+        (LLMJudgeOutputEvaluator,),
+        {"_create_evaluation_prompt": prompt_method},
+    )
+    return judge_class.model_validate(
         {
             "evaluatorConfig": {
                 "name": "Judge",
@@ -212,6 +211,43 @@ def test_an_overridden_judge_prompt_keeps_the_old_name(by_keyword: bool) -> None
             "id": str(uuid.uuid4()),
         }
     )
+
+
+def old_name(self, agent_execution, evaluation_criteria):
+    # Hands the old keyword on to the built-in prompt as well.
+    arguments: dict[str, Any] = {
+        "agent_execution": agent_execution,
+        "evaluation_criteria": evaluation_criteria,
+    }
+    return "Mine. " + LLMJudgeOutputEvaluator._create_evaluation_prompt(
+        self, **arguments
+    )
+
+
+def new_name(self, workload_execution, evaluation_criteria):
+    return "Mine. " + LLMJudgeOutputEvaluator._create_evaluation_prompt(
+        self, workload_execution, evaluation_criteria
+    )
+
+
+def any_keywords(self, **kwargs):
+    return new_name(self, **kwargs)
+
+
+def keywords_only(self, *, workload_execution, evaluation_criteria):
+    return new_name(self, workload_execution, evaluation_criteria)
+
+
+def other_order(self, evaluation_criteria, workload_execution):
+    return new_name(self, workload_execution, evaluation_criteria)
+
+
+@pytest.mark.filterwarnings("ignore:agent_execution= is deprecated")
+@pytest.mark.parametrize(
+    "prompt_method", [old_name, new_name, any_keywords, keywords_only, other_order]
+)
+async def test_an_overridden_judge_prompt_still_scores(prompt_method: Any) -> None:
+    judge = judge_with(prompt_method)
     prompts: list[str] = []
 
     async def answer(prompt: str) -> LLMResponse:
@@ -222,12 +258,50 @@ def test_an_overridden_judge_prompt_keeps_the_old_name(by_keyword: bool) -> None
     execution = WorkloadExecution(
         agent_input={}, workload_output="a", workload_trace=[]
     )
-    result = asyncio.run(
-        judge.validate_and_evaluate_criteria(execution, {"expected_output": "b"})
+    result = await judge.validate_and_evaluate_criteria(
+        execution, {"expected_output": "b"}
     )
 
     assert isinstance(result, NumericEvaluationResult), result
+    assert result.score == 1.0
     assert prompts[0].startswith("Mine. a or b")
+
+
+def test_old_keywords_reach_the_helpers() -> None:
+    old_trace: dict[str, Any] = {"agent_trace": [SPAN]}
+    with pytest.warns(FutureWarning, match="use workload_trace=") as seen:
+        assert trace_to_str(**old_trace) == trace_to_str([SPAN])
+    assert seen[0].filename == __file__
+
+    evaluator = ExactMatchEvaluator.model_validate(
+        {"evaluatorConfig": {"name": "Exact"}, "id": str(uuid.uuid4())}
+    )
+    old_execution: dict[str, Any] = {
+        "agent_execution": WorkloadExecution(
+            agent_input={}, workload_output={"output": "ok"}, workload_trace=[]
+        )
+    }
+    with pytest.warns(FutureWarning, match="use workload_execution="):
+        assert evaluator._get_actual_output(**old_execution) is not None
+
+
+def test_the_warning_is_shown_from_an_imported_evaluator(tmp_path: Path) -> None:
+    (tmp_path / "old_evaluator.py").write_text(
+        "def read(execution):\n    return execution.agent_output\n"
+    )
+    script = (
+        "from uipath.eval.models import WorkloadExecution\n"
+        "from old_evaluator import read\n"
+        "read(WorkloadExecution(agent_input={}, workload_output='', workload_trace=[]))\n"
+    )
+
+    # A new interpreter, because pytest shows every warning.
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "agent_output is deprecated" in result.stderr
 
 
 async def test_old_param_name_still_dispatches_positionally() -> None:

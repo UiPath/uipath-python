@@ -1,4 +1,4 @@
-from uipath.eval.evaluators import BaseEvaluationCriteria, BaseEvaluator, BaseEvaluatorConfig
+from uipath.eval.evaluators import BaseEvaluationCriteria, BaseEvaluator, BaseEvaluatorConfig, BaseEvaluatorJustification
 from uipath.eval.models import EvaluationResult, NumericEvaluationResult, WorkloadExecution
 
 
@@ -18,7 +18,7 @@ class $config_class(BaseEvaluatorConfig[$criteria_class]):
     # default_evaluation_criteria: $criteria_class | None = $criteria_class(expected_value="example")
 
 
-class $class_name(BaseEvaluator[$criteria_class, $config_class, str]):
+class $class_name(BaseEvaluator[$criteria_class, $config_class, BaseEvaluatorJustification]):
     """Description for $class_name"""
 
     @classmethod
@@ -51,4 +51,7 @@ class $class_name(BaseEvaluator[$criteria_class, $config_class, str]):
         # TODO: Remove this line and score the execution with the values above
         raise NotImplementedError("evaluate method not implemented")
 
-        return NumericEvaluationResult(score=0.0, details="Why it got this score")
+        return NumericEvaluationResult(
+            score=0.0,
+            details=BaseEvaluatorJustification(expected="What you expected", actual=output),
+        )

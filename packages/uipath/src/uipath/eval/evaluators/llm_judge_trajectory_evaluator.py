@@ -79,6 +79,7 @@ class BaseLLMTrajectoryEvaluator(LLMJudgeMixin[TrajectoryEvaluationCriteria, TC]
         """Evaluate using trajectory analysis."""
         return await super().evaluate(workload_execution, evaluation_criteria)
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution."""
         return trace_to_str(

@@ -1,6 +1,7 @@
 """The evaluator `uipath add evaluator` writes must register, load and score."""
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -8,7 +9,9 @@ import pytest
 from click.testing import CliRunner
 
 from uipath._cli import cli
+from uipath.eval.evaluators import BaseEvaluatorJustification
 from uipath.eval.evaluators.evaluator_factory import EvaluatorFactory
+from uipath.eval.evaluators.registration import load_evaluator_class
 from uipath.eval.models import (
     ErrorEvaluationResult,
     EvaluationResult,
@@ -17,7 +20,7 @@ from uipath.eval.models import (
 )
 
 # A template that still uses a renamed name fails here.
-pytestmark = pytest.mark.filterwarnings("error:.*is deprecated:DeprecationWarning")
+pytestmark = pytest.mark.filterwarnings("error:.*is deprecated:FutureWarning")
 
 UNFINISHED = 'raise NotImplementedError("evaluate method not implemented")'
 
@@ -56,6 +59,9 @@ async def test_the_template_scores_once_it_is_finished(evaluator_file: Path) -> 
 
     assert isinstance(result, NumericEvaluationResult), result
     assert result.score == 1.0
+    assert result.details == BaseEvaluatorJustification(
+        expected="What you expected", actual={"total": 3}
+    )
 
 
 async def test_an_unfinished_template_says_so(evaluator_file: Path) -> None:
@@ -63,3 +69,10 @@ async def test_an_unfinished_template_says_so(evaluator_file: Path) -> None:
 
     assert isinstance(result, ErrorEvaluationResult)
     assert "not implemented" in str(result.details)
+
+
+def test_a_loaded_evaluator_can_find_its_module(evaluator_file: Path) -> None:
+    evaluator_class: Any = load_evaluator_class(evaluator_file, "MyCheckEvaluator")
+
+    module = sys.modules[evaluator_class.__module__]
+    assert module.MyCheckEvaluator is evaluator_class

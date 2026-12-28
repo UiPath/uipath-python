@@ -124,6 +124,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             return [self._tuples_to_lists(v) for v in obj]
         return obj
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution.
 
