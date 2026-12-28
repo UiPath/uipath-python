@@ -10,6 +10,7 @@ from ..models import (
     WorkloadExecution,
 )
 from ._aggregator_specs import AggregatorSpec
+from ._conversation_messages import drop_unexpected_citations
 from ._number_text import number_equals_text
 from .base_evaluator import BaseEvaluatorJustification
 from .output_evaluator import (
@@ -101,8 +102,6 @@ class ExactMatchEvaluator(
     matches its text, such as "10"; inside an object or a list it does not.
     """
 
-    ignores_citations = True
-
     @classmethod
     def get_evaluator_id(cls) -> str:
         """Get the evaluator id."""
@@ -125,8 +124,17 @@ class ExactMatchEvaluator(
         Returns:
             EvaluationResult: Boolean result indicating exact match (True/False)
         """
-        actual_output = self._get_actual_output(workload_execution)
-        expected_output = self._get_expected_output(evaluation_criteria)
+        actual, expected = drop_unexpected_citations(
+            workload_execution.workload_output,
+            evaluation_criteria.expected_output,
+            self.evaluator_config.target_output_key,
+        )
+        actual_output = self._get_actual_output(
+            workload_execution.model_copy(update={"workload_output": actual})
+        )
+        expected_output = self._get_expected_output(
+            evaluation_criteria.model_copy(update={"expected_output": expected})
+        )
 
         if isinstance(actual_output, str) or isinstance(expected_output, str):
             actual_str = str(actual_output)

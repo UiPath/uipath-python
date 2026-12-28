@@ -46,8 +46,6 @@ class JsonSimilarityEvaluator(
     and tolerant for numbers and strings (via Levenshtein distance).
     """
 
-    ignores_citations = True
-
     @classmethod
     def get_evaluator_id(cls) -> str:
         """Get the evaluator id."""

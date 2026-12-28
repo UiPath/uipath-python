@@ -1,4 +1,4 @@
-"""Citations in an agent reply do not count when outputs are compared."""
+"""Exact Match compares the citations of an agent reply only when the test asks for them."""
 
 import json
 import uuid
@@ -6,10 +6,17 @@ from typing import Any
 
 import pytest
 
+from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
-from uipath.eval.evaluators.json_similarity_evaluator import JsonSimilarityEvaluator
-from uipath.eval.models.models import WorkloadExecution
+from uipath.eval.evaluators.legacy_exact_match_evaluator import (
+    LegacyExactMatchEvaluator,
+)
+from uipath.eval.models.models import (
+    LegacyEvaluatorCategory,
+    LegacyEvaluatorType,
+    WorkloadExecution,
+)
 
 KEY = "uipath__agent_response_messages"
 CITATION = {"offset": 0, "length": 5, "sources": [{"title": "Policy", "number": 1}]}
@@ -49,11 +56,14 @@ async def _score(evaluator_type: Any, output: Any, expected: Any, key: Any) -> f
     return result.score
 
 
-@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
-@pytest.mark.parametrize("key", ["*", KEY, f"{KEY}[0].contentParts", [KEY]])
-async def test_cited_reply_matches_the_same_text(evaluator: Any, key: Any) -> None:
+KEYS = ["*", KEY, f"{KEY}[0].contentParts", [KEY]]
+OTHER_CITATION = {**CITATION, "sources": [{"title": "Handbook", "number": 1}]}
+
+
+@pytest.mark.parametrize("key", KEYS)
+async def test_cited_reply_matches_the_same_text(key: Any) -> None:
     output = _reply("Hello", [CITATION])
-    assert await _score(evaluator, output, _reply("Hello", []), key) == 1.0
+    assert await _score(ExactMatchEvaluator, output, _reply("Hello", []), key) == 1.0
     assert output == _reply("Hello", [CITATION])
 
 
@@ -63,6 +73,21 @@ async def test_cited_reply_matches_expected_json_text() -> None:
         await _score(ExactMatchEvaluator, _reply("Hello", [CITATION]), expected, KEY)
         == 1.0
     )
+
+
+@pytest.mark.parametrize("key", KEYS)
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize(
+    ("citations", "score"), [([CITATION], 1.0), ([OTHER_CITATION], 0.0), ([], 0.0)]
+)
+async def test_expected_citations_are_compared(
+    citations: list[Any], score: float, as_text: bool, key: Any
+) -> None:
+    expected: Any = _reply("Hello", [CITATION])
+    if as_text:
+        expected = json.dumps(expected)
+    output = _reply("Hello", citations)
+    assert await _score(ExactMatchEvaluator, output, expected, key) == score
 
 
 async def test_different_text_still_fails() -> None:
@@ -89,17 +114,16 @@ async def test_other_citations_fields_are_compared(output: Any, expected: Any) -
     assert await _score(ExactMatchEvaluator, output, expected, "*") == 0.0
 
 
-@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
 @pytest.mark.parametrize("as_list", [False, True])
-async def test_key_that_names_the_citations_compares_them(
-    evaluator: Any, as_list: bool
-) -> None:
+async def test_key_that_names_the_citations_compares_them(as_list: bool) -> None:
     path = f"{KEY}[0].contentParts[0].citations"
     key = [path] if as_list else path
     cited = _reply("Hello", [CITATION])
-    assert await _score(evaluator, cited, cited, key) == 1.0
-    other = _reply("Hello", [{**CITATION, "sources": [{"title": "Handbook"}]}])
-    assert await _score(evaluator, cited, other, key) < 1.0
+    assert await _score(ExactMatchEvaluator, cited, cited, key) == 1.0
+    other = _reply("Hello", [OTHER_CITATION])
+    assert await _score(ExactMatchEvaluator, cited, other, key) == 0.0
+    uncited = _reply("Hello", [])
+    assert await _score(ExactMatchEvaluator, cited, uncited, key) == 0.0
 
 
 async def test_contains_still_searches_the_citations() -> None:
@@ -116,3 +140,41 @@ async def test_contains_still_searches_the_citations() -> None:
         execution, {"searchText": "Policy"}
     )
     assert result.score == 1.0
+
+
+@pytest.mark.parametrize("key", ["*", KEY])
+@pytest.mark.parametrize(
+    ("expected_citations", "matches"),
+    [([], True), ([CITATION], True), ([OTHER_CITATION], False)],
+)
+async def test_older_exact_match_follows_the_same_rule(
+    expected_citations: list[Any], matches: bool, key: str
+) -> None:
+    evaluator = LegacyExactMatchEvaluator.model_validate(
+        {
+            "id": "legacy",
+            "category": LegacyEvaluatorCategory.Deterministic,
+            "type": LegacyEvaluatorType.Equals,
+            "name": "test",
+            "description": "",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "targetOutputKey": key,
+            "config": {},
+            "llm_service": None,
+        }
+    )
+    result = await evaluator.evaluate(
+        WorkloadExecution(
+            agent_input={},
+            workload_output=_reply("Hello", [CITATION]),
+            workload_trace=[],
+        ),
+        LegacyEvaluationCriteria.model_validate(
+            {
+                "expectedOutput": _reply("Hello", expected_citations),
+                "expectedAgentBehavior": "",
+            }
+        ),
+    )
+    assert result.score is matches
