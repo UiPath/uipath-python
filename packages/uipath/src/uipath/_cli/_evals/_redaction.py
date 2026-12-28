@@ -47,16 +47,15 @@ _NAME = re.compile(
 )
 # What an error says after a name, as in "token: unexpected end" or "secret: not found".
 _PROSE = re.compile(
-    r"(?:expected|unexpected|invalid|missing|found|end|eof|not|no|is|must|field|value|please|"
-    r"required|expired|none|null)(?=[\s,.]|$)",
+    r"(?:expected|unexpected|invalid|missing|found|end|eof|required|expired|none|null|must be|"
+    r"is (?:missing|required|invalid|expired|not)|not (?:found|set|valid|allowed|provided))"
+    r"(?=\s|[,.](?:\s|$)|$)",
     re.IGNORECASE,
 )
 # Quotes have backslashes in JSON that is inside a string.
 _OPENING_QUOTE = re.compile(r"""b?(\\*)(["'])""")
 _QUOTE_OR_LINE_END = re.compile(r"""(?<!\\)(\\*)(["'])|[\r\n]""")
 _QUOTE_OR_BRACKET = re.compile(r"""(?<!\\)(\\*)(["'])|[\[({\])}]""")
-# Limits the time for text with many brackets that never close.
-_MAX_BRACKETS_LENGTH = 1000
 _LINE = re.compile(r"[^\r\n]*")
 # These schemes have one word after them. Others differ, so there the whole line goes.
 _HEADER_VALUE = re.compile(
@@ -86,13 +85,11 @@ def _quoted_end(text: str, opening: re.Match[str]) -> int:
 def _brackets_end(text: str, start: int) -> int:
     """Return where a list or object ends, with what follows it without a space.
 
-    One that does not close ends with its line.
+    One that does not close takes the rest of the text, as its secret can be on any line.
     """
     position = start
     depth = 0
-    while match := _QUOTE_OR_BRACKET.search(
-        text, position, start + _MAX_BRACKETS_LENGTH
-    ):
+    while match := _QUOTE_OR_BRACKET.search(text, position):
         position = match.end()
         if match[2] is not None:
             # An item without a closing quote ends with its line.
@@ -104,7 +101,7 @@ def _brackets_end(text: str, start: int) -> int:
         depth += 1 if match[0] in "[({" else -1
         if depth == 0:
             return _word_end(text, position)
-    return _line_end(text, start)
+    return len(text)
 
 
 def _line_end(text: str, start: int) -> int:

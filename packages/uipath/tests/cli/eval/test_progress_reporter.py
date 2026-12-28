@@ -1355,16 +1355,22 @@ class TestCodedAgentWithLegacyEvaluators:
                 "Cookie: [redacted]\nkey [redacted] end",
             ),
             (
-                ValueError("PWD={foo;b}}ar};UID=me PWD={it's;b};UID=me\nend"),
-                "PWD=[redacted];UID=me PWD=[redacted]\nend",
+                ValueError("PWD={foo;b}}ar};UID=me PWD={it's;b};UID=me"),
+                "PWD=[redacted];UID=me PWD=[redacted]",
             ),
             (
                 ValueError(
                     """{"password": {"value": "}k1"}, "token": [["a"], "k1"], "n": 1}\n"""
-                    """{"secret": {\n  "value": "k1"\n}, "n": 1} token: (k1\nend"""
+                    """{"secret": {\n  "value": "k1"\n}, "n": 1} token: (k1\nk2"""
                 ),
                 """{"password": [redacted], "token": [redacted], "n": 1}\n"""
-                """{"secret": [redacted], "n": 1} token: [redacted]\nend""",
+                """{"secret": [redacted], "n": 1} token: [redacted]""",
+            ),
+            (
+                ValueError(
+                    '{"token": [\n' + '  "k1",\n' * 200 + '  "k2"\n], "n": 1}\nend'
+                ),
+                '{"token": [redacted], "n": 1}\nend',
             ),
             (
                 ValueError(
@@ -1377,10 +1383,12 @@ class TestCodedAgentWithLegacyEvaluators:
             (
                 ValueError(
                     "Authorization: Basic a= failed: 403, scope X is missing\n"
-                    """{"access_token": "invalid-abc123"} token: invalid-abc123"""
+                    """{"access_token": "invalid-abc123"} token: invalid-abc123 """
+                    "password: missing.k1 password: is k1"
                 ),
                 "Authorization: [redacted] failed: 403, scope X is missing\n"
-                """{"access_token": "[redacted]"} token: [redacted]""",
+                """{"access_token": "[redacted]"} token: [redacted] """
+                "password: [redacted] password: [redacted] k1",
             ),
             (
                 ValueError(
@@ -1416,6 +1424,7 @@ class TestCodedAgentWithLegacyEvaluators:
             "keys without a name, cookies and a private key",
             "passwords in braces",
             "secrets in nested JSON",
+            "secrets in long JSON",
             "header pairs and a list of names",
             "text after a header and a secret that starts with a word",
             "words that look like a secret",
