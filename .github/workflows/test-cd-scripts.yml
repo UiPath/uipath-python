@@ -16,7 +16,9 @@ on:
       - '.github/scripts/verify_pypi_release.py'
       - '.github/scripts/test_verify_pypi_release.py'
       - '.github/scripts/test_cd_release_gate.py'
+      - '.github/scripts/test_publish_dev.py'
       - '.github/workflows/cd.yml'
+      - '.github/workflows/publish-dev.yml'
       - '.github/workflows/check-version-availability.yml'
       - '.github/workflows/check-dependency-bumps.yml'
 
@@ -40,4 +42,4 @@ jobs:
 
       - name: Run tests
         working-directory: .github/scripts
-        run: python -m pytest test_detect_publishable_packages.py test_check_version_uniqueness.py test_check_dependency_version_bumps.py test_check_known_scores.py test_verify_pypi_release.py test_cd_release_gate.py -v
+        run: python -m pytest test_detect_publishable_packages.py test_check_version_uniqueness.py test_check_dependency_version_bumps.py test_check_known_scores.py test_verify_pypi_release.py test_cd_release_gate.py test_publish_dev.py -v

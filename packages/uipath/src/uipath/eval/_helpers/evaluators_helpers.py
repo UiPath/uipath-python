@@ -220,8 +220,9 @@ def _framework_tool_output(output: Any) -> Any:
             parsed = json.loads(output)
         except ValueError:  # JSONDecodeError is a ValueError
             return output
-    if not isinstance(parsed, dict):
-        return output
+    # An empty object is a result too, a message always has fields.
+    if not isinstance(parsed, dict) or not parsed:
+        return str(output)
     if "content" in parsed:
         return parsed["content"]
     message = parsed.get("data")
@@ -249,7 +250,7 @@ def extract_tool_calls_outputs(spans: Sequence[Span]) -> list[ToolOutput]:
 
         tool_output = ToolOutput(
             name=tool_name,
-            output=str(final_output) if final_output else "",
+            output="" if final_output is None else str(final_output),
             id=tool_id,
         )
         tool_output._id_or_name = _NAMED_BY_ID_OR_NAME in attrs
