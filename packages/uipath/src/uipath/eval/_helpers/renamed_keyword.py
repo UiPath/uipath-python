@@ -4,7 +4,7 @@ import functools
 import inspect
 import warnings
 from collections.abc import Callable
-from typing import Any, ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar, cast
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -32,6 +32,13 @@ def with_new_keyword(
 
 def accepts_old_keyword(func: Callable[P, R]) -> Callable[P, R]:
     """Let callers of a method, async or not, still pass ``agent_execution=``."""
+    if inspect.iscoroutinefunction(func):
+        # Stays a coroutine function, so patch() still replaces it with an AsyncMock.
+        @functools.wraps(func)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            return await func(*args, **with_new_keyword(func, kwargs))
+
+        return cast(Callable[P, R], async_wrapper)
 
     @functools.wraps(func)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:

@@ -6,8 +6,10 @@ that keeps custom evaluators using the old ``agent_execution`` parameter name wo
 
 import asyncio
 import importlib
+import inspect
 import uuid
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
@@ -180,6 +182,14 @@ async def test_old_keyword_reaches_the_built_in_evaluator() -> None:
     assert len(seen) == 2
     assert isinstance(result, NumericEvaluationResult), result
     assert result.score == 1.0
+
+
+async def test_async_methods_can_still_be_patched() -> None:
+    method = "validate_and_evaluate_criteria"
+
+    assert inspect.iscoroutinefunction(getattr(ExactMatchEvaluator, method))
+    with patch.object(ExactMatchEvaluator, method) as patched:
+        assert isinstance(patched, AsyncMock)
 
 
 @pytest.mark.parametrize("by_keyword", [True, False])
