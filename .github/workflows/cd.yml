@@ -131,26 +131,34 @@ jobs:
     needs: [detect-publishable-packages, publish-uipath-evals]
     if: |
       always() &&
-      contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath')
+      contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath') &&
+      (needs.publish-uipath-evals.result == 'success' ||
+       (needs.publish-uipath-evals.result == 'skipped' &&
+        !contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-evals')))
     runs-on: uipath-ubuntu-latest
     steps:
       - name: Checkout
-        if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-evals')
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Setup Python
-        if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-evals')
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: '3.11'
 
-      - name: Wait for uipath-evals
+      - name: Retrieve release distributions
         if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-evals')
-        run: python .github/scripts/wait_for_pypi.py uipath-evals
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-dists-uipath-evals
+          path: dist/
 
-      - name: Skip
+      - name: Wait for uipath-evals and compare it with this build
+        if: contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-evals')
+        run: python .github/scripts/verify_pypi_release.py uipath-evals dist
+
+      - name: Check who published the uipath-evals on PyPI
         if: "!contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath-evals')"
-        run: echo "uipath-evals not being published — skipping wait"
+        run: python .github/scripts/verify_pypi_release.py uipath-evals
 
   # --- Tier 1: uipath-platform (depends on core) ---
   build-uipath-platform:
@@ -218,6 +226,7 @@ jobs:
     needs: [detect-publishable-packages, wait-for-uipath-platform, wait-for-uipath-evals]
     if: |
       always() &&
+      needs.wait-for-uipath-platform.result == 'success' &&
       needs.wait-for-uipath-evals.result == 'success' &&
       contains(fromJson(needs.detect-publishable-packages.outputs.packages), 'uipath')
     uses: ./.github/workflows/build-package.yml

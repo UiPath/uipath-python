@@ -25,6 +25,9 @@ MOVED = {
         "uipath_evals.evaluators.tracking",
         "uipath_evals.evaluators.values",
     ],
+    "uipath.eval._helpers.renamed_keyword": [
+        "uipath_evals.renamed_keyword",
+    ],
 }
 
 
@@ -46,7 +49,7 @@ def test_an_execution_keeps_the_opentelemetry_spans() -> None:
 
 
 def test_the_deprecated_name_warns_and_is_the_same_class() -> None:
-    with pytest.warns(DeprecationWarning, match="WorkloadExecution"):
+    with pytest.warns(FutureWarning, match="WorkloadExecution"):
         from uipath.eval.models.models import AgentExecution
     assert AgentExecution is WorkloadExecution
 

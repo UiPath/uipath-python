@@ -77,8 +77,8 @@ def call_matches_key(call: Call, expected_key: str) -> bool:
 
 
 def calls_match(actual: Call, expected: ExpectedCall) -> bool:
-    """Id-only when expected has an id, by `match_key` otherwise."""
-    if expected.id is not None:
+    """By id when both have one. By name when the trace has no id for the call."""
+    if expected.id is not None and actual.id is not None:
         return actual.id == expected.id
     # Picker stores the id under `expected.name` when an id was chosen.
     return match_key(actual.name, actual.id, expected.name, actual.id_or_name)

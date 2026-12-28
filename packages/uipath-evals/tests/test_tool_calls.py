@@ -34,7 +34,7 @@ def test_a_call_with_an_id_matches_only_by_it() -> None:
     assert calls_match(Call("Search", "s1"), Expected("s1"))
     assert calls_match(Call("Other", "s1"), Expected("Search", "s1"))
     assert not calls_match(Call("Search", "s1"), Expected("Search"))
-    assert not calls_match(Call("Search"), Expected("Search", "s1"))
+    assert not calls_match(Call("Search", "s2"), Expected("Search", "s1"))
 
 
 def test_a_call_named_by_id_or_name_matches_by_either() -> None:
@@ -57,6 +57,7 @@ def test_a_call_without_an_id_matches_by_cleaned_name() -> None:
     assert sanitize_tool_name(None) == ""
     assert sanitize_tool_name("Web  Search!") == "Web_Search"
     assert calls_match(Call("Web_Search"), Expected("Web Search"))
+    assert calls_match(Call("Web_Search"), Expected("Web Search", "s1"))
 
 
 def test_keys_and_counts() -> None:
