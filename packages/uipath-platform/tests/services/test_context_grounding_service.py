@@ -3025,7 +3025,6 @@ class TestContextGroundingService:
             == f"UiPath.Python.Sdk/UiPath.Python.Sdk.Activities.ContextGroundingService.download_batch_transform_result/{version}"
         )
 
-    @pytest.mark.anyio
     def test_the_signature_stays_out_of_the_httpx_log(
         self,
         httpx_mock: HTTPXMock,
@@ -3068,6 +3067,7 @@ class TestContextGroundingService:
         )
         assert "SECRET" not in "\n".join(lines)
 
+    @pytest.mark.anyio
     async def test_download_batch_transform_result_async(
         self,
         httpx_mock: HTTPXMock,

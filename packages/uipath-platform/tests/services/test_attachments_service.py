@@ -456,7 +456,6 @@ class TestAttachmentsService:
         assert download_request.method == "GET"
         assert download_request is not None
 
-    @pytest.mark.asyncio
     def test_the_signature_stays_out_of_the_httpx_log(
         self,
         httpx_mock: HTTPXMock,
@@ -491,6 +490,7 @@ class TestAttachmentsService:
         )
         assert "SECRET" not in "\n".join(lines)
 
+    @pytest.mark.asyncio
     async def test_download_async(
         self,
         httpx_mock: HTTPXMock,
@@ -1050,8 +1050,43 @@ class TestAttachmentsService:
 
         assert "403" in str(error.value)
         assert "https://test-storage.com/test-container/test-blob" in str(error.value)
+        # The cause keeps the status and response for callers, without the URL.
+        cause = error.value.__cause__
+        assert isinstance(cause, httpx.HTTPStatusError)
+        assert cause.response.status_code == 403
+        assert "SECRET" not in str(cause.request.url)
         # The whole chain, as a traceback prints it.
         assert "SECRET" not in "".join(traceback.format_exception(error.value))
+
+    def test_an_unrelated_error_inside_open_keeps_its_cause(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        blob_uri_response: dict[str, Any],
+    ) -> None:
+        """Only the blob stream's own status error is rebuilt."""
+        attachment_key = uuid.UUID("12345678-1234-1234-1234-123456789012")
+        attachment = Attachment(  # type: ignore[call-arg]
+            ID=attachment_key, FullName="test_file.txt", MimeType="text/plain"
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments({attachment_key})",
+            json=blob_uri_response,
+        )
+        httpx_mock.add_response(url=blob_uri_response["BlobFileAccess"]["Uri"])
+        other = httpx.Response(
+            404, request=httpx.Request("GET", "https://api.example.com/other")
+        )
+
+        with pytest.raises(Exception, match="Attachment access failed") as error:
+            with service.open(attachment=attachment, mode=AttachmentMode.READ):
+                other.raise_for_status()
+
+        assert error.value.__cause__ is not None
+        assert "https://api.example.com/other" in str(error.value)
 
     def test_open_write_mode(
         self,

@@ -3,7 +3,7 @@ import os
 import shutil
 import tempfile
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, Tuple, overload
 
@@ -46,18 +46,21 @@ def _is_not_found(error: Exception) -> bool:
     return False
 
 
-def _blob_status_message(response: Response) -> str:
-    # Not httpx's own message: it names the URL, whose query string is the signature.
-    url = response.request.url.copy_with(query=None)
-    return f"Blob storage returned {response.status_code} for {url}"
+def _blob_status_error(response: Response) -> httpx.HTTPStatusError:
+    # Not httpx's own error: its message and its request name the URL, whose
+    # query string is the signature. The status and headers stay.
+    url = response.request.url.copy_with(query=None, fragment=None)
+    response.request = httpx.Request(response.request.method, url)
+    return httpx.HTTPStatusError(
+        f"Blob storage returned {response.status_code} for {url}",
+        request=response.request,
+        response=response,
+    )
 
 
 def _raise_for_blob_status(response: Response) -> None:
-    if response.is_success:
-        return
-    raise httpx.HTTPStatusError(
-        _blob_status_message(response), request=response.request, response=response
-    )
+    if not response.is_success:
+        raise _blob_status_error(response)
 
 
 def _blob_headers(access: dict[str, Any]) -> dict[str, str]:
@@ -150,19 +153,29 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             else:
                 http_verb = "GET" if mode == AttachmentMode.READ else "PUT"
-                with (
-                    hide_request_url(),
-                    httpx.Client(**get_httpx_client_kwargs()) as client,
-                    client.stream(
-                        http_verb, resource_uri, headers=headers, content=content
-                    ) as response,
-                ):
-                    yield resource, response
-        except httpx.HTTPStatusError as e:
-            # The caller's raise_for_status(): rebuilt without the signed URL.
-            raise Exception(
-                f"Attachment access failed with error: {_blob_status_message(e.response)}"
-            ) from None
+                with ExitStack() as stack:
+                    # Only the request is hidden, not what the caller does with
+                    # the stream.
+                    with hide_request_url():
+                        client = stack.enter_context(
+                            httpx.Client(**get_httpx_client_kwargs())
+                        )
+                        response = stack.enter_context(
+                            client.stream(
+                                http_verb,
+                                resource_uri,
+                                headers=headers,
+                                content=content,
+                            )
+                        )
+                    try:
+                        yield resource, response
+                    except httpx.HTTPStatusError as e:
+                        if e.response is not response:
+                            raise
+                        # The caller's raise_for_status(): httpx's error names
+                        # the signed URL.
+                        raise _blob_status_error(response) from None
         except Exception as e:
             # Re-raise the original exception if we can't find it locally
             raise Exception(f"Attachment access failed with error: {e}") from e
@@ -229,20 +242,25 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             else:
                 http_verb = "GET" if mode == AttachmentMode.READ else "PUT"
-                with hide_request_url():
-                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                        async with client.stream(
-                            http_verb,
-                            resource_uri,
-                            headers=headers,
-                            content=content,
-                        ) as response:
-                            yield resource, response
-        except httpx.HTTPStatusError as e:
-            # The caller's raise_for_status(): rebuilt without the signed URL.
-            raise Exception(
-                f"Attachment access failed with error: {_blob_status_message(e.response)}"
-            ) from None
+                async with AsyncExitStack() as stack:
+                    with hide_request_url():
+                        client = await stack.enter_async_context(
+                            httpx.AsyncClient(**get_httpx_client_kwargs())
+                        )
+                        response = await stack.enter_async_context(
+                            client.stream(
+                                http_verb,
+                                resource_uri,
+                                headers=headers,
+                                content=content,
+                            )
+                        )
+                    try:
+                        yield resource, response
+                    except httpx.HTTPStatusError as e:
+                        if e.response is not response:
+                            raise
+                        raise _blob_status_error(response) from None
         except Exception as e:
             # Re-raise the original exception if we can't find it locally
             raise Exception(f"Attachment access failed with error: {e}") from e

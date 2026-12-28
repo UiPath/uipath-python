@@ -88,24 +88,24 @@ def get_httpx_client_kwargs(
     return client_kwargs
 
 
-_HTTPX_REQUEST_LOG = 'HTTP Request: %s %s "%s %d %s"'
 _url_hidden: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "uipath_url_hidden", default=False
 )
 
 
 class _QueryRedactingFilter(logging.Filter):
-    """Drop the query string from httpx's request log inside hide_request_url()."""
+    """Drop the query string from the URLs httpx logs inside hide_request_url()."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if (
-            _url_hidden.get()
-            and record.msg == _HTTPX_REQUEST_LOG
-            and isinstance(record.args, tuple)
-        ):
-            method, url, *rest = record.args
-            if isinstance(url, httpx.URL):
-                record.args = (method, url.copy_with(query=None), *rest)
+        # Every URL argument, not one position of one format string: a reworded
+        # httpx log line must not bring the query string back.
+        if _url_hidden.get() and isinstance(record.args, tuple):
+            record.args = tuple(
+                arg.copy_with(query=None, fragment=None)
+                if isinstance(arg, httpx.URL)
+                else arg
+                for arg in record.args
+            )
         return True
 
 

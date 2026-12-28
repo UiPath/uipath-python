@@ -451,7 +451,7 @@ class BucketsService(FolderContext, BaseService):
             bucket.id, blob_file_path, folder_key, folder_path
         )
 
-        with open(destination_path, "wb") as file, hide_request_url():
+        with hide_request_url():
             if access.requires_auth:
                 file_content = self.request(
                     "GET", access.uri, headers=access.headers
@@ -460,7 +460,7 @@ class BucketsService(FolderContext, BaseService):
                 file_content = self.custom_client.get(
                     access.uri, headers=access.headers
                 ).content
-            file.write(file_content)
+        Path(destination_path).write_bytes(file_content)
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_download", run_type="uipath")
