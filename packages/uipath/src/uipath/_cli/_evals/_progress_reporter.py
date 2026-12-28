@@ -85,8 +85,11 @@ def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
     # UiPathRuntimeError appends the traceback to its text.
     text = str(exception).split("\n\nTraceback (most recent call last):")[0]
     text = text.strip()[:_MAX_FAILURE_MESSAGE_LENGTH]
-    # The query of a signed link holds its signature.
-    text = re.sub(r"(https?://[^\s?'\"]+)\?[^\s'\"]*", r"\1", text)
+    # A link can hold a password before its host, and a signature or token after its path.
+    text = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^\s/?#'\"]*@", r"\1", text)
+    text = re.sub(
+        r"(?i)\b([a-z][a-z0-9+.-]{0,20}://[^\s?#'\"]+)[?#][^\s'\"]*", r"\1", text
+    )
     # Half an emoji can't be sent as JSON.
     text = text.encode("utf-8", "replace").decode()
     # Timeouts often have no text.

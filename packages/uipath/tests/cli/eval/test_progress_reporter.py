@@ -1262,6 +1262,10 @@ class TestCodedAgentWithLegacyEvaluators:
                 ValueError("404 for url 'https://host/a.pdf?sig=abc' (main)"),
                 "404 for url 'https://host/a.pdf' (main)",
             ),
+            (
+                ValueError("no route to postgres://me:p@ss@db/x and HTTPS://h/a#t=1"),
+                "no route to postgres://db/x and HTTPS://h/a",
+            ),
             (ValueError("x" * 5000), "x" * 4000),
             (ValueError("half \ud83d"), "half ?"),
             (None, None),
@@ -1271,6 +1275,7 @@ class TestCodedAgentWithLegacyEvaluators:
             "error without text",
             "error with traceback",
             "signed link",
+            "links with a password and a token",
             "long text",
             "half an emoji",
             "completed",
