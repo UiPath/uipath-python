@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from ..renamed_keyword import with_new_keyword
 from ..results import ErrorEvaluationResult, EvaluationResult
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,7 @@ def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> EvaluationResult:
         start_time = time.time()
+        kwargs = with_new_keyword(func, kwargs)
         try:
             result = await func(*args, **kwargs)
         except Exception as e:

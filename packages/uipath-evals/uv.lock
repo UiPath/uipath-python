@@ -680,7 +680,7 @@ wheels = [
 
 [[package]]
 name = "uipath-evals"
-version = "0.2.2"
+version = "0.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },

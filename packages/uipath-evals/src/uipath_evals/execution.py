@@ -1,9 +1,17 @@
 """What an evaluator scores: one execution, and the tool calls in it."""
 
 from collections.abc import Mapping
-from typing import Annotated, Any, Protocol, runtime_checkable
+from typing import Annotated, Any, Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, PrivateAttr
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    PrivateAttr,
+    model_validator,
+)
+
+from .renamed_fields import warn_renamed_field, with_new_names
 
 
 @runtime_checkable
@@ -53,15 +61,53 @@ class WorkloadExecution(BaseModel):
     expected_agent_behavior: str | None = None
     simulation_instructions: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_renamed_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        return with_new_names(data, stacklevel=3)
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Self:
+        """Copy the execution. ``update`` also takes the deprecated field names."""
+        if update:
+            update = with_new_names(update, stacklevel=2)
+        return super().model_copy(update=update, deep=deep)
+
+    @property
+    def agent_output(self) -> dict[str, Any] | str:
+        """Deprecated name of ``workload_output``."""
+        warn_renamed_field("agent_output", stacklevel=2)
+        return self.workload_output
+
+    @agent_output.setter
+    def agent_output(self, value: dict[str, Any] | str) -> None:
+        warn_renamed_field("agent_output", stacklevel=4)
+        self.workload_output = value
+
+    @property
+    def agent_trace(self) -> list[Any]:
+        """Deprecated name of ``workload_trace``."""
+        warn_renamed_field("agent_trace", stacklevel=2)
+        return self.workload_trace
+
+    @agent_trace.setter
+    def agent_trace(self, value: list[Any]) -> None:
+        warn_renamed_field("agent_trace", stacklevel=4)
+        self.workload_trace = value
+
 
 class ToolCall(BaseModel):
     """Represents a tool call with its arguments.
 
     `id` is the stable identifier from the tool's resource definition (e.g. a
-    UUID from `bindings.json`). When the expected criterion has an `id`,
-    scorers match by `id` only, so a rename of `name` does not break eval sets
-    and a call without an `id` does not match. When the criterion has no `id`,
-    its `name` is matched with the `id` or the `name` of the call.
+    UUID from `bindings.json`). When the expected criterion and the call both
+    have an `id`, scorers match by `id` only, so a rename of `name` does not
+    break eval sets. When the call has no `id`, they match by `name`. When the
+    criterion has no `id`, its `name` is matched with the `id` or the `name` of
+    the call.
     """
 
     name: str

@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from .execution import Span
+from .renamed_keyword import accepts_old_keyword
 from .tool_calls import TOOL_NAME_ATTR, pair_with_framework_spans
 
 
@@ -19,6 +20,7 @@ def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
         return str(workload_output)
 
 
+@accepts_old_keyword
 def trace_to_str(
     workload_trace: Sequence[Span],
     workload_output: dict[str, Any] | str | None = None,

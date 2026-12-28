@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..errors import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ..execution import WorkloadExecution
+from ..renamed_keyword import accepts_old_keyword
 from ..results import EvaluationResult, EvaluationResultDto
 from .models import (
     BaseEvaluationCriteria,
@@ -594,6 +595,7 @@ class BaseEvaluator(GenericBaseEvaluator[T, C, J]):
         if not self.description:
             self.description = self.evaluator_config.description
 
+    @accepts_old_keyword
     async def validate_and_evaluate_criteria(
         self, workload_execution: WorkloadExecution, evaluation_criteria: Any
     ) -> EvaluationResult:

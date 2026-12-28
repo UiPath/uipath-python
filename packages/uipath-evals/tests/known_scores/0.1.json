@@ -1,0 +1,108 @@
+{
+  "json_similarity": [
+    ["Paris", "Paris", 1.0],
+    ["Paris", "Pariz", 0.8],
+    ["Paris", "paris", 0.8],
+    ["", "", 1.0],
+    ["", "Paris", 0.0],
+    [10, 9, 0.9],
+    [10, 10.0, 1.0],
+    [10.0, 12.5, 0.75],
+    [-10, 10, 0.0],
+    [10, "10", 0.0],
+    [true, 1, 0.0],
+    [null, null, 1.0],
+    [{"a": 1, "b": 2}, {"a": 1}, 0.5],
+    [{"a": 1}, {"a": 1, "b": 2}, 1.0],
+    [[1, 2, 3], [1, 2], 0.6666666666666666],
+    [[1, 2], [2, 1], 0.25],
+    [{"city": "Paris", "tags": ["a", "b"]}, {"city": "Pariz", "tags": ["a", "c"]}, 0.6],
+    [{"a": {"b": 1, "c": 2}, "d": 3}, {"a": {"b": 1}}, 0.3333333333333333]
+  ],
+  "long_texts": [
+    ["ab", "ba", 1000, 0.999],
+    ["kitten ", "sitting ", 300, 0.625],
+    ["Paris is a city. ", "Paris is a town. ", 400, 0.7647058823529411],
+    ["é", "e", 5000, 0.0],
+    ["same ", "same ", 3000, 1.0]
+  ],
+  "csv_match": [
+    ["id, Name", "id,name\n1,Ada\n", "name,ID,other\n Ada ,1,x\n", true],
+    ["id", "id\n 1 \n", "id\n1\n2\n", true],
+    ["name", "name\nAda\n", "name\nada\n", false],
+    ["id", "id\n1\n", "id\n1.0\n", false],
+    ["id", "id\n1\n", {"content": "id\n1\n"}, true],
+    ["id,name", "id,name\n1,\n", "id,name\n1\n", true]
+  ],
+  "number_equals_text": [
+    [12, "12", true],
+    [12, "12.0", true],
+    [12.5, "12.50", true],
+    [1200, "1,200", false],
+    [1000, "1e3", false],
+    [12, "13", false],
+    [12, "", false],
+    [2134, "02134", false],
+    [true, "1", false]
+  ],
+  "text_to_number": [
+    ["12", 12],
+    ["12.0", 12.0],
+    ["-3.5", -3.5],
+    ["02134", "02134"],
+    ["1,200", "1,200"],
+    ["", ""]
+  ],
+  "with_plain_numbers": [
+    [10.0, 10],
+    [10.5, 10.5],
+    [{"a": [1.0, "1.0", true]}, {"a": [1, "1.0", true]}]
+  ],
+  "output_path": [
+    [{"a": {"b": [1, 2]}}, "*", {"a": {"b": [1, 2]}}],
+    [{"a": {"b": [1, 2]}}, "a.b[1]", 2],
+    [{"items": [{"name": "x"}]}, "items[0].name", "x"]
+  ],
+  "lines": [
+    ["a\n\n b \n", "\n", ["a", " b "]],
+    ["a|b", "|", ["a", "b"]],
+    [{"text": "a\nb"}, "\n", "text", ["a", "b"]]
+  ],
+  "tool_count": [
+    [{"Search": 2}, {"Search": ["=", 2]}, false, 1.0],
+    [{"Search": 2}, {"Search": ["<", 2]}, false, 0.0],
+    [{"Search": 2, "Mail": 1}, {"Search": [">=", 1], "Mail": ["=", 2]}, false, 0.5],
+    [{"Search": 2, "Mail": 1}, {"Search": [">=", 1], "Mail": ["=", 2]}, true, 0.0],
+    [{"Web_Search": 1}, {"Web Search": ["=", 1]}, false, 1.0],
+    [{}, {}, false, 1.0],
+    [{"Search": 1}, {}, false, 0.0],
+    [{}, {"Search": ["=", 0]}, false, 1.0]
+  ],
+  "tool_order": [
+    [[["Search", null], ["Mail", null]], ["Search", "Mail"], false, 1.0],
+    [[["Mail", null], ["Search", null]], ["Search", "Mail"], false, 0.5],
+    [[["Mail", null], ["Search", null]], ["Search", "Mail"], true, 0.0],
+    [[["Search", "s1"]], ["s1"], false, 1.0],
+    [[["Search", "s1"]], ["Search"], false, 0.0],
+    [[["Search", "s1", true]], ["Search"], false, 1.0],
+    [[], [], false, 1.0],
+    [[], ["Search"], false, 0.0]
+  ],
+  "tool_args": [
+    [[["Search", null, {"q": "tea"}]], [["Search", null, {"q": "tea"}]], false, false, 1.0],
+    [[["Search", null, {"q": "tea", "n": 1}]], [["Search", null, {"q": "tea"}]], false, true, 1.0],
+    [[["Search", null, {"q": "tea", "n": 1}]], [["Search", null, {"q": "tea"}]], false, false, 0.0],
+    [[["Search", null, {"q": "tea"}]], [["Search", "s1", {"q": "tea"}]], false, false, 1.0],
+    [[["Search", "s2", {"q": "tea"}]], [["Search", "s1", {"q": "tea"}]], false, false, 0.0],
+    [[["Search", null, {"q": "tea"}]], [["Search", null, {"q": "tea"}], ["Mail", null, {}]], false, false, 0.5],
+    [[["Search", null, {"q": "tea"}]], [["Search", null, {"q": "tea"}], ["Mail", null, {}]], true, false, 0.0]
+  ],
+  "tool_output": [
+    [[["Search", null, "3"]], [["Search", null, "3"]], false, 1.0],
+    [[["Search", null, "3"]], [["Search", null, "3.0"]], false, 0.0],
+    [[["Search", null, "0"]], [["Search", null, ""]], false, 0.0],
+    [[["Search", null, "3"], ["Mail", null, "ok"]], [["Search", null, "3"], ["Mail", null, "no"]], false, 0.5],
+    [[["Search", null, "3"], ["Mail", null, "ok"]], [["Search", null, "3"], ["Mail", null, "no"]], true, 0.0],
+    [[["Search", null, "3"]], [["Search", "s1", "3"]], false, 1.0]
+  ]
+}
