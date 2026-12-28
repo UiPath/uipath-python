@@ -1308,13 +1308,13 @@ class TestCodedAgentWithLegacyEvaluators:
             ),
             (
                 ValueError(
-                    r"""body: {\"client_secret\": \"s1\\\"s2\", \"token\": [\"a\", \"b\"]}"""
+                    r"""body: {\"client_secret\": \"s1\\\"s2\", \"token\": [\"a]b\", \"c\"]}"""
                 ),
                 r"""body: {\"client_secret\": \"[redacted]\", \"token\": [redacted]}""",
             ),
             (
                 ValueError(
-                    "Server=db;Password=my p1;User=me x-api-key: k2, api_key='k 3'"
+                    "Server=db;Password=(my) p1;User=me x-api-key: [k]2, api_key='k 3'"
                 ),
                 "Server=db;Password=[redacted];User=me x-api-key: [redacted], "
                 "api_key='[redacted]'",
