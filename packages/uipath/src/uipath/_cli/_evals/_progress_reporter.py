@@ -52,6 +52,14 @@ logger = logging.getLogger(__name__)
 _CODED_AGENT_TYPE = "uipath_coded"
 
 
+def _never_started(eval_run: dict[str, Any]) -> bool:
+    """Whether the backend listed the evaluation because its job seemed to never start.
+
+    Such a row holds only the evaluation's id. Creating the eval run replaces it.
+    """
+    return bool((eval_run.get("evalSnapshot") or {}).get("neverStarted"))
+
+
 class EvaluationStatus(IntEnum):
     PENDING = 0
     IN_PROGRESS = 1
@@ -253,7 +261,7 @@ class StudioWebProgressReporter:
                 f"snapshot_eval_id={snapshot_eval_id}, target_evaluation_id={evaluation_id}"
             )
 
-            if snapshot_eval_id == evaluation_id:
+            if snapshot_eval_id == evaluation_id and not _never_started(eval_run):
                 eval_run_id = eval_run.get("id")
                 if eval_run_id:
                     logger.info(
@@ -335,7 +343,7 @@ class StudioWebProgressReporter:
             evaluation_id = str(eval_snapshot.get("id", ""))
             eval_run_id = eval_run.get("id")
 
-            if evaluation_id and eval_run_id:
+            if evaluation_id and eval_run_id and not _never_started(eval_run):
                 # Cache using evaluation_id as the key
                 # Since we don't have execution_id yet, we'll need to map by evaluation_id
                 # Store in a temporary mapping that will be used when CREATE_EVAL_RUN would have fired

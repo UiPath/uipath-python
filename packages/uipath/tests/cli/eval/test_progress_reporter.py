@@ -1675,3 +1675,64 @@ class TestCodedAgentWithLegacyEvaluators:
         assert update.await_args is not None
         assert update.await_args.args[1] == pytest.approx(expected)
         assert update.await_args.kwargs["is_coded"] is (first == "coded")
+
+
+class TestRowOfAJobThatSeemedToNeverStart:
+    """The backend lists such an evaluation as failed, with only its id.
+
+    A job that starts late has to create its own row, so that the backend replaces it.
+    """
+
+    @pytest.mark.parametrize(
+        ("snapshot", "created"),
+        [
+            ({"id": "eval-1", "neverStarted": True}, True),
+            ({"id": "eval-1", "neverStarted": None}, False),
+            ({"id": "eval-1"}, False),
+        ],
+    )
+    @pytest.mark.parametrize("agent_type", ["uipath_coded", "uipath_lowcode"])
+    async def test_creates_the_run_only_for_a_row_that_never_started(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        agent_type: str,
+        snapshot: dict[str, Any],
+        created: bool,
+    ) -> None:
+        methods: list[str] = []
+
+        async def respond(method: str, url: Any, **kwargs: Any) -> Mock:
+            methods.append(method)
+            body: Any = (
+                [{"id": "listed-id", "evalSnapshot": snapshot}]
+                if method == "GET"
+                else {"id": "created-id"}
+            )
+            return Mock(status_code=200, content=json.dumps(body).encode())
+
+        item = EvaluationItem(
+            id="eval-1", name="Eval 1", inputs={"a": 1}, evaluation_criterias={}
+        )
+        with patch.object(
+            progress_reporter._client, "request_async", side_effect=respond
+        ):
+            await progress_reporter.handle_create_eval_set_run(
+                EvalSetRunCreatedEvent(
+                    execution_id="set-execution",
+                    entrypoint="main",
+                    eval_set_id="eval-set",
+                    eval_set_run_id="7f1f0b0e-7c39-4a55-9d43-9c3f6b8f1f11",
+                    no_of_evals=1,
+                    agent_type=agent_type,
+                    evaluators=[],
+                )
+            )
+            await progress_reporter.handle_create_eval_run(
+                EvalRunCreatedEvent(execution_id="run-execution", eval_item=item)
+            )
+
+        assert ("POST" in methods) is created
+        assert progress_reporter.eval_run_ids["run-execution"] == (
+            "created-id" if created else "listed-id"
+        )
+        assert ("eval-1" in progress_reporter.eval_run_ids) is not created
