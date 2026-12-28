@@ -330,7 +330,7 @@ OUTPUT FORMAT: Return a JSON object with a "sentences" field containing an array
 Each string should be a complete sentence from the original output.
 
 <workload_output>
-{workload_output}
+{inside_tags(workload_output, "workload_output")}
 </workload_output>
 
 Identify and return only the verifiable sentences."""
@@ -363,17 +363,18 @@ Identify and return only the verifiable sentences."""
 
         sentences_text = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(sentences))
 
+        tags = ("full_agent_output", "sentences_to_disambiguate")
         prompt = f"""You are an expert at disambiguating claims.
 
 TASK: For each sentence, resolve any internal ambiguities using the full agent output as context.
 Replace pronouns, references, and implicit information with explicit, standalone versions.
 
 <full_agent_output>
-{full_output}
+{inside_tags(full_output, *tags)}
 </full_agent_output>
 
 <sentences_to_disambiguate>
-{sentences_text}
+{inside_tags(sentences_text, *tags)}
 </sentences_to_disambiguate>
 
 OUTPUT FORMAT: Return a JSON object with a "disambiguated" field containing an array of objects.
@@ -428,17 +429,18 @@ Each object must have:
             for i, item in enumerate(disambiguated)
         )
 
+        tags = ("sentences", "full_context")
         prompt = f"""You are an expert at claim decomposition.
 
 TASK: Break down each sentence into standalone, atomic claims that can be independently verified.
 Each claim should be self-contained and not depend on other claims for context.
 
 <sentences>
-{sentences_text}
+{inside_tags(sentences_text, *tags)}
 </sentences>
 
 <full_context>
-{full_output}
+{inside_tags(full_output, *tags)}
 </full_context>
 
 OUTPUT FORMAT: Return a JSON object with a "claims" field containing an array of objects.
@@ -567,7 +569,7 @@ DEFINITION:
 - IRRELEVANT: The source does not address the claim at all
 
 <claim>
-{claim}
+{inside_tags(claim, "source", "claim")}
 </claim>
 
 <source>

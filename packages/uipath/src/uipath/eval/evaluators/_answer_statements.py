@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from ._judge_reply import inside_tags
+
 # A longer answer has sentences of its own.
 SHORT_ANSWER_CHARS = 80
 
@@ -46,4 +48,7 @@ OUTPUT FORMAT: Return a JSON object with a "statements" field containing an arra
 
 def statements_prompt(question: str, answer: str) -> str:
     """The request that restates the answer as statements about the question."""
-    return _PROMPT.format(question=question, answer=answer)
+    tags = ("question", "answer")
+    return _PROMPT.format(
+        question=inside_tags(question, *tags), answer=inside_tags(answer, *tags)
+    )

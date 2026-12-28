@@ -24,7 +24,7 @@ def is_list_of(value: Any, valid: Callable[[Any], bool]) -> bool:
 def inside_tags(text: str, *tags: str) -> str:
     """Keep text from closing or faking the prompt tags it is placed between."""
     names = "|".join(tags)
-    return re.sub(rf"<(?=\s*/?\s*(?:{names})\b)", "&lt;", text, flags=re.IGNORECASE)
+    return re.sub(rf"<(?=\s*(?:/\s*)?(?:{names})\b)", "&lt;", text, flags=re.IGNORECASE)
 
 
 def _with_plain_lists(reply: Reply, properties: dict[str, Any]) -> Reply:
