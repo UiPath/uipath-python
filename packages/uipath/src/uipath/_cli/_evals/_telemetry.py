@@ -9,6 +9,7 @@ import os
 import time
 from typing import Any
 
+from uipath._cli._evals._telemetry_ids import generated_id
 from uipath._cli._utils._common import get_claim_from_token
 from uipath.core.events import EventBus
 from uipath.eval.runtime.events import (
@@ -109,7 +110,7 @@ class EvalTelemetrySubscriber:
             eval_set_run_id = event.eval_set_run_id or event.execution_id
 
             self._eval_set_info[event.execution_id] = {
-                "eval_set_id": event.eval_set_id,
+                "eval_set_id": generated_id(event.eval_set_id),
                 "eval_set_run_id": eval_set_run_id,
                 "entrypoint": event.entrypoint,
                 "agent_type": event.agent_type,
@@ -123,7 +124,7 @@ class EvalTelemetrySubscriber:
             self._current_agent_type = event.agent_type
 
             properties: dict[str, Any] = {
-                "EvalSetId": event.eval_set_id,
+                "EvalSetId": generated_id(event.eval_set_id),
                 "EvalSetRunId": eval_set_run_id,
                 "Entrypoint": event.entrypoint,
                 "EvalCount": event.no_of_evals,
@@ -150,11 +151,11 @@ class EvalTelemetrySubscriber:
         try:
             self._eval_run_start_times[event.execution_id] = time.time()
             self._eval_run_info[event.execution_id] = {
-                "eval_item_id": event.eval_item.id,
+                "eval_item_id": generated_id(event.eval_item.id),
             }
 
             properties: dict[str, Any] = {
-                "EvalId": event.eval_item.id,
+                "EvalId": generated_id(event.eval_item.id),
                 "Runtime": "URT",
             }
 
@@ -206,7 +207,9 @@ class EvalTelemetrySubscriber:
                         break
 
             properties: dict[str, Any] = {
-                "EvalId": run_info.get("eval_item_id", event.eval_item.id),
+                "EvalId": run_info.get(
+                    "eval_item_id", generated_id(event.eval_item.id)
+                ),
                 "Success": event.success,
                 "EvaluatorCount": len(event.eval_results),
                 "Runtime": "URT",

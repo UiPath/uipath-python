@@ -2,6 +2,7 @@
 
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
@@ -43,10 +44,14 @@ FAILURES = [
 ]
 
 
-async def _run(failure: Exception | None) -> list[tuple[str, dict[str, Any]]]:
+async def _run(
+    failure: Exception | None,
+    eval_set_id: str = USER_TEXT,
+    item_id: str = USER_TEXT,
+) -> list[tuple[str, dict[str, Any]]]:
     success = failure is None
     item = EvaluationItem(
-        id="item-1",
+        id=item_id,
         name=USER_TEXT,
         inputs={USER_TEXT: USER_TEXT},
         expected_agent_behavior=USER_TEXT,
@@ -58,7 +63,7 @@ async def _run(failure: Exception | None) -> list[tuple[str, dict[str, Any]]]:
             EvalSetRunCreatedEvent(
                 execution_id="exec-1",
                 entrypoint="agent.json",
-                eval_set_id="set-1",
+                eval_set_id=eval_set_id,
                 eval_set_run_id="run-1",
                 no_of_evals=1,
                 evaluators=[],
@@ -112,6 +117,20 @@ async def test_no_event_has_user_text(failure: Exception | None) -> None:
     ]
     for name, properties in events:
         assert USER_TEXT not in repr(properties), name
+
+
+@pytest.mark.asyncio
+async def test_generated_ids_are_sent() -> None:
+    eval_set_id, item_id = str(uuid4()), str(uuid4())
+
+    events = await _run(None, eval_set_id, item_id)
+
+    assert [p.get("EvalSetId", p.get("EvalId")) for _, p in events] == [
+        eval_set_id,
+        item_id,
+        item_id,
+        eval_set_id,
+    ]
 
 
 @pytest.mark.asyncio

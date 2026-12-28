@@ -172,7 +172,7 @@ class TestEvalSetRunCreated:
         call_args = mock_track_event.call_args
         assert call_args[0][0] == EVAL_SET_RUN_STARTED
         properties = call_args[0][1]
-        assert properties["EvalSetId"] == "eval-set-1"
+        assert properties["EvalSetId"] == "custom"
         assert properties["Entrypoint"] == "agent.py"
         assert properties["EvalCount"] == 5
         assert properties["EvaluatorCount"] == 0
@@ -240,7 +240,7 @@ class TestEvalRunCreated:
         call_args = mock_track_event.call_args
         assert call_args[0][0] == EVAL_RUN_STARTED
         properties = call_args[0][1]
-        assert properties["EvalId"] == "item-1"
+        assert properties["EvalId"] == "custom"
 
     @pytest.mark.asyncio
     @patch("uipath._cli._evals._telemetry.track_event")

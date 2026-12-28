@@ -5,7 +5,7 @@
   "evaluatorRefs": [],
   "evaluations": [
     {
-      "id": "crash-string-input-a",
+      "id": "c63ca0bb-7f27-4bfd-bd38-1a9dd81a3c61",
       "name": "Crash when input 'a' is a string",
       "inputs": {
         "a": "not a number",
@@ -15,7 +15,7 @@
       "evaluationCriterias": {}
     },
     {
-      "id": "crash-string-input-b",
+      "id": "699dc66a-9613-40a2-b136-0220ae207591",
       "name": "Crash when input 'b' is a string",
       "inputs": {
         "a": 10,
