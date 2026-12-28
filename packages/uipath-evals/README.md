@@ -22,3 +22,11 @@ matched, total = compare_tokens(
 | `output_path`, `lines` | Picking a value out of an output, and splitting it into lines |
 
 Reading traces, resolving attachments, calling a judge model and the result types stay in `uipath`.
+
+## Versions and scores
+
+A change that can alter a score bumps the minor version. `uipath` pins one minor version (`>=0.1.0, <0.2.0`), so a released SDK keeps the scores it was released with. A faster or cleaner version of the same rule is a patch, and so is a new rule.
+
+`tests/known_scores/` has one file for each minor version. When a score moves, raise the minor version, copy the file and change the rows that moved. CI refuses a change to the rows of a version that is already on `main`. New rows are fine.
+
+This covers the rules in the table above. Tool call matching, classification and the judge prompts are still in `uipath`, and their scores move with the SDK's own version.

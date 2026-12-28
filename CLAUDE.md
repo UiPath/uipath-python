@@ -12,7 +12,7 @@ The repo contains four packages under `packages/`, each with its own `pyproject.
 
 - **`packages/uipath`** — The main SDK package. Contains the CLI (`uipath` command), agent framework, evaluation framework, tracing/telemetry, and function utilities. This is what users `uv pip install uipath`. Entry point: `src/uipath/_cli:cli`.
 - **`packages/uipath-core`** — Core abstractions shared across packages: tracing, serialization, events, feature flags, error types, chat models, guardrails. Depends on OpenTelemetry and Pydantic.
-- **`packages/uipath-evals`** — Evaluation code that never imports the SDK. `uipath_evals.scoring` holds the scoring rules and uses only the standard library.
+- **`packages/uipath-evals`** — Evaluation code that never imports the SDK. `uipath_evals.scoring` holds the scoring rules and uses only the standard library. A change that can alter a score bumps its minor version.
 - **`packages/uipath-platform`** — HTTP client layer for UiPath Platform APIs. Contains service classes for orchestrator resources (assets, buckets, jobs, processes, queues), action center, context grounding, documents, connections, chat, and guardrails. Depends on `uipath-core`, httpx, and tenacity.
 
 Dependency chain: `uipath` → `uipath-platform` → `uipath-core`, and `uipath` → `uipath-evals`. Local editable links are configured via `[tool.uv.sources]`.
