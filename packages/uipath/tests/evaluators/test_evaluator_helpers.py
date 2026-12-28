@@ -1236,13 +1236,14 @@ class TestSanitizedNameMatch:
         expected = ToolCall(name="totally different", id="webSearch1", args={})
         assert _calls_match(actual, expected) is True
 
-    def test_calls_match_expected_id_rejects_call_without_id(self) -> None:
+    def test_calls_match_by_name_when_the_call_has_no_id(self) -> None:
         call = ToolCall(name="GetPrice", args={})
         output = ToolOutput(name="GetPrice", output="x")
-        assert not _calls_match(call, ToolCall(name="GetPrice", id="other", args={}))
-        assert not _calls_match(
-            output, ToolOutput(name="GetPrice", id="other", output="x")
-        )
+        for name, matches in (("GetPrice", True), ("GetStock", False)):
+            expected_call = ToolCall(name=name, id="id1", args={})
+            assert _calls_match(call, expected_call) is matches
+            expected_output = ToolOutput(name=name, id="id1", output="x")
+            assert _calls_match(output, expected_output) is matches
 
     def test_calls_match_output_display_vs_sanitised(self) -> None:
         actual = ToolOutput(name="Web_Search", output="x")

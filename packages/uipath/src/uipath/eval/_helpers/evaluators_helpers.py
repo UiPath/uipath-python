@@ -20,6 +20,7 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .renamed_keyword import accepts_old_keyword
 
 __all__ = [
     "_calls_match",
@@ -38,7 +39,7 @@ __all__ = [
 ]
 
 TOOL_NAME_ATTR = "tool.name"
-# Set on the merged attributes of a call that has two spans, never on a span.
+# Set on the attributes of a call that a UiPath span reports with an id, never on a span.
 _NAMED_BY_ID_OR_NAME = "uipath.eval.named_by_id_or_name"
 
 
@@ -104,7 +105,8 @@ def _tool_call_attributes(
 
     The two spans of a low-code agent's call become one entry, with the id and
     the named arguments of the UiPath span and the output of the framework span.
-    Criteria can name such a call by id or by name, so it is marked for that.
+    A call that UiPath answers without the framework has only the UiPath span.
+    Criteria can name either call by id or by name, so both are marked for that.
     """
     tool_spans = [s for s in spans if _unsynthesized_tool_attrs(s) is not None]
     pairs = _pair_with_framework_spans(tool_spans)
@@ -124,6 +126,8 @@ def _tool_call_attributes(
             if tool_id is not None:
                 attrs["tool.id"] = tool_id
                 attrs[_NAMED_BY_ID_OR_NAME] = True
+        elif attrs.get("uipath.custom_instrumentation") and _tool_id_from(attrs):
+            attrs[_NAMED_BY_ID_OR_NAME] = True
         calls.append(attrs)
     return calls
 
@@ -334,6 +338,7 @@ def tool_calls_order_score(
     return lcs_length / n, justification
 
 
+@accepts_old_keyword
 def trace_to_str(
     workload_trace: Sequence[Span],
     workload_output: dict[str, Any] | str | None = None,

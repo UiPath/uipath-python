@@ -39,7 +39,7 @@ __all__ = [
 
 # Backward-compatibility shim: ``AgentExecution`` was renamed to
 # ``WorkloadExecution``. The old name keeps working but emits a
-# DeprecationWarning. Remove in uipath 3.0.
+# FutureWarning. Remove in uipath 3.0.
 _DEPRECATED_NAMES = {"AgentExecution": "WorkloadExecution"}
 
 
@@ -49,7 +49,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"{name} is deprecated and will be removed in uipath 3.0; "
             f"use {new_name} instead.",
-            DeprecationWarning,
+            FutureWarning,
             stacklevel=2,
         )
         return globals()[new_name]

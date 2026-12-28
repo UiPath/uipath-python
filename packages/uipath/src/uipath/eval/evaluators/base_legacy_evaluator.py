@@ -9,6 +9,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import ConfigDict, Field
 
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import EvaluationResult
 from ..models.models import (
     ErrorEvaluationResult,
@@ -112,6 +113,7 @@ class BaseLegacyEvaluator(
         """
         return "legacy-evaluator"
 
+    @accepts_old_keyword
     async def validate_and_evaluate_criteria(
         self,
         workload_execution: WorkloadExecution,
@@ -184,6 +186,7 @@ class BaseLegacyEvaluator(
             expected_lines=expected_lines,
         )
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Extract actual output from workload execution.
 
