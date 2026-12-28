@@ -133,6 +133,13 @@ def test_a_deep_rag_answer_is_evidence(as_text: bool) -> None:
     assert groundings(span) == []
 
 
+def test_an_answer_stored_after_a_resume_is_evidence_once() -> None:
+    answer = {"text": TEXT, "citations": []}
+    span = {"type": "contextGroundingTool", "query": "INV-42", "result": answer}
+    [source] = sources(tool_call(result=answer), span)
+    assert TEXT in source["content"]
+
+
 def test_llama_index_documents_are_read_once_and_in_order() -> None:
     # The shape openinference-instrumentation-llama-index 4.7 writes.
     texts = [TEXT, *(f"Note {number}" for number in range(1, 12))]

@@ -37,6 +37,12 @@ def _is_native(attributes: Mapping[str, Any]) -> bool:
     return attributes.get("type") == "contextGroundingTool"
 
 
+def _native_output(attributes: Mapping[str, Any]) -> Any:
+    # A search that suspended the run stores its answer in result.
+    output = attributes.get("output")
+    return _parsed(attributes.get("result") if output in (None, "") else output)
+
+
 def _search(attributes: Mapping[str, Any]) -> tuple[str, list[Any] | None] | None:
     """The query and chunks of a retrieval span; None chunks when it stored no list."""
     if _is_native(attributes):
@@ -46,7 +52,7 @@ def _search(attributes: Mapping[str, Any]) -> tuple[str, list[Any] | None] | Non
         chunks = (
             results
             if isinstance(results, list)
-            else _documents(attributes.get("output"))
+            else _documents(_native_output(attributes))
         )
     elif attributes.get("openinference.span.kind") == "RETRIEVER":
         query = attributes.get("input.value")
@@ -94,15 +100,24 @@ def distinct_retrievals(
 
 def stored_answer(attributes: Mapping[str, Any]) -> dict[str, Any] | None:
     """The text and citations a DeepRAG search stores in place of documents."""
-    output = _parsed(attributes.get("output")) if _is_native(attributes) else None
+    output = _native_output(attributes) if _is_native(attributes) else None
     if isinstance(output, dict) and str(output.get("text") or "").strip():
         return output
     return None
 
 
+def _is_file(value: Any) -> bool:
+    return isinstance(value, dict) and bool(value.get("ID") or value.get("id"))
+
+
 def _returns_file(attributes: Mapping[str, Any]) -> bool:
+    if not _is_native(attributes):
+        return False
+    # A batch transform can be stored with the mode of a semantic search.
+    output = _native_output(attributes)
+    inner = output.get("result") if isinstance(output, dict) else None
     mode = str(attributes.get("retrieval_mode") or "").lower()
-    return _is_native(attributes) and mode == "batchtransform"
+    return mode == "batchtransform" or _is_file(output) or _is_file(inner)
 
 
 def has_search_without_documents(trace: Iterable[Any]) -> bool:

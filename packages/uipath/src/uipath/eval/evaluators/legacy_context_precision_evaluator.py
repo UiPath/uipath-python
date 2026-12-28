@@ -16,7 +16,7 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
-from ._judge_reply import Reply, ask_for_reply, is_list_of, line_error_or
+from ._judge_reply import Reply, ask_for_reply, inside_tags, is_list_of, line_error_or
 from ._retrievals import (
     distinct_retrievals,
     has_search_without_documents,
@@ -99,6 +99,9 @@ EXAMPLE STRUCTURE (do not copy values, this is just format):
 </context_chunks>
 
 Evaluate each chunk's relevance to the query and respond with the structured output."""
+
+
+_TAGS = ("chunk", "context_chunks", "query")
 
 
 def _is_score(item: Any) -> bool:
@@ -275,12 +278,13 @@ class LegacyContextPrecisionEvaluator(
         # Create evaluation prompt
         # Tagged, so a chunk with several lines still counts as one.
         chunks_text = "\n".join(
-            f'<chunk number="{number}">\n{chunk}\n</chunk>'
+            f'<chunk number="{number}">\n{inside_tags(chunk, *_TAGS)}\n</chunk>'
             for number, chunk in enumerate(chunks, 1)
         )
-        prompt = PROMPT.replace(self.query_placeholder, query).replace(
-            self.chunks_placeholder, chunks_text
-        )
+        # Split first, so a placeholder typed in the query is not filled.
+        before, after = PROMPT.split(self.chunks_placeholder)
+        before = before.replace(self.query_placeholder, inside_tags(query, *_TAGS))
+        prompt = before + chunks_text + after
 
         def one_score_per_chunk(reply: Reply) -> bool:
             relevancies = reply["relevancies"]

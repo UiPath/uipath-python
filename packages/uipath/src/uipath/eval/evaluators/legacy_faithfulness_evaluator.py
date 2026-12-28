@@ -1,5 +1,6 @@
 """Legacy Faithfulness evaluator for assessing whether workload output claims are grounded in context."""
 
+import asyncio
 import json
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
@@ -18,7 +19,14 @@ from ._answer_statements import (
     STATEMENTS_SCHEMA,
     statements_prompt,
 )
-from ._judge_reply import Reply, ask_for_reply, is_list_of, is_text, line_error_or
+from ._judge_reply import (
+    Reply,
+    ask_for_reply,
+    inside_tags,
+    is_list_of,
+    is_text,
+    line_error_or,
+)
 from ._retrievals import (
     distinct_retrievals,
     require_retrieved_content,
@@ -42,6 +50,8 @@ from .legacy_evaluator_utils import (
 
 # "toolCall" is what uipath-langchain sets on A2A and conversational agent tools.
 _TOOL_KINDS = ("TOOL", "TOOL_CALL", "toolCall")
+# Judge calls at the same time for one row.
+_PARALLEL_CALLS = 8
 _STANCES = ("SUPPORTS", "CONTRADICTS", "IRRELEVANT")
 
 
@@ -256,7 +266,8 @@ class LegacyFaithfulnessEvaluator(
                 context_sources.append(
                     {"content": self._serialize_content(output), "source": source}
                 )
-        return context_sources
+        # A search and the tool call around it can hold the same answer.
+        return list({source["content"]: source for source in context_sources}.values())
 
     def _serialize_content(self, content: Any) -> str:
         """Serialize content to string format."""
@@ -456,12 +467,13 @@ Each object must have:
                 },
                 "required": ["claims"],
             },
+            # Every sentence holds at least one claim.
             valid=lambda reply: (
-                bool(reply["claims"])
-                and is_list_of(
+                is_list_of(
                     reply["claims"],
                     lambda item: isinstance(item, dict) and is_text(item.get("claim")),
                 )
+                and len(reply["claims"]) >= len(disambiguated)
             ),
         )
 
@@ -483,23 +495,17 @@ Each object must have:
         Returns:
             List of claim evaluations with grounding status and source attribution
         """
+        claims = [claim for claim in claims if claim.get("text", "").strip()]
+        all_stances = await self._evaluate_stances(claims, context_sources)
         claim_evaluations = []
 
-        for claim in claims:
-            claim_text = claim.get("text", "")
-            if not claim_text.strip():
-                continue
-
+        for claim, stances in zip(claims, all_stances, strict=True):
+            claim_text = claim["text"]
             supporting_sources = []
             contradicting_sources = []
 
-            # Evaluate claim against each context source
-            for source in context_sources:
-                source_content = source.get("content", "")
+            for source, stance in zip(context_sources, stances, strict=True):
                 source_name = source.get("source", "Unknown")
-
-                stance = await self._evaluate_claim_stance(claim_text, source_content)
-
                 if stance == "SUPPORTS":
                     supporting_sources.append(source_name)
                 elif stance == "CONTRADICTS":
@@ -522,6 +528,29 @@ Each object must have:
 
         return claim_evaluations
 
+    async def _evaluate_stances(
+        self, claims: list[dict[str, str]], sources: list[dict[str, str]]
+    ) -> list[list[str]]:
+        """The stance of every source towards each claim, a few calls at a time."""
+        limit = asyncio.Semaphore(_PARALLEL_CALLS)
+
+        async def stance(claim: str, content: str) -> str:
+            async with limit:
+                return await self._evaluate_claim_stance(claim, content)
+
+        calls = [
+            asyncio.create_task(stance(claim["text"], source.get("content", "")))
+            for claim in claims
+            for source in sources
+        ]
+        try:
+            stances = await asyncio.gather(*calls)
+        finally:
+            for call in calls:
+                call.cancel()
+        width = len(sources)
+        return [stances[i * width : (i + 1) * width] for i in range(len(claims))]
+
     async def _evaluate_claim_stance(self, claim: str, context: str) -> str:
         """Evaluate whether a context source supports, contradicts, or is irrelevant to a claim.
 
@@ -542,7 +571,7 @@ DEFINITION:
 </claim>
 
 <source>
-{context}
+{inside_tags(context, "source", "claim")}
 </source>
 
 OUTPUT FORMAT: Return a JSON object with a "stance" field.

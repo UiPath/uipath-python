@@ -1,6 +1,7 @@
 """Reading the grounding judges' replies: an unusable one is asked again, never scored."""
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -18,6 +19,12 @@ def is_text(value: Any) -> bool:
 def is_list_of(value: Any, valid: Callable[[Any], bool]) -> bool:
     """Whether the value is a list whose items are all valid. An empty list is."""
     return isinstance(value, list) and all(map(valid, value))
+
+
+def inside_tags(text: str, *tags: str) -> str:
+    """Keep text from closing or faking the prompt tags it is placed between."""
+    names = "|".join(tags)
+    return re.sub(rf"<(?=\s*/?\s*(?:{names})\b)", "&lt;", text, flags=re.IGNORECASE)
 
 
 def _with_plain_lists(reply: Reply, properties: dict[str, Any]) -> Reply:

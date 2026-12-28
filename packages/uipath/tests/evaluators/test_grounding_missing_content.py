@@ -152,6 +152,9 @@ ANSWER = {
         {**SEARCH, "retrieval_mode": "DeepRag", "output": ANSWER},
         {**SEARCH, "retrieval_mode": "DeepRag", "output": json.dumps(ANSWER)},
         {**SEARCH, "retrieval_mode": "BatchTransform", "output": {"id": "1"}},
+        {**SEARCH, "retrieval_mode": "DeepRag", "result": json.dumps(ANSWER)},
+        {**SEMANTIC, "output": {"result": {"ID": "1", "FullName": "out.csv"}}},
+        {**SEMANTIC, "result": {"id": "1", "fileName": "out.csv"}},
     ],
 )
 async def test_an_answer_or_a_file_has_no_documents_to_rank(
