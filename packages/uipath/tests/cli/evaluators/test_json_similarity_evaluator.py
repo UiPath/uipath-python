@@ -309,6 +309,10 @@ class TestLevenshtein:
                 source, target
             )
 
+    def test_characters_that_are_not_prepared_still_match(self) -> None:
+        many = "".join(chr(0x4E00 + i) for i in range(1000))
+        assert levenshtein_distance(many, many[1:] + many[0]) == 2
+
     @pytest.mark.timeout(60)
     def test_long_strings_that_differ_everywhere_are_fast(self) -> None:
         assert levenshtein_distance("ab" * 50_000, "cd" * 50_000) == 100_000
