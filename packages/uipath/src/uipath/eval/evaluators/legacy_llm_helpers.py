@@ -2,7 +2,8 @@
 
 import logging
 import math
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from uipath.platform.chat.llm_gateway import (
     ToolDefinition,
@@ -12,8 +13,11 @@ from uipath.platform.chat.llm_gateway import (
 )
 
 from ..models.models import LLMResponse
+from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 def create_evaluation_tool() -> ToolDefinition:
@@ -74,7 +78,7 @@ def extract_tool_call_response(response: Any, model: str) -> LLMResponse:
             raise ValueError(error_msg)
 
         tool_call = message.tool_calls[0]
-        arguments = tool_call.arguments
+        arguments = recover_score(tool_call.arguments)
 
         if "score" not in arguments:
             error_msg = f"Missing 'score' in tool call arguments from model {model}"
@@ -127,3 +131,52 @@ def extract_tool_call_response(response: Any, model: str) -> LLMResponse:
         logger.error(f"❌ {error_msg}")
         logger.debug(f"Response: {response}")
         raise ValueError(error_msg) from e
+
+
+async def ask_until_usable(
+    llm: Any,
+    request_data: dict[str, Any],
+    read: Callable[[Any, str], T],
+    retry_instruction: str,
+) -> T:
+    """Send a judge request, asking again when `read` raises ValueError for the answer."""
+    model = request_data["model"]
+    for attempt in range(1, MAX_JUDGE_ATTEMPTS + 1):
+        response = await llm.chat_completions(**request_data)
+        try:
+            return read(response, model)
+        except ValueError:
+            if attempt == MAX_JUDGE_ATTEMPTS:
+                raise
+            logger.warning(
+                f"Judge answer from {model} was unusable, asking again "
+                f"({attempt} of {MAX_JUDGE_ATTEMPTS} calls used)"
+            )
+            if attempt == 1:
+                request_data = {
+                    **request_data,
+                    "messages": [
+                        *request_data["messages"],
+                        {"role": "user", "content": retry_instruction},
+                    ],
+                }
+
+    raise AssertionError("unreachable")
+
+
+async def ask_judge(llm: Any, request_data: dict[str, Any]) -> LLMResponse:
+    """Send a judge request, asking again when the answer is unusable.
+
+    Args:
+        llm: The LLM chat service
+        request_data: The chat completion arguments, with the evaluation tool
+
+    Returns:
+        LLMResponse: Parsed response with score and justification
+
+    Raises:
+        ValueError: If no answer was usable
+    """
+    return await ask_until_usable(
+        llm, request_data, extract_tool_call_response, RETRY_INSTRUCTION
+    )

@@ -9,15 +9,12 @@ import sys
 import threading
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future
 from concurrent.futures import wait as _futures_wait
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, TypeGuard
-
-if TYPE_CHECKING:
-    from ._job_token import JobTokenRefresher
+from typing import Any, TypeGuard
 
 logger = logging.getLogger(__name__)
 
@@ -347,18 +344,18 @@ class _HandlerIpcConnection:
         loop: asyncio.AbstractEventLoop,
         thread: threading.Thread,
         log_handler: "_IpcLogHandler | None" = None,
-        token_refresher: JobTokenRefresher | None = None,
+        uninstall_access_token: Callable[[], None] | None = None,
     ) -> None:
         self._client = client
         self._loop = loop
         self._thread = thread
         self._log_handler = log_handler
-        self._token_refresher = token_refresher
+        self._uninstall_access_token = uninstall_access_token
 
     def _shutdown(self) -> None:
         """Close the client and stop its loop/thread."""
-        if self._token_refresher is not None:
-            self._token_refresher.stop()
+        if self._uninstall_access_token is not None:
+            self._uninstall_access_token()
         if self._log_handler is not None:
             self._log_handler.flush_pending()
         try:
@@ -368,6 +365,37 @@ class _HandlerIpcConnection:
         except Exception:
             pass
         _stop_loop_thread(self._loop, self._thread, _SET_RESULT_TIMEOUT_S)
+
+
+def install_access_token_requests(
+    job_key: str,
+    resume_version: int | None,
+    callback: Any,
+    loop: asyncio.AbstractEventLoop,
+) -> Callable[[], None]:
+    """Answer the job's access token requests over ``callback`` on ``loop``; returns the uninstall function."""
+    from uipath.platform.common._job_access_token import install_job_access_token
+
+    def request(scopes: str | None) -> "Future[Any]":
+        if _runs_on(loop):
+            raise RuntimeError(
+                "An access token was requested on the thread that runs the job's IPC "
+                "connection, where it would block the host's answer. Request it from "
+                "another thread, or await the async version of the call."
+            )
+        dto = PythonUserAccessTokenRequestDto(
+            jobKey=job_key, resumeVersion=resume_version, scopes=scopes
+        )
+        return asyncio.run_coroutine_threadsafe(callback.GetUserAccessToken(dto), loop)
+
+    return install_job_access_token(request)
+
+
+def _runs_on(loop: asyncio.AbstractEventLoop) -> bool:
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:
+        return False
 
 
 def is_wire_job_key(job_key: str | None) -> TypeGuard[str]:
@@ -387,7 +415,7 @@ def connect_handler_ipc(
 ) -> _HandlerIpcConnection:
     """Dial ``pipe`` on a dedicated loop/thread and install the sinks (see ``_HandlerIpcConnection``).
 
-    The job's user access token is renewed over the same connection.
+    The job's code gets its access token over the same connection.
     """
     if not is_wire_job_key(job_key):
         raise RuntimeError(
@@ -429,10 +457,10 @@ def connect_handler_ipc(
         raise
     # Install in the caller's context: the sinks are contextvars, read in the job's own context at teardown.
     handler = install_runtime_sinks(job_key, resume_version, proxy, loop)
-    from ._job_token import install_job_token_refresher
-
-    token_refresher = install_job_token_refresher(job_key, resume_version, proxy, loop)
-    return _HandlerIpcConnection(client, loop, thread, handler, token_refresher)
+    uninstall_access_token = install_access_token_requests(
+        job_key, resume_version, proxy, loop
+    )
+    return _HandlerIpcConnection(client, loop, thread, handler, uninstall_access_token)
 
 
 async def disconnect_handler_ipc(conn: _HandlerIpcConnection) -> None:

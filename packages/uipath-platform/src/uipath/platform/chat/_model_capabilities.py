@@ -4,15 +4,22 @@ Newer models reject parameters that older ones accept: passing `temperature` to
 a model that dropped it fails the whole request with HTTP 400. The gateway
 publishes these constraints per model under `modelDetails`, so callers can strip
 the parameter instead of guessing from the model name.
+
+Discovery doesn't flag every model (BYO deployments, Automation Suite gateways,
+models newer than the gateway's catalogue), so a 400 saying `temperature` is
+unsupported or deprecated is also learnt from: the request is sent again without
+it, and the model is remembered for that gateway and AgentHub config.
 """
 
 import logging
+import re
 from typing import Any
 
 from ..common._base_service import BaseService
 from ..common._endpoints_manager import EndpointManager
 from ..common._models import Endpoint
 from ..constants import HEADER_AGENTHUB_CONFIG
+from ..errors import EnrichedException
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +29,23 @@ CacheKey = tuple[str, str | None]
 # discovery". Deliberately unlocked: a racing duplicate GET is cheaper than an
 # asyncio.Lock pinned to whichever event loop touched it first.
 _model_details: dict[CacheKey, dict[str, dict[str, Any]]] = {}
+
+# Models that rejected `temperature`, per (base_url, agenthub_config) like discovery:
+# a rejection seen through one tenant's gateway must not change another's requests.
+_rejects_temperature: dict[CacheKey, set[str]] = {}
+
+# What providers say when a model refuses the parameter itself, e.g. Azure's
+# "Unsupported value: 'temperature' does not support 0" or Anthropic's
+# "`temperature` is deprecated for this model". Deliberately narrow: an
+# out-of-range value ("Invalid 'temperature': decimal above maximum value") or a
+# body that merely quotes the word must still raise.
+_UNSUPPORTED_TEMPERATURE = re.compile(
+    r"temperature\W{0,3}\s+(?:is\s+)?(?:deprecated|not supported|unsupported)"
+    r"|unsupported (?:value|parameter)\W{1,4}temperature",
+    re.IGNORECASE,
+)
+
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 async def should_skip_temperature(
@@ -35,10 +59,14 @@ async def should_skip_temperature(
         agenthub_config: AgentHub config scoping which models are visible.
 
     Returns:
-        True only when discovery explicitly reports the model skips temperature.
-        Unknown models, unreachable discovery, and any unexpected failure return
-        False, leaving the caller's request untouched.
+        True when the model already rejected temperature in this process, or
+        discovery explicitly reports it skips temperature. Unknown models,
+        unreachable discovery, and any unexpected failure return False, leaving
+        the caller's request untouched.
     """
+    if model in _rejects_temperature.get(_cache_key(service, agenthub_config), ()):
+        return True
+
     try:
         details = await _details_for(service, model, agenthub_config)
     except Exception as e:
@@ -56,7 +84,7 @@ async def should_skip_temperature(
 async def _details_for(
     service: BaseService, model: str, agenthub_config: str | None
 ) -> dict[str, Any]:
-    key = (service._config.base_url, agenthub_config)
+    key = _cache_key(service, agenthub_config)
 
     if key not in _model_details:
         _model_details[key] = await _fetch_model_details(service, agenthub_config)
@@ -93,6 +121,70 @@ async def _fetch_model_details(
     }
 
 
+def _unescaped(body: str) -> str:
+    r"""`body` with JSON `\uXXXX` escapes undone, at any nesting depth.
+
+    The gateway sends quotes escaped (`\u0027temperature\u0027`), which the
+    pattern would otherwise never see.
+    """
+    return _UNICODE_ESCAPE.sub(lambda m: chr(int(m[1], 16)), body)
+
+
+def _cache_key(service: BaseService, agenthub_config: str | None) -> CacheKey:
+    return (service._config.base_url, agenthub_config)
+
+
+def drop_rejected_temperature(
+    error: Exception, model: str, request_body: dict[str, Any]
+) -> bool:
+    """Remove `temperature` from `request_body` if `error` says the model rejected it.
+
+    Nothing is remembered yet: call `remember_rejected_temperature` once the
+    request without it succeeds, so a 400 that only looked like a refusal can't
+    change later requests.
+
+    Args:
+        error: What sending `request_body` raised.
+        model: Model name as sent to the gateway.
+        request_body: The request that failed; changed in place.
+
+    Returns:
+        True when `temperature` was removed and the request should be sent again.
+        A request without `temperature` never qualifies, so a resend happens at
+        most once.
+    """
+    if (
+        "temperature" not in request_body
+        or not isinstance(error, EnrichedException)
+        or error.status_code != 400
+        or not _UNSUPPORTED_TEMPERATURE.search(_unescaped(error._response_body or ""))
+    ):
+        return False
+
+    logger.warning(
+        "Model %s rejected the temperature parameter; sending again without it",
+        model,
+    )
+    del request_body["temperature"]
+    return True
+
+
+def remember_rejected_temperature(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> None:
+    """Skip `temperature` for `model` from now on, for this gateway and config.
+
+    Args:
+        service: Service that sent the request; its base URL scopes what is learnt.
+        model: Model name as sent to the gateway.
+        agenthub_config: AgentHub config the request was sent with.
+    """
+    _rejects_temperature.setdefault(_cache_key(service, agenthub_config), set()).add(
+        model
+    )
+
+
 def _reset_cache() -> None:
-    """Clear the discovery cache. For tests."""
+    """Clear the discovery cache and the learnt rejections. For tests."""
     _model_details.clear()
+    _rejects_temperature.clear()

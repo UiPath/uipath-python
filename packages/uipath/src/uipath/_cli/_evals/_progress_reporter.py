@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 import uuid
 from enum import IntEnum
 from typing import Any
@@ -14,15 +15,18 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from rich.console import Console
 
+from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
 from uipath.eval.evaluators import (
     BaseEvaluator,
     BaseLegacyEvaluator,
+    LegacyCSVExactMatchEvaluator,
+    LegacyExactMatchEvaluator,
 )
 from uipath.eval.evaluators.base_evaluator import GenericBaseEvaluator
-from uipath.eval.models import EvalItemResult, ScoreType
+from uipath.eval.models import EvalItemResult, EvaluationResult, ScoreType
 from uipath.eval.models.evaluation_set import EvaluationItem
 from uipath.eval.runtime.events import (
     EvalRunCreatedEvent,
@@ -44,6 +48,9 @@ from uipath.platform.constants import (
 
 logger = logging.getLogger(__name__)
 
+# ``agent_type`` that the runtime factories of coded agents declare.
+_CODED_AGENT_TYPE = "uipath_coded"
+
 
 class EvaluationStatus(IntEnum):
     PENDING = 0
@@ -58,6 +65,7 @@ class StudioWebProgressItem(BaseModel):
     success: bool
     agent_output: dict[str, Any]
     agent_execution_time: float
+    error_message: str | None = None
 
 
 class StudioWebAgentSnapshot(BaseModel):
@@ -65,6 +73,42 @@ class StudioWebAgentSnapshot(BaseModel):
 
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+
+
+_MAX_FAILURE_MESSAGE_LENGTH = 4000
+_TRACEBACK = re.compile(
+    r"\n\n(?:  \+ Exception Group )?Traceback \(most recent call last\):"
+)
+
+
+def _clean_failure_text(text: str) -> str:
+    """Return an error's text without its traceback, secrets and half emojis."""
+    # UiPathRuntimeError appends the traceback to its text.
+    text = _TRACEBACK.split(text, maxsplit=1)[0]
+    # Longer than what is sent, so that a secret at the cut is still recognized.
+    text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
+    text = remove_secrets(text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    # Half an emoji can't be sent as JSON.
+    return text.encode("utf-8", "replace").decode()
+
+
+def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
+    """Return why the row failed, or None when it didn't."""
+    if payload.success or payload.exception_details is None:
+        return None
+    exception = payload.exception_details.exception
+    # Timeouts often have no text.
+    return _clean_failure_text(str(exception)) or type(exception).__name__
+
+
+def _reported_output(payload: EvalRunUpdatedEvent) -> dict[str, Any]:
+    """Return the row's output. The output of a failed row is its error, which needs the same cleanup."""
+    if payload.success or payload.exception_details is None:
+        return payload.agent_output
+    return {
+        key: _clean_failure_text(value) if isinstance(value, str) else value
+        for key, value in payload.agent_output.items()
+    }
 
 
 def gracefully_handle_errors(func):
@@ -355,6 +399,28 @@ class StudioWebProgressReporter:
         # Check the first evaluator type
         return not isinstance(evaluators[0], BaseLegacyEvaluator)
 
+    def _is_coded_run(self, payload: EvalSetRunCreatedEvent) -> bool:
+        """Check if the runs of this eval set are reported to the coded endpoints.
+
+        The backend creates the eval set run of a provided ``eval_set_run_id``, and
+        it stores the run by agent type. A coded agent's run is found only under the
+        coded endpoints, also when its evaluators are legacy. Otherwise the reporter
+        creates the run itself and picks the endpoint from the evaluators.
+
+        Args:
+            payload: The event for the created eval set run
+
+        Returns:
+            True for the coded endpoints, False for the legacy endpoints
+        """
+        if (
+            payload.eval_set_run_id
+            and payload.agent_type
+            and payload.agent_type.strip().lower() == _CODED_AGENT_TYPE
+        ):
+            return True
+        return self._is_coded_evaluator(payload.evaluators)
+
     def _extract_usage_from_spans(
         self, spans: list[Any]
     ) -> dict[str, int | float | None]:
@@ -485,15 +551,17 @@ class StudioWebProgressReporter:
         spans: list[Any] | None = None,
     ):
         """Update an evaluation run with results."""
-        coded_evaluators: dict[str, BaseEvaluator[Any, Any, Any]] = {}
+        coded_evaluators: dict[str, GenericBaseEvaluator[Any, Any, Any]] = {}
         legacy_evaluators: dict[str, BaseLegacyEvaluator[Any]] = {}
         evaluator_runs: list[dict[str, Any]] = []
         evaluator_scores: list[dict[str, Any]] = []
 
         for k, v in evaluators.items():
-            if isinstance(v, BaseLegacyEvaluator):
+            # The coded endpoint accepts only the coded format, also for the
+            # results of legacy evaluators.
+            if isinstance(v, BaseLegacyEvaluator) and not is_coded:
                 legacy_evaluators[k] = v
-            elif isinstance(v, BaseEvaluator):
+            elif isinstance(v, (BaseEvaluator, BaseLegacyEvaluator)):
                 coded_evaluators[k] = v
 
         # Use coded evaluator format
@@ -533,12 +601,17 @@ class StudioWebProgressReporter:
                 success=sw_progress_item.success,
                 is_coded=is_coded,
             )
+        failure = (
+            {"errorMessage": sw_progress_item.error_message}
+            if sw_progress_item.error_message
+            else {}
+        )
 
         await self._client.request_async(
             method=spec.method,
             url=spec.endpoint,
             params=spec.params,
-            json=spec.json,
+            json={**(spec.json or {}), **failure},
             headers=spec.headers,
             scoped="org" if self._is_localhost() else "tenant",
         )
@@ -575,8 +648,8 @@ class StudioWebProgressReporter:
             # Store the eval_set_id for this execution (needed for backend API calls)
             self.eval_set_ids[payload.execution_id] = payload.eval_set_id
 
-            # Detect if using coded evaluators and store for this execution
-            is_coded = self._is_coded_evaluator(payload.evaluators)
+            # Detect if using the coded endpoints and store for this execution
+            is_coded = self._is_coded_run(payload)
             self.is_coded_eval[payload.execution_id] = is_coded
 
             # Check if eval_set_run_id is provided (resume scenario)
@@ -786,8 +859,9 @@ class StudioWebProgressReporter:
                         eval_run_id=eval_run_id,
                         eval_results=payload.eval_results,
                         success=payload.success,
-                        agent_output=payload.agent_output,
+                        agent_output=_reported_output(payload),
                         agent_execution_time=payload.agent_execution_time,
+                        error_message=_failure_message(payload),
                     ),
                     self.evaluators,
                     is_coded=is_coded,
@@ -812,9 +886,12 @@ class StudioWebProgressReporter:
                     return
                 # Get the is_coded flag for this execution
                 is_coded = self.is_coded_eval.get(payload.execution_id, False)
+                evaluator_scores = payload.evaluator_scores
+                if is_coded:
+                    evaluator_scores = self._coded_averages(evaluator_scores)
                 await self.update_eval_set_run(
                     eval_set_run_id,
-                    payload.evaluator_scores,
+                    self._averages_by_id(evaluator_scores),
                     is_coded=is_coded,
                     success=payload.success,
                 )
@@ -846,18 +923,19 @@ class StudioWebProgressReporter:
 
         logger.debug("StudioWeb progress reporter subscribed to evaluation events")
 
-    def _serialize_justification(
-        self, justification: BaseModel | str | None
-    ) -> str | None:
-        """Serialize justification to JSON string for API compatibility.
+    def _serialize_justification(self, result: EvaluationResult) -> str | None:
+        """Serialize a result's justification to JSON string for API compatibility.
 
         Args:
-            justification: The justification object which could be None, a BaseModel,
-                          a string, or any other JSON-serializable object
+            result: The result. Its details could be None, a BaseModel, a string,
+                or any other JSON-serializable object
 
         Returns:
-            JSON string representation or None if justification is None
+            JSON string representation or None if there is no justification
         """
+        justification = result.details
+        if result.score_type == ScoreType.ERROR and isinstance(justification, str):
+            return _clean_failure_text(justification)
         if isinstance(justification, BaseModel):
             justification = json.dumps(justification.model_dump())
 
@@ -960,10 +1038,86 @@ class StudioWebProgressReporter:
         return properties
 
     @staticmethod
+    def _coded_score(
+        evaluator: GenericBaseEvaluator[Any, Any, Any], result: EvaluationResult
+    ) -> tuple[ScoreType, float]:
+        """Get the score type and value that the coded endpoint expects.
+
+        Coded evaluators score from 0 to 1. Legacy evaluators return a boolean or a
+        score from 0 to 100, except the exact match ones, whose line-by-line average
+        is already from 0 to 1.
+
+        Args:
+            evaluator: The evaluator that returned the result
+            result: The evaluation result
+
+        Returns:
+            The score type and the score value
+        """
+        if (
+            not isinstance(evaluator, BaseLegacyEvaluator)
+            or result.score_type == ScoreType.ERROR
+        ):
+            return result.score_type, result.score
+        if result.score_type == ScoreType.BOOLEAN or isinstance(
+            evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
+        ):
+            return ScoreType.NUMERICAL, float(result.score)
+        return ScoreType.NUMERICAL, result.score / 100.0
+
+    def _averages_by_id(self, evaluator_scores: dict[str, float]) -> dict[str, float]:
+        """Key the average scores by evaluator id, as the backend expects.
+
+        Args:
+            evaluator_scores: The average score by evaluator name
+
+        Returns:
+            The average score by evaluator id. Evaluators that share a name share
+            their average, and a name of no known evaluator stays as it is.
+        """
+        averages: dict[str, float] = {}
+        for name, score in evaluator_scores.items():
+            ids = [e.id for e in self.evaluators.values() if e.name == name]
+            averages.update(dict.fromkeys(ids or [name], score))
+        return averages
+
+    def _coded_averages(self, evaluator_scores: dict[str, float]) -> dict[str, float]:
+        """Convert the average scores of legacy evaluators to the coded scale.
+
+        Averages count a boolean as 0 or 100, so all legacy averages go from 0 to 100,
+        except those of a line-by-line exact match, which go from 0 to 1.
+
+        Args:
+            evaluator_scores: The average score by evaluator name
+
+        Returns:
+            The average scores, all from 0 to 1
+        """
+        percent_names = {
+            evaluator.name
+            for evaluator in self.evaluators.values()
+            if isinstance(evaluator, BaseLegacyEvaluator)
+            and not (
+                evaluator.line_by_line_evaluation
+                and isinstance(
+                    evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
+                )
+            )
+        }
+        return {
+            name: score / 100.0 if name in percent_names else score
+            for name, score in evaluator_scores.items()
+        }
+
+    @staticmethod
     def _build_evaluator_snapshot(
-        evaluator: BaseEvaluator[Any, Any, Any],
+        evaluator: GenericBaseEvaluator[Any, Any, Any],
     ) -> dict[str, Any]:
         """Build evaluatorSnapshot dict with prompt and model if available."""
+        if isinstance(evaluator, BaseLegacyEvaluator):
+            # Legacy evaluators keep both on the evaluator itself
+            return StudioWebProgressReporter._build_assertion_properties(evaluator)
+
         snapshot: dict[str, Any] = {}
         config = getattr(evaluator, "evaluator_config", None)
         if config is not None:
@@ -1002,7 +1156,7 @@ class StudioWebProgressReporter:
                 )
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
 
             evaluator_scores_list.append(
                 {
@@ -1041,10 +1195,10 @@ class StudioWebProgressReporter:
     def _collect_coded_results(
         self,
         eval_results: list[EvalItemResult],
-        evaluators: dict[str, BaseEvaluator[Any, Any, Any]],
+        evaluators: dict[str, GenericBaseEvaluator[Any, Any, Any]],
         spans: list[Any],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Collect results for coded evaluators.
+        """Collect results in the coded format.
 
         Returns evaluatorRuns and scores in the format expected by coded eval endpoints.
         """
@@ -1061,12 +1215,15 @@ class StudioWebProgressReporter:
                 continue
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
+            score_type, score = self._coded_score(
+                evaluators[eval_result.evaluator_id], eval_result.result
+            )
 
             evaluator_scores_list.append(
                 {
-                    "type": eval_result.result.score_type.value,
-                    "value": eval_result.result.score,
+                    "type": score_type.value,
+                    "value": score,
                     "justification": justification,
                     "evaluatorId": eval_result.evaluator_id,
                 }
@@ -1076,8 +1233,8 @@ class StudioWebProgressReporter:
                 "evaluatorId": eval_result.evaluator_id,
                 "result": {
                     "score": {
-                        "type": eval_result.result.score_type.value,
-                        "value": eval_result.result.score,
+                        "type": score_type.value,
+                        "value": score,
                     },
                     "justification": justification,
                 },

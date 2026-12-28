@@ -13,7 +13,8 @@ The `uipath.json` file is a configuration file for UiPath projects that defines 
   "runtimeOptions": { ... },
   "designOptions": { ... },
   "packOptions": { ... },
-  "functions": { ... }
+  "functions": { ... },
+  "internalAttributes": { ... }
 }
 ```
 
@@ -143,6 +144,23 @@ Defines entrypoints for pure Python scripts. Each key is a friendly name for the
 - File paths are relative to the project root
 - Function names must match the actual Python function name
 - The colon (`:`) separates the file path from the function name
+
+---
+
+### 6. `internalAttributes`
+
+Key-value attributes the project declares. `uipath pack` copies them as is to the package's `operate.json`. Every value is a string.
+
+**Example:**
+
+```json
+{
+  "internalAttributes": {
+    "key1": "value1",
+    "key2": "value2"
+  }
+}
+```
 
 ---
 
@@ -312,6 +330,13 @@ The complete JSON Schema is available in `uipath.schema.json`:
     "functions": {
       "type": "object",
       "description": "Entrypoint definitions for pure Python scripts. Each key is an entrypoint name, and each value is a path in format 'file_path:function_name'",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "internalAttributes": {
+      "type": "object",
+      "description": "Key-value attributes the project declares. Each value is a string",
       "additionalProperties": {
         "type": "string"
       }

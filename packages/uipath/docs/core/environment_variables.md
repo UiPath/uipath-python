@@ -126,7 +126,17 @@ The default value is `INFORMATION`
 ### Builtin Variables
 The runtime environment automatically includes certain variables (such as `UIPATH_FOLDER_KEY`, `UIPATH_ROBOT_KEY`), eliminating the need for manual configuration.
 
-### Access Token Renewal
-In a long-running job, the access token in `UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` can be renewed while the job runs. While that renewal runs, `UiPath()` clients configured from the environment read the variable on every request, so they send the current token. Otherwise a client keeps the token it has, and a client created with an explicit `secret=` keeps that secret.
+### Access Token
+`UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` hold the token the job started with for the whole job. `UiPath()` clients configured from the environment, the trace exporter and the CLI get the job's current token right before each send. When your own code needs a token, call `get_access_token()`, or `await get_access_token_async()`, right before the call that uses it:
 
-If your code reads these variables itself, read them when you need the token instead of keeping a copy.
+```python
+from uipath.platform.common import get_access_token
+
+token = get_access_token()
+```
+
+In a job connected to its host, each call asks the host for a token with `scopes`, one space-separated string, or with the job's default scopes, and raises `TimeoutError` when the host does not answer within 30 seconds. For 30 seconds after a failed call without `scopes`, calls without `scopes` return the host's last answer to such a call at once, or raise `RuntimeError` when it has given none. The first such call after that asks the host again, and the others keep returning that answer, or raising, until it gets an answer. Elsewhere, and on a host that does not issue tokens, it returns the token in the environment.
+
+Code that keeps a token of its own calls `get_host_access_token()`, or `await get_host_access_token_async()`. It asks the same way and returns `None` where `get_access_token()` falls back to the environment.
+
+These functions need `uipath` 2.16.9 or later.

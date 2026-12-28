@@ -33,9 +33,7 @@ def split_into_lines(
     return [line for line in lines if line.strip()]
 
 
-def wrap_line_in_structure(
-    line: str, target_output_key: str | None = None
-) -> str | dict[str, str]:
+def wrap_line_in_structure(line: Any, target_output_key: str | None = None) -> Any:
     """Wrap a line in the appropriate structure based on target_output_key.
 
     Args:
@@ -76,12 +74,12 @@ def aggregate_line_scores(line_results: list[tuple[int, Any]]) -> float:
 
 
 async def evaluate_lines(
-    actual_lines: list[str],
-    expected_lines: list[str],
+    actual_lines: list[Any],
+    expected_lines: list[Any],
     target_output_key: str,
     workload_execution: "WorkloadExecution",
     evaluate_fn: Callable[[Any, Any], Any],
-    create_line_criteria_fn: Callable[[str], Any],
+    create_line_criteria_fn: Callable[[Any], Any],
 ) -> tuple[list[Any], list[tuple[int, "EvaluationResult"]]]:
     """Evaluate each line and return details and results.
 
@@ -136,8 +134,8 @@ async def evaluate_lines(
         line_details.append(
             LineEvaluationDetail(
                 line_number=i + 1,
-                actual=actual_line,
-                expected=expected_line,
+                actual=str(actual_line),
+                expected=str(expected_line),
                 score=score_value,
                 details=line_result.details
                 if hasattr(line_result, "details")

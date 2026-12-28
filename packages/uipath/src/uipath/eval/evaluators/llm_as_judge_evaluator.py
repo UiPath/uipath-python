@@ -14,6 +14,7 @@ from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.helpers import to_json_value
+from .._helpers.renamed_keyword import accepts_old_keyword, execution_keyword
 from ..models import (
     EvaluationResult,
     LLMResponse,
@@ -25,6 +26,8 @@ from ..models.llm_judge_types import (
     LLMJudgePromptTemplates,
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
+from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
+from ._number_text import with_plain_numbers
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,
@@ -141,6 +144,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
                 category=UiPathEvaluationErrorCategory.SYSTEM,
             ) from e
 
+    @accepts_old_keyword
     @abstractmethod
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution. Must be implemented by concrete evaluator classes."""
@@ -157,10 +161,12 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         evaluation_criteria: T,
     ) -> EvaluationResult:
         """Evaluate using an LLM as a judge."""
-        evaluation_prompt = self._create_evaluation_prompt(
-            workload_execution=workload_execution,
-            evaluation_criteria=evaluation_criteria,
-        )
+        # By name, because an override may take **kwargs or another order.
+        prompt_arguments: dict[str, Any] = {
+            execution_keyword(self._create_evaluation_prompt): workload_execution,
+            "evaluation_criteria": evaluation_criteria,
+        }
+        evaluation_prompt = self._create_evaluation_prompt(**prompt_arguments)
 
         llm_response = await self._get_llm_response(evaluation_prompt)
         validated_justification = self.validate_justification(
@@ -178,6 +184,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
             details=validated_justification,
         )
 
+    @accepts_old_keyword
     def _create_evaluation_prompt(
         self,
         workload_execution: WorkloadExecution,
@@ -188,11 +195,11 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
 
         formatted_prompt = self.evaluator_config.prompt.replace(
             self.actual_output_placeholder,
-            str(self._get_actual_output(workload_execution)),
+            str(with_plain_numbers(self._get_actual_output(workload_execution))),
         )
         formatted_prompt = formatted_prompt.replace(
             self.expected_output_placeholder,
-            str(expected_output),
+            str(with_plain_numbers(expected_output)),
         )
 
         return formatted_prompt
@@ -304,6 +311,28 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
             f"📤 Full request body:\n{json.dumps(request_body_for_log, indent=2)}"
         )
 
+        for attempt in range(1, MAX_JUDGE_ATTEMPTS + 1):
+            response = await self._call_llm(request_data, model)
+            try:
+                return self._extract_tool_call_response(response, model)
+            except UiPathEvaluationError as e:
+                if attempt == MAX_JUDGE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    f"Judge answer from {model} was unusable ({e.error_info.code}), "
+                    f"asking again ({attempt} of {MAX_JUDGE_ATTEMPTS} calls used)"
+                )
+                if attempt == 1:
+                    request_data["messages"] = [
+                        *request_data["messages"],
+                        {"role": "user", "content": RETRY_INSTRUCTION},
+                    ]
+
+        raise AssertionError("unreachable")
+
+    async def _call_llm(self, request_data: dict[str, Any], model: str) -> Any:
+        """Send one judge request and return the raw response."""
+        assert self.llm_service is not None
         try:
             response = await self.llm_service(**request_data)
         except Exception as e:
@@ -356,8 +385,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         logger.info(f"✅ LLM response received successfully from {model}")
         logger.debug(f"Response: {response}")
 
-        # Extract structured output from tool call
-        return self._extract_tool_call_response(response, model)
+        return response
 
     def _extract_tool_call_response(self, response: Any, model: str) -> LLMResponse:
         """Extract the evaluation response from the tool call.
@@ -404,7 +432,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
 
             # Extract the tool call arguments
             tool_call = message.tool_calls[0]
-            arguments = tool_call.arguments
+            arguments = recover_score(tool_call.arguments)
 
             logger.debug(f"Tool call arguments: {arguments}")
 

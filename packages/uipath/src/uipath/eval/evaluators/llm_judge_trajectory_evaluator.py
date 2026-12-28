@@ -5,6 +5,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel, Field
 
 from .._helpers.evaluators_helpers import trace_to_str
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -14,6 +15,8 @@ from ..models.llm_judge_types import (
     LLMJudgePromptTemplates,
     LLMJudgeTrajectoryOutputSchema,
 )
+from ._number_text import with_plain_numbers
+from ._prompt_placeholders import fill_placeholders
 from .base_evaluator import BaseEvaluationCriteria
 from .llm_as_judge_evaluator import (
     BaseLLMJudgeEvaluatorConfig,
@@ -78,6 +81,7 @@ class BaseLLMTrajectoryEvaluator(LLMJudgeMixin[TrajectoryEvaluationCriteria, TC]
         """Evaluate using trajectory analysis."""
         return await super().evaluate(workload_execution, evaluation_criteria)
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution."""
         return trace_to_str(
@@ -91,24 +95,24 @@ class BaseLLMTrajectoryEvaluator(LLMJudgeMixin[TrajectoryEvaluationCriteria, TC]
         """Get the expected agent behavior from the evaluation criteria."""
         return evaluation_criteria.expected_agent_behavior
 
+    @accepts_old_keyword
     def _create_evaluation_prompt(
         self,
         workload_execution: WorkloadExecution,
         evaluation_criteria: TrajectoryEvaluationCriteria,
     ) -> str:
         """Create the evaluation prompt for the LLM."""
-        formatted_prompt = super()._create_evaluation_prompt(
-            workload_execution, evaluation_criteria
+        history = self._get_actual_output(workload_execution)
+        behavior = self._get_expected_output(evaluation_criteria)
+        return fill_placeholders(
+            self.evaluator_config.prompt,
+            {
+                self.actual_output_placeholder: str(with_plain_numbers(history)),
+                self.expected_output_placeholder: str(with_plain_numbers(behavior)),
+                self.user_input_placeholder: str(workload_execution.agent_input),
+                self.simulation_instructions_placeholder: workload_execution.simulation_instructions,
+            },
         )
-        formatted_prompt = formatted_prompt.replace(
-            self.user_input_placeholder,
-            str(workload_execution.agent_input),
-        )
-        formatted_prompt = formatted_prompt.replace(
-            self.simulation_instructions_placeholder,
-            workload_execution.simulation_instructions,
-        )
-        return formatted_prompt
 
 
 class LLMJudgeTrajectoryEvaluator(

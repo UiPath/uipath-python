@@ -164,6 +164,25 @@ result = await evaluator.validate_and_evaluate_criteria(
 print(f"Score: {result.score}")  # Output: 1.0
 ```
 
+### Replies With Citations
+
+The reply of a conversational agent is in `uipath__agent_response_messages`, and each part of a message can list the
+sources it cites in `citations`. When the expected reply lists no citations, they are ignored, so a reply matches on its
+text and tool calls. When the expected reply lists citations, they are compared too. With `line_by_line_evaluator`, the
+citations are always compared.
+
+To compare only the sources, name them in the target key:
+
+```python
+evaluator = ExactMatchEvaluator(
+    id="exact-match-citations",
+    config={
+        "name": "ExactMatchEvaluator",
+        "target_output_key": "uipath__agent_response_messages[0].contentParts[0].citations"
+    }
+)
+```
+
 ### Negated Mode
 
 ```python

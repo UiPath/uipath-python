@@ -19,6 +19,7 @@ from uipath.runtime import (
     UiPathRuntimeStatus,
 )
 from uipath.runtime.errors import (
+    UiPathBaseRuntimeError,
     UiPathErrorCategory,
     UiPathErrorCode,
     UiPathRuntimeError,
@@ -195,7 +196,7 @@ class UiPathFunctionsRuntime:
                 status=UiPathRuntimeStatus.SUCCESSFUL,
             )
 
-        except UiPathRuntimeError:
+        except UiPathBaseRuntimeError:
             raise
         except Exception as e:
             raise UiPathRuntimeError(
@@ -223,7 +224,7 @@ class UiPathFunctionsRuntime:
 
         try:
             result = await self.execute(input, options)
-        except UiPathRuntimeError as e:
+        except UiPathBaseRuntimeError as e:
             yield UiPathRuntimeStateEvent(
                 node_name=self.function_name,
                 phase=UiPathRuntimeStatePhase.FAULTED,

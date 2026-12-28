@@ -68,6 +68,10 @@ def _blob_headers(access: dict[str, Any]) -> dict[str, str]:
     )
 
 
+def _requires_auth(result: dict[str, Any]) -> bool:
+    return bool(result["BlobFileAccess"].get("RequiresAuth"))
+
+
 class AttachmentsService(FolderContext, BaseService):
     """Service for managing UiPath attachments.
 
@@ -719,12 +723,10 @@ class AttachmentsService(FolderContext, BaseService):
         return attachment_key
 
     def _blob_file_access_info(
-        self, key: uuid.UUID, result: dict[str, Any]
+        self, key: uuid.UUID, result: dict[str, Any], auth_headers: dict[str, str]
     ) -> BlobFileAccessInfo:
         access = result["BlobFileAccess"]
-        headers = _blob_headers(access)
-        if access.get("RequiresAuth"):
-            headers.update(self.auth_headers)
+        headers = _blob_headers(access) | auth_headers
         return BlobFileAccessInfo(
             id=key, uri=access["Uri"], name=result["Name"], headers=headers
         )
@@ -781,7 +783,8 @@ class AttachmentsService(FolderContext, BaseService):
             headers=spec.headers,
         ).json()
 
-        return self._blob_file_access_info(key, result)
+        auth = self.auth_headers if _requires_auth(result) else {}
+        return self._blob_file_access_info(key, result, auth)
 
     @traced(name="attachments_get_blob_uri", run_type="uipath", hide_output=True)
     async def get_blob_file_access_uri_async(
@@ -839,7 +842,8 @@ class AttachmentsService(FolderContext, BaseService):
             )
         ).json()
 
-        return self._blob_file_access_info(key, result)
+        auth = await self._auth_headers_async() if _requires_auth(result) else {}
+        return self._blob_file_access_info(key, result, auth)
 
     @traced(name="attachments_delete", run_type="uipath")
     def delete(

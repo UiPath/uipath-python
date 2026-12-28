@@ -20,12 +20,13 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
+from ._number_text import with_plain_numbers
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
     LegacyEvaluatorConfig,
 )
-from .legacy_llm_helpers import create_evaluation_tool, extract_tool_call_response
+from .legacy_llm_helpers import ask_judge, create_evaluation_tool
 
 logger = logging.getLogger(__name__)
 
@@ -174,11 +175,11 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
 
         formatted_prompt = self.prompt.replace(
             self.actual_output_placeholder,
-            str(actual_output),
+            str(with_plain_numbers(actual_output)),
         )
         formatted_prompt = formatted_prompt.replace(
             self.expected_output_placeholder,
-            str(expected_output),
+            str(with_plain_numbers(expected_output)),
         )
 
         return formatted_prompt
@@ -207,5 +208,4 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
         }
 
         assert self.llm, "LLM should be initialized before calling this method."
-        response = await self.llm.chat_completions(**request_data)
-        return extract_tool_call_response(response, model)
+        return await ask_judge(self.llm, request_data)

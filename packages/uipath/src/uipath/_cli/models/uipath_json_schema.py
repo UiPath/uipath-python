@@ -110,6 +110,12 @@ class UiPathJsonConfig(BaseModelWithDefaultConfig):
         "Each key is an entrypoint name, and each value is a path in format 'file_path:agent_name'",
     )
 
+    internal_attributes: dict[str, str] | None = Field(
+        default=None,
+        alias="internalAttributes",
+        description="Key-value attributes the project declares. Each value is a string",
+    )
+
     def to_json_string(self, indent: int = 2) -> str:
         """Export to JSON string with proper formatting."""
         return self.model_dump_json(

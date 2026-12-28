@@ -4,6 +4,7 @@ from uipath.eval.models import BooleanEvaluationResult, EvaluationResult
 
 from .._helpers.output_path import resolve_output_path
 from ..models.models import WorkloadExecution
+from ._conversation_messages import drop_unexpected_citations
 from .base_legacy_evaluator import LegacyEvaluationCriteria, LegacyEvaluatorConfig
 from .legacy_deterministic_evaluator_base import BaseLegacyDeterministicEvaluator
 
@@ -41,8 +42,11 @@ class LegacyExactMatchEvaluator(
         Returns:
             EvaluationResult: Boolean result indicating exact match (True/False)
         """
-        actual_output = workload_execution.workload_output
-        expected_output = evaluation_criteria.expected_output
+        actual_output, expected_output = drop_unexpected_citations(
+            workload_execution.workload_output,
+            evaluation_criteria.expected_output,
+            self.target_output_key,
+        )
 
         if self.target_output_key and self.target_output_key != "*":
             if isinstance(actual_output, dict) and isinstance(expected_output, dict):
