@@ -1,6 +1,7 @@
 """Legacy Faithfulness evaluator for assessing whether workload output claims are grounded in context."""
 
 import json
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from pydantic import Field
@@ -12,6 +13,7 @@ from .._execution_context import eval_set_run_id_context
 from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
+from ._retrievals import distinct_retrievals
 from .attachment_utils import (
     download_attachment_as_string,
     extract_attachment_id,
@@ -28,7 +30,27 @@ from .legacy_evaluator_utils import (
 )
 
 # "toolCall" is what uipath-langchain sets on A2A and conversational agent tools.
-_EVIDENCE_KINDS = ("RETRIEVER", "TOOL", "TOOL_CALL", "toolCall")
+_TOOL_KINDS = ("TOOL", "TOOL_CALL", "toolCall")
+
+
+def _evidence_output(attributes: Mapping[str, Any]) -> tuple[str, Any]:
+    """The label and output of a tool span; LLM and AGENT spans hold the judged answer."""
+    kind = attributes.get("openinference.span.kind")
+    if kind == "RETRIEVER" or kind in _TOOL_KINDS:
+        output = attributes.get("output.value")
+    elif attributes.get("type") == "toolCall":
+        # Null for a search, whose documents are on the retrieval span.
+        kind, output = "toolCall", attributes.get("result")
+        if output is None:
+            output = attributes.get("output")
+    else:
+        return "", None
+    try:
+        output = json.loads(output) if isinstance(output, str) else output
+    except ValueError:
+        pass
+    # A structured retriever output is read as documents, not as one block.
+    return kind, None if kind == "RETRIEVER" and isinstance(output, dict) else output
 
 
 def _is_blank(value: Any) -> bool:
@@ -198,56 +220,19 @@ class LegacyFaithfulnessEvaluator(
     def _extract_context_sources(
         self, workload_trace: list[Any]
     ) -> list[dict[str, str]]:
-        """Extract context sources from workload execution trace.
-
-        Looks for tool call outputs and context grounding spans that provide context.
-
-        Returns:
-            List of context source dicts with 'content' and 'source' keys
-        """
-        context_sources = []
-
-        for span in workload_trace:
-            if not hasattr(span, "attributes") or span.attributes is None:
-                continue
-
-            attrs = span.attributes
-
-            # LLM and AGENT spans hold the answer being judged, so they are not evidence.
-            tool_name = attrs.get("openinference.span.kind")
-            if tool_name not in _EVIDENCE_KINDS:
-                continue
-
-            output_value = attrs.get("output.value")
-            if not output_value:
-                continue
-
-            try:
-                output_data = (
-                    json.loads(output_value)
-                    if isinstance(output_value, str)
-                    else output_value
-                )
-            except ValueError:
-                output_data = output_value
-
-            # For RETRIEVER spans, extract individual documents
-            if tool_name == "RETRIEVER" and isinstance(output_data, dict):
-                for doc in output_data.get("documents") or []:
-                    context_sources.append(
-                        {
-                            "content": self._serialize_content(doc),
-                            "source": "Context Grounding",
-                        }
-                    )
-            else:
+        """Extract the retrieved documents and tool results the answer can rely on."""
+        spans = [getattr(span, "attributes", None) or {} for span in workload_trace]
+        context_sources = [
+            {"content": self._serialize_content(chunk), "source": "Context Grounding"}
+            for _, chunks in distinct_retrievals(spans)
+            for chunk in chunks
+        ]
+        for attrs in spans:
+            source, output = _evidence_output(attrs)
+            if output not in (None, ""):
                 context_sources.append(
-                    {
-                        "content": self._serialize_content(output_data),
-                        "source": tool_name,
-                    }
+                    {"content": self._serialize_content(output), "source": source}
                 )
-
         return context_sources
 
     def _serialize_content(self, content: Any) -> str:

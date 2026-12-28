@@ -1,7 +1,5 @@
 """Legacy Context Precision evaluator for assessing the relevance of context chunks to queries."""
 
-import ast
-import json
 from typing import Any, Optional
 
 from pydantic import Field
@@ -12,6 +10,7 @@ from uipath.platform.chat import UiPathLlmChatService
 from .._execution_context import eval_set_run_id_context
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
+from ._retrievals import distinct_retrievals
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -201,67 +200,16 @@ class LegacyContextPrecisionEvaluator(
             details=justification,
         )
 
-    def _parse_span_value(self, value_str: str) -> Any:
-        """Parse span value that could be JSON or Python literal syntax.
-
-        Args:
-            value_str: String that could be JSON or Python literal (dict/list)
-
-        Returns:
-            Parsed Python object (dict, list, etc.)
-
-        Raises:
-            ValueError: If string cannot be parsed as JSON or literal
-        """
-        try:
-            # Try JSON first (most common)
-            return json.loads(value_str)
-        except json.JSONDecodeError:
-            try:
-                # Fall back to Python literal_eval for Python syntax
-                return ast.literal_eval(value_str)
-            except (ValueError, SyntaxError) as e:
-                raise ValueError(f"Cannot parse value: {value_str}") from e
-
     def _extract_context_groundings(
         self, workload_trace: list[Any]
     ) -> list[dict[str, Any]]:
-        """Extract context groundings from workload execution trace.
-
-        Looks for spans with input.value and output.value attributes that represent
-        context grounding tool calls.
-        """
-        context_groundings = []
-
-        for span in workload_trace:
-            if not hasattr(span, "attributes") or span.attributes is None:
-                continue
-
-            attrs = span.attributes
-
-            if attrs.get("openinference.span.kind", None) != "RETRIEVER":
-                # NOTE: all tool calls can be extracted using this approach
-                continue
-
-            # Look for spans with input.value and output.value (context grounding calls)
-            query = attrs.get("input.value")
-            try:
-                chunks = self._normalize_chunks(
-                    json.loads(attrs.get("output.value")).get("documents")
-                )
-
-                if chunks:
-                    context_groundings.append(
-                        {
-                            "query": str(query),
-                            "chunks": chunks,
-                        }
-                    )
-            except (ValueError, KeyError, TypeError):
-                # Skip spans that don't have the expected structure
-                continue
-
-        return context_groundings
+        """Extract the query and chunks of each retrieval in the trace."""
+        return [
+            {"query": query, "chunks": self._normalize_chunks(chunks)}
+            for query, chunks in distinct_retrievals(
+                getattr(span, "attributes", None) or {} for span in workload_trace
+            )
+        ]
 
     def _normalize_chunks(self, results: Any) -> list[str]:
         """Normalize various chunk representations to a list of strings."""
