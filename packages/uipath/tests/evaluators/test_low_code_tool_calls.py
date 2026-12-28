@@ -209,6 +209,16 @@ async def test_call_with_only_the_uipath_span_matches_by_id_or_name(key: str) ->
         assert await _score(evaluator, criteria, spans) == 1.0
 
 
+@pytest.mark.parametrize(("key", "score"), [("id1", 1.0), ("GetPrice", 0.0)])
+async def test_a_span_uipath_did_not_write_matches_by_id_only(
+    key: str, score: float
+) -> None:
+    attributes = {"tool.name": "GetPrice", "tool.id": "id1"}
+    spans = [ReadableSpan(name="GetPrice", attributes=attributes)]
+    criteria = {"toolCallsCount": {key: ("==", 1)}}
+    assert await _score(ToolCallCountEvaluator, criteria, spans) == score
+
+
 @pytest.mark.parametrize("result", ["ok", "3", '{"content": "q"}', '{"data": {}}'])
 @pytest.mark.parametrize("traced_by", ["both spans", "uipath", "framework"])
 async def test_output_is_the_result_of_the_tool(result: str, traced_by: str) -> None:
