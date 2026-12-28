@@ -11,6 +11,7 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .renamed_keyword import accepts_old_keyword
 
 TOOL_NAME_ATTR = "tool.name"
 # Set on the attributes of a call that a UiPath span reports with an id, never on a span.
@@ -712,6 +713,7 @@ def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
         return str(workload_output)
 
 
+@accepts_old_keyword
 def trace_to_str(
     workload_trace: Sequence[ReadableSpan],
     workload_output: dict[str, Any] | str | None = None,
