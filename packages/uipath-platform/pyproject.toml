@@ -1,6 +1,6 @@
 [project]
 name = "uipath-platform"
-version = "0.3.53"
+version = "0.3.54"
 description = "HTTP client library for programmatic access to UiPath Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -14,6 +14,7 @@ dependencies = [
   "pydantic-function-models>=0.1.11",
   "sqlparse>=0.6.1, <0.7.0",
   "pyyaml>=6.0.5",
+  "opentelemetry-instrumentation>=0.60b0, <1.0.0",
 ]
 classifiers = [
   "Intended Audience :: Developers",

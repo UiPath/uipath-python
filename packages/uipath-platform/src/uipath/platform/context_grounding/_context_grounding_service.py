@@ -15,7 +15,7 @@ from ..common._bindings import resource_override
 from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
-from ..common._http_config import get_httpx_client_kwargs
+from ..common._http_config import get_httpx_client_kwargs, hide_request_url
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
 from ..errors import (
@@ -1287,7 +1287,10 @@ class ContextGroundingService(FolderContext, BaseService):
                 )
                 file_content = download_response.content
             else:
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                with (
+                    hide_request_url(),
+                    httpx.Client(**get_httpx_client_kwargs()) as client,
+                ):
                     file_content = client.get(uri_response.uri).content
             file.write(file_content)
 
@@ -1347,9 +1350,10 @@ class ContextGroundingService(FolderContext, BaseService):
             )
             file_content = download_response.content
         else:
-            async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                download_response = await client.get(uri_response.uri)
-                file_content = download_response.content
+            with hide_request_url():
+                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                    download_response = await client.get(uri_response.uri)
+                    file_content = download_response.content
 
         Path(destination_path).parent.mkdir(parents=True, exist_ok=True)
 

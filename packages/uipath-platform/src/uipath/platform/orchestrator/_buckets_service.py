@@ -8,7 +8,6 @@ from typing import Any, BinaryIO, Dict, NamedTuple, Optional, Union
 
 import httpx
 from anyio import to_thread
-from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from tenacity import stop_after_attempt
 from uipath.core.tracing import traced
 
@@ -17,7 +16,7 @@ from ..common._bindings import resource_override
 from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
-from ..common._http_config import get_httpx_client_kwargs
+from ..common._http_config import get_httpx_client_kwargs, hide_request_url
 from ..common._models import Endpoint, RequestSpec
 from ..common.paging import PagedResult
 from ..common.validation import validate_pagination_params
@@ -452,7 +451,7 @@ class BucketsService(FolderContext, BaseService):
             bucket.id, blob_file_path, folder_key, folder_path
         )
 
-        with open(destination_path, "wb") as file:
+        with hide_request_url():
             if access.requires_auth:
                 file_content = self.request(
                     "GET", access.uri, headers=access.headers
@@ -461,7 +460,7 @@ class BucketsService(FolderContext, BaseService):
                 file_content = self.custom_client.get(
                     access.uri, headers=access.headers
                 ).content
-            file.write(file_content)
+        Path(destination_path).write_bytes(file_content)
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_download", run_type="uipath")
@@ -496,14 +495,17 @@ class BucketsService(FolderContext, BaseService):
             bucket.id, blob_file_path, folder_key, folder_path
         )
 
-        if access.requires_auth:
-            file_content = (
-                await self.request_async("GET", access.uri, headers=access.headers)
-            ).content
-        else:
-            file_content = (
-                await self.custom_client_async.get(access.uri, headers=access.headers)
-            ).content
+        with hide_request_url():
+            if access.requires_auth:
+                file_content = (
+                    await self.request_async("GET", access.uri, headers=access.headers)
+                ).content
+            else:
+                file_content = (
+                    await self.custom_client_async.get(
+                        access.uri, headers=access.headers
+                    )
+                ).content
 
         await asyncio.to_thread(Path(destination_path).write_bytes, file_content)
 
@@ -661,22 +663,24 @@ class BucketsService(FolderContext, BaseService):
             if isinstance(content, str):
                 content = content.encode("utf-8")
 
-            if result["RequiresAuth"]:
-                self.request("PUT", write_uri, headers=headers, content=content)
-            else:
-                self.custom_client.put(write_uri, headers=headers, content=content)
+            with hide_request_url():
+                if result["RequiresAuth"]:
+                    self.request("PUT", write_uri, headers=headers, content=content)
+                else:
+                    self.custom_client.put(write_uri, headers=headers, content=content)
 
         if source_path is not None:
             with open(source_path, "rb") as file:
                 file_content = file.read()
-                if result["RequiresAuth"]:
-                    self.request(
-                        "PUT", write_uri, headers=headers, content=file_content
-                    )
-                else:
-                    self.custom_client.put(
-                        write_uri, headers=headers, content=file_content
-                    )
+                with hide_request_url():
+                    if result["RequiresAuth"]:
+                        self.request(
+                            "PUT", write_uri, headers=headers, content=file_content
+                        )
+                    else:
+                        self.custom_client.put(
+                            write_uri, headers=headers, content=file_content
+                        )
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_upload", run_type="uipath")
@@ -755,25 +759,27 @@ class BucketsService(FolderContext, BaseService):
             if isinstance(content, str):
                 content = content.encode("utf-8")
 
-            if result["RequiresAuth"]:
-                await self.request_async(
-                    "PUT", write_uri, headers=headers, content=content
-                )
-            else:
-                await self.custom_client_async.put(
-                    write_uri, headers=headers, content=content
-                )
+            with hide_request_url():
+                if result["RequiresAuth"]:
+                    await self.request_async(
+                        "PUT", write_uri, headers=headers, content=content
+                    )
+                else:
+                    await self.custom_client_async.put(
+                        write_uri, headers=headers, content=content
+                    )
 
         if source_path is not None:
             file_content = await asyncio.to_thread(Path(source_path).read_bytes)
-            if result["RequiresAuth"]:
-                await self.request_async(
-                    "PUT", write_uri, headers=headers, content=file_content
-                )
-            else:
-                await self.custom_client_async.put(
-                    write_uri, headers=headers, content=file_content
-                )
+            with hide_request_url():
+                if result["RequiresAuth"]:
+                    await self.request_async(
+                        "PUT", write_uri, headers=headers, content=file_content
+                    )
+                else:
+                    await self.custom_client_async.put(
+                        write_uri, headers=headers, content=file_content
+                    )
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_retrieve", run_type="uipath")
@@ -1795,8 +1801,9 @@ class BucketsService(FolderContext, BaseService):
             self._add_authorization(headers)
         client = self._client if access.requires_auth else self.custom_client
         # The read URL's query string is its signature: keep the download out
-        # of the spans of HTTP client instrumentation, which record its URL.
-        with suppress_http_instrumentation():
+        # of HTTP client instrumentation spans and the httpx log, which record
+        # its URL.
+        with hide_request_url():
             response = client.send(
                 client.build_request("GET", access.uri, headers=headers), stream=True
             )

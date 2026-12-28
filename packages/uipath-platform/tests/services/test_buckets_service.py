@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import traceback
 from pathlib import Path
@@ -207,7 +208,103 @@ class TestBucketsService:
             with open(destination_path, "rb") as f:
                 assert f.read() == b"test content"
 
+        @pytest.mark.parametrize("mode", ["sync", "async"])
+        async def test_the_signature_stays_out_of_the_httpx_log(
+            self,
+            httpx_mock: HTTPXMock,
+            service: BucketsService,
+            base_url: str,
+            org: str,
+            tenant: str,
+            tmp_path: Path,
+            caplog: pytest.LogCaptureFixture,
+            mode: str,
+        ):
+            """httpx logs every request URL at INFO, query string included."""
+            signed_url = "https://test-storage.com/test-file.txt?X-Amz-Signature=SECRET"
+            httpx_mock.add_response(
+                url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets/UiPath.Server.Configuration.OData.GetByKey(identifier='bucket-key')",
+                json={
+                    "value": [
+                        {"Id": 123, "Name": "test-bucket", "Identifier": "bucket-key"}
+                    ]
+                },
+            )
+            httpx_mock.add_response(
+                url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets(123)/UiPath.Server.Configuration.OData.GetReadUri?path=test-file.txt",
+                json={
+                    "Uri": signed_url,
+                    "Headers": {"Keys": [], "Values": []},
+                    "RequiresAuth": False,
+                },
+            )
+            httpx_mock.add_response(url=signed_url, content=b"test content")
+            destination_path = str(tmp_path / "downloaded.txt")
+
+            with caplog.at_level(logging.INFO, logger="httpx"):
+                if mode == "async":
+                    await service.download_async(
+                        key="bucket-key",
+                        blob_file_path="test-file.txt",
+                        destination_path=destination_path,
+                    )
+                else:
+                    service.download(
+                        key="bucket-key",
+                        blob_file_path="test-file.txt",
+                        destination_path=destination_path,
+                    )
+
+            lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+            assert any(
+                "GET https://test-storage.com/test-file.txt " in line for line in lines
+            )
+            assert "SECRET" not in "\n".join(lines)
+
     class TestUpload:
+        def test_the_signature_stays_out_of_the_httpx_log(
+            self,
+            httpx_mock: HTTPXMock,
+            service: BucketsService,
+            base_url: str,
+            org: str,
+            tenant: str,
+            caplog: pytest.LogCaptureFixture,
+        ):
+            """httpx logs every request URL at INFO, query string included."""
+            signed_url = "https://test-storage.com/test-file.txt?X-Amz-Signature=SECRET"
+            httpx_mock.add_response(
+                url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets/UiPath.Server.Configuration.OData.GetByKey(identifier='bucket-key')",
+                json={
+                    "value": [
+                        {"Id": 123, "Name": "test-bucket", "Identifier": "bucket-key"}
+                    ]
+                },
+            )
+            httpx_mock.add_response(
+                url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets(123)/UiPath.Server.Configuration.OData.GetWriteUri?path=test-file.txt&contentType=text/plain",
+                json={
+                    "Uri": signed_url,
+                    "Headers": {"Keys": [], "Values": []},
+                    "RequiresAuth": False,
+                },
+            )
+            httpx_mock.add_response(url=signed_url, method="PUT")
+
+            with caplog.at_level(logging.INFO, logger="httpx"):
+                service.upload(
+                    key="bucket-key",
+                    blob_file_path="test-file.txt",
+                    content_type="text/plain",
+                    content=b"test content",
+                )
+
+            lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+            assert any(
+                "PUT https://test-storage.com/test-file.txt " in line for line in lines
+            )
+            assert "SECRET" not in "\n".join(lines)
+
         def test_upload_from_path(
             self,
             httpx_mock: HTTPXMock,
@@ -2513,6 +2610,26 @@ class TestOpen:
         # The other requests are traced: the instrumentation is on.
         assert any("GetReadUri" in span for span in spans)
         assert not any("SECRET" in span for span in spans)
+
+    def test_the_signature_stays_out_of_the_httpx_log(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        orchestrator,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """httpx logs every request URL at INFO, query string included."""
+        signed_url = f"{self.BLOB_URL}?X-Amz-Credential=KEY&X-Amz-Signature=SECRET"
+        orchestrator(uri=signed_url)
+        httpx_mock.add_response(url=signed_url, content=self.CONTENT)
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            with self.open(service) as file:
+                assert file.read() == self.CONTENT
+
+        lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+        assert any(f"GET {self.BLOB_URL} " in line for line in lines)
+        assert "SECRET" not in "\n".join(lines)
 
     def test_the_read_url_lookup_is_not_retried_by_the_reader(
         self,

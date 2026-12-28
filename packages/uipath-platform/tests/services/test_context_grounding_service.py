@@ -1,4 +1,5 @@
 import json
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -3023,6 +3024,48 @@ class TestContextGroundingService:
             sent_requests[1].headers[HEADER_USER_AGENT]
             == f"UiPath.Python.Sdk/UiPath.Python.Sdk.Activities.ContextGroundingService.download_batch_transform_result/{version}"
         )
+
+    def test_the_signature_stays_out_of_the_httpx_log(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ContextGroundingService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        tmp_path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """httpx logs every request URL at INFO, query string included."""
+        signed_url = "https://storage.example.com/result.csv?sig=SECRET"
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/ecs_/v2/batchRag/test-batch-id",
+            json={
+                "id": "test-batch-id",
+                "name": "test-batch-transform",
+                "lastBatchRagStatus": "Successful",
+                "prompt": "Summarize documents",
+                "targetFileGlobPattern": "**",
+                "useWebSearchGrounding": False,
+                "outputColumns": [],
+                "createdDate": "2024-01-15T10:30:00Z",
+            },
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/ecs_/v2/batchRag/test-batch-id/GetReadUri",
+            json={"uri": signed_url, "isEncrypted": False},
+        )
+        httpx_mock.add_response(url=signed_url, content=b"col1,col2")
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            service.download_batch_transform_result(
+                id="test-batch-id", destination_path=str(tmp_path / "result.csv")
+            )
+
+        lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+        assert any(
+            "GET https://storage.example.com/result.csv " in line for line in lines
+        )
+        assert "SECRET" not in "\n".join(lines)
 
     @pytest.mark.anyio
     async def test_download_batch_transform_result_async(
