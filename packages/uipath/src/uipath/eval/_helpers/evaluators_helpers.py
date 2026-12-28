@@ -14,7 +14,7 @@ from ..models import (
 from .renamed_keyword import accepts_old_keyword
 from .search_results import (
     describe_search,
-    limit_per_search,
+    limit_per_document,
     recorded_result,
     result_as_json,
     search_of,
@@ -755,7 +755,7 @@ def trace_to_str(
     seen_tool_calls = set()
 
     searches = searches_by_tool_span(workload_trace)
-    search_limit = limit_per_search(searches.values())
+    document_limit = limit_per_document(searches.values())
     pairs = _pair_with_framework_spans(workload_trace)
     uipath_span_of = {id(other): span for span, other in pairs}
     reported_by_framework = {id(span) for span, _ in pairs}
@@ -801,7 +801,7 @@ def trace_to_str(
             )
             search = search_of(uipath_span_of.get(id(span), span), searches)
             if search and (not own_result or recorded_result(search) is not None):
-                tool_result = describe_search(search, search_limit)
+                tool_result = describe_search(search, document_limit)
             else:
                 tool_result = str(own_result).strip()
 

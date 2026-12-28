@@ -113,25 +113,29 @@ def test_an_answer_stored_after_a_pause_is_shown() -> None:
     assert '{"text": "The total is 120 USD."}' in history
 
 
-def test_a_long_result_says_that_it_was_cut() -> None:
-    long = {"documents": [{"metadata": {}, "page_content": "x" * MAX_RESULT_CHARS}]}
-    history = trace_to_str(_search(output=long))
+def _found(*texts: str) -> dict[str, Any]:
+    return {"documents": [{"metadata": {}, "page_content": text} for text in texts]}
 
-    total = MAX_RESULT_CHARS + len('{"page_content": ""}')
-    note = f"only the first {MAX_RESULT_CHARS} of {total} characters are shown"
-    assert note in history.split("</search_result>")[1]
-    assert history.count("x" * 100) <= MAX_RESULT_CHARS // 100
-    assert "Cut here" not in trace_to_str(_search(output=INVOICE))
+
+def test_each_long_document_keeps_its_start_and_says_that_it_was_cut() -> None:
+    long = [name + "x" * MAX_RESULT_CHARS for name in ("first ", "second ")]
+    history = trace_to_str(_search(output=_found(long[0], "short", long[1])))
+
+    first, short, second = (
+        history.split("<search_result>\n")[1].split("</search_result>")[0]
+    ).split('{"page_content": "')[1:]
+    assert first.startswith("first ") and "(Cut here: only the first " in first
+    assert second.startswith("second ") and "(Cut here: only the first " in second
+    assert short == 'short"}\n'
 
 
 def test_all_searches_of_a_run_share_the_limit() -> None:
-    def found(text: str) -> dict[str, Any]:
-        return {"documents": [{"metadata": {}, "page_content": text}]}
-
     long = [
         span
         for call in range(10)
-        for span in _search(100 + 10 * call, call, output=found("x" * MAX_RESULT_CHARS))
+        for span in _search(
+            100 + 10 * call, call, output=_found("x" * MAX_RESULT_CHARS)
+        )
     ]
     history = trace_to_str([*long, *_search(10, 20, output=INVOICE)])
 
