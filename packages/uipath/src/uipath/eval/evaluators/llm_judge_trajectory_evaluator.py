@@ -3,6 +3,7 @@
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
+from uipath_evals.scoring.number_text import with_plain_numbers
 
 from .._helpers.evaluators_helpers import trace_to_str
 from .._helpers.renamed_keyword import accepts_old_keyword
@@ -15,7 +16,6 @@ from ..models.llm_judge_types import (
     LLMJudgePromptTemplates,
     LLMJudgeTrajectoryOutputSchema,
 )
-from ._number_text import with_plain_numbers
 from ._prompt_placeholders import fill_placeholders
 from .base_evaluator import BaseEvaluationCriteria
 from .llm_as_judge_evaluator import (

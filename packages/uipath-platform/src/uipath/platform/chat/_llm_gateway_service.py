@@ -37,6 +37,7 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._models import Endpoint
 from ..common.retry import is_retryable_response, is_retryable_unless_read_timeout
 from ..errors import EnrichedException
+from ._forced_tool_choice import with_tool_choice_fallback
 from ._model_capabilities import (
     drop_rejected_temperature,
     remember_rejected_temperature,
@@ -490,6 +491,7 @@ class UiPathLlmChatService(BaseService):
         )
 
     @traced(name="LLM call", run_type="uipath")
+    @with_tool_choice_fallback
     async def chat_completions(
         self,
         messages: list[dict[str, str]] | list[tuple[str, str]],
@@ -543,7 +545,8 @@ class UiPathLlmChatService(BaseService):
                 JSON schemas in its parameters. Defaults to None.
             tool_choice (Optional[ToolChoice], optional): Controls which tools the model can call.
                 Can be "auto" (model decides), "none" (no tools), or a specific tool choice.
-                Defaults to None.
+                A model that rejects a forced choice is told to call the tool instead, and
+                ToolCallMissingError is raised when it still does not. Defaults to None.
             response_format (Optional[Union[Dict[str, Any], type[BaseModel]]], optional):
                 An object specifying the format that the model must output. Can be either:
                 - A dictionary with response format configuration (traditional format)

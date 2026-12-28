@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field, model_validator
+from uipath_evals.scoring.number_text import with_plain_numbers
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
@@ -27,7 +28,6 @@ from ..models.llm_judge_types import (
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
-from ._number_text import with_plain_numbers
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,

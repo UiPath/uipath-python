@@ -5,6 +5,7 @@ from typing import Any, Optional
 
 from opentelemetry.sdk.trace import ReadableSpan
 from pydantic import Field, field_validator
+from uipath_evals.scoring.number_text import with_plain_numbers
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
@@ -21,7 +22,6 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
-from ._number_text import with_plain_numbers
 from ._prompt_placeholders import as_prompt_json, fill_placeholders
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
