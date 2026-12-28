@@ -36,6 +36,14 @@ matched, total = compare_tokens(
 A new evaluator needs only this package:
 
 ```python
+import asyncio
+
+from uipath_evals.evaluators.base import BaseEvaluator
+from uipath_evals.evaluators.models import BaseEvaluationCriteria, BaseEvaluatorConfig
+from uipath_evals.execution import WorkloadExecution
+from uipath_evals.results import BooleanEvaluationResult
+
+
 class LengthCriteria(BaseEvaluationCriteria):
     longest: int
 
@@ -52,6 +60,16 @@ class LengthEvaluator(BaseEvaluator[LengthCriteria, LengthConfig, str]):
     async def evaluate(self, workload_execution, evaluation_criteria):
         length = len(str(workload_execution.workload_output))
         return BooleanEvaluationResult(score=length <= evaluation_criteria.longest)
+
+
+evaluator = LengthEvaluator.model_validate({"id": "1", "evaluatorConfig": {}})
+execution = WorkloadExecution(
+    agent_input={}, workload_output="Hello", workload_trace=[]
+)
+result = asyncio.run(
+    evaluator.validate_and_evaluate_criteria(execution, {"longest": 10})
+)
+assert result.score is True
 ```
 
 A trace is a list of spans. OpenTelemetry spans work as they are, and so does any object with the same fields.
