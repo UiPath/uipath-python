@@ -91,9 +91,9 @@ _REDACTED = "[redacted]"
 _BEARER = re.compile(r"\b(Bearer\s+)[\w\-.~+/]{20,}=*", re.IGNORECASE)
 # A quoted value without its closing quote, or a whole list. In JSON inside a string the quotes have backslashes, and those of a quote
 # within the value have more.
-_VALUE = r"""(?P<quote>b?(?P<escaped>\\+["']))(?:(?!(?<!\\)(?P=escaped))[^\r\n])*
+_VALUE = r"""(?P<quote>b?(?P<escaped>\\{1,16}["']))(?:(?!(?<!\\)(?P=escaped))[^\r\n])*
     |(?P<double>b?")(?:[^"\\\r\n]|\\.)*|(?P<single>b?')(?:[^'\\\r\n]|\\.)*
-    |[\[(](?:\\+["']|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\])\r\n])*[\])]?"""
+    |[\[(](?:(?P<item>\\{1,16}["'])(?:(?!(?<!\\)(?P=item))[^\r\n])*(?P=item)|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\])\r\n])*[\])]?[^\s"'&;,}\\]*"""
 # Schemes differ in how many words and parameters they have, so the whole value goes: to its closing quote, or to
 # the end of the line.
 _AUTHORIZATION = re.compile(
@@ -108,8 +108,8 @@ _ASSIGNMENT = re.compile(
     (?:password|passwd|pwd|secret|token|signature
     |(?:api|access|account|private|secret|subscription)[_-]?key)
     \\*["']?\s*[:=]\s*)
-    (?:{_VALUE}
-    |[^;"'\r\n]{{1,128}}(?=;)
+    (?:[^;"'\r\n]{{1,128}}(?=;)
+    |{_VALUE}
     |(?:[^\s"'&;,}}\\]|\\(?!["'])|[&,}}](?![,;}}"']|\s|$|[\w-]+=))+)""",
     re.IGNORECASE | re.VERBOSE,
 )
