@@ -1,17 +1,26 @@
 import subprocess
 import sys
 
+import pytest
+
 SCRIPT = """
 import importlib, pkgutil, sys
 
-for name in ("uipath", "pydantic", "opentelemetry"):
+package, *blocked = sys.argv[1:]
+for name in blocked:
     sys.modules[name] = None
-import uipath_evals.scoring as scoring
-
-for module in pkgutil.iter_modules(scoring.__path__):
-    importlib.import_module(f"uipath_evals.scoring.{module.name}")
+root = importlib.import_module(package)
+for module in pkgutil.walk_packages(root.__path__, f"{package}."):
+    importlib.import_module(module.name)
 """
 
 
-def test_scoring_imports_without_the_sdk_or_pydantic() -> None:
-    subprocess.run([sys.executable, "-c", SCRIPT], check=True)
+@pytest.mark.parametrize(
+    ("package", "blocked"),
+    [
+        ("uipath_evals", ["uipath", "opentelemetry"]),
+        ("uipath_evals.scoring", ["uipath", "opentelemetry", "pydantic"]),
+    ],
+)
+def test_imports_without(package: str, blocked: list[str]) -> None:
+    subprocess.run([sys.executable, "-c", SCRIPT, package, *blocked], check=True)

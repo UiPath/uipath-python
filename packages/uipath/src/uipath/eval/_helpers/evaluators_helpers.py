@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from opentelemetry.sdk.trace import ReadableSpan
+from uipath_evals.execution import Span
 from uipath_evals.scoring.tool_match import calls_match as _calls_match
 from uipath_evals.scoring.tool_match import count_tool_calls_by_name_and_id
 from uipath_evals.scoring.tool_match import match_key as _match_key
@@ -42,7 +42,7 @@ TOOL_NAME_ATTR = "tool.name"
 _NAMED_BY_ID_OR_NAME = "uipath.eval.named_by_id_or_name"
 
 
-def _unsynthesized_tool_attrs(span: ReadableSpan) -> Mapping[str, Any] | None:
+def _unsynthesized_tool_attrs(span: Span) -> Mapping[str, Any] | None:
     """Return span.attributes if this is a real tool invocation, else None."""
     attrs = span.attributes
     if (
@@ -54,7 +54,7 @@ def _unsynthesized_tool_attrs(span: ReadableSpan) -> Mapping[str, Any] | None:
     return attrs
 
 
-def _same_arguments(uipath_span: ReadableSpan, framework_span: ReadableSpan) -> bool:
+def _same_arguments(uipath_span: Span, framework_span: Span) -> bool:
     """Whether both spans of a pair hold the same tool arguments."""
     args = _parse_tool_args((uipath_span.attributes or {}).get("input"))
     raw = (framework_span.attributes or {}).get("input.value")
@@ -63,8 +63,8 @@ def _same_arguments(uipath_span: ReadableSpan, framework_span: ReadableSpan) -> 
 
 
 def _pair_with_framework_spans(
-    spans: Sequence[ReadableSpan],
-) -> list[tuple[ReadableSpan, ReadableSpan]]:
+    spans: Sequence[Span],
+) -> list[tuple[Span, Span]]:
     """Pair each UiPath tool span with the framework span of the same call.
 
     Low-code agents trace each tool call twice: in a UiPath span, and in the
@@ -98,7 +98,7 @@ def _pair_with_framework_spans(
 
 
 def _tool_call_attributes(
-    spans: Sequence[ReadableSpan],
+    spans: Sequence[Span],
 ) -> list[Mapping[str, Any]]:
     """Return the attributes of each tool call, one entry per call.
 
@@ -171,11 +171,11 @@ def _build_tool_call(attrs: Mapping[str, Any], include_args: bool) -> ToolCall:
     return call
 
 
-def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
+def extract_tool_calls_names(spans: Sequence[Span]) -> list[str]:
     """Extract the tool call names from execution spans IN ORDER.
 
     Args:
-        spans: List of ReadableSpan objects from workload execution.
+        spans: The spans from workload execution.
 
     Returns:
         List of tool names in the order they were called.
@@ -184,13 +184,13 @@ def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
 
 
 def extract_tool_calls(
-    spans: Sequence[ReadableSpan],
+    spans: Sequence[Span],
     include_args: bool = True,
 ) -> list[ToolCall]:
     """Extract the tool calls from execution spans.
 
     Args:
-        spans: List of ReadableSpan objects from workload execution.
+        spans: The spans from workload execution.
         include_args: When False, skip parsing `input.value` and return
             ToolCall objects with `args={}`. Use for evaluators that only
             need name/id (count, order) — avoids a parse per span on large
@@ -224,11 +224,11 @@ def _framework_tool_output(output: Any) -> Any:
     return message.get("content", "") if isinstance(message, dict) else ""
 
 
-def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput]:
+def extract_tool_calls_outputs(spans: Sequence[Span]) -> list[ToolOutput]:
     """Extract the outputs of the tool calls from execution spans.
 
     Args:
-        spans: List of ReadableSpan objects from workload execution.
+        spans: The spans from workload execution.
 
     Returns:
         List of tool calls outputs.
@@ -335,7 +335,7 @@ def tool_calls_order_score(
 
 
 def trace_to_str(
-    workload_trace: Sequence[ReadableSpan],
+    workload_trace: Sequence[Span],
     workload_output: dict[str, Any] | str | None = None,
 ) -> str:
     """Convert OTEL spans to a platform-style workload run history string.
@@ -349,7 +349,7 @@ def trace_to_str(
     answer, so it is passed in rather than recovered from the trace.
 
     Args:
-        workload_trace: List of ReadableSpan objects from the workload execution
+        workload_trace: The spans from the workload execution
         workload_output: The workload's own output. Omit it to render the tool
             calls alone.
 

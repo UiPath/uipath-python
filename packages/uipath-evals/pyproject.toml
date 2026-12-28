@@ -4,11 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "uipath-evals"
-version = "0.1.1"
+version = "0.2.0"
 description = "Evaluation of UiPath agents and workflows, without the SDK"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+  "pydantic>=2.12.5, <3.0.0",
+]
 classifiers = [
   "Intended Audience :: Developers",
   "Topic :: Software Development :: Build Tools",

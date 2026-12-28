@@ -22,4 +22,14 @@ matched, total = compare_tokens(
 | `tool_match`, `tool_order`, `tool_scores` | Tool calls: which ones, in what order, how often, with which arguments and outputs |
 | `output_path`, `lines` | Picking a value out of an output, and splitting it into lines |
 
-Reading traces, resolving attachments, calling a judge model and the result types stay in `uipath`.
+## Evaluators
+
+| Module | What it holds |
+|---|---|
+| `execution` | What an evaluator gets: the input, output and trace of one execution, and its tool calls |
+| `results`, `errors` | What an evaluator returns or raises |
+| `aggregators` | The settings of the metrics over a whole run |
+
+A trace is a list of spans. OpenTelemetry spans work as they are, and so does any object with the same fields.
+
+The evaluators themselves, reading tool calls from a trace, attachments and judge models are still in `uipath`.

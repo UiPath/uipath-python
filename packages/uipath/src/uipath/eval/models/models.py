@@ -3,24 +3,54 @@
 import warnings
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Annotated, Any, Literal, Union
+from typing import Any
 
 from opentelemetry.sdk.trace import ReadableSpan
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_serializer
-from pydantic.alias_generators import to_camel
-from pydantic_core import core_schema
+from pydantic import BaseModel, ConfigDict
+from uipath_evals.errors import (
+    UiPathEvaluationError,
+    UiPathEvaluationErrorCategory,
+    UiPathEvaluationErrorContract,
+)
+from uipath_evals.execution import (
+    ToolCall,
+    ToolOutput,
+    WorkloadExecution,
+)
+from uipath_evals.results import (
+    EVALUATOR_FAILED_CODE,
+    BaseEvaluationResult,
+    BooleanEvaluationResult,
+    ErrorEvaluationResult,
+    EvaluationResult,
+    EvaluationResultDto,
+    NumericEvaluationResult,
+    ScoreType,
+)
 
-
-class WorkloadExecution(BaseModel):
-    """Represents the execution data of a workload for evaluation purposes."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    agent_input: dict[str, Any] | None
-    workload_output: dict[str, Any] | str
-    workload_trace: list[ReadableSpan]
-    expected_agent_behavior: str | None = None
-    simulation_instructions: str = ""
+__all__ = [
+    "BaseEvaluationResult",
+    "BooleanEvaluationResult",
+    "EVALUATOR_FAILED_CODE",
+    "ErrorEvaluationResult",
+    "EvalItemResult",
+    "EvaluationResult",
+    "EvaluationResultDto",
+    "EvaluatorType",
+    "LLMResponse",
+    "LegacyEvaluatorCategory",
+    "LegacyEvaluatorType",
+    "NumericEvaluationResult",
+    "ScoreType",
+    "ToolCall",
+    "ToolOutput",
+    "TrajectoryEvaluationSpan",
+    "TrajectoryEvaluationTrace",
+    "UiPathEvaluationError",
+    "UiPathEvaluationErrorCategory",
+    "UiPathEvaluationErrorContract",
+    "WorkloadExecution",
+]
 
 
 class LLMResponse(BaseModel):
@@ -28,154 +58,6 @@ class LLMResponse(BaseModel):
 
     score: float
     justification: str
-
-
-class ScoreType(IntEnum):
-    """Types of evaluation scores."""
-
-    BOOLEAN = 0
-    NUMERICAL = 1
-    ERROR = 2
-
-
-class UiPathEvaluationErrorCategory(str, Enum):
-    """Categories of evaluation errors."""
-
-    SYSTEM = "System"
-    USER = "User"
-    UNKNOWN = "Unknown"
-
-
-class UiPathEvaluationErrorContract(BaseModel):
-    """Standard error contract used across the runtime."""
-
-    code: str  # Human-readable code uniquely identifying this error type across the platform.
-    # Format: <Component>.<PascalCaseErrorCode> (e.g. LangGraph.InvaliGraphReference)
-    # Only use alphanumeric characters [A-Za-z0-9] and periods. No whitespace allowed.
-
-    title: str  # Short, human-readable summary of the problem that should remain consistent
-    # across occurrences.
-
-    detail: (
-        str  # Human-readable explanation specific to this occurrence of the problem.
-    )
-    # May include context, recommended actions, or technical details like call stacks
-    # for technical users.
-
-    category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN
-
-
-EVALUATOR_FAILED_CODE = "Python.EVALUATOR_FAILED"
-
-
-class BaseEvaluationResult(BaseModel):
-    """Base class for evaluation results."""
-
-    details: str | BaseModel | None = None
-    # this is marked as optional, as it is populated inside the 'measure_execution_time' decorator
-    evaluation_time: float | None = None
-
-
-class BooleanEvaluationResult(BaseEvaluationResult):
-    """Result of a boolean evaluation."""
-
-    score: bool
-    score_type: Literal[ScoreType.BOOLEAN] = ScoreType.BOOLEAN
-
-
-class NumericEvaluationResult(BaseEvaluationResult):
-    """Result of a numerical evaluation."""
-
-    score: float
-    score_type: Literal[ScoreType.NUMERICAL] = ScoreType.NUMERICAL
-
-
-class ErrorEvaluationResult(BaseEvaluationResult):
-    """Result of an evaluator that raised instead of returning a score.
-
-    ``details`` keeps the legacy "Exception thrown by evaluator: ..." text;
-    ``error_info`` carries the structured code, title and message.
-    """
-
-    score: float = 0.0
-    score_type: Literal[ScoreType.ERROR] = ScoreType.ERROR
-    error_info: UiPathEvaluationErrorContract | None = None
-
-    @classmethod
-    def from_exception(
-        cls, exception: Exception, evaluation_time: float | None = None
-    ) -> "ErrorEvaluationResult":
-        """Build an error result that keeps the exception's error code."""
-        if isinstance(exception, UiPathEvaluationError):
-            error_info = exception.error_info.model_copy()
-        else:
-            error_info = UiPathEvaluationErrorContract(
-                code=EVALUATOR_FAILED_CODE,
-                title="The evaluator failed",
-                detail=f"{type(exception).__name__}: {exception}",
-                category=UiPathEvaluationErrorCategory.UNKNOWN,
-            )
-        return cls(
-            details=f"Exception thrown by evaluator: {exception}",
-            evaluation_time=evaluation_time,
-            error_info=error_info,
-        )
-
-
-EvaluationResult = Annotated[
-    Union[BooleanEvaluationResult, NumericEvaluationResult, ErrorEvaluationResult],
-    Field(discriminator="score_type"),
-]
-
-
-class EvaluationResultDto(BaseModel):
-    """Serializable evaluation result used for aggregation and transport."""
-
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
-
-    score: float
-    details: str | dict[str, Any] | None = None
-    evaluation_time: float | None = None
-
-    @model_serializer(mode="wrap")
-    def serialize_model(
-        self,
-        serializer: core_schema.SerializerFunctionWrapHandler,
-        info: core_schema.SerializationInfo,
-    ) -> Any:
-        """Omit 'details' key from serialized output when it is None."""
-        data = serializer(self)
-        if self.details is None and isinstance(data, dict):
-            data.pop("details", None)
-        return data
-
-    @classmethod
-    def from_evaluation_result(
-        cls, evaluation_result: EvaluationResult
-    ) -> "EvaluationResultDto":
-        """Convert an EvaluationResult to a serializable DTO."""
-        score_type = evaluation_result.score_type
-        score: float
-        if score_type == ScoreType.BOOLEAN:
-            score = 100 if evaluation_result.score else 0
-        elif score_type == ScoreType.ERROR:
-            score = 0
-        else:
-            score = evaluation_result.score
-
-        # Convert BaseModel details to dict so Pydantic doesn't lose subclass fields
-        if isinstance(evaluation_result.details, BaseModel):
-            details: str | dict[str, Any] | None = (
-                evaluation_result.details.model_dump()
-            )
-        else:
-            details = evaluation_result.details
-
-        return cls(
-            score=score,
-            details=details,
-            evaluation_time=evaluation_result.evaluation_time,
-        )
 
 
 class EvalItemResult(BaseModel):
@@ -355,78 +237,6 @@ class EvaluatorType(str, Enum):
     TOOL_CALL_OUTPUT = "uipath-tool-call-output"
     BINARY_CLASSIFICATION = "uipath-binary-classification"
     MULTICLASS_CLASSIFICATION = "uipath-multiclass-classification"
-
-
-class ToolCall(BaseModel):
-    """Represents a tool call with its arguments.
-
-    `id` is the stable identifier from the tool's resource definition (e.g. a
-    UUID from `bindings.json`). When the expected criterion has an `id`,
-    scorers match by `id` only, so a rename of `name` does not break eval sets
-    and a call without an `id` does not match. When the criterion has no `id`,
-    its `name` is matched with the `id` or the `name` of the call.
-    """
-
-    name: str
-    args: dict[str, Any]
-    id: str | None = None
-    # Set on an actual call that criteria can name by its id or by its name.
-    _id_or_name: bool = PrivateAttr(default=False)
-
-    @property
-    def id_or_name(self) -> bool:
-        """Whether criteria can name this call by its id or by its name."""
-        return self._id_or_name
-
-
-class ToolOutput(BaseModel):
-    """Represents a tool output with its output.
-
-    See `ToolCall.id` for the id semantics.
-    """
-
-    name: str
-    output: str
-    id: str | None = None
-    # See `ToolCall._id_or_name`.
-    _id_or_name: bool = PrivateAttr(default=False)
-
-    @property
-    def id_or_name(self) -> bool:
-        """Whether criteria can name this call by its id or by its name."""
-        return self._id_or_name
-
-
-class UiPathEvaluationError(Exception):
-    """Base exception class for UiPath evaluation errors with structured error information."""
-
-    def __init__(
-        self,
-        code: str,
-        title: str,
-        detail: str,
-        category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN,
-        prefix: str = "Python",
-        include_traceback: bool = True,
-    ):
-        """Initialize the UiPathEvaluationError.
-
-        ``detail`` is stored as given. ``include_traceback`` is kept for
-        backward compatibility and has no effect: the traceback stays on the
-        exception (``__traceback__``, ``__cause__``) for logging.
-        """
-        self.error_info = UiPathEvaluationErrorContract(
-            code=f"{prefix}.{code}",
-            title=title,
-            detail=detail,
-            category=category,
-        )
-        super().__init__(detail)
-
-    @property
-    def as_dict(self) -> dict[str, Any]:
-        """Get the error information as a dictionary."""
-        return self.error_info.model_dump()
 
 
 # ── Backward-compatibility shim ──────────────────────────────────────────────
