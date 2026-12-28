@@ -239,8 +239,9 @@ def extract_tool_calls(
 def _framework_tool_output(output: Any) -> Any:
     """Return the result of a tool from the `output.value` of a framework span.
 
-    An object holds the result in `content`, at the top level or, in a serialized
-    LangChain message, under `data`. Any other value is the result itself.
+    A framework can wrap the result in a message: in `content`, at the top level
+    or, in a serialized LangChain message, under `data`, or in the text `blocks`
+    of LlamaIndex. Any other value is the result itself.
     """
     parsed = output
     if isinstance(output, str):
@@ -248,13 +249,17 @@ def _framework_tool_output(output: Any) -> Any:
             parsed = json.loads(output)
         except ValueError:  # JSONDecodeError is a ValueError
             return output
-    # An empty object is a result too, a message always has fields.
-    if not isinstance(parsed, dict) or not parsed:
+    if not isinstance(parsed, dict):
         return str(output)
     if "content" in parsed:
         return parsed["content"]
     message = parsed.get("data")
-    return message.get("content", "") if isinstance(message, dict) else ""
+    if isinstance(message, dict) and "content" in message:
+        return message["content"]
+    if "blocks" in parsed and "raw_output" in parsed:
+        return "\n".join(block.get("text", "") for block in parsed["blocks"])
+    # A stored trace has the object, a live one its JSON. Both read the same.
+    return json.dumps(parsed, ensure_ascii=False, default=str)
 
 
 def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput]:

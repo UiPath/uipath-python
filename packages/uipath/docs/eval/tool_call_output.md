@@ -48,6 +48,8 @@ The Tool Call Output Evaluator validates that tools return the expected outputs.
 }
 ```
 
+The comparison is on text. When a tool returns an object, write the expected output as its JSON, with the keys in the same order: `'{"price": 3}'`.
+
 ## Scoring Algorithm
 
 For each expected tool output:
