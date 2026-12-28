@@ -7,7 +7,7 @@ from .edit_distance import character_pairs, levenshtein_distance
 from .number_similarity import compare_numbers
 from .number_text import is_number
 
-# About 20 seconds. Time grows with the pairs, whether in one text or in many.
+# About 20 seconds for long texts. Many short ones take longer for the same pairs.
 MAX_CHARACTER_PAIRS = 100_000_000_000
 
 
@@ -17,7 +17,8 @@ def check_text_size(expected: Any, actual: Any) -> None:
     if pairs > MAX_CHARACTER_PAIRS:
         raise ValueError(
             "The texts are too long to compare: "
-            f"{pairs:,} character pairs, and the limit is {MAX_CHARACTER_PAIRS:,}."
+            f"{pairs:,} character pairs, and the limit is {MAX_CHARACTER_PAIRS:,}. "
+            "Compare a smaller field with the target output key, or use another evaluator."
         )
 
 

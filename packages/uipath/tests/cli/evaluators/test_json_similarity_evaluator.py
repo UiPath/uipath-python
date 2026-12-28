@@ -413,3 +413,16 @@ class TestTextsTooLongToCompare:
         assert isinstance(result, ErrorEvaluationResult)
         assert "160,000,000,000 character pairs" in str(result.details)
         assert "limit is 100,000,000,000" in str(result.details)
+
+    async def test_the_legacy_evaluator_fails_too(self) -> None:
+        expected, actual = self.TOO_LONG
+        result = await LegacyJsonSimilarityEvaluator(**_make_base_params()).evaluate(
+            WorkloadExecution(
+                agent_input={}, workload_output={"text": actual}, workload_trace=[]
+            ),
+            LegacyEvaluationCriteria(
+                expected_output={"text": expected}, expected_agent_behavior=""
+            ),
+        )
+        assert isinstance(result, ErrorEvaluationResult)
+        assert "too long to compare" in str(result.details)
