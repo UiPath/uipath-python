@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterator
+from copy import deepcopy
 from typing import Any
 
 AGENT_RESPONSE_MESSAGES_KEY = "uipath__agent_response_messages"
@@ -14,12 +15,23 @@ def drop_unexpected_citations(
 
     It asks for them when its expected reply lists some, or its target key names them.
     """
-    expected_reply = _reply_from_json(expected)
-    if "citations" in str(target_output_key) or any(
+    # Two texts are compared as they are.
+    expected_reply = expected if isinstance(actual, str) else _reply_from_json(expected)
+    if _names_citations(target_output_key) or any(
         part.get("citations") for part in _content_parts(expected_reply)
     ):
         return actual, expected_reply
     return _without_citations(actual), _without_citations(expected_reply)
+
+
+def _names_citations(target_output_key: str | list[str]) -> bool:
+    keys = (
+        [target_output_key] if isinstance(target_output_key, str) else target_output_key
+    )
+    return any(
+        key.startswith(AGENT_RESPONSE_MESSAGES_KEY) and "citations" in key
+        for key in keys
+    )
 
 
 def _reply_from_json(output: Any) -> Any:
@@ -44,22 +56,7 @@ def _content_parts(output: Any) -> Iterator[dict[str, Any]]:
 
 
 def _without_citations(output: Any) -> Any:
-    if not any("citations" in part for part in _content_parts(output)):
-        return output
-    copied = {
-        **output,
-        AGENT_RESPONSE_MESSAGES_KEY: [
-            {**message, "contentParts": [_copy(p) for p in message["contentParts"]]}
-            if isinstance(message, dict)
-            and isinstance(message.get("contentParts"), (list, tuple))
-            else message
-            for message in output[AGENT_RESPONSE_MESSAGES_KEY]
-        ],
-    }
+    copied = deepcopy(output)
     for part in _content_parts(copied):
         part.pop("citations", None)
     return copied
-
-
-def _copy(part: Any) -> Any:
-    return dict(part) if isinstance(part, dict) else part

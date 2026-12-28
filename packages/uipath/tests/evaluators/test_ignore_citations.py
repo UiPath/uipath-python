@@ -13,6 +13,7 @@ from uipath.eval.evaluators.legacy_exact_match_evaluator import (
     LegacyExactMatchEvaluator,
 )
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
     WorkloadExecution,
@@ -53,6 +54,31 @@ async def _score(evaluator_type: Any, output: Any, expected: Any, key: Any) -> f
     result = await evaluator.validate_and_evaluate_criteria(
         execution, {"expectedOutput": expected}
     )
+    assert not isinstance(result, ErrorEvaluationResult)
+    return result.score
+
+
+async def _older_score(output: Any, expected: Any, key: str) -> Any:
+    evaluator = LegacyExactMatchEvaluator.model_validate(
+        {
+            "id": "legacy",
+            "category": LegacyEvaluatorCategory.Deterministic,
+            "type": LegacyEvaluatorType.Equals,
+            "name": "test",
+            "description": "",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "targetOutputKey": key,
+            "config": {},
+            "llm_service": None,
+        }
+    )
+    result = await evaluator.evaluate(
+        WorkloadExecution(agent_input={}, workload_output=output, workload_trace=[]),
+        LegacyEvaluationCriteria.model_validate(
+            {"expectedOutput": expected, "expectedAgentBehavior": ""}
+        ),
+    )
     return result.score
 
 
@@ -88,6 +114,22 @@ async def test_expected_citations_are_compared(
         expected = json.dumps(expected)
     output = _reply("Hello", citations)
     assert await _score(ExactMatchEvaluator, output, expected, key) == score
+
+
+@pytest.mark.parametrize("citations", [[], [CITATION]])
+async def test_same_json_text_still_matches(citations: list[Any]) -> None:
+    text = json.dumps(_reply("Hello", citations))
+    assert await _score(ExactMatchEvaluator, text, text, "*") == 1.0
+    assert await _older_score(text, text, "*") is True
+
+
+@pytest.mark.parametrize("own_field", ["has_citations", "citations"])
+async def test_own_field_in_the_key_does_not_compare_the_citations(
+    own_field: str,
+) -> None:
+    output = {**_reply("Hello", [CITATION]), own_field: True}
+    expected = {**_reply("Hello", []), own_field: True}
+    assert await _score(ExactMatchEvaluator, output, expected, [KEY, own_field]) == 1.0
 
 
 async def test_different_text_still_fails() -> None:
@@ -150,31 +192,6 @@ async def test_contains_still_searches_the_citations() -> None:
 async def test_older_exact_match_follows_the_same_rule(
     expected_citations: list[Any], matches: bool, key: str
 ) -> None:
-    evaluator = LegacyExactMatchEvaluator.model_validate(
-        {
-            "id": "legacy",
-            "category": LegacyEvaluatorCategory.Deterministic,
-            "type": LegacyEvaluatorType.Equals,
-            "name": "test",
-            "description": "",
-            "createdAt": "2026-01-01T00:00:00Z",
-            "updatedAt": "2026-01-01T00:00:00Z",
-            "targetOutputKey": key,
-            "config": {},
-            "llm_service": None,
-        }
-    )
-    result = await evaluator.evaluate(
-        WorkloadExecution(
-            agent_input={},
-            workload_output=_reply("Hello", [CITATION]),
-            workload_trace=[],
-        ),
-        LegacyEvaluationCriteria.model_validate(
-            {
-                "expectedOutput": _reply("Hello", expected_citations),
-                "expectedAgentBehavior": "",
-            }
-        ),
-    )
-    assert result.score is matches
+    output = _reply("Hello", [CITATION])
+    expected = _reply("Hello", expected_citations)
+    assert await _older_score(output, expected, key) is matches
