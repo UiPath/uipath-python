@@ -80,9 +80,10 @@ def test_the_judge_reads_the_documents(output: Any) -> None:
     assert "The search returned 1 document(s)." in history
     assert (
         '{"source": "invoice.txt", "page_number": "1", '
+        '"reference": "https://example.com/a-long-link", '
         '"page_content": "Invoice INV-42 has a total of 120 USD."}'
     ) in history
-    assert "a-long-link" not in history
+    assert "11b6cfbe" not in history
     assert "\n{}\n" not in history
 
 
@@ -121,6 +122,29 @@ def test_a_long_result_says_that_it_was_cut() -> None:
     assert note in history.split("</search_result>")[1]
     assert history.count("x" * 100) <= MAX_RESULT_CHARS // 100
     assert "Cut here" not in trace_to_str(_search(output=INVOICE))
+
+
+def test_all_searches_of_a_run_share_the_limit() -> None:
+    def found(text: str) -> dict[str, Any]:
+        return {"documents": [{"metadata": {}, "page_content": text}]}
+
+    long = [
+        span
+        for call in range(10)
+        for span in _search(100 + 10 * call, call, output=found("x" * MAX_RESULT_CHARS))
+    ]
+    history = trace_to_str([*long, *_search(10, 20, output=INVOICE)])
+
+    assert MAX_RESULT_CHARS * 0.9 < history.count("x") < MAX_RESULT_CHARS + 1_000
+    assert history.count("Cut here") == 10
+    assert "Cut here" not in history.split("INV-42 has a total of 120 USD.")[1]
+
+
+def test_escaped_text_counts_for_the_limit() -> None:
+    documents = [{"metadata": {}, "page_content": "{" * MAX_RESULT_CHARS}]
+    history = trace_to_str(_search(output={"documents": documents}))
+
+    assert len(history) < MAX_RESULT_CHARS + 1_000
 
 
 def test_a_failed_search_says_so() -> None:

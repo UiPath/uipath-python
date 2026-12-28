@@ -32,11 +32,13 @@ from uipath.eval.models import (
 from uipath.eval.models.evaluation_set import EvaluationItem
 from uipath.eval.models.models import LegacyEvaluatorCategory, LegacyEvaluatorType
 from uipath.eval.runtime.events import (
+    EvalItemExceptionDetails,
     EvalRunCreatedEvent,
     EvalRunUpdatedEvent,
     EvalSetRunCreatedEvent,
     EvalSetRunUpdatedEvent,
 )
+from uipath.runtime.errors import UiPathErrorCode, UiPathRuntimeError
 from uipath.tracing import LlmOpsHttpExporter
 
 # Test fixtures - simple mocks without full evaluator instantiation
@@ -1153,6 +1155,16 @@ class TestProjectFilesSourcePropagation:
         assert "projectFilesSource" not in spec.json
 
 
+def _runtime_error(detail: str) -> UiPathRuntimeError:
+    """Build the error of a coded function that raised."""
+    try:
+        raise ValueError(detail)
+    except ValueError:
+        return UiPathRuntimeError(
+            UiPathErrorCode.FUNCTION_EXECUTION_ERROR, "Function failed", detail
+        )
+
+
 class TestCodedAgentWithLegacyEvaluators:
     """A coded agent's results are saved to its coded run, whatever its evaluators.
 
@@ -1191,6 +1203,7 @@ class TestCodedAgentWithLegacyEvaluators:
         results: list[EvalItemResult],
         agent_type: str | None,
         eval_set_run_id: str | None = RUN_ID,
+        error: Exception | None = None,
     ) -> list[tuple[str, str, Any]]:
         """Report one evaluation and return the requests that were sent."""
         requests: list[tuple[str, str, Any]] = []
@@ -1226,14 +1239,99 @@ class TestCodedAgentWithLegacyEvaluators:
                     execution_id="run-execution",
                     eval_item=item,
                     eval_results=results,
-                    success=True,
-                    agent_output={"b": 2},
+                    success=error is None,
+                    exception_details=EvalItemExceptionDetails(exception=error)
+                    if error
+                    else None,
+                    agent_output={"detail": str(error), "status": 500}
+                    if error
+                    else {"b": 2},
                     agent_execution_time=1.0,
                     spans=[],
                     logs=[],
                 )
             )
         return requests
+
+    @pytest.mark.parametrize("agent_type", ["uipath_coded", "uipath_lowcode"])
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            (ValueError("The process was not found"), "The process was not found"),
+            (TimeoutError(), "TimeoutError"),
+            (_runtime_error("price list is empty"), "price list is empty"),
+            (
+                ValueError("404 for url 'https://host/a.pdf?sig=abc' (main)"),
+                "404 for url 'https://host/a.pdf' (main)",
+            ),
+            (
+                ValueError("no route to postgres://me:p@ss@db/x and HTTPS://h/a#t=1"),
+                "no route to postgres://db/x and HTTPS://h/a",
+            ),
+            (
+                ValueError("""{"url":"https://h/it's?q='a'&sig=b","error":"gone"}"""),
+                """{"url":"https://h/it's","error":"gone"}""",
+            ),
+            (
+                ValueError(
+                    "GET 'https://h/Items('x')?$filter=(Name='x')&sig=b', status 403"
+                ),
+                "GET 'https://h/Items('x')', status 403",
+            ),
+            (
+                ValueError("Max retries exceeded with url: /c/a.pdf?sv=1&sig=b (why?)"),
+                "Max retries exceeded with url: /c/a.pdf (why?)",
+            ),
+            (
+                ValueError("see -my-long-package.source+https://me:pw@h/a?sig=b"),
+                "see -my-long-package.source+https://h/a",
+            ),
+            (
+                ValueError("x" * 3980 + " https://me:secret@host/a"),
+                "x" * 3980 + " https://host/a",
+            ),
+            (ValueError("x" * 5000), "x" * 4000),
+            (ValueError("half \ud83d"), "half ?"),
+            (None, None),
+        ],
+        ids=[
+            "failed",
+            "error without text",
+            "error with traceback",
+            "signed link",
+            "links with a password and a token",
+            "link with apostrophes",
+            "link with a quoted key",
+            "link without a host",
+            "link after a long prefix",
+            "link at the cut",
+            "long text",
+            "half an emoji",
+            "completed",
+        ],
+    )
+    async def test_a_failed_row_says_why(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        agent_type: str,
+        error: Exception | None,
+        message: str | None,
+    ) -> None:
+        evaluator = self._legacy(LegacyExactMatchEvaluator)
+        requests = await self._run(
+            progress_reporter, [evaluator], [], agent_type, error=error
+        )
+
+        method, url, update = requests[-1]
+        assert method == "PUT"
+        assert ("/coded/" in url) == (agent_type == "uipath_coded")
+        assert update["status"] == (3 if error else 2)
+        assert update.get("errorMessage") == message
+        output = json.dumps(update, ensure_ascii=False)
+        assert "sig=" not in output
+        assert "Traceback" not in output
+        output.encode("utf-8")
+        assert '"status": 500' in output if error else '"b": 2' in output
 
     async def test_provided_run_of_coded_agent_uses_coded_endpoints(
         self, progress_reporter: StudioWebProgressReporter
