@@ -1155,11 +1155,11 @@ class TestProjectFilesSourcePropagation:
         assert "projectFilesSource" not in spec.json
 
 
-def _runtime_error(detail: str) -> UiPathRuntimeError:
+def _runtime_error(detail: str, cause: Exception | None = None) -> UiPathRuntimeError:
     """Build the error of a coded function that raised."""
     try:
-        raise ValueError(detail)
-    except ValueError:
+        raise cause or ValueError(detail)
+    except Exception:
         return UiPathRuntimeError(
             UiPathErrorCode.FUNCTION_EXECUTION_ERROR, "Function failed", detail
         )
@@ -1261,6 +1261,13 @@ class TestCodedAgentWithLegacyEvaluators:
             (TimeoutError(), "TimeoutError"),
             (_runtime_error("price list is empty"), "price list is empty"),
             (
+                _runtime_error(
+                    "two tasks failed",
+                    ExceptionGroup("tasks", [_runtime_error("a"), ValueError("b")]),
+                ),
+                "two tasks failed",
+            ),
+            (
                 ValueError("404 for url 'https://host/a.pdf?sig=abc' (main)"),
                 "404 for url 'https://host/a.pdf' (main)",
             ),
@@ -1350,6 +1357,7 @@ class TestCodedAgentWithLegacyEvaluators:
             "failed",
             "error without text",
             "error with traceback",
+            "error with the traceback of a group",
             "signed link",
             "links with a password and a token",
             "link with apostrophes",

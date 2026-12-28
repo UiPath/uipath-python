@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 import uuid
 from enum import IntEnum
 from typing import Any
@@ -75,12 +76,15 @@ class StudioWebAgentSnapshot(BaseModel):
 
 
 _MAX_FAILURE_MESSAGE_LENGTH = 4000
+_TRACEBACK = re.compile(
+    r"\n\n(?:  \+ Exception Group )?Traceback \(most recent call last\):"
+)
 
 
 def _clean_failure_text(text: str) -> str:
     """Return an error's text without its traceback, secrets and half emojis."""
     # UiPathRuntimeError appends the traceback to its text.
-    text = text.split("\n\nTraceback (most recent call last):")[0]
+    text = _TRACEBACK.split(text, maxsplit=1)[0]
     # Longer than what is sent, so that a secret at the cut is still recognized.
     text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
     text = remove_secrets(text)[:_MAX_FAILURE_MESSAGE_LENGTH]
