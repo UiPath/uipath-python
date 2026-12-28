@@ -129,7 +129,8 @@ def _tool_call_attributes(
                 attrs["tool.id"] = tool_id
                 attrs[_NAMED_BY_ID_OR_NAME] = True
         if not attrs.get("output.value") and not attrs.get("output"):
-            result = recorded_result(search_of(span, searches) or {})
+            search = search_of(uipath_span or span, searches)
+            result = recorded_result(search or {})
             if result is not None:
                 attrs.pop("output.value", None)
                 attrs["output"] = result_as_json(result)

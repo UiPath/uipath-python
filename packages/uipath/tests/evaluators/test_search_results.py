@@ -203,3 +203,13 @@ def test_the_tool_output_evaluator_gets_the_result(output: Any) -> None:
         json.dumps(INVOICE)
     ]
     assert extract_tool_calls_outputs(_search())[0].output == ""
+
+
+def test_the_result_is_found_when_the_framework_span_has_no_output() -> None:
+    framework = _framework_span("").attributes or {}
+    paused = _span(30, 1, {k: v for k, v in framework.items() if k != "output.value"})
+    running = [*_search(result="The total is 120 USD."), paused]
+
+    [call] = extract_tool_calls_outputs(running)
+    assert call.output == "The total is 120 USD."
+    assert "The total is 120 USD." in trace_to_str(running)
