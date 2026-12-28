@@ -21,6 +21,17 @@ def is_list_of(value: Any, valid: Callable[[Any], bool]) -> bool:
     return isinstance(value, list) and all(map(valid, value))
 
 
+def by_number(items: Any, count: int) -> list[Any] | None:
+    """The items in the order of their "number", or None unless 1 to count all have one."""
+    try:
+        numbered = sorted((int(item["number"]), i) for i, item in enumerate(items))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if {number for number, _ in numbered} != set(range(1, count + 1)):
+        return None
+    return [items[i] for _, i in numbered]
+
+
 def inside_tags(text: str, *tags: str) -> str:
     """Keep text from closing or faking the prompt tags it is placed between."""
     names = "|".join(tags)

@@ -22,6 +22,7 @@ from ._answer_statements import (
 from ._judge_reply import (
     Reply,
     ask_for_reply,
+    by_number,
     inside_tags,
     is_list_of,
     is_text,
@@ -260,14 +261,26 @@ class LegacyFaithfulnessEvaluator(
             for _, chunks in distinct_retrievals(spans)
             for chunk in chunks
         ]
+        chunks_read = {source["content"] for source in context_sources}
         for attrs in spans:
             source, output = _evidence_output(attrs)
+            if self._repeats(output, chunks_read):
+                continue
             if output not in (None, ""):
                 context_sources.append(
                     {"content": self._serialize_content(output), "source": source}
                 )
         # A search and the tool call around it can hold the same answer.
         return list({source["content"]: source for source in context_sources}.values())
+
+    def _repeats(self, output: Any, chunks_read: set[str]) -> bool:
+        """Whether a tool output holds only documents that were already read as chunks."""
+        if not isinstance(output, dict) or list(output) != ["documents"]:
+            return False
+        documents = output["documents"]
+        if not isinstance(documents, list) or not documents:
+            return False
+        return all(self._serialize_content(item) in chunks_read for item in documents)
 
     def _serialize_content(self, content: Any) -> str:
         """Serialize content to string format."""
@@ -356,7 +369,7 @@ Identify and return only the verifiable sentences."""
 
     async def _disambiguate_sentences(
         self, sentences: list[str], full_output: str
-    ) -> list[dict[str, str]]:
+    ) -> list[str]:
         """Stage 2: Resolve ambiguities in sentences."""
         if not sentences:
             return []
@@ -379,8 +392,9 @@ Replace pronouns, references, and implicit information with explicit, standalone
 
 OUTPUT FORMAT: Return a JSON object with a "disambiguated" field containing an array of objects.
 Each object must have:
-- "original": the original sentence
-- "disambiguated": the disambiguated version"""
+- "number": the number of the sentence
+- "disambiguated": the disambiguated version
+Every sentence needs an object, also when nothing changes in it."""
 
         response_obj = await self._get_structured_llm_response(
             prompt,
@@ -393,10 +407,10 @@ Each object must have:
                         "items": {
                             "type": "object",
                             "properties": {
-                                "original": {"type": "string"},
+                                "number": {"type": "integer"},
                                 "disambiguated": {"type": "string"},
                             },
-                            "required": ["original", "disambiguated"],
+                            "required": ["number", "disambiguated"],
                         },
                         "description": "List of disambiguated sentences",
                     }
@@ -405,28 +419,26 @@ Each object must have:
             },
             # A dropped sentence could be the one the documents contradict.
             valid=lambda reply: (
-                is_list_of(
-                    reply["disambiguated"],
-                    lambda item: (
-                        isinstance(item, dict) and is_text(item.get("disambiguated"))
-                    ),
+                by_number(reply["disambiguated"], len(sentences)) is not None
+                and all(
+                    is_text(item.get("disambiguated"))
+                    for item in reply["disambiguated"]
                 )
-                and len(reply["disambiguated"]) >= len(sentences)
             ),
         )
 
-        return response_obj["disambiguated"]
+        items = by_number(response_obj["disambiguated"], len(sentences)) or []
+        return [item["disambiguated"] for item in items]
 
     async def _decompose_to_claims(
-        self, disambiguated: list[dict[str, str]], full_output: str
+        self, disambiguated: list[str], full_output: str
     ) -> list[dict[str, str]]:
         """Stage 3: Decompose sentences into standalone verifiable claims."""
         if not disambiguated:
             return []
 
         sentences_text = "\n".join(
-            f"{i + 1}. {item.get('disambiguated', '')}"
-            for i, item in enumerate(disambiguated)
+            f"{i + 1}. {sentence}" for i, sentence in enumerate(disambiguated)
         )
 
         tags = ("sentences", "full_context")
@@ -443,10 +455,10 @@ Each claim should be self-contained and not depend on other claims for context.
 {inside_tags(full_output, *tags)}
 </full_context>
 
-OUTPUT FORMAT: Return a JSON object with a "claims" field containing an array of objects.
+OUTPUT FORMAT: Return a JSON object with a "sentences" field containing one object per sentence.
 Each object must have:
-- "claim": the standalone claim
-- "original_sentence": which sentence it came from (number)"""
+- "number": the number of the sentence
+- "claims": an array with the standalone claims of that sentence, at least one"""
 
         response_obj = await self._get_structured_llm_response(
             prompt,
@@ -454,37 +466,38 @@ Each object must have:
             schema={
                 "type": "object",
                 "properties": {
-                    "claims": {
+                    "sentences": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "claim": {"type": "string"},
-                                "original_sentence": {"type": "string"},
+                                "number": {"type": "integer"},
+                                "claims": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
                             },
-                            "required": ["claim", "original_sentence"],
+                            "required": ["number", "claims"],
                         },
-                        "description": "List of decomposed claims",
+                        "description": "The claims of each sentence",
                     }
                 },
-                "required": ["claims"],
+                "required": ["sentences"],
             },
-            # Every sentence holds at least one claim.
+            # Counting claims is not enough: two from one sentence can hide a lost one.
             valid=lambda reply: (
-                is_list_of(
-                    reply["claims"],
-                    lambda item: isinstance(item, dict) and is_text(item.get("claim")),
+                by_number(reply["sentences"], len(disambiguated)) is not None
+                and all(
+                    item.get("claims") and is_list_of(item["claims"], is_text)
+                    for item in reply["sentences"]
                 )
-                and len(reply["claims"]) >= len(disambiguated)
             ),
         )
 
         return [
-            {
-                "text": claim["claim"],
-                "original_sentence": claim.get("original_sentence", ""),
-            }
-            for claim in response_obj["claims"]
+            {"text": claim, "original_sentence": str(item["number"])}
+            for item in by_number(response_obj["sentences"], len(disambiguated)) or []
+            for claim in item["claims"]
         ]
 
     async def _evaluate_claims_against_context(

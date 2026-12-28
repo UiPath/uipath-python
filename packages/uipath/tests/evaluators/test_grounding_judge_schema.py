@@ -15,10 +15,8 @@ from uipath.platform.chat import UiPathLlmChatService
 
 ANSWERS = {
     "claim_selection": {"sentences": ["The total is 120 USD."]},
-    "claim_disambiguation": {
-        "disambiguated": [{"original": "a", "disambiguated": "a"}]
-    },
-    "claim_decomposition": {"claims": [{"claim": "a", "original_sentence": "a"}]},
+    "claim_disambiguation": {"disambiguated": [{"number": 1, "disambiguated": "a"}]},
+    "claim_decomposition": {"sentences": [{"number": 1, "claims": ["a"]}]},
     "claim_stance_evaluation": {"stance": "SUPPORTS"},
     "submit_context_precision_evaluation": {"relevancies": [{"relevancy_score": 90}]},
 }
@@ -30,6 +28,8 @@ async def test_array_items_reach_the_gateway(
 ) -> None:
     monkeypatch.setenv("UIPATH_URL", "https://example.com/org/tenant")
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "test")
+    # Without it, the service sends real requests to find its endpoint.
+    monkeypatch.setenv("UIPATH_LLM_SERVICE", "agenthub")
     sent: list[dict[str, Any]] = []
 
     async def gateway(*_: Any, **request: Any) -> SimpleNamespace:

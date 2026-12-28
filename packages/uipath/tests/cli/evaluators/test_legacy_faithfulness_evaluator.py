@@ -195,7 +195,7 @@ class TestLegacyFaithfulnessEvaluator:
         mock_response = {
             "disambiguated": [
                 {
-                    "original": "It is located in Western Europe.",
+                    "number": 1,
                     "disambiguated": "France is located in Western Europe.",
                 }
             ]
@@ -210,34 +210,27 @@ class TestLegacyFaithfulnessEvaluator:
                 verifiable_sentences, full_output
             )
 
-            assert len(result) == 1
-            assert result[0]["disambiguated"] == "France is located in Western Europe."
+            assert result == ["France is located in Western Europe."]
 
     @pytest.mark.asyncio
     async def test_decompose_to_claims(self, evaluator_with_mocked_llm) -> None:
         """Test Stage 3: Decomposition into standalone claims."""
         evaluator = evaluator_with_mocked_llm
 
-        disambiguated = [
-            {
-                "original": "Paris and Lyon have populations over 1 million.",
-                "disambiguated": "Paris and Lyon have populations over 1 million.",
-            }
-        ]
+        disambiguated = ["Paris and Lyon have populations over 1 million."]
         full_output = (
             "France has major cities. Paris and Lyon have populations over 1 million."
         )
 
         mock_response = {
-            "claims": [
+            "sentences": [
                 {
-                    "claim": "Paris has a population over 1 million",
-                    "original_sentence": "1",
-                },
-                {
-                    "claim": "Lyon has a population over 1 million",
-                    "original_sentence": "1",
-                },
+                    "number": 1,
+                    "claims": [
+                        "Paris has a population over 1 million",
+                        "Lyon has a population over 1 million",
+                    ],
+                }
             ]
         }
 

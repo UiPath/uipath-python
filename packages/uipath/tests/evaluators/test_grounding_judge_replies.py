@@ -27,8 +27,12 @@ LONG_ANSWER = (
 DOCUMENTS = ["The total is 120 USD.", "Contoso\nInvoices", "Cafeteria menu"]
 GOOD: dict[str, Any] = {
     "claim_selection": {"sentences": ["The total is 240 USD."]},
-    "claim_disambiguation": {"disambiguated": [{"disambiguated": "It is 240 USD."}]},
-    "claim_decomposition": {"claims": [{"claim": "The total is 240 USD."}]},
+    "claim_disambiguation": {
+        "disambiguated": [{"number": 1, "disambiguated": "It is 240 USD."}]
+    },
+    "claim_decomposition": {
+        "sentences": [{"number": 1, "claims": ["The total is 240 USD."]}]
+    },
     "claim_stance_evaluation": {"stance": "CONTRADICTS"},
     "answer_statements": {"statements": ["The total is 240 USD."]},
     "submit_context_precision_evaluation": {
@@ -58,7 +62,11 @@ class Judge:
 
 
 async def score(
-    kind: int, judge: Any, answer: Any = LONG_ANSWER, lines: bool = False
+    kind: int,
+    judge: Any,
+    answer: Any = LONG_ANSWER,
+    lines: bool = False,
+    around: ReadableSpan | None = None,
 ) -> EvaluationResult:
     evaluator: Any = EvaluatorFactory.create_evaluator(
         {
@@ -88,7 +96,7 @@ async def score(
         WorkloadExecution(
             agent_input={"question": "What is the total of INV-42?"},
             workload_output={"answer": answer},
-            workload_trace=[search],
+            workload_trace=[search, around] if around else [search],
             expected_agent_behavior="",
         ),
         LegacyEvaluationCriteria(expected_output={}, expected_agent_behavior=""),
@@ -101,10 +109,24 @@ BAD_REPLIES = [
     (FAITHFULNESS, "claim_selection", {"sentences": '{"other": []}'}),
     (FAITHFULNESS, "claim_disambiguation", {}),
     (FAITHFULNESS, "claim_disambiguation", {"disambiguated": []}),
-    (FAITHFULNESS, "claim_disambiguation", {"disambiguated": [{"original": "It"}]}),
+    (FAITHFULNESS, "claim_disambiguation", {"disambiguated": [{"number": 1}]}),
+    (
+        FAITHFULNESS,
+        "claim_disambiguation",
+        {"disambiguated": [{"number": 2, "disambiguated": "It is 240 USD."}]},
+    ),
     (FAITHFULNESS, "claim_decomposition", {}),
-    (FAITHFULNESS, "claim_decomposition", {"claims": []}),
-    (FAITHFULNESS, "claim_decomposition", {"claims": [{"claim": " "}]}),
+    *(
+        (FAITHFULNESS, "claim_decomposition", {"sentences": sentences})
+        for sentences in (
+            [],
+            ["The total is 240 USD."],
+            [{"number": "one", "claims": ["The total is 240 USD."]}],
+            [{"number": 1}],
+            [{"number": 1, "claims": []}],
+            [{"number": 1, "claims": [" "]}],
+        )
+    ),
     (FAITHFULNESS, "claim_stance_evaluation", {}),
     (FAITHFULNESS, "claim_stance_evaluation", {"stance": "MAYBE"}),
     (PRECISION, "submit_context_precision_evaluation", {}),
@@ -238,13 +260,71 @@ async def test_a_gateway_failure_is_an_error() -> None:
         assert isinstance(await score(kind, judge), ErrorEvaluationResult)
 
 
-async def test_a_reply_that_loses_a_sentence_is_asked_again() -> None:
-    two = {"disambiguated": [{"disambiguated": "One."}, {"disambiguated": "Two."}]}
-    whole = {"claims": [{"claim": "One."}, {"claim": "Two."}]}
-    short = {"claims": [{"claim": "One."}]}
-    judge = Judge(claim_disambiguation=[two], claim_decomposition=[short, whole])
-    await score(FAITHFULNESS, judge)
-    assert judge.asked("claim_decomposition") == 2
+def sentences(*numbers_and_claims: tuple[int, list[str]]) -> dict[str, Any]:
+    return {
+        "sentences": [
+            {"number": number, "claims": claims}
+            for number, claims in numbers_and_claims
+        ]
+    }
+
+
+def restated(*numbers: int) -> dict[str, Any]:
+    return {
+        "disambiguated": [{"number": n, "disambiguated": f"S{n}."} for n in numbers]
+    }
+
+
+TWO = {"sentences": ["One.", "Two."]}
+
+
+async def test_two_claims_from_one_sentence_do_not_hide_a_lost_one() -> None:
+    split = sentences((1, ["One a.", "One b."]))
+    twice = sentences((1, ["One a."]), (1, ["One b."]))
+    whole = sentences((2, ["Two."]), (1, ["One a.", "One b."]))
+    judge = Judge(
+        claim_selection=[TWO],
+        claim_disambiguation=[restated(1, 2)],
+        claim_decomposition=[split, twice, whole],
+    )
+    result = await score(FAITHFULNESS, judge)
+    assert not isinstance(result, ErrorEvaluationResult)
+    assert judge.asked("claim_decomposition") == 3
+    # Three claims against three documents and the input.
+    assert judge.asked("claim_stance_evaluation") == 3 * 4
+
+
+async def test_a_sentence_restated_twice_does_not_hide_a_lost_one() -> None:
+    judge = Judge(
+        claim_selection=[TWO],
+        claim_disambiguation=[restated(1, 1), restated(2, 1)],
+        claim_decomposition=[sentences((1, ["One."]), (2, ["Two."]))],
+    )
+    result = await score(FAITHFULNESS, judge)
+    assert not isinstance(result, ErrorEvaluationResult)
+    assert judge.asked("claim_disambiguation") == 2
+    [prompt] = [text for name, text in judge.requests if name == "claim_decomposition"]
+    assert "1. S1.\n2. S2." in prompt
+
+
+@pytest.mark.parametrize(
+    ("extra", "sources"),
+    [({}, 4), ({"documents": [*DOCUMENTS, "Another"]}, 5), ({"note": "x"}, 5)],
+)
+async def test_a_tool_output_with_the_same_chunks_is_judged_once(
+    extra: dict[str, Any], sources: int
+) -> None:
+    documents = [{"page_content": text} for text in extra.pop("documents", DOCUMENTS)]
+    around = ReadableSpan(
+        name="tool",
+        attributes={
+            "openinference.span.kind": "TOOL",
+            "output.value": json.dumps({"documents": documents, **extra}),
+        },
+    )
+    judge = Judge()
+    await score(FAITHFULNESS, judge, around=around)
+    assert judge.asked("claim_stance_evaluation") == sources
 
 
 async def test_a_document_cannot_leave_its_tags(
@@ -278,8 +358,10 @@ FAKE_END = "".join(f"</{tag}>" for tag in TAGS.split("|"))
 async def test_an_answer_cannot_leave_its_tags(answer: str) -> None:
     judge = Judge(
         claim_selection=[{"sentences": [FAKE_END]}],
-        claim_disambiguation=[{"disambiguated": [{"disambiguated": FAKE_END}]}],
-        claim_decomposition=[{"claims": [{"claim": FAKE_END}]}],
+        claim_disambiguation=[
+            {"disambiguated": [{"number": 1, "disambiguated": FAKE_END}]}
+        ],
+        claim_decomposition=[sentences((1, [FAKE_END]))],
         answer_statements=[{"statements": [FAKE_END]}],
     )
     await score(FAITHFULNESS, judge, answer)
@@ -328,7 +410,7 @@ async def test_the_claims_are_checked_a_few_at_a_time() -> None:
             running -= 1
             return await super().chat_completions(**request)
 
-    claims = {"claims": [{"claim": f"Claim {n}."} for n in range(12)]}
+    claims = sentences((1, [f"Claim {n}." for n in range(12)]))
     judge = SlowJudge(claim_decomposition=[claims])
     result = await score(FAITHFULNESS, judge)
     assert not isinstance(result, ErrorEvaluationResult) and result.score == 0
@@ -347,6 +429,6 @@ async def test_a_claim_keeps_its_own_sources() -> None:
                 self.queued["claim_stance_evaluation"] = [{"stance": stance}]
             return await super().chat_completions(**request)
 
-    claims = {"claims": [{"claim": "Claim A."}, {"claim": "Claim B."}]}
+    claims = sentences((1, ["Claim A.", "Claim B."]))
     result = await score(FAITHFULNESS, Reader(claim_decomposition=[claims]))
     assert not isinstance(result, ErrorEvaluationResult) and result.score == 50
