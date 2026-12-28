@@ -89,10 +89,11 @@ _QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
 _REDACTED = "[redacted]"
 # Shorter words after "Bearer" are prose, as in "bearer token is missing".
 _BEARER = re.compile(r"\b(Bearer\s+)[\w\-.~+/]{20,}=*", re.IGNORECASE)
-# After the header's name every value is a secret. The scheme is kept, and the name and value may be quoted or bytes.
+# Schemes differ in how many words and parameters they have, so the whole value goes: to its closing quote, or to
+# the end of the line.
 _AUTHORIZATION = re.compile(
-    r"""(Authorization(?:\\*["']\s*,|\\*["']?\s*[:=])\s*(?:b?\\*["'])?
-    (?:(?:Basic|Bearer|Digest|Token|ApiKey|Negotiate|NTLM)\s+)?)[^\s"',;}\\]+""",
+    r"""(Authorization(?:\\*["']\s*,|\\*["']?\s*[:=])\s*[\[(]*\s*)
+    (?:(b?\\+["'])[^\r\n]*|(b?")(?:[^"\\\r\n]|\\.)*|(b?')(?:[^'\\\r\n]|\\.)*|[^\r\n]+)""",
     re.IGNORECASE | re.VERBOSE,
 )
 _JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+")
@@ -101,14 +102,14 @@ _ASSIGNMENT = re.compile(
     r"""((?!token\s*:\s*(?:expected|unexpected|invalid|missing|found|end|eof)\b)
     (?:password|passwd|pwd|secret|token|signature
     |(?:api|access|account|private|secret|subscription)[_-]?key)
-    \\*["']?\s*[:=]\s*)
+    \\*["']?\s*[:=]\s*[\[(]*\s*)
     (?:(b?\\+["'])[^"'\\\r\n]*|(b?")(?:[^"\\\r\n]|\\.)*|(b?')(?:[^'\\\r\n]|\\.)*
     |(?:[^\s"'&;,}\\]|\\(?!["'])|[&,}](?![,;}"']|\s|$|[\w-]+=))+)""",
     re.IGNORECASE | re.VERBOSE,
 )
 
 
-def _redact_assignment(match: re.Match[str]) -> str:
+def _redact_value(match: re.Match[str]) -> str:
     # The closing quote isn't part of the match.
     return f"{match[1]}{match[2] or match[3] or match[4] or ''}{_REDACTED}"
 
@@ -122,10 +123,10 @@ def _clean_failure_text(text: str) -> str:
     text = _LINK_PASSWORD.sub(r"\1", text)
     text = _LINK_QUERY.sub(r"\1", text)
     text = _QUERY.sub("", text)
-    for pattern in (_BEARER, _AUTHORIZATION):
-        text = pattern.sub(rf"\1{_REDACTED}", text)
-    text = _JWT.sub(_REDACTED, text)
-    text = _ASSIGNMENT.sub(_redact_assignment, text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    text = _BEARER.sub(rf"\1{_REDACTED}", text)
+    for pattern in (_AUTHORIZATION, _ASSIGNMENT):
+        text = pattern.sub(_redact_value, text)
+    text = _JWT.sub(_REDACTED, text)[:_MAX_FAILURE_MESSAGE_LENGTH]
     # Half an emoji can't be sent as JSON.
     return text.encode("utf-8", "replace").decode()
 

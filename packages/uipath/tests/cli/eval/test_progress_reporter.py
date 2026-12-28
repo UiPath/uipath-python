@@ -1294,11 +1294,11 @@ class TestCodedAgentWithLegacyEvaluators:
                 ValueError(
                     "401 for {'Authorization': 'Bearer abcdefghij0123456789=='}"
                 ),
-                "401 for {'Authorization': 'Bearer [redacted]'}",
+                "401 for {'Authorization': '[redacted]'}",
             ),
             (
-                ValueError("Authorization: Basic bWU6cHc= sent, got eyJh.eyJz.c2ln"),
-                "Authorization: Basic [redacted] sent, got [redacted]",
+                ValueError("Authorization: Basic bWU6cHc=\ngot eyJh.eyJz.c2ln"),
+                "Authorization: [redacted]\ngot [redacted]",
             ),
             (
                 ValueError(
@@ -1326,12 +1326,15 @@ class TestCodedAgentWithLegacyEvaluators:
             ),
             (
                 ValueError(
-                    "Authorization: Bearer short, (b'Authorization', b'Basic a='), "
-                    "{'Proxy-Authorization': b'raw'} Authorization: key1 failed"
+                    "Authorization: SharedKey a:b=\n(b'Authorization', b'Basic a='), "
+                    """{'Proxy-Authorization': 'Digest user="u", response="r"', """
+                    """"authorization": ["Basic a="], "token": ["t"], "n": 1}\n"""
+                    r"""{\"Authorization\": \"Custom \\\"a\\\"\"}"""
                 ),
-                "Authorization: Bearer [redacted], (b'Authorization', b'Basic "
-                "[redacted]'), {'Proxy-Authorization': b'[redacted]'} "
-                "Authorization: [redacted] failed",
+                "Authorization: [redacted]\n(b'Authorization', b'[redacted]'), "
+                "{'Proxy-Authorization': '[redacted]', "
+                """"authorization": ["[redacted]"], "token": ["[redacted]"], "n": 1}\n"""
+                r"""{\"Authorization\": \"[redacted]""",
             ),
             (
                 ValueError("Unexpected token: expected ','. Bearer token is missing"),
