@@ -1346,8 +1346,49 @@ class TestCodedAgentWithLegacyEvaluators:
                 r"""{\"Authorization\": \"[redacted]\"}""",
             ),
             (
-                ValueError("Unexpected token: expected ','. Bearer token is missing"),
-                "Unexpected token: expected ','. Bearer token is missing",
+                ValueError(
+                    f"wrong API key provided: sk-{'a1' * 10}, ghp_{'a1' * 10}. API key: k1\n"
+                    "Cookie: a=k1; b=k2\nkey -----BEGIN PRIVATE KEY-----\nk1\nk2\n"
+                    "-----END PRIVATE KEY----- end"
+                ),
+                "wrong API key provided: [redacted], [redacted]. API key: [redacted]\n"
+                "Cookie: [redacted]\nkey [redacted] end",
+            ),
+            (
+                ValueError("PWD={foo;b}}ar};UID=me PWD={it's;b};UID=me\nend"),
+                "PWD=[redacted];UID=me PWD=[redacted]\nend",
+            ),
+            (
+                ValueError(
+                    """{"password": {"value": "}k1"}, "token": [["a"], "k1"], "n": 1}\n"""
+                    """{"secret": {\n  "value": "k1"\n}, "n": 1} token: (k1\nend"""
+                ),
+                """{"password": [redacted], "token": [redacted], "n": 1}\n"""
+                """{"secret": [redacted], "n": 1} token: [redacted]\nend""",
+            ),
+            (
+                ValueError(
+                    "[('x-api-key', 'k1'), (b'x-api-key', b'k1')], "
+                    "missing 'password', 'username' fields"
+                ),
+                "[('x-api-key', '[redacted]'), (b'x-api-key', b'[redacted]')], "
+                "missing 'password', 'username' fields",
+            ),
+            (
+                ValueError(
+                    "Authorization: Basic a= failed: 403, scope X is missing\n"
+                    """{"access_token": "invalid-abc123"} token: invalid-abc123"""
+                ),
+                "Authorization: [redacted] failed: 403, scope X is missing\n"
+                """{"access_token": "[redacted]"} token: [redacted]""",
+            ),
+            (
+                ValueError(
+                    "Unexpected token: expected ','. Bearer token is missing. "
+                    "Secret: not found. Invalid signature: expected 3 args"
+                ),
+                "Unexpected token: expected ','. Bearer token is missing. "
+                "Secret: not found. Invalid signature: expected 3 args",
             ),
             (ValueError("x" * 5000), "x" * 4000),
             (ValueError("half \ud83d"), "half ?"),
@@ -1372,6 +1413,11 @@ class TestCodedAgentWithLegacyEvaluators:
             "secrets in a connection string and headers",
             "secrets with punctuation and in bytes",
             "authorization headers of any form",
+            "keys without a name, cookies and a private key",
+            "passwords in braces",
+            "secrets in nested JSON",
+            "header pairs and a list of names",
+            "text after a header and a secret that starts with a word",
             "words that look like a secret",
             "long text",
             "half an emoji",
@@ -1541,6 +1587,24 @@ class TestCodedAgentWithLegacyEvaluators:
             self._legacy(evaluator_class), result
         )
         assert (score_type, score) == expected
+
+    def test_secrets_in_the_error_of_an_evaluator_are_masked(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        text = progress_reporter._serialize_justification(
+            ErrorEvaluationResult.from_exception(ValueError("password=k1 was refused"))
+        )
+        assert text == (
+            "Exception thrown by evaluator: password=[redacted] was refused"
+        )
+
+    def test_the_justification_of_a_score_is_not_masked(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        text = progress_reporter._serialize_justification(
+            NumericEvaluationResult(score=1.0, details="token: 5 of 6 match")
+        )
+        assert text == "token: 5 of 6 match"
 
     def test_coded_scores_are_unchanged(self) -> None:
         score_type, score = StudioWebProgressReporter._coded_score(

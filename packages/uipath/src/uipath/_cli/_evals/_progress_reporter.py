@@ -923,18 +923,19 @@ class StudioWebProgressReporter:
 
         logger.debug("StudioWeb progress reporter subscribed to evaluation events")
 
-    def _serialize_justification(
-        self, justification: BaseModel | str | None
-    ) -> str | None:
-        """Serialize justification to JSON string for API compatibility.
+    def _serialize_justification(self, result: EvaluationResult) -> str | None:
+        """Serialize a result's justification to JSON string for API compatibility.
 
         Args:
-            justification: The justification object which could be None, a BaseModel,
-                          a string, or any other JSON-serializable object
+            result: The result. Its details could be None, a BaseModel, a string,
+                or any other JSON-serializable object
 
         Returns:
-            JSON string representation or None if justification is None
+            JSON string representation or None if there is no justification
         """
+        justification = result.details
+        if result.score_type == ScoreType.ERROR and isinstance(justification, str):
+            return _clean_failure_text(justification)
         if isinstance(justification, BaseModel):
             justification = json.dumps(justification.model_dump())
 
@@ -1155,7 +1156,7 @@ class StudioWebProgressReporter:
                 )
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
 
             evaluator_scores_list.append(
                 {
@@ -1214,7 +1215,7 @@ class StudioWebProgressReporter:
                 continue
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
             score_type, score = self._coded_score(
                 evaluators[eval_result.evaluator_id], eval_result.result
             )
