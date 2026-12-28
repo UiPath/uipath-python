@@ -10,6 +10,7 @@ A catalog of the releases most relevant to UiPath Python SDK users (breaking cha
 
 | Release | Date | What's relevant | Notes |
 |---------|------|-----------------|-------|
+| [v2.17.25](https://github.com/UiPath/uipath-python/releases/tag/v2.17.25) | 2026-12-28 | Custom evaluators can read `agent_output` and `agent_trace` again. From v2.12.0 to v2.17.24 an evaluator that read them scored 0 with `'WorkloadExecution' object has no attribute 'agent_output'` or `'agent_trace'`. `model_dump()` still has [only the new names](#migration-v2120-eval-workloadexecution-rename) | Fix |
 | [v2.17.24](https://github.com/UiPath/uipath-python/releases/tag/v2.17.24) | 2026-12-28 | The legacy trajectory judge gets the input and the simulation instructions, which its default prompt already asked for, so **its scores can change**. Both kinds of trajectory evaluators get the simulation instructions in `uipath eval`, and the input after `--input-overrides` | Fix |
 | [v2.17.23](https://github.com/UiPath/uipath-python/releases/tag/v2.17.23) | 2026-12-28 | Saved low-code Faithfulness and Context Precision evaluators read the trace now, so **their scores change**. Before, a general judge compared the answer with the expected output and never saw what the agent retrieved. A run with no evidence scores 0, and a search with no stored documents is an error | Fix |
 | [v2.12.0](https://github.com/UiPath/uipath-python/releases/tag/v2.12.0) | 2026-06-30 | Eval framework: `AgentExecution` → `WorkloadExecution`; fields `agent_trace`/`agent_output` → `workload_trace`/`workload_output`; `evaluate()`/`validate_and_evaluate_criteria()` keyword `agent_execution` → `workload_execution` | 🚨 Breaking — see [migration](#migration-v2120-eval-workloadexecution-rename) |
@@ -48,13 +49,21 @@ These are breaking changes for code that uses the affected public names. Update 
 
 What still works:
 
-- **`AgentExecution` (the class name)** is soft-deprecated: importing it still resolves to
-  `WorkloadExecution` and emits a `DeprecationWarning` (removed in **uipath 3.0**). Note the
-  *fields* are not aliased — constructing `AgentExecution(agent_output=..., agent_trace=...)`
-  now raises a `ValidationError`; rename the fields as above.
+- **`AgentExecution` (the class name)** still resolves to `WorkloadExecution`.
+- **`agent_output` and `agent_trace` (the field names)** work again from **v2.17.25**, for reading
+  and for constructing. In v2.12.0 to v2.17.24 a custom evaluator that reads them scores 0.
+- **`agent_execution=` (the keyword)** works again from **v2.17.25** on `evaluate`,
+  `validate_and_evaluate_criteria`, `_create_evaluation_prompt` and `_get_actual_output`, and so does
+  `trace_to_str(agent_trace=...)`.
 - **Custom evaluators that override `evaluate` / `validate_and_evaluate_criteria` with the old
   `agent_execution` parameter name** keep running, because the runtime dispatches positionally.
-  Only *callers* passing `agent_execution=` by keyword are affected.
+
+The old names print a `FutureWarning` (from v2.17.25, `AgentExecution` printed a `DeprecationWarning`
+before) and are removed in **uipath 3.0**.
+
+What still needs the new names: `execution.model_dump()` and the JSON schema have only
+`workload_output` and `workload_trace`, so `execution.model_dump().get("agent_output")` is `None`
+without an error.
 
 Unchanged (intentionally): the `WorkloadExecution.agent_input` and
 `expected_agent_behavior` fields, and the `agent_output` / `agent_execution_time` fields on

@@ -12,6 +12,7 @@ from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.output_path import resolve_output_path
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
 from ._answer_statements import (
@@ -149,6 +150,7 @@ class LegacyFaithfulnessEvaluator(
             return download_attachment_as_string(extract_attachment_id(output))
         return output
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         return self._resolve_target_output(workload_execution.workload_output)
 
