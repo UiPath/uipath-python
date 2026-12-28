@@ -2,7 +2,11 @@
 
 from typing import Any, TypeVar
 
-from uipath_evals.scoring.json_similarity import compare_strings, compare_tokens
+from uipath_evals.scoring.json_similarity import (
+    check_text_size,
+    compare_strings,
+    compare_tokens,
+)
 from uipath_evals.scoring.output_path import resolve_output_path
 
 from ..models import EvaluationResult, NumericEvaluationResult
@@ -73,6 +77,7 @@ class LegacyJsonSimilarityEvaluator(
         )
 
     def _compare_json(self, expected: Any, actual: Any) -> float:
+        check_text_size(expected, actual)
         matched_leaves, total_leaves = compare_tokens(expected, actual)
         if total_leaves == 0:
             return 100.0

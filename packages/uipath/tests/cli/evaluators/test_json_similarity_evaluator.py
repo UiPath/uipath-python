@@ -17,6 +17,7 @@ from uipath.eval.evaluators import (
 )
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
     WorkloadExecution,
@@ -389,3 +390,22 @@ async def test_legacy_json_similarity_tells_long_integers_apart() -> None:
     )
 
     assert 99.0 < result.score < 100.0
+
+
+class TestTextsTooLongToCompare:
+    TOO_LONG = ("a" * 400_000, "b" * 400_000)
+
+    async def test_the_evaluator_fails_with_the_size(self) -> None:
+        expected, actual = self.TOO_LONG
+        evaluator = JsonSimilarityEvaluator.model_validate(
+            {"id": "1", "evaluatorConfig": {}}
+        )
+        result = await evaluator.validate_and_evaluate_criteria(
+            WorkloadExecution(
+                agent_input={}, workload_output={"text": actual}, workload_trace=[]
+            ),
+            {"expectedOutput": {"text": expected}},
+        )
+        assert isinstance(result, ErrorEvaluationResult)
+        assert "160,000,000,000 character pairs" in str(result.details)
+        assert "limit is 100,000,000,000" in str(result.details)

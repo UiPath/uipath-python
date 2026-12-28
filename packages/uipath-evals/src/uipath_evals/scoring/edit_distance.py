@@ -29,6 +29,31 @@ class _Positions:
         return int.from_bytes(bits, "little")
 
 
+def _differing_part(source: str, target: str) -> tuple[int, int, int]:
+    """Where the texts start to differ, and where the differing part of each ends."""
+    # Use indices, so that trimming does not copy whole strings or let the
+    # prefix and suffix overlap.
+    start = 0
+    source_end, target_end = len(source), len(target)
+    while start < min(source_end, target_end) and source[start] == target[start]:
+        start += 1
+    while (
+        min(source_end, target_end) > start
+        and source[source_end - 1] == target[target_end - 1]
+    ):
+        source_end -= 1
+        target_end -= 1
+    return start, source_end, target_end
+
+
+def character_pairs(source: str, target: str) -> int:
+    """How many pairs of characters the distance has to compare."""
+    if source == target:
+        return 0
+    start, source_end, target_end = _differing_part(source, target)
+    return (source_end - start) * (target_end - start)
+
+
 def levenshtein_distance(source: str, target: str) -> int:
     """Return the exact edit distance using linear auxiliary memory."""
     if not source or not target:
@@ -40,16 +65,8 @@ def levenshtein_distance(source: str, target: str) -> int:
     if len(source) < len(target):
         source, target = target, source
 
-    # Matching edges cannot affect the distance. Use indices so trimming
-    # does not copy whole strings or let the prefix and suffix overlap.
-    start = 0
-    source_end, target_end = len(source), len(target)
-    while start < target_end and source[start] == target[start]:
-        start += 1
-    while target_end > start and source[source_end - 1] == target[target_end - 1]:
-        source_end -= 1
-        target_end -= 1
-
+    # Matching edges cannot affect the distance.
+    start, source_end, target_end = _differing_part(source, target)
     target_len = target_end - start
     if not target_len:
         return source_end - start
