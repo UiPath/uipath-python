@@ -423,7 +423,9 @@ class UiPathOpenAIService(BaseService):
                     )
                     break
                 except EnrichedException as e:
-                    if not drop_rejected_temperature(e, model, request_body):
+                    if not drop_rejected_temperature(
+                        e, self, model, self._agenthub_config, request_body
+                    ):
                         raise
 
         return ChatCompletion.model_validate(response.json())
@@ -815,7 +817,9 @@ class UiPathLlmChatService(BaseService):
                             ) from e
                     break
                 except EnrichedException as e:
-                    if not drop_rejected_temperature(e, model, request_body):
+                    if not drop_rejected_temperature(
+                        e, self, model, self._agenthub_config, request_body
+                    ):
                         raise
 
         logger.info(f"✅ Response received with status: {response.status_code}")

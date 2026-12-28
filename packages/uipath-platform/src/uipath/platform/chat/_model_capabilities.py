@@ -6,12 +6,13 @@ publishes these constraints per model under `modelDetails`, so callers can strip
 the parameter instead of guessing from the model name.
 
 Discovery doesn't flag every model (BYO deployments, Automation Suite gateways,
-models newer than the gateway's catalogue), so a 400 that names `temperature` is
-also learnt from: the request is sent again without it, and the model is
-remembered for the rest of the process.
+models newer than the gateway's catalogue), so a 400 saying `temperature` is
+unsupported or deprecated is also learnt from: the request is sent again without
+it, and the model is remembered for that gateway and AgentHub config.
 """
 
 import logging
+import re
 from typing import Any
 
 from ..common._base_service import BaseService
@@ -29,8 +30,20 @@ CacheKey = tuple[str, str | None]
 # asyncio.Lock pinned to whichever event loop touched it first.
 _model_details: dict[CacheKey, dict[str, dict[str, Any]]] = {}
 
-# Models that answered a request carrying `temperature` with a 400 naming it.
-_rejects_temperature: set[str] = set()
+# Models that rejected `temperature`, per (base_url, agenthub_config) like discovery:
+# a rejection seen through one tenant's gateway must not change another's requests.
+_rejects_temperature: dict[CacheKey, set[str]] = {}
+
+# What providers say when a model refuses the parameter itself, e.g. Azure's
+# "Unsupported value: 'temperature' does not support 0" or Anthropic's
+# "`temperature` is deprecated for this model". Deliberately narrow: an
+# out-of-range value ("Invalid 'temperature': decimal above maximum value") or a
+# body that merely quotes the word must still raise.
+_UNSUPPORTED_TEMPERATURE = re.compile(
+    r"temperature\W{0,3}\s+(?:is\s+)?(?:deprecated|not supported|unsupported)"
+    r"|unsupported (?:value|parameter)\W{1,4}temperature",
+    re.IGNORECASE,
+)
 
 
 async def should_skip_temperature(
@@ -49,7 +62,7 @@ async def should_skip_temperature(
         unreachable discovery, and any unexpected failure return False, leaving
         the caller's request untouched.
     """
-    if model in _rejects_temperature:
+    if model in _rejects_temperature.get(_cache_key(service, agenthub_config), ()):
         return True
 
     try:
@@ -69,7 +82,7 @@ async def should_skip_temperature(
 async def _details_for(
     service: BaseService, model: str, agenthub_config: str | None
 ) -> dict[str, Any]:
-    key = (service._config.base_url, agenthub_config)
+    key = _cache_key(service, agenthub_config)
 
     if key not in _model_details:
         _model_details[key] = await _fetch_model_details(service, agenthub_config)
@@ -106,14 +119,24 @@ async def _fetch_model_details(
     }
 
 
+def _cache_key(service: BaseService, agenthub_config: str | None) -> CacheKey:
+    return (service._config.base_url, agenthub_config)
+
+
 def drop_rejected_temperature(
-    error: Exception, model: str, request_body: dict[str, Any]
+    error: Exception,
+    service: BaseService,
+    model: str,
+    agenthub_config: str | None,
+    request_body: dict[str, Any],
 ) -> bool:
     """Remove `temperature` from `request_body` if `error` says the model rejected it.
 
     Args:
         error: What sending `request_body` raised.
+        service: Service that sent it; its base URL scopes what is learnt.
         model: Model name as sent to the gateway.
+        agenthub_config: AgentHub config the request was sent with.
         request_body: The request that failed; changed in place.
 
     Returns:
@@ -125,7 +148,7 @@ def drop_rejected_temperature(
         "temperature" not in request_body
         or not isinstance(error, EnrichedException)
         or error.status_code != 400
-        or "temperature" not in (error._response_body or "").lower()
+        or not _UNSUPPORTED_TEMPERATURE.search(error._response_body or "")
     ):
         return False
 
@@ -133,7 +156,9 @@ def drop_rejected_temperature(
         "Model %s rejected the temperature parameter; sending again without it",
         model,
     )
-    _rejects_temperature.add(model)
+    _rejects_temperature.setdefault(_cache_key(service, agenthub_config), set()).add(
+        model
+    )
     del request_body["temperature"]
     return True
 

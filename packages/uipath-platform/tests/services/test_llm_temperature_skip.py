@@ -371,6 +371,64 @@ class TestLearnTemperatureRejection:
 
         assert len(sent) == 1
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '{"error": {"message": "Invalid \'temperature\': decimal above maximum'
+            ' value. Expected a value <= 2, but got 5 instead.",'
+            ' "param": "temperature", "code": "decimal_above_max_value"}}',
+            '{"message": "Your prompt about the temperature was flagged by the'
+            ' content filter."}',
+        ],
+    )
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_400s_that_only_mention_temperature_are_raised(
+        self, mock_request, llm_service, body
+    ):
+        respond, sent = _rejecting_responder([_status_error(400, body)])
+        mock_request.side_effect = respond
+
+        with pytest.raises(EnrichedException):
+            await llm_service.chat_completions(
+                messages=[{"role": "user", "content": "Hello"}],
+                model=BYO_MODEL,
+                temperature=5,
+            )
+
+        assert len(sent) == 1
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_a_rejection_is_remembered_per_agenthub_config(
+        self, mock_request, config, execution_context
+    ):
+        respond, sent = _rejecting_responder(
+            [_status_error(400, AZURE_TEMPERATURE_REJECTION)]
+        )
+        mock_request.side_effect = respond
+        tenant_a, tenant_b = (
+            UiPathLlmChatService(
+                config=config,
+                execution_context=execution_context,
+                agenthub_config=name,
+            )
+            for name in ("tenant-a", "tenant-b")
+        )
+
+        await tenant_a.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+        await tenant_b.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in body for body in sent] == [True, False, True]
+
     @patch(
         "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
     )
