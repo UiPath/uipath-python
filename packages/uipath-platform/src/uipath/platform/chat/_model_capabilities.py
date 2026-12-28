@@ -30,6 +30,9 @@ CacheKey = tuple[str, str | None]
 # asyncio.Lock pinned to whichever event loop touched it first.
 _model_details: dict[CacheKey, dict[str, dict[str, Any]]] = {}
 
+# Models that rejected a forced tool call, keyed like `_rejects_temperature`.
+_rejects_forced_tool_choice: dict[CacheKey, set[str]] = {}
+
 # Models that rejected `temperature`, per (base_url, agenthub_config) like discovery:
 # a rejection seen through one tenant's gateway must not change another's requests.
 _rejects_temperature: dict[CacheKey, set[str]] = {}
@@ -67,6 +70,35 @@ async def should_skip_temperature(
     if model in _rejects_temperature.get(_cache_key(service, agenthub_config), ()):
         return True
 
+    return await _is_flagged(service, model, agenthub_config, "shouldSkipTemperature")
+
+
+async def should_skip_forced_tool_choice(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> bool:
+    """Whether `model` rejects a required or specific `tool_choice`.
+
+    True when discovery says so or the model already refused one in this process.
+    """
+    key = _cache_key(service, agenthub_config)
+    if model in _rejects_forced_tool_choice.get(key, ()):
+        return True
+    return await _is_flagged(
+        service, model, agenthub_config, "shouldSkipForcedToolChoice"
+    )
+
+
+def remember_forced_tool_choice_refusal(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> None:
+    """Skip a forced tool call for `model` from now on, for this gateway and config."""
+    key = _cache_key(service, agenthub_config)
+    _rejects_forced_tool_choice.setdefault(key, set()).add(model)
+
+
+async def _is_flagged(
+    service: BaseService, model: str, agenthub_config: str | None, flag: str
+) -> bool:
     try:
         details = await _details_for(service, model, agenthub_config)
     except Exception as e:
@@ -78,7 +110,7 @@ async def should_skip_temperature(
         )
         return False
 
-    return bool(details.get("shouldSkipTemperature", False))
+    return bool(details.get(flag, False))
 
 
 async def _details_for(
@@ -187,4 +219,6 @@ def remember_rejected_temperature(
 def _reset_cache() -> None:
     """Clear the discovery cache and the learnt rejections. For tests."""
     _model_details.clear()
+    _rejects_forced_tool_choice.clear()
+
     _rejects_temperature.clear()

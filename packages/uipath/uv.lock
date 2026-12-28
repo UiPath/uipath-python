@@ -8,6 +8,7 @@ exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
 uipath-core = false
+uipath-evals = false
 uipath-ipc = false
 uipath-platform = false
 uipath-runtime = false
@@ -2752,7 +2753,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.17.39"
+version = "2.17.41"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },
@@ -2775,6 +2776,7 @@ dependencies = [
     { name = "tenacity" },
     { name = "truststore" },
     { name = "uipath-core" },
+    { name = "uipath-evals" },
     { name = "uipath-ipc" },
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
@@ -2838,6 +2840,7 @@ requires-dist = [
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "truststore", specifier = ">=0.10.1" },
     { name = "uipath-core", editable = "../uipath-core" },
+    { name = "uipath-evals", editable = "../uipath-evals" },
     { name = "uipath-ipc", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-ipc", marker = "extra == 'ipc'", specifier = ">=2.5.1,<2.6.0" },
     { name = "uipath-platform", editable = "../uipath-platform" },
@@ -2909,6 +2912,21 @@ dev = [
 ]
 
 [[package]]
+name = "uipath-evals"
+version = "0.1.0"
+source = { editable = "../uipath-evals" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = ">=1.14.1" },
+    { name = "pytest", specifier = ">=7.4.0" },
+    { name = "pytest-cov", specifier = ">=4.1.0" },
+    { name = "ruff", specifier = ">=0.9.4" },
+]
+
+[[package]]
 name = "uipath-ipc"
 version = "2.5.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2919,7 +2937,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.54"
+version = "0.3.55"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },
