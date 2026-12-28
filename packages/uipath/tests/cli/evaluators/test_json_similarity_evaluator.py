@@ -9,10 +9,10 @@ import tracemalloc
 from typing import Any
 
 import pytest
+from uipath_evals.scoring.json_similarity import compare_strings
 
 from uipath.eval._helpers._edit_distance import levenshtein_distance
 from uipath.eval.evaluators import (
-    JsonSimilarityEvaluator,
     LegacyJsonSimilarityEvaluator,
 )
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
@@ -350,16 +350,10 @@ class TestLevenshtein:
         assert peak < 1_000_000
 
 
-@pytest.mark.parametrize(
-    "evaluator_type", [JsonSimilarityEvaluator, LegacyJsonSimilarityEvaluator]
-)
-def test_long_document_similarity_uses_shared_distance(
-    evaluator_type: type[JsonSimilarityEvaluator] | type[LegacyJsonSimilarityEvaluator],
-) -> None:
-    evaluator = evaluator_type.__new__(evaluator_type)
+def test_long_document_similarity_uses_shared_distance() -> None:
     expected = "a" * 3500 + "x" + "é" * 3682
     actual = "a" * 3500 + "y" + "é" * 3682
-    assert evaluator._compare_strings(expected, actual) == (
+    assert compare_strings(expected, actual) == (
         pytest.approx(1 - 1 / len(expected)),
         1.0,
     )
