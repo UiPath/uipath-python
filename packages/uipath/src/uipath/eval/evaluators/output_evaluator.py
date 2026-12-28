@@ -122,6 +122,11 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
     def _comparable(self, output: Any) -> Any:
         return without_citations(output) if self.ignores_citations else output
 
+    def _resolve(self, output: Any, key: str) -> Any:
+        # A key that names the citations asks for them.
+        source = output if "citations" in key else self._comparable(output)
+        return resolve_output_path(source, key)
+
     def _tuples_to_lists(self, obj: Any) -> Any:
         """Recursively turn tuples into lists, so both sides have JSON types."""
         if isinstance(obj, dict):
@@ -137,7 +142,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         and returns its content as a string.
         """
         key = self.evaluator_config.target_output_key
-        output = self._comparable(workload_execution.workload_output)
+        output = workload_execution.workload_output
 
         if isinstance(key, list):
             if not isinstance(output, dict):
@@ -148,9 +153,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     category=UiPathEvaluationErrorCategory.USER,
                 )
             try:
-                list_result: dict[str, Any] = {
-                    k: resolve_output_path(output, k) for k in key
-                }
+                list_result: dict[str, Any] = {k: self._resolve(output, k) for k in key}
             except (KeyError, IndexError, TypeError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
@@ -165,7 +168,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             return self._tuples_to_lists(list_result)
         elif key != "*":
             try:
-                result = resolve_output_path(output, key)
+                result = self._resolve(output, key)
             except (KeyError, IndexError, TypeError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
@@ -174,7 +177,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     category=UiPathEvaluationErrorCategory.USER,
                 ) from e
         else:
-            result = output
+            result = self._comparable(output)
 
         if is_job_attachment_uri(result):
             attachment_id = extract_attachment_id(result)
@@ -213,8 +216,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                 category=UiPathEvaluationErrorCategory.USER,
             )
         try:
-            expected_output = self._comparable(expected_output)
-            return {k: resolve_output_path(expected_output, k) for k in keys}
+            return {k: self._resolve(expected_output, k) for k in keys}
         except (KeyError, IndexError, TypeError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
@@ -236,7 +238,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     category=UiPathEvaluationErrorCategory.USER,
                 ) from e
         try:
-            return resolve_output_path(self._comparable(expected_output), key)
+            return self._resolve(expected_output, key)
         except (KeyError, IndexError, TypeError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",

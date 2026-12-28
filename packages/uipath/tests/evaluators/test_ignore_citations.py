@@ -89,5 +89,30 @@ async def test_other_citations_fields_are_compared(output: Any, expected: Any) -
     assert await _score(ExactMatchEvaluator, output, expected, "*") == 0.0
 
 
-def test_other_evaluators_keep_citations() -> None:
-    assert ContainsEvaluator.ignores_citations is False
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize("as_list", [False, True])
+async def test_key_that_names_the_citations_compares_them(
+    evaluator: Any, as_list: bool
+) -> None:
+    path = f"{KEY}[0].contentParts[0].citations"
+    key = [path] if as_list else path
+    cited = _reply("Hello", [CITATION])
+    assert await _score(evaluator, cited, cited, key) == 1.0
+    other = _reply("Hello", [{**CITATION, "sources": [{"title": "Handbook"}]}])
+    assert await _score(evaluator, cited, other, key) < 1.0
+
+
+async def test_contains_still_searches_the_citations() -> None:
+    evaluator = ContainsEvaluator.model_validate(
+        {
+            "evaluatorConfig": {"name": "test", "targetOutputKey": "*"},
+            "id": str(uuid.uuid4()),
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output=_reply("Hello", [CITATION]), workload_trace=[]
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        execution, {"searchText": "Policy"}
+    )
+    assert result.score == 1.0
