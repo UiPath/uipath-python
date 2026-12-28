@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from rich.console import Console
 
+from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
@@ -75,27 +76,18 @@ class StudioWebAgentSnapshot(BaseModel):
 
 
 _MAX_FAILURE_MESSAGE_LENGTH = 4000
-
-# A link can hold a password before its host, and a signature or token after its path.
-_LINK_PASSWORD = re.compile(r"""(://)[^\s/?#"]*@""")
-# An apostrophe ends the link only where the quoted text ends, as in 'https://…', or 'https://…').
-_LINK_CHAR = r"""[^\s"'%s]|'(?![\])},:;.]*(?:[\s"]|$))"""
-_LINK_QUERY = re.compile(rf"(://(?:{_LINK_CHAR % '?#'})+)[?#](?:{_LINK_CHAR % ''})*")
-
-
-# HTTP libraries also print a link without its host, as in "url: /a.pdf?sig=…".
-_QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
+_TRACEBACK = re.compile(
+    r"\n\n(?:  \+ Exception Group )?Traceback \(most recent call last\):"
+)
 
 
 def _clean_failure_text(text: str) -> str:
-    """Return an error's text without its traceback, secrets in links and half emojis."""
+    """Return an error's text without its traceback, secrets and half emojis."""
     # UiPathRuntimeError appends the traceback to its text.
-    text = text.split("\n\nTraceback (most recent call last):")[0]
-    # Longer than what is sent, so that a link at the cut is still recognized.
+    text = _TRACEBACK.split(text, maxsplit=1)[0]
+    # Longer than what is sent, so that a secret at the cut is still recognized.
     text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
-    text = _LINK_PASSWORD.sub(r"\1", text)
-    text = _LINK_QUERY.sub(r"\1", text)
-    text = _QUERY.sub("", text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    text = remove_secrets(text)[:_MAX_FAILURE_MESSAGE_LENGTH]
     # Half an emoji can't be sent as JSON.
     return text.encode("utf-8", "replace").decode()
 
@@ -931,18 +923,19 @@ class StudioWebProgressReporter:
 
         logger.debug("StudioWeb progress reporter subscribed to evaluation events")
 
-    def _serialize_justification(
-        self, justification: BaseModel | str | None
-    ) -> str | None:
-        """Serialize justification to JSON string for API compatibility.
+    def _serialize_justification(self, result: EvaluationResult) -> str | None:
+        """Serialize a result's justification to JSON string for API compatibility.
 
         Args:
-            justification: The justification object which could be None, a BaseModel,
-                          a string, or any other JSON-serializable object
+            result: The result. Its details could be None, a BaseModel, a string,
+                or any other JSON-serializable object
 
         Returns:
-            JSON string representation or None if justification is None
+            JSON string representation or None if there is no justification
         """
+        justification = result.details
+        if result.score_type == ScoreType.ERROR and isinstance(justification, str):
+            return _clean_failure_text(justification)
         if isinstance(justification, BaseModel):
             justification = json.dumps(justification.model_dump())
 
@@ -1163,7 +1156,7 @@ class StudioWebProgressReporter:
                 )
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
 
             evaluator_scores_list.append(
                 {
@@ -1222,7 +1215,7 @@ class StudioWebProgressReporter:
                 continue
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
             score_type, score = self._coded_score(
                 evaluators[eval_result.evaluator_id], eval_result.result
             )
