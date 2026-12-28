@@ -4,6 +4,11 @@ Newer models reject parameters that older ones accept: passing `temperature` to
 a model that dropped it fails the whole request with HTTP 400. The gateway
 publishes these constraints per model under `modelDetails`, so callers can strip
 the parameter instead of guessing from the model name.
+
+Discovery doesn't flag every model (BYO deployments, Automation Suite gateways,
+models newer than the gateway's catalogue), so a 400 that names `temperature` is
+also learnt from: the request is sent again without it, and the model is
+remembered for the rest of the process.
 """
 
 import logging
@@ -13,6 +18,7 @@ from ..common._base_service import BaseService
 from ..common._endpoints_manager import EndpointManager
 from ..common._models import Endpoint
 from ..constants import HEADER_AGENTHUB_CONFIG
+from ..errors import EnrichedException
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +28,9 @@ CacheKey = tuple[str, str | None]
 # discovery". Deliberately unlocked: a racing duplicate GET is cheaper than an
 # asyncio.Lock pinned to whichever event loop touched it first.
 _model_details: dict[CacheKey, dict[str, dict[str, Any]]] = {}
+
+# Models that answered a request carrying `temperature` with a 400 naming it.
+_rejects_temperature: set[str] = set()
 
 
 async def should_skip_temperature(
@@ -35,10 +44,14 @@ async def should_skip_temperature(
         agenthub_config: AgentHub config scoping which models are visible.
 
     Returns:
-        True only when discovery explicitly reports the model skips temperature.
-        Unknown models, unreachable discovery, and any unexpected failure return
-        False, leaving the caller's request untouched.
+        True when the model already rejected temperature in this process, or
+        discovery explicitly reports it skips temperature. Unknown models,
+        unreachable discovery, and any unexpected failure return False, leaving
+        the caller's request untouched.
     """
+    if model in _rejects_temperature:
+        return True
+
     try:
         details = await _details_for(service, model, agenthub_config)
     except Exception as e:
@@ -93,6 +106,39 @@ async def _fetch_model_details(
     }
 
 
+def drop_rejected_temperature(
+    error: Exception, model: str, request_body: dict[str, Any]
+) -> bool:
+    """Remove `temperature` from `request_body` if `error` says the model rejected it.
+
+    Args:
+        error: What sending `request_body` raised.
+        model: Model name as sent to the gateway.
+        request_body: The request that failed; changed in place.
+
+    Returns:
+        True when `temperature` was removed and the request should be sent again.
+        A request without `temperature` never qualifies, so a resend happens at
+        most once.
+    """
+    if (
+        "temperature" not in request_body
+        or not isinstance(error, EnrichedException)
+        or error.status_code != 400
+        or "temperature" not in (error._response_body or "").lower()
+    ):
+        return False
+
+    logger.warning(
+        "Model %s rejected the temperature parameter; sending again without it",
+        model,
+    )
+    _rejects_temperature.add(model)
+    del request_body["temperature"]
+    return True
+
+
 def _reset_cache() -> None:
-    """Clear the discovery cache. For tests."""
+    """Clear the discovery cache and the learnt rejections. For tests."""
     _model_details.clear()
+    _rejects_temperature.clear()
