@@ -101,6 +101,8 @@ class ExactMatchEvaluator(
     matches its text, such as "10"; inside an object or a list it does not.
     """
 
+    ignores_citations = True
+
     @classmethod
     def get_evaluator_id(cls) -> str:
         """Get the evaluator id."""

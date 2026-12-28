@@ -2,13 +2,14 @@
 
 import json
 from enum import Enum
-from typing import TYPE_CHECKING, Any, TypeVar, Union
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, Union
 
 from pydantic import BaseModel, Field
 
 from .._helpers.output_path import resolve_output_path
 from ..models import WorkloadExecution
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
+from ._conversation_messages import without_citations
 from ._number_text import is_number, text_to_number, with_plain_numbers
 from .attachment_utils import (
     download_attachment_as_string,
@@ -115,6 +116,12 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         J: The justification type
     """
 
+    # The expected reply of a conversation never has citations; a judge may still need them.
+    ignores_citations: ClassVar[bool] = False
+
+    def _comparable(self, output: Any) -> Any:
+        return without_citations(output) if self.ignores_citations else output
+
     def _tuples_to_lists(self, obj: Any) -> Any:
         """Recursively turn tuples into lists, so both sides have JSON types."""
         if isinstance(obj, dict):
@@ -130,19 +137,19 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         and returns its content as a string.
         """
         key = self.evaluator_config.target_output_key
+        output = self._comparable(workload_execution.workload_output)
 
         if isinstance(key, list):
-            if not isinstance(workload_execution.workload_output, dict):
+            if not isinstance(output, dict):
                 raise UiPathEvaluationError(
                     code="INVALID_ACTUAL_OUTPUT",
                     title="When target output keys are specified, actual output must be a dictionary",
-                    detail=f"Got {type(workload_execution.workload_output).__name__}",
+                    detail=f"Got {type(output).__name__}",
                     category=UiPathEvaluationErrorCategory.USER,
                 )
             try:
                 list_result: dict[str, Any] = {
-                    k: resolve_output_path(workload_execution.workload_output, k)
-                    for k in key
+                    k: resolve_output_path(output, k) for k in key
                 }
             except (KeyError, IndexError, TypeError) as e:
                 raise UiPathEvaluationError(
@@ -158,7 +165,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             return self._tuples_to_lists(list_result)
         elif key != "*":
             try:
-                result = resolve_output_path(workload_execution.workload_output, key)
+                result = resolve_output_path(output, key)
             except (KeyError, IndexError, TypeError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
@@ -167,7 +174,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     category=UiPathEvaluationErrorCategory.USER,
                 ) from e
         else:
-            result = workload_execution.workload_output
+            result = output
 
         if is_job_attachment_uri(result):
             attachment_id = extract_attachment_id(result)
@@ -206,6 +213,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                 category=UiPathEvaluationErrorCategory.USER,
             )
         try:
+            expected_output = self._comparable(expected_output)
             return {k: resolve_output_path(expected_output, k) for k in keys}
         except (KeyError, IndexError, TypeError) as e:
             raise UiPathEvaluationError(
@@ -228,7 +236,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     category=UiPathEvaluationErrorCategory.USER,
                 ) from e
         try:
-            return resolve_output_path(expected_output, key)
+            return resolve_output_path(self._comparable(expected_output), key)
         except (KeyError, IndexError, TypeError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
@@ -245,6 +253,8 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             expected_output = self._resolve_list_key_expected(expected_output, key)
         elif key != "*":
             expected_output = self._resolve_scalar_key_expected(expected_output, key)
+        else:
+            expected_output = self._comparable(expected_output)
         return self._tuples_to_lists(expected_output)
 
     async def validate_and_evaluate_criteria(
