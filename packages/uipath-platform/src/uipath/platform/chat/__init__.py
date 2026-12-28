@@ -6,6 +6,7 @@ This module provides services for chat-related functionality including:
 """
 
 from ._conversations_service import ConversationsService
+from ._forced_tool_choice import ToolCallMissingError
 from ._llm_gateway_service import (
     DEFAULT_REQUESTING_FEATURE,
     DEFAULT_REQUESTING_PRODUCT,
@@ -64,4 +65,5 @@ __all__ = [
     "TextEmbedding",
     "ToolChoice",
     "ToolCall",
+    "ToolCallMissingError",
 ]
