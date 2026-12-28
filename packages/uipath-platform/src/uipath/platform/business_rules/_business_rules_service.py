@@ -13,14 +13,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from uuid import UUID, uuid4
 
 import httpx
-from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 
 from ..common._base_service import BaseService
 from ..common._bindings import resource_override
 from ..common._config import UiPathApiConfig, UiPathConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext
-from ..common._http_config import get_httpx_client_kwargs
+from ..common._http_config import get_httpx_client_kwargs, hide_request_url
 from ..common._job_context import header_job_key
 from ..common._models import Endpoint, RequestSpec
 from ..common.paging import PagedResult
@@ -1584,9 +1583,9 @@ class BusinessRulesService(FolderContext, BaseService):
         platform token, which must not reach a storage origin.
         """
         uri = _download_uri(link)
-        # Not request(): its errors and HTTP instrumentation spans name the URL,
-        # whose query string is the access grant.
-        with suppress_http_instrumentation():
+        # Not request(): its errors, HTTP instrumentation spans and the httpx
+        # log name the URL, whose query string is the access grant.
+        with hide_request_url():
             if link.requires_auth:
                 headers = self._platform_auth_headers(uri)
                 # No redirects: a 3xx would carry the token past the origin check.
@@ -1602,7 +1601,7 @@ class BusinessRulesService(FolderContext, BaseService):
     async def _fetch_artefact_async(self, link: BusinessRuleDownload) -> bytes:
         """Asynchronously fetch the archive a download link points at."""
         uri = _download_uri(link)
-        with suppress_http_instrumentation():
+        with hide_request_url():
             if link.requires_auth:
                 headers = await self._platform_auth_headers_async(uri)
                 response = await self._client_async.get(

@@ -8,7 +8,6 @@ from typing import Any, BinaryIO, Dict, NamedTuple, Optional, Union
 
 import httpx
 from anyio import to_thread
-from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from tenacity import stop_after_attempt
 from uipath.core.tracing import traced
 
@@ -17,7 +16,7 @@ from ..common._bindings import resource_override
 from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
-from ..common._http_config import get_httpx_client_kwargs
+from ..common._http_config import get_httpx_client_kwargs, hide_request_url
 from ..common._models import Endpoint, RequestSpec
 from ..common.paging import PagedResult
 from ..common.validation import validate_pagination_params
@@ -1795,8 +1794,9 @@ class BucketsService(FolderContext, BaseService):
             self._add_authorization(headers)
         client = self._client if access.requires_auth else self.custom_client
         # The read URL's query string is its signature: keep the download out
-        # of the spans of HTTP client instrumentation, which record its URL.
-        with suppress_http_instrumentation():
+        # of HTTP client instrumentation spans and the httpx log, which record
+        # its URL.
+        with hide_request_url():
             response = client.send(
                 client.build_request("GET", access.uri, headers=headers), stream=True
             )

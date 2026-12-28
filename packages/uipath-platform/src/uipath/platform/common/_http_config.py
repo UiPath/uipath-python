@@ -1,6 +1,12 @@
+import contextvars
+import logging
 import os
 import ssl
-from typing import Any, Dict
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator
+
+import httpx
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 
 
 def expand_path(path):
@@ -80,3 +86,45 @@ def get_httpx_client_kwargs(
         client_kwargs["headers"] = merged_headers
 
     return client_kwargs
+
+
+_HTTPX_REQUEST_LOG = 'HTTP Request: %s %s "%s %d %s"'
+_url_hidden: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "uipath_url_hidden", default=False
+)
+
+
+class _QueryRedactingFilter(logging.Filter):
+    """Drop the query string from httpx's request log inside hide_request_url()."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            _url_hidden.get()
+            and record.msg == _HTTPX_REQUEST_LOG
+            and isinstance(record.args, tuple)
+        ):
+            method, url, *rest = record.args
+            if isinstance(url, httpx.URL):
+                record.args = (method, url.copy_with(query=None), *rest)
+        return True
+
+
+_QUERY_REDACTING_FILTER = _QueryRedactingFilter()
+
+
+@contextmanager
+def hide_request_url() -> Iterator[None]:
+    """Keep the URLs of the requests made inside out of spans and the httpx log.
+
+    For a signed link, whose query string is its access grant: HTTP client
+    instrumentation records the URL on its spans, and httpx logs it at INFO
+    after every request.
+    """
+    # addFilter is idempotent, and the filter does nothing outside this context.
+    logging.getLogger("httpx").addFilter(_QUERY_REDACTING_FILTER)
+    token = _url_hidden.set(True)
+    try:
+        with suppress_http_instrumentation():
+            yield
+    finally:
+        _url_hidden.reset(token)

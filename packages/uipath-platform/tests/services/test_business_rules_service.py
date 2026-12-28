@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
@@ -2954,6 +2955,38 @@ class TestDownload:
 
         assert (tmp_path / "a.uirule").read_bytes() == b"PK-archive"
         assert (tmp_path / "b.uirule").read_bytes() == b"PK-archive"
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_the_httpx_log_leaves_out_the_signed_links_query(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BusinessRulesService,
+        rule_url: str,
+        tmp_path: Any,
+        caplog: pytest.LogCaptureFixture,
+        mode: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{rule_url}/download", method="GET", json=_download_link()
+        )
+        httpx_mock.add_response(url=SIGNED_URI, method="GET", content=b"PK-archive")
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            await _call(
+                mode,
+                service,
+                "download",
+                RULE_KEY,
+                tmp_path / "rule.uirule",
+                folder_key=FOLDER_KEY,
+            )
+
+        lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+        assert any(
+            "GET https://storage.example.com/rules/loan-pricing.uirule " in line
+            for line in lines
+        )
+        assert "sig=" not in "\n".join(lines)
 
 
 SUMMARY_ROW = {
