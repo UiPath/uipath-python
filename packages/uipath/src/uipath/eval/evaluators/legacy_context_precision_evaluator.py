@@ -10,7 +10,7 @@ from uipath.platform.chat import UiPathLlmChatService
 from .._execution_context import eval_set_run_id_context
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
-from ._retrievals import distinct_retrievals
+from ._retrievals import distinct_retrievals, require_retrieved_content
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -122,6 +122,18 @@ class LegacyContextPrecisionEvaluator(
         )
 
     @track_evaluation_metrics
+    async def _evaluate_line_by_line(
+        self,
+        workload_execution: WorkloadExecution,
+        evaluation_criteria: LegacyEvaluationCriteria,
+    ) -> EvaluationResult:
+        # Raised here because an error on each line would average to a score of 0.
+        require_retrieved_content(workload_execution.workload_trace)
+        return await super()._evaluate_line_by_line(
+            workload_execution, evaluation_criteria
+        )
+
+    @track_evaluation_metrics
     async def evaluate(
         self,
         workload_execution: WorkloadExecution,
@@ -139,6 +151,8 @@ class LegacyContextPrecisionEvaluator(
         # Lazily initialize the LLM on first evaluation call
         if self.llm is None:
             self._initialize_llm()
+
+        require_retrieved_content(workload_execution.workload_trace)
 
         # Extract context grounding spans from the trace
         context_groundings = self._extract_context_groundings(

@@ -5,6 +5,11 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
+
+# These store an answer or a file, not documents.
+_ANSWER_MODES = {"deeprag", "batchtransform"}
+
 
 def _parsed(value: Any) -> Any:
     if not isinstance(value, str):
@@ -15,18 +20,18 @@ def _parsed(value: Any) -> Any:
         return None
 
 
-def _documents(output: Any) -> list[Any]:
+def _documents(output: Any) -> list[Any] | None:
     output = _parsed(output)
     items = output.get("documents") if isinstance(output, dict) else None
-    return items if isinstance(items, list) else []
+    return items if isinstance(items, list) else None
 
 
 def _is_native(attributes: Mapping[str, Any]) -> bool:
     return attributes.get("type") == "contextGroundingTool"
 
 
-def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
-    """Return the query and chunks of a retrieval span, or None for other spans."""
+def _search(attributes: Mapping[str, Any]) -> tuple[str, list[Any] | None] | None:
+    """The query and chunks of a retrieval span; None chunks when it stored no list."""
     if _is_native(attributes):
         query = attributes.get("query")
         # The C# runtime writes a results list, the Python one documents in output.
@@ -41,7 +46,13 @@ def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
         chunks = _documents(attributes.get("output.value"))
     else:
         return None
-    return (str(query or ""), chunks) if chunks else None
+    return str(query or ""), chunks
+
+
+def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
+    """Return the query and chunks of a retrieval span, or None for other spans."""
+    search = _search(attributes)
+    return (search[0], search[1]) if search and search[1] else None
 
 
 def _content_key(attributes: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
@@ -70,3 +81,31 @@ def distinct_retrievals(
         if call:
             calls.append(call)
     return calls
+
+
+def _lacks_documents(attributes: Mapping[str, Any]) -> bool:
+    if _is_native(attributes):
+        mode = str(attributes.get("retrieval_mode") or "").lower()
+        return mode not in _ANSWER_MODES
+    # A retriever can also store plain text.
+    return attributes.get("output.value") in (None, "")
+
+
+def require_retrieved_content(trace: Iterable[Any]) -> None:
+    """Raise when a search has no stored documents; a search that found none has an empty list."""
+    spans = [getattr(span, "attributes", None) or {} for span in trace]
+    searches = [(span, _search(span)) for span in spans]
+    stored = {search[0] for _, search in searches if search and search[1] is not None}
+    for span, search in searches:
+        if (
+            search
+            and search[1] is None
+            and search[0] not in stored
+            and _lacks_documents(span)
+        ):
+            raise UiPathEvaluationError(
+                code="RETRIEVED_CONTENT_MISSING",
+                title="The retrieved content is missing from the trace",
+                detail=f"The agent searched for '{search[0]}', but the trace has no documents for that search, so it can't be scored.",
+                category=UiPathEvaluationErrorCategory.SYSTEM,
+            )

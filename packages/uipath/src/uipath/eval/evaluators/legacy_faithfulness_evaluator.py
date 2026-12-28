@@ -13,7 +13,7 @@ from .._execution_context import eval_set_run_id_context
 from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
-from ._retrievals import distinct_retrievals
+from ._retrievals import distinct_retrievals, require_retrieved_content
 from .attachment_utils import (
     download_attachment_as_string,
     extract_attachment_id,
@@ -134,6 +134,8 @@ class LegacyFaithfulnessEvaluator(
         actual = self._get_actual_output(workload_execution)
         if _is_blank(actual):
             return _no_output()
+        # Raised here because an error on each line would average to a score of 0.
+        require_retrieved_content(workload_execution.workload_trace)
         # The base class resolves the output again, which would download a file twice.
         resolved = workload_execution.model_copy(
             update={"workload_output": {self.target_output_key: actual}}
@@ -167,6 +169,8 @@ class LegacyFaithfulnessEvaluator(
         actual = self._get_actual_output(workload_execution)
         if _is_blank(actual):
             return _no_output()
+
+        require_retrieved_content(workload_execution.workload_trace)
 
         # Extract context sources from traces
         context_sources = self._extract_context_sources(
