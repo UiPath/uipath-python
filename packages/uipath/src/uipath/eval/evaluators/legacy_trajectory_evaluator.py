@@ -21,6 +21,8 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
+from ._number_text import with_plain_numbers
+from ._prompt_placeholders import as_prompt_json, fill_placeholders
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -44,6 +46,10 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
     model: str = Field(default="same-as-agent")
     expected_agent_behavior_placeholder: str = "{{ExpectedAgentBehavior}}"
     agent_run_history_placeholder: str = "{{AgentRunHistory}}"
+    user_input_placeholder: str = "{{UserOrSyntheticInput}}"
+    simulation_instructions_placeholder: str = "{{SimulationInstructions}}"
+    actual_output_placeholder: str = "{{ActualOutput}}"
+    expected_output_placeholder: str = "{{ExpectedOutput}}"
     llm: Optional[UiPathLlmChatService] = None
 
     @field_validator("prompt")
@@ -87,6 +93,7 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
                 - actual_output: The actual output from the agent
                 - workload_trace: The execution spans to use for the evaluation
                 - expected_agent_behavior: The expected agent behavior
+                - simulation_instructions: The simulation instructions for the agent
             evaluation_criteria: The criteria to evaluate
         Returns:
             EvaluationResult: Score based on trajectory analysis
@@ -102,6 +109,9 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
             expected_agent_behavior=workload_execution.expected_agent_behavior,
             agent_run_history=workload_execution.workload_trace,
             workload_output=workload_execution.workload_output,
+            agent_input=workload_execution.agent_input,
+            simulation_instructions=workload_execution.simulation_instructions,
+            expected_output=evaluation_criteria.expected_output,
         )
         llm_response = await self._get_llm_response(evaluation_prompt)
 
@@ -115,6 +125,9 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
         expected_agent_behavior: Any,
         agent_run_history: Any,
         workload_output: dict[str, Any] | str | None = None,
+        agent_input: dict[str, Any] | None = None,
+        simulation_instructions: str = "",
+        expected_output: Any = None,
     ) -> str:
         """Create the evaluation prompt for the LLM."""
         # Validate that expected agent behavior is not empty
@@ -130,11 +143,6 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
                 category=UiPathEvaluationErrorCategory.USER,
             )
 
-        formatted_prompt = self.prompt.replace(
-            self.expected_agent_behavior_placeholder,
-            str(expected_agent_behavior),
-        )
-
         # Trim extra properties from the spans (such as timestamps which are not relevant to the eval)
         is_span_trace = isinstance(agent_run_history, list) and (
             not agent_run_history or isinstance(agent_run_history[0], ReadableSpan)
@@ -146,12 +154,21 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
         else:
             agent_run_history = str(agent_run_history)
 
-        formatted_prompt = formatted_prompt.replace(
-            self.agent_run_history_placeholder,
-            agent_run_history,
+        return fill_placeholders(
+            self.prompt,
+            {
+                self.user_input_placeholder: as_prompt_json(agent_input),
+                self.simulation_instructions_placeholder: simulation_instructions,
+                self.expected_agent_behavior_placeholder: str(expected_agent_behavior),
+                self.agent_run_history_placeholder: agent_run_history,
+                self.actual_output_placeholder: as_prompt_json(
+                    with_plain_numbers(workload_output)
+                ),
+                self.expected_output_placeholder: as_prompt_json(
+                    with_plain_numbers(expected_output)
+                ),
+            },
         )
-
-        return formatted_prompt
 
     async def _get_llm_response(self, evaluation_prompt: str) -> LLMResponse:
         """Get response from the LLM using universal function calling.

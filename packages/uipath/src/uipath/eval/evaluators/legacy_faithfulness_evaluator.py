@@ -1,6 +1,8 @@
 """Legacy Faithfulness evaluator for assessing whether workload output claims are grounded in context."""
 
+import asyncio
 import json
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from pydantic import Field
@@ -10,8 +12,29 @@ from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.output_path import resolve_output_path
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution
+from ._answer_statements import (
+    SHORT_ANSWER_CHARS,
+    STATEMENTS_SCHEMA,
+    statements_prompt,
+)
+from ._judge_reply import (
+    Reply,
+    ask_for_reply,
+    by_number,
+    inside_tags,
+    is_list_of,
+    is_text,
+    line_error_or,
+)
+from ._retrievals import (
+    distinct_retrievals,
+    require_retrieved_content,
+    retrieval,
+    stored_answer,
+)
 from .attachment_utils import (
     download_attachment_as_string,
     extract_attachment_id,
@@ -28,7 +51,34 @@ from .legacy_evaluator_utils import (
 )
 
 # "toolCall" is what uipath-langchain sets on A2A and conversational agent tools.
-_EVIDENCE_KINDS = ("RETRIEVER", "TOOL", "TOOL_CALL", "toolCall")
+_TOOL_KINDS = ("TOOL", "TOOL_CALL", "toolCall")
+# Judge calls at the same time for one row.
+_PARALLEL_CALLS = 8
+_STANCES = ("SUPPORTS", "CONTRADICTS", "IRRELEVANT")
+
+
+def _evidence_output(attributes: Mapping[str, Any]) -> tuple[str, Any]:
+    """The label and output of a tool span; LLM and AGENT spans hold the judged answer."""
+    if answer := stored_answer(attributes):
+        return "Context Grounding", answer
+    kind = attributes.get("openinference.span.kind")
+    if kind == "RETRIEVER" or kind in _TOOL_KINDS:
+        output = attributes.get("output.value")
+    elif attributes.get("type") == "toolCall":
+        # Null for a search, whose documents are on the retrieval span.
+        kind, output = "toolCall", attributes.get("result")
+        if output is None:
+            output = attributes.get("output")
+    else:
+        return "", None
+    try:
+        output = json.loads(output) if isinstance(output, str) else output
+    except ValueError:
+        pass
+    # A structured retriever output is read as documents, not as one block.
+    if kind == "RETRIEVER" and (isinstance(output, dict) or retrieval(attributes)):
+        return kind, None
+    return kind, output
 
 
 def _is_blank(value: Any) -> bool:
@@ -100,6 +150,7 @@ class LegacyFaithfulnessEvaluator(
             return download_attachment_as_string(extract_attachment_id(output))
         return output
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         return self._resolve_target_output(workload_execution.workload_output)
 
@@ -117,9 +168,11 @@ class LegacyFaithfulnessEvaluator(
             update={"workload_output": {self.target_output_key: actual}}
         )
         # Extra expected lines would each score 0, and the expected answer is not graded.
-        return await super()._evaluate_line_by_line(
-            resolved,
-            evaluation_criteria.model_copy(update={"expected_output": ""}),
+        return line_error_or(
+            await super()._evaluate_line_by_line(
+                resolved,
+                evaluation_criteria.model_copy(update={"expected_output": ""}),
+            )
         )
 
     @track_evaluation_metrics
@@ -146,6 +199,8 @@ class LegacyFaithfulnessEvaluator(
         if _is_blank(actual):
             return _no_output()
 
+        require_retrieved_content(workload_execution.workload_trace)
+
         # Extract context sources from traces
         context_sources = self._extract_context_sources(
             workload_execution.workload_trace
@@ -165,7 +220,10 @@ class LegacyFaithfulnessEvaluator(
             )
 
         # Stage 1: Extract verifiable claims from workload output
-        claims = await self._extract_claims(self._serialize_content(actual))
+        claims = await self._extract_claims(
+            self._serialize_content(actual),
+            self._serialize_content(workload_execution.agent_input),
+        )
 
         if not claims:
             return NumericEvaluationResult(
@@ -198,64 +256,44 @@ class LegacyFaithfulnessEvaluator(
     def _extract_context_sources(
         self, workload_trace: list[Any]
     ) -> list[dict[str, str]]:
-        """Extract context sources from workload execution trace.
-
-        Looks for tool call outputs and context grounding spans that provide context.
-
-        Returns:
-            List of context source dicts with 'content' and 'source' keys
-        """
-        context_sources = []
-
-        for span in workload_trace:
-            if not hasattr(span, "attributes") or span.attributes is None:
+        """Extract the retrieved documents and tool results the answer can rely on."""
+        spans = [getattr(span, "attributes", None) or {} for span in workload_trace]
+        context_sources = [
+            {"content": self._serialize_content(chunk), "source": "Context Grounding"}
+            for _, chunks in distinct_retrievals(spans)
+            for chunk in chunks
+        ]
+        chunks_read = {source["content"] for source in context_sources}
+        for attrs in spans:
+            source, output = _evidence_output(attrs)
+            if self._repeats(output, chunks_read):
                 continue
-
-            attrs = span.attributes
-
-            # LLM and AGENT spans hold the answer being judged, so they are not evidence.
-            tool_name = attrs.get("openinference.span.kind")
-            if tool_name not in _EVIDENCE_KINDS:
-                continue
-
-            output_value = attrs.get("output.value")
-            if not output_value:
-                continue
-
-            try:
-                output_data = (
-                    json.loads(output_value)
-                    if isinstance(output_value, str)
-                    else output_value
-                )
-            except ValueError:
-                output_data = output_value
-
-            # For RETRIEVER spans, extract individual documents
-            if tool_name == "RETRIEVER" and isinstance(output_data, dict):
-                for doc in output_data.get("documents") or []:
-                    context_sources.append(
-                        {
-                            "content": self._serialize_content(doc),
-                            "source": "Context Grounding",
-                        }
-                    )
-            else:
+            if output not in (None, ""):
                 context_sources.append(
-                    {
-                        "content": self._serialize_content(output_data),
-                        "source": tool_name,
-                    }
+                    {"content": self._serialize_content(output), "source": source}
                 )
+        # A search and the tool call around it can hold the same answer.
+        return list({source["content"]: source for source in context_sources}.values())
 
-        return context_sources
+    def _repeats(self, output: Any, chunks_read: set[str]) -> bool:
+        """Whether a tool output holds only documents that were already read as chunks."""
+        if not isinstance(output, dict) or list(output) != ["documents"]:
+            return False
+        documents = output["documents"]
+        if not isinstance(documents, list) or not documents:
+            return False
+        return all(self._serialize_content(item) in chunks_read for item in documents)
 
     def _serialize_content(self, content: Any) -> str:
         """Serialize content to string format."""
         return serialize_object(content, sort_keys=False)
 
-    async def _extract_claims(self, workload_output: str) -> list[dict[str, str]]:
+    async def _extract_claims(
+        self, workload_output: str, question: str
+    ) -> list[dict[str, str]]:
         """Extract verifiable claims from workload output using 3-stage pipeline.
+
+        A short answer is restated as claims about the question instead.
 
         Stages:
         1. Selection: Filter to verifiable sentences
@@ -265,6 +303,9 @@ class LegacyFaithfulnessEvaluator(
         Returns:
             List of claim dicts with 'text' and 'original_sentence' keys
         """
+        if len(workload_output) <= SHORT_ANSWER_CHARS:
+            return await self._state_answer(workload_output, question)
+
         # Stage 1: Selection
         verifiable_sentences = await self._select_verifiable_sentences(workload_output)
         if not verifiable_sentences:
@@ -274,14 +315,24 @@ class LegacyFaithfulnessEvaluator(
         disambiguated_sentences = await self._disambiguate_sentences(
             verifiable_sentences, workload_output
         )
-        if not disambiguated_sentences:
-            return []
-
         # Stage 3: Decomposition
         claims = await self._decompose_to_claims(
             disambiguated_sentences, workload_output
         )
         return claims
+
+    async def _state_answer(self, answer: str, question: str) -> list[dict[str, str]]:
+        """Restate a short answer, which means nothing without its question."""
+        reply = await self._get_structured_llm_response(
+            statements_prompt(question, answer),
+            schema_name="answer_statements",
+            schema=STATEMENTS_SCHEMA,
+            valid=lambda reply: is_list_of(reply["statements"], is_text),
+        )
+        return [
+            {"text": statement, "original_sentence": answer}
+            for statement in reply["statements"]
+        ]
 
     async def _select_verifiable_sentences(self, workload_output: str) -> list[str]:
         """Stage 1: Filter workload output to verifiable sentences."""
@@ -294,7 +345,7 @@ OUTPUT FORMAT: Return a JSON object with a "sentences" field containing an array
 Each string should be a complete sentence from the original output.
 
 <workload_output>
-{workload_output}
+{inside_tags(workload_output, "workload_output")}
 </workload_output>
 
 Identify and return only the verifiable sentences."""
@@ -313,36 +364,39 @@ Identify and return only the verifiable sentences."""
                 },
                 "required": ["sentences"],
             },
+            valid=lambda reply: is_list_of(reply["sentences"], is_text),
         )
 
-        return response_obj.get("sentences", [])
+        return response_obj["sentences"]
 
     async def _disambiguate_sentences(
         self, sentences: list[str], full_output: str
-    ) -> list[dict[str, str]]:
+    ) -> list[str]:
         """Stage 2: Resolve ambiguities in sentences."""
         if not sentences:
             return []
 
         sentences_text = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(sentences))
 
+        tags = ("full_agent_output", "sentences_to_disambiguate")
         prompt = f"""You are an expert at disambiguating claims.
 
 TASK: For each sentence, resolve any internal ambiguities using the full agent output as context.
 Replace pronouns, references, and implicit information with explicit, standalone versions.
 
 <full_agent_output>
-{full_output}
+{inside_tags(full_output, *tags)}
 </full_agent_output>
 
 <sentences_to_disambiguate>
-{sentences_text}
+{inside_tags(sentences_text, *tags)}
 </sentences_to_disambiguate>
 
 OUTPUT FORMAT: Return a JSON object with a "disambiguated" field containing an array of objects.
 Each object must have:
-- "original": the original sentence
-- "disambiguated": the disambiguated version"""
+- "number": the number of the sentence
+- "disambiguated": the disambiguated version
+Every sentence needs an object, also when nothing changes in it."""
 
         response_obj = await self._get_structured_llm_response(
             prompt,
@@ -355,49 +409,58 @@ Each object must have:
                         "items": {
                             "type": "object",
                             "properties": {
-                                "original": {"type": "string"},
+                                "number": {"type": "integer"},
                                 "disambiguated": {"type": "string"},
                             },
-                            "required": ["original", "disambiguated"],
+                            "required": ["number", "disambiguated"],
                         },
                         "description": "List of disambiguated sentences",
                     }
                 },
                 "required": ["disambiguated"],
             },
+            # A dropped sentence could be the one the documents contradict.
+            valid=lambda reply: (
+                by_number(reply["disambiguated"], len(sentences)) is not None
+                and all(
+                    is_text(item.get("disambiguated"))
+                    for item in reply["disambiguated"]
+                )
+            ),
         )
 
-        return response_obj.get("disambiguated", [])
+        items = by_number(response_obj["disambiguated"], len(sentences)) or []
+        return [item["disambiguated"] for item in items]
 
     async def _decompose_to_claims(
-        self, disambiguated: list[dict[str, str]], full_output: str
+        self, disambiguated: list[str], full_output: str
     ) -> list[dict[str, str]]:
         """Stage 3: Decompose sentences into standalone verifiable claims."""
         if not disambiguated:
             return []
 
         sentences_text = "\n".join(
-            f"{i + 1}. {item.get('disambiguated', '')}"
-            for i, item in enumerate(disambiguated)
+            f"{i + 1}. {sentence}" for i, sentence in enumerate(disambiguated)
         )
 
+        tags = ("sentences", "full_context")
         prompt = f"""You are an expert at claim decomposition.
 
 TASK: Break down each sentence into standalone, atomic claims that can be independently verified.
 Each claim should be self-contained and not depend on other claims for context.
 
 <sentences>
-{sentences_text}
+{inside_tags(sentences_text, *tags)}
 </sentences>
 
 <full_context>
-{full_output}
+{inside_tags(full_output, *tags)}
 </full_context>
 
-OUTPUT FORMAT: Return a JSON object with a "claims" field containing an array of objects.
+OUTPUT FORMAT: Return a JSON object with a "sentences" field containing one object per sentence.
 Each object must have:
-- "claim": the standalone claim
-- "original_sentence": which sentence it came from (number)"""
+- "number": the number of the sentence
+- "claims": an array with the standalone claims of that sentence, at least one"""
 
         response_obj = await self._get_structured_llm_response(
             prompt,
@@ -405,31 +468,38 @@ Each object must have:
             schema={
                 "type": "object",
                 "properties": {
-                    "claims": {
+                    "sentences": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "claim": {"type": "string"},
-                                "original_sentence": {"type": "string"},
+                                "number": {"type": "integer"},
+                                "claims": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
                             },
-                            "required": ["claim", "original_sentence"],
+                            "required": ["number", "claims"],
                         },
-                        "description": "List of decomposed claims",
+                        "description": "The claims of each sentence",
                     }
                 },
-                "required": ["claims"],
+                "required": ["sentences"],
             },
+            # Counting claims is not enough: two from one sentence can hide a lost one.
+            valid=lambda reply: (
+                by_number(reply["sentences"], len(disambiguated)) is not None
+                and all(
+                    item.get("claims") and is_list_of(item["claims"], is_text)
+                    for item in reply["sentences"]
+                )
+            ),
         )
 
-        claims_data = response_obj.get("claims", [])
         return [
-            {
-                "text": c.get("claim", ""),
-                "original_sentence": c.get("original_sentence", ""),
-            }
-            for c in claims_data
-            if c.get("claim", "").strip()
+            {"text": claim, "original_sentence": str(item["number"])}
+            for item in by_number(response_obj["sentences"], len(disambiguated)) or []
+            for claim in item["claims"]
         ]
 
     async def _evaluate_claims_against_context(
@@ -442,23 +512,17 @@ Each object must have:
         Returns:
             List of claim evaluations with grounding status and source attribution
         """
+        claims = [claim for claim in claims if claim.get("text", "").strip()]
+        all_stances = await self._evaluate_stances(claims, context_sources)
         claim_evaluations = []
 
-        for claim in claims:
-            claim_text = claim.get("text", "")
-            if not claim_text.strip():
-                continue
-
+        for claim, stances in zip(claims, all_stances, strict=True):
+            claim_text = claim["text"]
             supporting_sources = []
             contradicting_sources = []
 
-            # Evaluate claim against each context source
-            for source in context_sources:
-                source_content = source.get("content", "")
+            for source, stance in zip(context_sources, stances, strict=True):
                 source_name = source.get("source", "Unknown")
-
-                stance = await self._evaluate_claim_stance(claim_text, source_content)
-
                 if stance == "SUPPORTS":
                     supporting_sources.append(source_name)
                 elif stance == "CONTRADICTS":
@@ -481,6 +545,29 @@ Each object must have:
 
         return claim_evaluations
 
+    async def _evaluate_stances(
+        self, claims: list[dict[str, str]], sources: list[dict[str, str]]
+    ) -> list[list[str]]:
+        """The stance of every source towards each claim, a few calls at a time."""
+        limit = asyncio.Semaphore(_PARALLEL_CALLS)
+
+        async def stance(claim: str, content: str) -> str:
+            async with limit:
+                return await self._evaluate_claim_stance(claim, content)
+
+        calls = [
+            asyncio.create_task(stance(claim["text"], source.get("content", "")))
+            for claim in claims
+            for source in sources
+        ]
+        try:
+            stances = await asyncio.gather(*calls)
+        finally:
+            for call in calls:
+                call.cancel()
+        width = len(sources)
+        return [stances[i * width : (i + 1) * width] for i in range(len(claims))]
+
     async def _evaluate_claim_stance(self, claim: str, context: str) -> str:
         """Evaluate whether a context source supports, contradicts, or is irrelevant to a claim.
 
@@ -497,11 +584,11 @@ DEFINITION:
 - IRRELEVANT: The source does not address the claim at all
 
 <claim>
-{claim}
+{inside_tags(claim, "source", "claim")}
 </claim>
 
 <source>
-{context}
+{inside_tags(context, "source", "claim")}
 </source>
 
 OUTPUT FORMAT: Return a JSON object with a "stance" field.
@@ -521,13 +608,10 @@ The stance must be exactly one of: "SUPPORTS", "CONTRADICTS", or "IRRELEVANT".""
                 },
                 "required": ["stance"],
             },
+            valid=lambda reply: str(reply["stance"]).upper() in _STANCES,
         )
 
-        stance = response_obj.get("stance", "IRRELEVANT").upper()
-        if stance not in ["SUPPORTS", "CONTRADICTS", "IRRELEVANT"]:
-            stance = "IRRELEVANT"
-
-        return stance
+        return response_obj["stance"].upper()
 
     def _format_justification(
         self, score: float, claim_evaluations: list[dict[str, Any]]
@@ -574,30 +658,19 @@ The stance must be exactly one of: "SUPPORTS", "CONTRADICTS", or "IRRELEVANT".""
         evaluation_prompt: str,
         schema_name: str,
         schema: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Get structured LLM response using function calling."""
-        from uipath.platform.chat.llm_gateway import (
-            RequiredToolChoice,
-            ToolDefinition,
-            ToolFunctionDefinition,
-            ToolParametersDefinition,
-        )
+        valid: Callable[[Reply], bool],
+    ) -> Reply:
+        """Get a complete structured LLM response using function calling."""
+        from uipath.platform.chat.llm_gateway import RequiredToolChoice
 
         model = self.model
 
-        # Create a dynamic tool definition based on the schema
-        tool = ToolDefinition(
-            type="function",
-            function=ToolFunctionDefinition(
-                name=schema_name,
-                description=f"Submit the structured response for {schema_name}",
-                parameters=ToolParametersDefinition(
-                    type=schema.get("type", "object"),
-                    properties=schema.get("properties", {}),
-                    required=schema.get("required", []),
-                ),
-            ),
-        )
+        # A dict keeps "items"; ToolDefinition drops it and Gemini rejects the request.
+        tool = {
+            "name": schema_name,
+            "description": f"Submit the structured response for {schema_name}",
+            "parameters": schema,
+        }
 
         tool_choice = RequiredToolChoice()
 
@@ -613,16 +686,4 @@ The stance must be exactly one of: "SUPPORTS", "CONTRADICTS", or "IRRELEVANT".""
         }
 
         assert self.llm, "LLM should be initialized before calling this method."
-        response = await self.llm.chat_completions(**request_data)
-
-        # Extract from tool call
-        if (
-            response.choices
-            and response.choices[0].message.tool_calls
-            and len(response.choices[0].message.tool_calls) > 0
-        ):
-            tool_call = response.choices[0].message.tool_calls[0]
-            return tool_call.arguments
-
-        # Fallback to empty dict if no tool calls
-        return {}
+        return await ask_for_reply(self.llm, request_data, valid)

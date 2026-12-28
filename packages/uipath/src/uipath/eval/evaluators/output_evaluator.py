@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, Union
 from pydantic import BaseModel, Field
 
 from .._helpers.output_path import resolve_output_path
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import WorkloadExecution
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ._number_text import is_number, text_to_number, with_plain_numbers
@@ -123,6 +124,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             return [self._tuples_to_lists(v) for v in obj]
         return obj
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution.
 
@@ -247,6 +249,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             expected_output = self._resolve_scalar_key_expected(expected_output, key)
         return self._tuples_to_lists(expected_output)
 
+    @accepts_old_keyword
     async def validate_and_evaluate_criteria(
         self,
         workload_execution: "WorkloadExecution",
