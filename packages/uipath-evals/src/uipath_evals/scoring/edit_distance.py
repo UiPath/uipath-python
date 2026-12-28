@@ -54,8 +54,9 @@ def levenshtein_distance(source: str, target: str) -> int:
     if not target_len:
         return source_end - start
 
-    # Myers (1999), as extended to whole strings by Hyyro (2003). Each int holds one
-    # row of the DP table, one bit per character, so a row costs a few int operations.
+    # Myers (1999), as extended to whole strings by Hyyro (2003), with one bit per
+    # target character. increases/decreases: one more/less than the cell to the
+    # left, row_up/row_down: one more/less than the cell above.
     positions = _Positions(target[start:target_end])
     mask = (1 << target_len) - 1
     last = target_len - 1
