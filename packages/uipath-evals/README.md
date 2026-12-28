@@ -30,6 +30,8 @@ matched, total = compare_tokens(
 | `results`, `errors` | What an evaluator returns or raises |
 | `aggregators` | The settings of the metrics over a whole run |
 | `evaluators.base`, `evaluators.models` | The base class of an evaluator, and its settings, criteria and justification |
+| `evaluators.tool_call_*` | The evaluators of tool call order, count, arguments and output |
+| `tool_calls`, `trace_text` | Reading the tool calls from a trace, and a trace as text for a judge |
 
 A new evaluator needs only this package:
 
@@ -54,4 +56,4 @@ class LengthEvaluator(BaseEvaluator[LengthCriteria, LengthConfig, str]):
 
 A trace is a list of spans. OpenTelemetry spans work as they are, and so does any object with the same fields.
 
-The built-in evaluators, reading tool calls from a trace, attachments and judge models are still in `uipath`.
+The other built-in evaluators, attachments and judge models are still in `uipath`.

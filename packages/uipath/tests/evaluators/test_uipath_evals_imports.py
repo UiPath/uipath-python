@@ -25,6 +25,22 @@ MOVED = {
         "uipath_evals.evaluators.metrics",
         "uipath_evals.evaluators.values",
     ],
+    "uipath.eval._helpers.evaluators_helpers": [
+        "uipath_evals.tool_calls",
+        "uipath_evals.trace_text",
+    ],
+    "uipath.eval.evaluators.tool_call_args_evaluator": [
+        "uipath_evals.evaluators.tool_call_args"
+    ],
+    "uipath.eval.evaluators.tool_call_count_evaluator": [
+        "uipath_evals.evaluators.tool_call_count"
+    ],
+    "uipath.eval.evaluators.tool_call_order_evaluator": [
+        "uipath_evals.evaluators.tool_call_order"
+    ],
+    "uipath.eval.evaluators.tool_call_output_evaluator": [
+        "uipath_evals.evaluators.tool_call_output"
+    ],
 }
 
 
