@@ -9,7 +9,7 @@ import json
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..common._span_utils import ExecutionType
 
@@ -241,3 +241,96 @@ class EscalationMemorySearchResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     results: Optional[List[EscalationMemoryMatch]] = Field(None, alias="results")
+
+
+# ── LLMOps agent memory models (notes and run history) ───────────────
+
+
+class MemoryNoteHit(BaseModel):
+    """One note that matched a search. Its full text comes from ``retrieve_note``."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    key: str = Field(..., alias="key")
+    title: str = Field(..., alias="title")
+    description: str = Field("", alias="description")
+    snippet: Optional[str] = Field(None, alias="snippet")
+    updated_at: Optional[str] = Field(None, alias="updatedAt")
+
+
+class MemoryNoteSearchResponse(BaseModel):
+    """Notes that matched a search, best first."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    hits: List[MemoryNoteHit] = Field(default_factory=list, alias="hits")
+    # True when some of the folder's notes could not be read or were left out.
+    partial: bool = Field(False, alias="partial")
+
+
+class MemoryNoteSource(BaseModel):
+    """A run that a note was written from."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    folder_key: Optional[str] = Field(None, alias="folderKey")
+    trace_id: str = Field(..., alias="traceId")
+
+
+class MemoryNote(BaseModel):
+    """A note with its full text and the runs it was written from."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    key: str = Field(..., alias="key")
+    title: str = Field(..., alias="title")
+    description: str = Field("", alias="description")
+    body: str = Field("", alias="body")
+    sources: List[MemoryNoteSource] = Field(default_factory=list, alias="sources")
+    updated_at: Optional[str] = Field(None, alias="updatedAt")
+
+
+class MemoryHistoryHit(BaseModel):
+    """One recorded step that matched. Its full record comes from ``retrieve_history``."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    trace_id: str = Field(..., alias="traceId")
+    span_id: str = Field(..., alias="spanId")
+    name: Optional[str] = Field(None, alias="name")
+    span_type: Optional[str] = Field(None, alias="spanType")
+    start_time: Optional[str] = Field(None, alias="startTime")
+    snippets: List[str] = Field(default_factory=list, alias="snippets")
+
+
+class MemoryHistorySearchResponse(BaseModel):
+    """Recorded steps that matched a search, best first."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    hits: List[MemoryHistoryHit] = Field(default_factory=list, alias="hits")
+
+
+class MemoryHistoryStep(BaseModel):
+    """One recorded step of an earlier run."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    span_id: str = Field(..., alias="id")
+    trace_id: str = Field(..., alias="traceId")
+    parent_id: Optional[str] = Field(None, alias="parentId")
+    name: Optional[str] = Field(None, alias="name")
+    span_type: Optional[str] = Field(None, alias="spanType")
+    start_time: Optional[str] = Field(None, alias="startTime")
+    end_time: Optional[str] = Field(None, alias="endTime")
+    # The step's recorded input, output and other details, as a JSON string.
+    # None when the caller may not see the step.
+    attributes: Optional[str] = Field(None, alias="attributes")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_capitalized_keys(cls, value: Any) -> Any:
+        """Accept ``TraceId`` as well as ``traceId``: this route capitalizes its keys."""
+        if isinstance(value, dict):
+            return {key[:1].lower() + key[1:]: item for key, item in value.items()}
+        return value
