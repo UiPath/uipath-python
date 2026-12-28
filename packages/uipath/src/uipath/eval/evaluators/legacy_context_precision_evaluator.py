@@ -8,6 +8,7 @@ from pydantic import Field
 from uipath_eval_core.precision import (
     call_score,
     context_precision,
+    distinct_retrievals,
     relevancies,
     retrieval,
     serialize_chunk,
@@ -239,12 +240,9 @@ class LegacyContextPrecisionEvaluator(
         """
         context_groundings = []
 
-        for span in workload_trace:
-            if not hasattr(span, "attributes") or span.attributes is None:
-                continue
-
-            attrs = span.attributes
-
+        for attrs in distinct_retrievals(
+            getattr(span, "attributes", None) or {} for span in workload_trace
+        ):
             call = retrieval(attrs)
             if call is None:
                 continue
