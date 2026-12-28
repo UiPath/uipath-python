@@ -5,6 +5,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel, Field
 
 from .._helpers.evaluators_helpers import trace_to_str
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -80,6 +81,7 @@ class BaseLLMTrajectoryEvaluator(LLMJudgeMixin[TrajectoryEvaluationCriteria, TC]
         """Evaluate using trajectory analysis."""
         return await super().evaluate(workload_execution, evaluation_criteria)
 
+    @accepts_old_keyword
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution."""
         return trace_to_str(
@@ -93,6 +95,7 @@ class BaseLLMTrajectoryEvaluator(LLMJudgeMixin[TrajectoryEvaluationCriteria, TC]
         """Get the expected agent behavior from the evaluation criteria."""
         return evaluation_criteria.expected_agent_behavior
 
+    @accepts_old_keyword
     def _create_evaluation_prompt(
         self,
         workload_execution: WorkloadExecution,
