@@ -1307,8 +1307,10 @@ class TestCodedAgentWithLegacyEvaluators:
                 """{"access_token": "[redacted]", "OPENAI_API_KEY":"[redacted]", "n": 1}""",
             ),
             (
-                ValueError(r"""body: {\"client_secret\": \"s1\\\"s2\", \"n\": 1}"""),
-                r"""body: {\"client_secret\": \"[redacted]\", \"n\": 1}""",
+                ValueError(
+                    r"""body: {\"client_secret\": \"s1\\\"s2\", \"token\": [\"a\", \"b\"]}"""
+                ),
+                r"""body: {\"client_secret\": \"[redacted]\", \"token\": [redacted]}""",
             ),
             (
                 ValueError(
@@ -1328,12 +1330,12 @@ class TestCodedAgentWithLegacyEvaluators:
                 ValueError(
                     "Authorization: SharedKey a:b=\n(b'Authorization', b'Basic a='), "
                     """{'Proxy-Authorization': 'Digest user="u", response="r"', """
-                    """"authorization": ["Basic a="], "token": ["t"], "n": 1}\n"""
+                    """"authorization": ["Basic a=", "b]"], "token": ("t", 'u'), "n": 1}\n"""
                     r"""{\"Authorization\": \"Custom \\\"a\\\"\"}"""
                 ),
                 "Authorization: [redacted]\n(b'Authorization', b'[redacted]'), "
                 "{'Proxy-Authorization': '[redacted]', "
-                """"authorization": ["[redacted]"], "token": ["[redacted]"], "n": 1}\n"""
+                """"authorization": [redacted], "token": [redacted], "n": 1}\n"""
                 r"""{\"Authorization\": \"[redacted]\"}""",
             ),
             (
