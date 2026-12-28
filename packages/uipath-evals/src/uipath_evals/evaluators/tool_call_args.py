@@ -1,4 +1,4 @@
-"""Tool call order evaluator for validating correct sequence of tool calls."""
+"""The evaluator of the tool call arguments."""
 
 from ..execution import ToolCall, WorkloadExecution
 from ..results import EvaluationResult, NumericEvaluationResult
@@ -41,10 +41,7 @@ class ToolCallArgsEvaluator(
         ToolCallArgsEvaluatorJustification,
     ]
 ):
-    """Evaluator that checks if the tool calls are in the correct order.
-
-    This evaluator returns True if the tool calls are in the correct order, and False otherwise.
-    """
+    """Compares the arguments of the tool calls with the expected ones."""
 
     @classmethod
     def get_evaluator_id(cls) -> str:
@@ -56,7 +53,7 @@ class ToolCallArgsEvaluator(
         workload_execution: WorkloadExecution,
         evaluation_criteria: ToolCallArgsEvaluationCriteria,
     ) -> EvaluationResult:
-        """Evaluate if the tool calls are in the correct order.
+        """Score the tool call arguments.
 
         Args:
             workload_execution: The execution details containing:
@@ -65,7 +62,7 @@ class ToolCallArgsEvaluator(
                 - workload_trace: The execution spans to use for the evaluation
             evaluation_criteria: The criteria to evaluate
         Returns:
-            EvaluationResult: Boolean result indicating correct tool call order (True/False)
+            EvaluationResult: The score, from 0 to 1, with its justification
         """
         tool_calls_order = extract_tool_calls(workload_execution.workload_trace)
         score, justification = tool_calls_args_score(

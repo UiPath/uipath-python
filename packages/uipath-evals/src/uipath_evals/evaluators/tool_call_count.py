@@ -1,4 +1,4 @@
-"""Tool call count evaluator for validating expected tool usage patterns."""
+"""The evaluator of the tool call count."""
 
 from ..execution import WorkloadExecution
 from ..results import EvaluationResult, NumericEvaluationResult
@@ -43,11 +43,7 @@ class ToolCallCountEvaluator(
         ToolCallCountEvaluatorJustification,
     ]
 ):
-    """Evaluator that checks if the tool calls match the expected count.
-
-    This evaluator returns a score based on how well the actual tool call counts
-    match the expected counts specified in the criteria.
-    """
+    """Compares the count of the tool calls with the expected count."""
 
     @classmethod
     def get_evaluator_id(cls) -> str:
@@ -59,7 +55,7 @@ class ToolCallCountEvaluator(
         workload_execution: WorkloadExecution,
         evaluation_criteria: ToolCallCountEvaluationCriteria,
     ) -> EvaluationResult:
-        """Evaluate if the tool calls are in the correct order.
+        """Score the tool call count.
 
         Args:
             workload_execution: The execution details containing:
@@ -68,7 +64,7 @@ class ToolCallCountEvaluator(
                 - workload_trace: The execution spans to use for the evaluation
             evaluation_criteria: The criteria to evaluate
         Returns:
-            EvaluationResult: Boolean result indicating correct tool call order (True/False)
+            EvaluationResult: The score, from 0 to 1, with its justification
         """
         tool_calls_count = count_tool_calls_by_name_and_id(
             extract_tool_calls(workload_execution.workload_trace, include_args=False)

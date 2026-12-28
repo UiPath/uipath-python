@@ -1,4 +1,4 @@
-"""Tool call order evaluator for validating correct sequence of tool calls."""
+"""The evaluator of the tool call outputs."""
 
 from ..execution import ToolOutput, WorkloadExecution
 from ..results import EvaluationResult, NumericEvaluationResult
@@ -42,10 +42,7 @@ class ToolCallOutputEvaluator(
         ToolCallOutputEvaluatorJustification,
     ]
 ):
-    """Evaluator that checks if the tool calls are in the correct order.
-
-    This evaluator returns True if the tool calls are in the correct order, and False otherwise.
-    """
+    """Compares the outputs of the tool calls with the expected ones."""
 
     @classmethod
     def get_evaluator_id(cls) -> str:
@@ -57,7 +54,7 @@ class ToolCallOutputEvaluator(
         workload_execution: WorkloadExecution,
         evaluation_criteria: ToolCallOutputEvaluationCriteria,
     ) -> EvaluationResult:
-        """Evaluate if the tool calls are in the correct order.
+        """Score the tool call outputs.
 
         Args:
             workload_execution: The execution details containing:
@@ -66,7 +63,7 @@ class ToolCallOutputEvaluator(
                 - workload_trace: The execution spans to use for the evaluation
             evaluation_criteria: The criteria to evaluate
         Returns:
-            EvaluationResult: Boolean result indicating correct tool call order (True/False)
+            EvaluationResult: The score, from 0 to 1, with its justification
         """
         tool_calls_outputs = extract_tool_calls_outputs(
             workload_execution.workload_trace
