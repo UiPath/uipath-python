@@ -1318,6 +1318,22 @@ class TestCodedAgentWithLegacyEvaluators:
                 "api_key='[redacted]'",
             ),
             (
+                ValueError(
+                    "Password=p,1}&\\2;User=me token=a&n=1 {'x-api-key': b'k'} {pwd=c}"
+                ),
+                "Password=[redacted];User=me token=[redacted]&n=1 "
+                "{'x-api-key': b'[redacted]'} {pwd=[redacted]}",
+            ),
+            (
+                ValueError(
+                    "Authorization: Bearer short, (b'Authorization', b'Basic a='), "
+                    "{'Proxy-Authorization': b'raw'} Authorization: key1 failed"
+                ),
+                "Authorization: Bearer [redacted], (b'Authorization', b'Basic "
+                "[redacted]'), {'Proxy-Authorization': b'[redacted]'} "
+                "Authorization: [redacted] failed",
+            ),
+            (
                 ValueError("Unexpected token: expected ','. Bearer token is missing"),
                 "Unexpected token: expected ','. Bearer token is missing",
             ),
@@ -1341,6 +1357,8 @@ class TestCodedAgentWithLegacyEvaluators:
             "secrets in JSON",
             "secret in JSON inside a string",
             "secrets in a connection string and headers",
+            "secrets with punctuation and in bytes",
+            "authorization headers of any form",
             "words that look like a secret",
             "long text",
             "half an emoji",

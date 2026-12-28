@@ -89,7 +89,12 @@ _QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
 _REDACTED = "[redacted]"
 # Shorter words after "Bearer" are prose, as in "bearer token is missing".
 _BEARER = re.compile(r"\b(Bearer\s+)[\w\-.~+/]{20,}=*", re.IGNORECASE)
-_BASIC = re.compile(r"\b(Authorization\W{1,8}Basic\s+)[\w+/]+=*", re.IGNORECASE)
+# After the header's name every value is a secret. The scheme is kept, and the name and value may be quoted or bytes.
+_AUTHORIZATION = re.compile(
+    r"""(Authorization(?:\\*["']\s*,|\\*["']?\s*[:=])\s*(?:b?\\*["'])?
+    (?:(?:Basic|Bearer|Digest|Token|ApiKey|Negotiate|NTLM)\s+)?)[^\s"',;}\\]+""",
+    re.IGNORECASE | re.VERBOSE,
+)
 _JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+")
 # The value may be quoted, also inside a JSON string. A parser's "token: expected" is kept.
 _ASSIGNMENT = re.compile(
@@ -97,7 +102,8 @@ _ASSIGNMENT = re.compile(
     (?:password|passwd|pwd|secret|token|signature
     |(?:api|access|account|private|secret|subscription)[_-]?key)
     \\*["']?\s*[:=]\s*)
-    (?:(\\+["'])[^"'\\\r\n]*|(")(?:[^"\\\r\n]|\\.)*|(')(?:[^'\\\r\n]|\\.)*|[^\s"'&;,}\\]+)""",
+    (?:(b?\\+["'])[^"'\\\r\n]*|(b?")(?:[^"\\\r\n]|\\.)*|(b?')(?:[^'\\\r\n]|\\.)*
+    |(?:[^\s"'&;,}\\]|\\(?!["'])|[&,}](?![,;}"']|\s|$|[\w-]+=))+)""",
     re.IGNORECASE | re.VERBOSE,
 )
 
@@ -116,7 +122,7 @@ def _clean_failure_text(text: str) -> str:
     text = _LINK_PASSWORD.sub(r"\1", text)
     text = _LINK_QUERY.sub(r"\1", text)
     text = _QUERY.sub("", text)
-    for pattern in (_BEARER, _BASIC):
+    for pattern in (_BEARER, _AUTHORIZATION):
         text = pattern.sub(rf"\1{_REDACTED}", text)
     text = _JWT.sub(_REDACTED, text)
     text = _ASSIGNMENT.sub(_redact_assignment, text)[:_MAX_FAILURE_MESSAGE_LENGTH]
