@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from uipath.eval.evaluators import BaseEvaluator
+from uipath.eval.mocks._types import LLMMockingStrategy
 from uipath.eval.models import NumericEvaluationResult
 from uipath.eval.models.evaluation_set import EvaluationSet
 from uipath.eval.runtime import UiPathEvalContext, UiPathEvalRuntime
@@ -401,6 +402,49 @@ class TestEvaluatorSpanCreation:
         assert span["attributes"]["evaluator_id"] == "accuracy-evaluator"
         assert span["attributes"]["evaluator_name"] == "AccuracyEvaluator"
         assert span["attributes"]["eval_item_id"] == "eval-item-456"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("strategy", "instructions"),
+        [
+            (
+                LLMMockingStrategy(prompt="The API is down", tools_to_simulate=[]),
+                "The API is down",
+            ),
+            (None, ""),
+        ],
+    )
+    async def test_run_evaluator_passes_simulation_instructions(
+        self,
+        strategy: LLMMockingStrategy | None,
+        instructions: str,
+        mock_trace_manager: MagicMock,
+        mock_factory: MagicMock,
+        mock_event_bus: MagicMock,
+        mock_evaluator: MagicMock,
+        mock_eval_item: MagicMock,
+        mock_execution_output: MagicMock,
+    ) -> None:
+        """The evaluator gets the text the tools were simulated with."""
+        runtime = UiPathEvalRuntime(
+            context=create_eval_context(
+                eval_set="test.json", entrypoint="main.py:main"
+            ),
+            factory=mock_factory,
+            trace_manager=mock_trace_manager,
+            event_bus=mock_event_bus,
+        )
+        mock_eval_item.mocking_strategy = strategy
+
+        await runtime.run_evaluator(
+            evaluator=mock_evaluator,
+            execution_output=mock_execution_output,
+            eval_item=mock_eval_item,
+            evaluation_criteria=None,
+        )
+
+        call = mock_evaluator.validate_and_evaluate_criteria.await_args
+        assert call.args[0].simulation_instructions == instructions
 
     @pytest.mark.asyncio
     async def test_multiple_evaluators_create_multiple_spans(
