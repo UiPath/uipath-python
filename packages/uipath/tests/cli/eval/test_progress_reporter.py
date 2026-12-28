@@ -1271,6 +1271,16 @@ class TestCodedAgentWithLegacyEvaluators:
                 """{"url":"https://h/it's","error":"gone"}""",
             ),
             (
+                ValueError(
+                    "GET 'https://h/Items('x')?$filter=(Name='x')&sig=b', status 403"
+                ),
+                "GET 'https://h/Items('x')', status 403",
+            ),
+            (
+                ValueError("see -my-long-package.source+https://me:pw@h/a?sig=b"),
+                "see -my-long-package.source+https://h/a",
+            ),
+            (
                 ValueError("x" * 3980 + " https://me:secret@host/a"),
                 "x" * 3980 + " https://host/a",
             ),
@@ -1285,6 +1295,8 @@ class TestCodedAgentWithLegacyEvaluators:
             "signed link",
             "links with a password and a token",
             "link with apostrophes",
+            "link with a quoted key",
+            "link after a long prefix",
             "link at the cut",
             "long text",
             "half an emoji",

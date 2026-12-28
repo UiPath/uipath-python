@@ -77,12 +77,10 @@ class StudioWebAgentSnapshot(BaseModel):
 _MAX_FAILURE_MESSAGE_LENGTH = 4000
 
 # A link can hold a password before its host, and a signature or token after its path.
-_SCHEME = r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,20}://"
-_LINK_PASSWORD = re.compile(_SCHEME + r""")[^\s/?#"]*@""")
-# An apostrophe belongs to the link unless it closes it.
-_LINK_QUERY = re.compile(
-    _SCHEME + r"""(?:[^\s?#'"]|'(?=\w))+)[?#](?:[^\s'"]|'(?=[\w%&=]))*"""
-)
+_LINK_PASSWORD = re.compile(r"""(://)[^\s/?#"]*@""")
+# An apostrophe ends the link only where the quoted text ends, as in 'https://…', or 'https://…').
+_LINK_CHAR = r"""[^\s"'%s]|'(?![\])},:;.]*(?:[\s"]|$))"""
+_LINK_QUERY = re.compile(rf"(://(?:{_LINK_CHAR % '?#'})+)[?#](?:{_LINK_CHAR % ''})*")
 
 
 def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
