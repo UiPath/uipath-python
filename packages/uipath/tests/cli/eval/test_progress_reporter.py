@@ -1290,6 +1290,37 @@ class TestCodedAgentWithLegacyEvaluators:
                 ValueError("x" * 3980 + " https://me:secret@host/a"),
                 "x" * 3980 + " https://host/a",
             ),
+            (
+                ValueError(
+                    "401 for {'Authorization': 'Bearer abcdefghij0123456789=='}"
+                ),
+                "401 for {'Authorization': 'Bearer [redacted]'}",
+            ),
+            (
+                ValueError("Authorization: Basic bWU6cHc= sent, got eyJh.eyJz.c2ln"),
+                "Authorization: Basic [redacted] sent, got [redacted]",
+            ),
+            (
+                ValueError(
+                    """{"access_token": "a\\"b c", "OPENAI_API_KEY":"k", "n": 1}"""
+                ),
+                """{"access_token": "[redacted]", "OPENAI_API_KEY":"[redacted]", "n": 1}""",
+            ),
+            (
+                ValueError(r"""body: {\"client_secret\": \"s1\", \"n\": 1}"""),
+                r"""body: {\"client_secret\": \"[redacted]\", \"n\": 1}""",
+            ),
+            (
+                ValueError(
+                    "Server=db;Password=p1;User=me x-api-key: k2, api_key='k 3'"
+                ),
+                "Server=db;Password=[redacted];User=me x-api-key: [redacted], "
+                "api_key='[redacted]'",
+            ),
+            (
+                ValueError("Unexpected token: expected ','. Bearer token is missing"),
+                "Unexpected token: expected ','. Bearer token is missing",
+            ),
             (ValueError("x" * 5000), "x" * 4000),
             (ValueError("half \ud83d"), "half ?"),
             (None, None),
@@ -1305,6 +1336,12 @@ class TestCodedAgentWithLegacyEvaluators:
             "link without a host",
             "link after a long prefix",
             "link at the cut",
+            "bearer token",
+            "basic credentials and a JWT",
+            "secrets in JSON",
+            "secret in JSON inside a string",
+            "secrets in a connection string and headers",
+            "words that look like a secret",
             "long text",
             "half an emoji",
             "completed",

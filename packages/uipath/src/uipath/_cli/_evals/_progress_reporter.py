@@ -86,16 +86,40 @@ _LINK_QUERY = re.compile(rf"(://(?:{_LINK_CHAR % '?#'})+)[?#](?:{_LINK_CHAR % ''
 # HTTP libraries also print a link without its host, as in "url: /a.pdf?sig=…".
 _QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
 
+_REDACTED = "[redacted]"
+# Shorter words after "Bearer" are prose, as in "bearer token is missing".
+_BEARER = re.compile(r"\b(Bearer\s+)[\w\-.~+/]{20,}=*", re.IGNORECASE)
+_BASIC = re.compile(r"\b(Authorization\W{1,8}Basic\s+)[\w+/]+=*", re.IGNORECASE)
+_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+")
+# The value may be quoted, also inside a JSON string. A parser's "token: expected" is kept.
+_ASSIGNMENT = re.compile(
+    r"""((?!token\s*:\s*(?:expected|unexpected|invalid|missing|found|end|eof)\b)
+    (?:password|passwd|pwd|secret|token|signature
+    |(?:api|access|account|private|secret|subscription)[_-]?key)
+    \\*["']?\s*[:=]\s*)
+    (?:(\\+["'])[^"'\\\r\n]*|(")(?:[^"\\\r\n]|\\.)*|(')(?:[^'\\\r\n]|\\.)*|[^\s"'&;,}\\]+)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _redact_assignment(match: re.Match[str]) -> str:
+    # The closing quote isn't part of the match.
+    return f"{match[1]}{match[2] or match[3] or match[4] or ''}{_REDACTED}"
+
 
 def _clean_failure_text(text: str) -> str:
-    """Return an error's text without its traceback, secrets in links and half emojis."""
+    """Return an error's text without its traceback, secrets and half emojis."""
     # UiPathRuntimeError appends the traceback to its text.
     text = text.split("\n\nTraceback (most recent call last):")[0]
-    # Longer than what is sent, so that a link at the cut is still recognized.
+    # Longer than what is sent, so that a secret at the cut is still recognized.
     text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
     text = _LINK_PASSWORD.sub(r"\1", text)
     text = _LINK_QUERY.sub(r"\1", text)
-    text = _QUERY.sub("", text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    text = _QUERY.sub("", text)
+    for pattern in (_BEARER, _BASIC):
+        text = pattern.sub(rf"\1{_REDACTED}", text)
+    text = _JWT.sub(_REDACTED, text)
+    text = _ASSIGNMENT.sub(_redact_assignment, text)[:_MAX_FAILURE_MESSAGE_LENGTH]
     # Half an emoji can't be sent as JSON.
     return text.encode("utf-8", "replace").decode()
 
