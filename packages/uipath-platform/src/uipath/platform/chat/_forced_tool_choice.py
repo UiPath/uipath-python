@@ -1,6 +1,7 @@
 """Forced tool calls on models that reject a forced `tool_choice`."""
 
 import logging
+import re
 from functools import wraps
 from inspect import signature
 from typing import Any, Awaitable, Callable, TypeVar
@@ -21,6 +22,9 @@ from .llm_gateway import (
 logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 2
+
+# Narrow, so that a 400 about something else that lists the request fields still raises.
+_REFUSAL = re.compile(r"tool_choice\W.{0,100}?not supported")
 
 ChatMethod = TypeVar("ChatMethod", bound=Callable[..., Awaitable[ChatCompletion]])
 
@@ -49,13 +53,14 @@ def with_tool_choice_fallback(chat: ChatMethod) -> ChatMethod:
         ):
             return await chat(self, *args, **kwargs)
 
+        refused = False
         if not await should_skip_forced_tool_choice(self, model, self._agenthub_config):
             try:
                 return await chat(self, *args, **kwargs)
             except EnrichedException as e:
                 if not _rejects_forced_tool_choice(e):
                     raise
-                remember_forced_tool_choice_refusal(self, model)
+                refused = True
 
         required = _required_arguments(request["tools"], tool_choice)
         request["tool_choice"] = AutoToolChoice()
@@ -64,6 +69,10 @@ def with_tool_choice_fallback(chat: ChatMethod) -> ChatMethod:
         problem: str | None = None
         for _ in range(MAX_ATTEMPTS):
             response = await chat(*call.args, **call.kwargs)
+            if refused:
+                # Only now is it sure that the 400 was about the forced call.
+                remember_forced_tool_choice_refusal(self, model, self._agenthub_config)
+            _move_to_front(response, required)
             problem = _find_problem(response, required)
             if problem is None:
                 return response
@@ -76,9 +85,8 @@ def with_tool_choice_fallback(chat: ChatMethod) -> ChatMethod:
 
 
 def _rejects_forced_tool_choice(error: EnrichedException) -> bool:
-    body = error._response_body or ""
-    return (
-        error.status_code == 400 and "tool_choice" in body and "not supported" in body
+    return error.status_code == 400 and bool(
+        _REFUSAL.search(error._response_body or "")
     )
 
 
@@ -109,6 +117,13 @@ def _instruction(tool_names: list[str]) -> dict[str, str]:
         "content": f"Answer by calling {tools}, with every required argument. "
         "Do not answer in plain text.",
     }
+
+
+def _move_to_front(response: ChatCompletion, required: dict[str, list[str]]) -> None:
+    """Put the required call first, where callers read it: `auto` allows other calls."""
+    calls = response.choices[0].message.tool_calls if response.choices else None
+    if calls:
+        calls.sort(key=lambda call: call.name not in required)
 
 
 def _find_problem(

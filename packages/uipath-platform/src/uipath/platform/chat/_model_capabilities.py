@@ -30,9 +30,8 @@ CacheKey = tuple[str, str | None]
 # asyncio.Lock pinned to whichever event loop touched it first.
 _model_details: dict[CacheKey, dict[str, dict[str, Any]]] = {}
 
-# (base_url, model) that answered a forced tool call with a 400. Discovery does not
-# list every model the gateway serves.
-_refused_forced_tool_choice: set[tuple[str, str]] = set()
+# Models that rejected a forced tool call, keyed like `_rejects_temperature`.
+_rejects_forced_tool_choice: dict[CacheKey, set[str]] = {}
 
 # Models that rejected `temperature`, per (base_url, agenthub_config) like discovery:
 # a rejection seen through one tenant's gateway must not change another's requests.
@@ -81,16 +80,20 @@ async def should_skip_forced_tool_choice(
 
     True when discovery says so or the model already refused one in this process.
     """
-    if (service._config.base_url, model) in _refused_forced_tool_choice:
+    key = _cache_key(service, agenthub_config)
+    if model in _rejects_forced_tool_choice.get(key, ()):
         return True
     return await _is_flagged(
         service, model, agenthub_config, "shouldSkipForcedToolChoice"
     )
 
 
-def remember_forced_tool_choice_refusal(service: BaseService, model: str) -> None:
-    """Record that `model` answered a forced tool call with a 400."""
-    _refused_forced_tool_choice.add((service._config.base_url, model))
+def remember_forced_tool_choice_refusal(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> None:
+    """Skip a forced tool call for `model` from now on, for this gateway and config."""
+    key = _cache_key(service, agenthub_config)
+    _rejects_forced_tool_choice.setdefault(key, set()).add(model)
 
 
 async def _is_flagged(
@@ -216,6 +219,6 @@ def remember_rejected_temperature(
 def _reset_cache() -> None:
     """Clear the discovery cache and the learnt rejections. For tests."""
     _model_details.clear()
-    _refused_forced_tool_choice.clear()
+    _rejects_forced_tool_choice.clear()
 
     _rejects_temperature.clear()

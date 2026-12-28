@@ -49,7 +49,7 @@ EMPTY = {"name": "submit_evaluation", "arguments": {}}
 class Gateway:
     """Answers like alpha: `refuses` lists the models that reject a forced call."""
 
-    def __init__(self, *answers: dict[str, Any] | None, refuses=(FLAGGED, UNLISTED)):
+    def __init__(self, *answers: Any, refuses=(FLAGGED, UNLISTED)):
         self.answers = list(answers)
         self.refuses = refuses
         self.bodies: list[dict[str, Any]] = []
@@ -63,8 +63,9 @@ class Gateway:
         if model in self.refuses and body["tool_choice"]["type"] != "auto":
             return self.fail(400, REFUSAL)
         call = self.answers.pop(0)
+        calls = call if isinstance(call, list) else [call]
         message = (
-            {"role": "assistant", "tool_calls": [{"id": "1", **call}]}
+            {"role": "assistant", "tool_calls": [{"id": "1", **c} for c in calls]}
             if call
             else {"role": "assistant", "content": "I would say 90."}
         )
@@ -104,10 +105,13 @@ def clear_cache():
     _reset_cache()
 
 
-async def ask(gateway: Any, model: str, **kwargs: Any):
+async def ask(
+    gateway: Any, model: str, agenthub_config: str | None = None, **kwargs: Any
+):
     service = UiPathLlmChatService(
         config=UiPathApiConfig(base_url="https://example.com", secret="s"),
         execution_context=UiPathExecutionContext(),
+        agenthub_config=agenthub_config,
     )
     service.request_async = gateway  # type: ignore
     request = {"tools": [TOOL], "tool_choice": RequiredToolChoice(), **kwargs}
@@ -190,6 +194,52 @@ async def test_a_specific_tool_is_not_replaced_by_another_one():
     choice = SpecificToolChoice(name=TOOL["name"])
     response = await ask(gateway, FLAGGED, tools=[TOOL, OTHER_TOOL], tool_choice=choice)
     assert response.choices[0].message.tool_calls[0].name == TOOL["name"]
+
+
+async def test_the_required_call_is_found_behind_another_one():
+    gateway = Gateway([{**GOOD, "name": "other"}, GOOD])
+    choice = SpecificToolChoice(name=TOOL["name"])
+    response = await ask(gateway, FLAGGED, tools=[TOOL, OTHER_TOOL], tool_choice=choice)
+    names = [call.name for call in response.choices[0].message.tool_calls]
+    assert names == [TOOL["name"], "other"]
+    assert len(gateway.bodies) == 1
+
+
+async def test_a_refusal_is_not_remembered_when_the_automatic_request_fails():
+    gateway = Gateway(GOOD)
+
+    async def always_refuses(_method, endpoint, **_kwargs):
+        if "discovery" in str(endpoint):
+            return httpx.Response(200, json=DISCOVERY)
+        return Gateway.fail(400, REFUSAL)
+
+    with pytest.raises(EnrichedException):
+        await ask(always_refuses, ACCEPTS)
+    await ask(gateway, ACCEPTS)
+    assert gateway.choices == ["required"]
+
+
+async def test_a_refusal_is_remembered_for_its_agenthub_config_only():
+    gateway = Gateway(GOOD, GOOD, GOOD)
+    await ask(gateway, UNLISTED, agenthub_config="one")
+    await ask(gateway, UNLISTED, agenthub_config="two")
+    await ask(gateway, UNLISTED, agenthub_config="one")
+    assert gateway.choices == ["required", "auto", "required", "auto", "auto"]
+
+
+async def test_a_400_that_only_lists_tool_choice_is_not_a_refusal():
+    text = "max_tokens 9000 is not supported. Request fields: tools, tool_choice"
+    sent = []
+
+    async def bad_request(_method, endpoint, **kwargs):
+        if "discovery" in str(endpoint):
+            return httpx.Response(200, json=DISCOVERY)
+        sent.append(kwargs["json"]["tool_choice"]["type"])
+        return Gateway.fail(400, {"error": {"message": text}})
+
+    with pytest.raises(EnrichedException, match="max_tokens"):
+        await ask(bad_request, ACCEPTS)
+    assert sent == ["required"]
 
 
 async def test_other_errors_are_raised_as_they_are():
