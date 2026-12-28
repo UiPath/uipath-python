@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 import uuid
 from enum import IntEnum
 from typing import Any
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from rich.console import Console
 
+from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
@@ -63,6 +65,7 @@ class StudioWebProgressItem(BaseModel):
     success: bool
     agent_output: dict[str, Any]
     agent_execution_time: float
+    error_message: str | None = None
 
 
 class StudioWebAgentSnapshot(BaseModel):
@@ -70,6 +73,42 @@ class StudioWebAgentSnapshot(BaseModel):
 
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+
+
+_MAX_FAILURE_MESSAGE_LENGTH = 4000
+_TRACEBACK = re.compile(
+    r"\n\n(?:  \+ Exception Group )?Traceback \(most recent call last\):"
+)
+
+
+def _clean_failure_text(text: str) -> str:
+    """Return an error's text without its traceback, secrets and half emojis."""
+    # UiPathRuntimeError appends the traceback to its text.
+    text = _TRACEBACK.split(text, maxsplit=1)[0]
+    # Longer than what is sent, so that a secret at the cut is still recognized.
+    text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
+    text = remove_secrets(text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    # Half an emoji can't be sent as JSON.
+    return text.encode("utf-8", "replace").decode()
+
+
+def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
+    """Return why the row failed, or None when it didn't."""
+    if payload.success or payload.exception_details is None:
+        return None
+    exception = payload.exception_details.exception
+    # Timeouts often have no text.
+    return _clean_failure_text(str(exception)) or type(exception).__name__
+
+
+def _reported_output(payload: EvalRunUpdatedEvent) -> dict[str, Any]:
+    """Return the row's output. The output of a failed row is its error, which needs the same cleanup."""
+    if payload.success or payload.exception_details is None:
+        return payload.agent_output
+    return {
+        key: _clean_failure_text(value) if isinstance(value, str) else value
+        for key, value in payload.agent_output.items()
+    }
 
 
 def gracefully_handle_errors(func):
@@ -562,12 +601,17 @@ class StudioWebProgressReporter:
                 success=sw_progress_item.success,
                 is_coded=is_coded,
             )
+        failure = (
+            {"errorMessage": sw_progress_item.error_message}
+            if sw_progress_item.error_message
+            else {}
+        )
 
         await self._client.request_async(
             method=spec.method,
             url=spec.endpoint,
             params=spec.params,
-            json=spec.json,
+            json={**(spec.json or {}), **failure},
             headers=spec.headers,
             scoped="org" if self._is_localhost() else "tenant",
         )
@@ -815,8 +859,9 @@ class StudioWebProgressReporter:
                         eval_run_id=eval_run_id,
                         eval_results=payload.eval_results,
                         success=payload.success,
-                        agent_output=payload.agent_output,
+                        agent_output=_reported_output(payload),
                         agent_execution_time=payload.agent_execution_time,
+                        error_message=_failure_message(payload),
                     ),
                     self.evaluators,
                     is_coded=is_coded,
@@ -878,18 +923,19 @@ class StudioWebProgressReporter:
 
         logger.debug("StudioWeb progress reporter subscribed to evaluation events")
 
-    def _serialize_justification(
-        self, justification: BaseModel | str | None
-    ) -> str | None:
-        """Serialize justification to JSON string for API compatibility.
+    def _serialize_justification(self, result: EvaluationResult) -> str | None:
+        """Serialize a result's justification to JSON string for API compatibility.
 
         Args:
-            justification: The justification object which could be None, a BaseModel,
-                          a string, or any other JSON-serializable object
+            result: The result. Its details could be None, a BaseModel, a string,
+                or any other JSON-serializable object
 
         Returns:
-            JSON string representation or None if justification is None
+            JSON string representation or None if there is no justification
         """
+        justification = result.details
+        if result.score_type == ScoreType.ERROR and isinstance(justification, str):
+            return _clean_failure_text(justification)
         if isinstance(justification, BaseModel):
             justification = json.dumps(justification.model_dump())
 
@@ -1110,7 +1156,7 @@ class StudioWebProgressReporter:
                 )
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
 
             evaluator_scores_list.append(
                 {
@@ -1169,7 +1215,7 @@ class StudioWebProgressReporter:
                 continue
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
             score_type, score = self._coded_score(
                 evaluators[eval_result.evaluator_id], eval_result.result
             )
