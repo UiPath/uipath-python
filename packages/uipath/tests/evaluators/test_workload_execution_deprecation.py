@@ -4,16 +4,21 @@ Covers the deprecated class and field names, and the positional-dispatch contrac
 that keeps custom evaluators using the old ``agent_execution`` parameter name working.
 """
 
+import asyncio
 import importlib
 import uuid
 from typing import Any
 
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
-from pydantic import ValidationError
 
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
-from uipath.eval.models import NumericEvaluationResult, WorkloadExecution
+from uipath.eval.evaluators.llm_judge_output_evaluator import LLMJudgeOutputEvaluator
+from uipath.eval.models import (
+    LLMResponse,
+    NumericEvaluationResult,
+    WorkloadExecution,
+)
 
 
 @pytest.mark.parametrize(
@@ -84,12 +89,27 @@ def test_old_field_names_change_a_copy() -> None:
     assert execution.workload_output == "first"
 
 
-def test_an_old_and_a_new_name_together_are_refused() -> None:
+def test_old_field_names_can_be_assigned() -> None:
+    execution = WorkloadExecution(
+        agent_input={}, workload_output="first", workload_trace=[]
+    )
+
+    with pytest.warns(DeprecationWarning, match="agent_(output|trace)") as seen:
+        execution.agent_output = "second"
+        execution.agent_trace = [SPAN]
+
+    assert [w.filename for w in seen] == [__file__, __file__]
+    assert execution.workload_output == "second"
+    assert execution.workload_trace == [SPAN]
+
+
+def test_the_new_name_wins_over_the_old_one() -> None:
     old_names: dict[str, Any] = {"agent_output": "old"}
-    with pytest.raises(ValidationError, match="not both"):
-        WorkloadExecution(
+    with pytest.warns(DeprecationWarning, match="agent_output"):
+        execution = WorkloadExecution(
             agent_input={}, workload_output="new", workload_trace=[], **old_names
         )
+    assert execution.workload_output == "new"
 
 
 def test_old_field_names_stay_out_of_the_dump_and_the_schema() -> None:
@@ -160,6 +180,44 @@ async def test_old_keyword_reaches_the_built_in_evaluator() -> None:
     assert len(seen) == 2
     assert isinstance(result, NumericEvaluationResult), result
     assert result.score == 1.0
+
+
+@pytest.mark.parametrize("by_keyword", [True, False])
+def test_an_overridden_judge_prompt_keeps_the_old_name(by_keyword: bool) -> None:
+    class Judge(LLMJudgeOutputEvaluator):
+        def _create_evaluation_prompt(self, agent_execution, evaluation_criteria):
+            arguments: dict[str, Any] = {
+                "evaluation_criteria": evaluation_criteria,
+                ("agent" if by_keyword else "workload") + "_execution": agent_execution,
+            }
+            return "Mine. " + super()._create_evaluation_prompt(**arguments)
+
+    judge = Judge.model_validate(
+        {
+            "evaluatorConfig": {
+                "name": "Judge",
+                "model": "any",
+                "prompt": "{{ActualOutput}} or {{ExpectedOutput}}",
+            },
+            "id": str(uuid.uuid4()),
+        }
+    )
+    prompts: list[str] = []
+
+    async def answer(prompt: str) -> LLMResponse:
+        prompts.append(prompt)
+        return LLMResponse(score=100, justification="ok")
+
+    object.__setattr__(judge, "_get_llm_response", answer)
+    execution = WorkloadExecution(
+        agent_input={}, workload_output="a", workload_trace=[]
+    )
+    result = asyncio.run(
+        judge.validate_and_evaluate_criteria(execution, {"expected_output": "b"})
+    )
+
+    assert isinstance(result, NumericEvaluationResult), result
+    assert prompts[0].startswith("Mine. a or b")
 
 
 async def test_old_param_name_still_dispatches_positionally() -> None:

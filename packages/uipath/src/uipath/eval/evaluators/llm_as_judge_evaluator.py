@@ -14,6 +14,7 @@ from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.helpers import to_json_value
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import (
     EvaluationResult,
     LLMResponse,
@@ -160,8 +161,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
     ) -> EvaluationResult:
         """Evaluate using an LLM as a judge."""
         evaluation_prompt = self._create_evaluation_prompt(
-            workload_execution=workload_execution,
-            evaluation_criteria=evaluation_criteria,
+            workload_execution, evaluation_criteria
         )
 
         llm_response = await self._get_llm_response(evaluation_prompt)
@@ -180,6 +180,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
             details=validated_justification,
         )
 
+    @accepts_old_keyword
     def _create_evaluation_prompt(
         self,
         workload_execution: WorkloadExecution,

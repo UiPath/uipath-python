@@ -39,10 +39,9 @@ def _with_new_names(values: Mapping[str, Any], stacklevel: int) -> dict[str, Any
     for old_name, new_name in _RENAMED_EXECUTION_FIELDS.items():
         if old_name not in renamed:
             continue
-        if new_name in renamed:
-            raise ValueError(f"set {new_name} or its old name {old_name}, not both")
         _warn_renamed_field(old_name, stacklevel=stacklevel + 1)
-        renamed[new_name] = renamed.pop(old_name)
+        # When code that supports both versions sets both, the new name wins.
+        renamed.setdefault(new_name, renamed.pop(old_name))
     return renamed
 
 
@@ -60,15 +59,17 @@ class WorkloadExecution(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _accept_renamed_fields(cls, data: Any) -> Any:
-        return _with_new_names(data, stacklevel=3) if isinstance(data, dict) else data
+        if not isinstance(data, dict):
+            return data
+        return _with_new_names(data, stacklevel=3)
 
     def model_copy(
         self, *, update: Mapping[str, Any] | None = None, deep: bool = False
     ) -> Self:
         """Copy the execution. ``update`` also takes the deprecated field names."""
-        return super().model_copy(
-            update=_with_new_names(update, stacklevel=2) if update else None, deep=deep
-        )
+        if update:
+            update = _with_new_names(update, stacklevel=2)
+        return super().model_copy(update=update, deep=deep)
 
     @property
     def agent_output(self) -> dict[str, Any] | str:
@@ -76,11 +77,21 @@ class WorkloadExecution(BaseModel):
         _warn_renamed_field("agent_output", stacklevel=2)
         return self.workload_output
 
+    @agent_output.setter
+    def agent_output(self, value: dict[str, Any] | str) -> None:
+        _warn_renamed_field("agent_output", stacklevel=4)
+        self.workload_output = value
+
     @property
     def agent_trace(self) -> list[ReadableSpan]:
         """Deprecated name of ``workload_trace``."""
         _warn_renamed_field("agent_trace", stacklevel=2)
         return self.workload_trace
+
+    @agent_trace.setter
+    def agent_trace(self, value: list[ReadableSpan]) -> None:
+        _warn_renamed_field("agent_trace", stacklevel=4)
+        self.workload_trace = value
 
 
 class LLMResponse(BaseModel):

@@ -16,6 +16,9 @@ from uipath.eval.models import (
     WorkloadExecution,
 )
 
+# A template that still uses a renamed name fails here.
+pytestmark = pytest.mark.filterwarnings("error:.*is deprecated:DeprecationWarning")
+
 UNFINISHED = 'raise NotImplementedError("evaluate method not implemented")'
 
 

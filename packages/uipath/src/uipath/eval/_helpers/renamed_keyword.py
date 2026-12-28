@@ -3,7 +3,7 @@
 import functools
 import inspect
 import warnings
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable
 from typing import Any, ParamSpec, TypeVar
 
 P = ParamSpec("P")
@@ -30,14 +30,12 @@ def with_new_keyword(
     return {_NEW_NAME if k == _OLD_NAME else k: v for k, v in kwargs.items()}
 
 
-def accepts_old_keyword(
-    func: Callable[P, Coroutine[Any, Any, R]],
-) -> Callable[P, Coroutine[Any, Any, R]]:
-    """Let callers of an async method still pass ``agent_execution=``."""
+def accepts_old_keyword(func: Callable[P, R]) -> Callable[P, R]:
+    """Let callers of a method, async or not, still pass ``agent_execution=``."""
 
     @functools.wraps(func)
-    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         renamed: Any = with_new_keyword(func, kwargs)
-        return await func(*args, **renamed)
+        return func(*args, **renamed)
 
     return wrapper
