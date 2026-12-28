@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -25,11 +26,28 @@ def documents(attributes: Mapping[str, Any]) -> list[Any]:
     return items if isinstance(items, list) else []
 
 
+def _native_chunks(attributes: Mapping[str, Any]) -> list[Any]:
+    # The C# runtime writes a results list, the Python one JSON text in output.
+    results = attributes.get("results")
+    if isinstance(results, str):
+        try:
+            results = json.loads(results)
+        except ValueError:
+            results = None
+    if isinstance(results, list):
+        return results
+    return documents({"output.value": attributes.get("output")})
+
+
+def _is_native(attributes: Mapping[str, Any]) -> bool:
+    return attributes.get("type") == "contextGroundingTool"
+
+
 def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
     """Return the query and chunks of a retrieval span, or None for other spans."""
-    if attributes.get("type") == "contextGroundingTool":
+    if _is_native(attributes):
         query = attributes.get("query")
-        chunks = attributes.get("results")
+        chunks = _native_chunks(attributes)
     elif attributes.get("openinference.span.kind") == "RETRIEVER":
         query = attributes.get("input.value")
         chunks = documents(attributes)
@@ -43,6 +61,34 @@ def retrieval(attributes: Mapping[str, Any]) -> tuple[str, list[Any]] | None:
     ):
         return None
     return query, chunks
+
+
+def _content_key(attributes: Mapping[str, Any]) -> tuple[str, tuple[str, ...]] | None:
+    call = retrieval(attributes)
+    if call is None:
+        return None
+    query, chunks = call
+    return query, tuple(
+        str(chunk.get("page_content", chunk) if isinstance(chunk, dict) else chunk)
+        for chunk in chunks
+    )
+
+
+def distinct_retrievals(
+    spans: Iterable[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Keep one span per retrieval; low-code runs record a LangChain and a native one."""
+    keyed = [(attributes, _content_key(attributes)) for attributes in spans]
+    recorded = Counter(key for span, key in keyed if key and not _is_native(span))
+    kept = []
+    for attributes, key in keyed:
+        if key is None:
+            continue
+        if _is_native(attributes) and recorded[key]:
+            recorded[key] -= 1
+            continue
+        kept.append(attributes)
+    return kept
 
 
 def relevancies(items: object) -> list[float]:
