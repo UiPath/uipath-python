@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from uipath._cli._auth import _oidc_utils
 from uipath._cli._auth._oidc_utils import (
     OidcUtils,
     _is_cloud_domain,
@@ -103,6 +104,28 @@ class TestOidcUtils:
             f"New scopes: {actual_scopes - allowed_scopes}. "
             f"Only subsets of the following scopes are permitted: {sorted(allowed_scopes)}"
         )
+
+    @pytest.mark.parametrize(
+        "config_file,requested",
+        [
+            ("auth_config_cloud.json", True),
+            ("auth_config_25_10.json", False),
+            ("auth_config_25_10_2.json", False),
+        ],
+    )
+    def test_documents_run_scope_is_requested_on_cloud_only(
+        self, config_file, requested
+    ):
+        """The Documents API refuses a user token without Documents.Run.
+
+        On-prem Identity may not know the scope, and asking for an unknown one
+        fails the whole sign-in, so only the cloud config requests it.
+        """
+        config_path = os.path.join(os.path.dirname(_oidc_utils.__file__), config_file)
+        with open(config_path, "r") as f:
+            scopes = json.load(f)["scope"].split()
+
+        assert ("Documents.Run" in scopes) == requested
 
     @pytest.mark.parametrize(
         "domain,expected",
