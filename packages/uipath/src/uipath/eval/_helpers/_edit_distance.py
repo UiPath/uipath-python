@@ -1,5 +1,33 @@
 """Edit distance shared by the JSON similarity evaluators."""
 
+from collections import Counter, defaultdict
+
+# The other characters are rare enough to look up again for each row.
+_PREPARED_CHARACTERS = 256
+
+
+class _Positions:
+    """Where each character is in a text, as an int with one bit per position."""
+
+    def __init__(self, text: str) -> None:
+        self._size = len(text) // 8 + 1
+        self._indexes: defaultdict[str, list[int]] = defaultdict(list)
+        for index, char in enumerate(text):
+            self._indexes[char].append(index)
+        common = Counter(text).most_common(_PREPARED_CHARACTERS)
+        self._prepared = {char: self._build(char) for char, _ in common}
+
+    def of(self, char: str) -> int:
+        if char in self._prepared:
+            return self._prepared[char]
+        return self._build(char) if char in self._indexes else 0
+
+    def _build(self, char: str) -> int:
+        bits = bytearray(self._size)
+        for index in self._indexes[char]:
+            bits[index >> 3] |= 1 << (index & 7)
+        return int.from_bytes(bits, "little")
+
 
 def levenshtein_distance(source: str, target: str) -> int:
     """Return the exact edit distance using linear auxiliary memory."""
@@ -28,16 +56,13 @@ def levenshtein_distance(source: str, target: str) -> int:
 
     # Myers (1999), as extended to whole strings by Hyyro (2003). Each int holds one
     # row of the DP table, one bit per character, so a row costs a few int operations.
-    positions: dict[str, int] = {}
-    for bit, char in enumerate(target[start:target_end]):
-        positions[char] = positions.get(char, 0) | 1 << bit
-
+    positions = _Positions(target[start:target_end])
     mask = (1 << target_len) - 1
     last = target_len - 1
     distance = target_len
     increases, decreases = mask, 0
     for i in range(start, source_end):
-        matches = positions.get(source[i], 0)
+        matches = positions.of(source[i])
         diagonal = (((matches & increases) + increases) ^ increases) | matches
         row_up = decreases | (mask & ~(diagonal | increases))
         row_down = increases & diagonal
