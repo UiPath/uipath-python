@@ -1,14 +1,15 @@
 """Retrievals recorded in a workload trace, shared by the grounding evaluators."""
 
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 
-# These store an answer or a file, not documents.
-_ANSWER_MODES = {"deeprag", "batchtransform"}
+# LlamaIndex writes each document's text to its own attribute.
+_LISTED_DOCUMENT = re.compile(r"retrieval\.documents\.(\d+)\.document\.content")
 
 
 def _parsed(value: Any) -> Any:
@@ -24,6 +25,12 @@ def _documents(output: Any) -> list[Any] | None:
     output = _parsed(output)
     items = output.get("documents") if isinstance(output, dict) else None
     return items if isinstance(items, list) else None
+
+
+def _listed_documents(attributes: Mapping[str, Any]) -> list[Any] | None:
+    matches = {key: _LISTED_DOCUMENT.fullmatch(key) for key in attributes}
+    found = {int(match[1]): attributes[key] for key, match in matches.items() if match}
+    return [found[position] for position in sorted(found)] or None
 
 
 def _is_native(attributes: Mapping[str, Any]) -> bool:
@@ -44,6 +51,8 @@ def _search(attributes: Mapping[str, Any]) -> tuple[str, list[Any] | None] | Non
     elif attributes.get("openinference.span.kind") == "RETRIEVER":
         query = attributes.get("input.value")
         chunks = _documents(attributes.get("output.value"))
+        if chunks is None:
+            chunks = _listed_documents(attributes)
     else:
         return None
     return str(query or ""), chunks
@@ -83,10 +92,28 @@ def distinct_retrievals(
     return calls
 
 
+def stored_answer(attributes: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The text and citations a DeepRAG search stores in place of documents."""
+    output = _parsed(attributes.get("output")) if _is_native(attributes) else None
+    if isinstance(output, dict) and str(output.get("text") or "").strip():
+        return output
+    return None
+
+
+def _returns_file(attributes: Mapping[str, Any]) -> bool:
+    mode = str(attributes.get("retrieval_mode") or "").lower()
+    return _is_native(attributes) and mode == "batchtransform"
+
+
+def has_search_without_documents(trace: Iterable[Any]) -> bool:
+    """Whether a search returned an answer or a file, which has no documents to rank."""
+    spans = [getattr(span, "attributes", None) or {} for span in trace]
+    return any(stored_answer(span) or _returns_file(span) for span in spans)
+
+
 def _lacks_documents(attributes: Mapping[str, Any]) -> bool:
     if _is_native(attributes):
-        mode = str(attributes.get("retrieval_mode") or "").lower()
-        return mode not in _ANSWER_MODES
+        return not (stored_answer(attributes) or _returns_file(attributes))
     # A retriever can also store plain text.
     return attributes.get("output.value") in (None, "")
 

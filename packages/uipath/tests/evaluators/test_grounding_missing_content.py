@@ -39,7 +39,7 @@ async def score(
         }
     )
     evaluator.llm = AsyncMock()
-    judge = AsyncMock(return_value=[])
+    judge = AsyncMock(return_value=[90] if kind == 8 else [])
     name = "_evaluate_context_grounding" if kind == 8 else "_extract_claims"
     object.__setattr__(evaluator, name, judge)
     result = await evaluator.validate_and_evaluate_criteria(
@@ -63,6 +63,7 @@ async def score(
         SEARCH,
         {**SEMANTIC, "output": ""},
         {**SEMANTIC, "output": '{"documents": [{"page_cont'},
+        {**SEARCH, "retrieval_mode": "DeepRag"},
         RETRIEVER,
     ],
 )
@@ -83,7 +84,6 @@ async def test_search_without_stored_documents_is_an_error(
         pytest.param([OUTER_CALL], id="tool returned null"),
         pytest.param([{**SEMANTIC, "output": '{"documents": []}'}], id="found none"),
         pytest.param([{**SEMANTIC, "results": "[]"}], id="found none in C#"),
-        pytest.param([{**SEARCH, "retrieval_mode": "DeepRag"}], id="answer mode"),
     ],
 )
 async def test_nothing_to_read_still_scores_zero(
@@ -124,3 +124,43 @@ async def test_the_error_and_the_logs_hold_no_customer_text(
     written = result.model_dump_json() + caplog.text
     for text in ("Jane Doe", "cut off docu", "due date", "120 USD", "due today"):
         assert text not in written
+
+
+@pytest.mark.parametrize("lines", [False, True])
+@pytest.mark.parametrize("query", [None, "", " "])
+async def test_documents_without_a_query_cannot_be_ranked(
+    query: str | None, lines: bool
+) -> None:
+    span = {**SEMANTIC, "query": query, "output": DOCUMENTS}
+    result, judged = await score(8, span, lines=lines)
+    assert isinstance(result, ErrorEvaluationResult) and result.error_info
+    assert result.error_info.code == "Python.RETRIEVAL_QUERY_MISSING"
+    assert not judged
+
+
+ANSWER = {
+    "text": "The total is 120 USD [1].",
+    "citations": [
+        {"ordinal": 1, "pageNumber": 1, "source": "a.pdf", "reference": "120"}
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "span",
+    [
+        {**SEARCH, "retrieval_mode": "DeepRag", "output": ANSWER},
+        {**SEARCH, "retrieval_mode": "DeepRag", "output": json.dumps(ANSWER)},
+        {**SEARCH, "retrieval_mode": "BatchTransform", "output": {"id": "1"}},
+    ],
+)
+async def test_an_answer_or_a_file_has_no_documents_to_rank(
+    span: dict[str, Any],
+) -> None:
+    result, judged = await score(8, OUTER_CALL, span)
+    assert isinstance(result, ErrorEvaluationResult) and result.error_info
+    assert result.error_info.code == "Python.NO_DOCUMENTS_TO_RANK"
+    assert not judged
+    searched = {**SEMANTIC, "query": "due date", "output": DOCUMENTS}
+    result, _ = await score(8, span, searched)
+    assert not isinstance(result, ErrorEvaluationResult) and result.score == 90

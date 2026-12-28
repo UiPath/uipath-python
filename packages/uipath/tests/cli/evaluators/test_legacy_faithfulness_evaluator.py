@@ -461,7 +461,7 @@ class TestLegacyFaithfulnessEvaluator:
                     expected_output="Different reference", expected_agent_behavior=""
                 ),
             )
-            claims.assert_awaited_once_with(evaluator._serialize_content(actual))
+            claims.assert_awaited_once_with(evaluator._serialize_content(actual), "{}")
 
     @pytest.mark.parametrize(
         ("key", "expected"),
@@ -826,27 +826,6 @@ class TestLegacyFaithfulnessEvaluator:
         # Test list
         result = evaluator._serialize_content(["item1", "item2"])
         assert "item1" in result and "item2" in result
-
-    @pytest.mark.asyncio
-    async def test_evaluate_claim_stance_with_invalid_response(
-        self, evaluator_with_mocked_llm
-    ) -> None:
-        """Test that invalid stance responses default to IRRELEVANT."""
-        evaluator = evaluator_with_mocked_llm
-
-        claim = "Test claim"
-        context = "Test context"
-
-        mock_response = {"stance": "INVALID_STANCE"}
-
-        with patch.object(
-            evaluator, "_get_structured_llm_response", new_callable=AsyncMock
-        ) as mock_llm:
-            mock_llm.return_value = mock_response
-
-            stance = await evaluator._evaluate_claim_stance(claim, context)
-
-            assert stance == "IRRELEVANT"
 
     @pytest.mark.asyncio
     async def test_format_justification_structure(

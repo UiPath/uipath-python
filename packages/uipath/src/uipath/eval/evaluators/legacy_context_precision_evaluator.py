@@ -1,5 +1,6 @@
 """Legacy Context Precision evaluator for assessing the relevance of context chunks to queries."""
 
+from collections.abc import Callable
 from typing import Any, Optional
 
 from pydantic import Field
@@ -9,8 +10,18 @@ from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from ..models import NumericEvaluationResult
-from ..models.models import EvaluationResult, WorkloadExecution
-from ._retrievals import distinct_retrievals, require_retrieved_content
+from ..models.models import (
+    EvaluationResult,
+    UiPathEvaluationError,
+    UiPathEvaluationErrorCategory,
+    WorkloadExecution,
+)
+from ._judge_reply import Reply, ask_for_reply, is_list_of, line_error_or
+from ._retrievals import (
+    distinct_retrievals,
+    has_search_without_documents,
+    require_retrieved_content,
+)
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -90,6 +101,13 @@ EXAMPLE STRUCTURE (do not copy values, this is just format):
 Evaluate each chunk's relevance to the query and respond with the structured output."""
 
 
+def _is_score(item: Any) -> bool:
+    try:
+        return 0 <= float(item["relevancy_score"]) <= 100
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 class LegacyContextPrecisionEvaluator(
     BaseLegacyEvaluator[LegacyContextPrecisionEvaluatorConfig]
 ):
@@ -127,10 +145,10 @@ class LegacyContextPrecisionEvaluator(
         workload_execution: WorkloadExecution,
         evaluation_criteria: LegacyEvaluationCriteria,
     ) -> EvaluationResult:
-        # Raised here because an error on each line would average to a score of 0.
-        require_retrieved_content(workload_execution.workload_trace)
-        return await super()._evaluate_line_by_line(
-            workload_execution, evaluation_criteria
+        return line_error_or(
+            await super()._evaluate_line_by_line(
+                workload_execution, evaluation_criteria
+            )
         )
 
     @track_evaluation_metrics
@@ -160,9 +178,26 @@ class LegacyContextPrecisionEvaluator(
         )
 
         if not context_groundings:
+            if has_search_without_documents(workload_execution.workload_trace):
+                raise UiPathEvaluationError(
+                    code="NO_DOCUMENTS_TO_RANK",
+                    title="The search returned no documents to rank",
+                    detail="DeepRAG and batch transform return an answer or a file, "
+                    "and Context Precision scores the documents of a search.",
+                    category=UiPathEvaluationErrorCategory.USER,
+                )
             return NumericEvaluationResult(
                 score=0.0,
                 details="No context grounding tool calls found in the workload execution trace.",
+            )
+
+        if not all(grounding["query"].strip() for grounding in context_groundings):
+            raise UiPathEvaluationError(
+                code="RETRIEVAL_QUERY_MISSING",
+                title="The search query is missing from the trace",
+                detail="A search in the trace has documents but no query, "
+                "so their relevance can't be scored.",
+                category=UiPathEvaluationErrorCategory.SYSTEM,
             )
 
         # Evaluate each context grounding call
@@ -170,33 +205,17 @@ class LegacyContextPrecisionEvaluator(
         evaluation_details = []
 
         for idx, grounding in enumerate(context_groundings, 1):
-            query = grounding.get("query", "")
-            chunks = grounding.get("chunks", [])
+            query = grounding["query"]
+            scores = await self._evaluate_context_grounding(query, grounding["chunks"])
+            mean_score = sum(scores) / len(scores)
+            all_scores.append(mean_score)
 
-            if not query or not chunks:
-                evaluation_details.append(
-                    f"{idx}. Query: (empty) - SKIPPED (no query or chunks)"
-                )
-                continue
-
-            scores = await self._evaluate_context_grounding(query, chunks)
-
-            if scores:
-                mean_score = sum(scores) / len(scores)
-                all_scores.append(mean_score)
-
-                # Format score summaries for this grounding
-                score_summaries = [f"Relevancy: {s:d}/100" for s in scores]
-                evaluation_details.append(
-                    f'{idx}. Query: "{query}"\n'
-                    f"\tAvg. Score: {mean_score:.1f}/100 ({len(scores)} chunks). "
-                    f"Chunk Relevancies: [{', '.join(score_summaries)}]."
-                )
-
-        if not all_scores:
-            return NumericEvaluationResult(
-                score=0.0,
-                details="No valid context chunks were found for evaluation.",
+            # Format score summaries for this grounding
+            score_summaries = [f"Relevancy: {s:d}/100" for s in scores]
+            evaluation_details.append(
+                f'{idx}. Query: "{query}"\n'
+                f"\tAvg. Score: {mean_score:.1f}/100 ({len(scores)} chunks). "
+                f"Chunk Relevancies: [{', '.join(score_summaries)}]."
             )
 
         # Calculate overall mean score (0-100 range)
@@ -254,33 +273,28 @@ class LegacyContextPrecisionEvaluator(
             List of relevancy scores (0-100) for each chunk
         """
         # Create evaluation prompt
-        chunks_text = "\n".join(chunks)
+        # Tagged, so a chunk with several lines still counts as one.
+        chunks_text = "\n".join(
+            f'<chunk number="{number}">\n{chunk}\n</chunk>'
+            for number, chunk in enumerate(chunks, 1)
+        )
         prompt = PROMPT.replace(self.query_placeholder, query).replace(
             self.chunks_placeholder, chunks_text
         )
 
-        # Get LLM response
-        response_obj = await self._get_structured_llm_response(prompt)
+        def one_score_per_chunk(reply: Reply) -> bool:
+            relevancies = reply["relevancies"]
+            return is_list_of(relevancies, _is_score) and len(relevancies) == len(
+                chunks
+            )
 
-        # Extract relevancy scores from response
-        relevancies = response_obj.get("relevancies", [])
-        if not relevancies:
-            raise ValueError("No relevancies found in LLM response")
-
-        scores = []
-        for rel in relevancies:
-            if isinstance(rel, dict) and "relevancy_score" in rel:
-                score = rel["relevancy_score"]
-                # Clamp score to 0-100
-                score = max(0, min(100, int(score)))
-                scores.append(score)
-
-        return scores
+        reply = await self._get_structured_llm_response(prompt, one_score_per_chunk)
+        return [int(float(item["relevancy_score"])) for item in reply["relevancies"]]
 
     async def _get_structured_llm_response(
-        self, evaluation_prompt: str
-    ) -> dict[str, Any]:
-        """Get structured LLM response using function calling."""
+        self, evaluation_prompt: str, valid: Callable[[Reply], bool]
+    ) -> Reply:
+        """Get a complete structured LLM response using function calling."""
         from uipath.platform.chat.llm_gateway import RequiredToolChoice
 
         model = self.model
@@ -325,16 +339,4 @@ class LegacyContextPrecisionEvaluator(
         }
 
         assert self.llm, "LLM should be initialized before calling this method."
-        response = await self.llm.chat_completions(**request_data)
-
-        # Extract from tool call
-        if (
-            response.choices
-            and response.choices[0].message.tool_calls
-            and len(response.choices[0].message.tool_calls) > 0
-        ):
-            tool_call = response.choices[0].message.tool_calls[0]
-            return tool_call.arguments
-
-        # Fallback to empty dict if no tool calls
-        return {}
+        return await ask_for_reply(self.llm, request_data, valid)

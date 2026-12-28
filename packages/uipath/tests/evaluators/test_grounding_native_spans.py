@@ -121,3 +121,29 @@ def test_the_judged_answer_is_not_evidence() -> None:
         {"type": kind, **answer} for kind in ("agentRun", "agentOutput", "llmCall")
     ]
     assert sources(*spans) == groundings(*spans) == []
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_a_deep_rag_answer_is_evidence(as_text: bool) -> None:
+    citation = {"ordinal": 1, "pageNumber": 2, "source": "a.pdf", "reference": "p. 2"}
+    answer = {"text": TEXT, "citations": [citation]}
+    span = native(json.dumps(answer) if as_text else answer)
+    [source] = sources(tool_call(), {**span, "retrieval_mode": "DeepRag"})
+    assert TEXT in source["content"] and "a.pdf" in source["content"]
+    assert groundings(span) == []
+
+
+def test_llama_index_documents_are_read_once_and_in_order() -> None:
+    # The shape openinference-instrumentation-llama-index 4.7 writes.
+    texts = [TEXT, *(f"Note {number}" for number in range(1, 12))]
+    span: dict[str, Any] = {
+        "openinference.span.kind": "RETRIEVER",
+        "input.value": "INV-42",
+        "output.value": json.dumps([{"node": {"text": text}} for text in texts]),
+    }
+    for number, text in reversed(list(enumerate(texts))):
+        span[f"retrieval.documents.{number}.document.content"] = text
+        span[f"retrieval.documents.{number}.document.id"] = str(number)
+        span[f"retrieval.documents.{number}.document.score"] = 0.5
+    assert groundings(span) == [{"query": "INV-42", "chunks": texts}]
+    assert [source["content"] for source in sources(span)] == texts

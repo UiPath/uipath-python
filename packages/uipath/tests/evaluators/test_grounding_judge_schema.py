@@ -19,6 +19,7 @@ ANSWERS = {
         "disambiguated": [{"original": "a", "disambiguated": "a"}]
     },
     "claim_decomposition": {"claims": [{"claim": "a", "original_sentence": "a"}]},
+    "claim_stance_evaluation": {"stance": "SUPPORTS"},
     "submit_context_precision_evaluation": {"relevancies": [{"relevancy_score": 90}]},
 }
 
@@ -76,7 +77,8 @@ async def test_array_items_reach_the_gateway(
     await evaluator.evaluate(
         WorkloadExecution(
             agent_input={},
-            workload_output={"answer": "The total is 120 USD."},
+            # Long enough to go through every claim stage.
+            workload_output={"answer": "The total is 120 USD. " * 4},
             workload_trace=[retrieval],
             expected_agent_behavior="",
         ),
