@@ -17,6 +17,7 @@ from uipath.core.tracing import UiPathSpanUtils
 
 from ._mock_context import get_mocked_response
 from ._mocker import UiPathNoMockFoundError
+from ._result_validation import validate_result
 from ._types import ExampleCall
 
 _event_loop = None
@@ -49,7 +50,9 @@ def mocked_response_decorator(func, params: dict[str, Any]):
         return_type: Any = func.__annotations__.get("return", None)
 
         if return_type is not None:
-            mocked_response = TypeAdapter(return_type).validate_python(mocked_response)
+            mocked_response = validate_result(
+                params["name"], return_type, mocked_response
+            )
         return mocked_response
 
     is_async = inspect.iscoroutinefunction(func)
