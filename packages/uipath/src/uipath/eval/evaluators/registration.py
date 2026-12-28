@@ -75,6 +75,8 @@ def load_evaluator_class(file_path: Path, class_name: str) -> Any | None:
             return None
 
         module = importlib.util.module_from_spec(spec)
+        # Newer pydantic versions look the module up while they build the evaluator's classes.
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
 
         if hasattr(module, class_name):
