@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,11 @@ def shipped_evaluators() -> list[Any]:
 
 
 def legacy_prompt(
-    prompt: str, category: int, evaluator_type: int, run: WorkloadExecution = EXECUTION
+    prompt: str,
+    category: int,
+    evaluator_type: int,
+    run: WorkloadExecution = EXECUTION,
+    expected: Any = None,
 ) -> str:
     evaluator: Any = EvaluatorFactory.create_evaluator(
         {
@@ -79,7 +84,7 @@ def legacy_prompt(
             "updatedAt": "2026-01-01T00:00:00Z",
         }
     )
-    expected = {"answer": "the expected answer"}
+    expected = expected or {"answer": "the expected answer"}
     if category == 1:
         return evaluator._create_evaluation_prompt(
             expected_output=expected, actual_output=run.workload_output
@@ -155,6 +160,27 @@ def test_a_legacy_trajectory_prompt_can_use_both_outputs() -> None:
     assert filled.startswith(
         '{"answer": "the actual answer"} {"answer": "the expected answer"} '
     )
+
+
+def test_the_same_number_reads_the_same_in_both_outputs() -> None:
+    prompt = "{{ActualOutput}} {{ExpectedOutput}} {{ExpectedAgentBehavior}} {{AgentRunHistory}}"
+    run = EXECUTION.model_copy(update={"workload_output": {"total": 10}})
+    filled = legacy_prompt(prompt, 3, 7, run, expected={"total": 10.0})
+    assert filled.startswith('{"total": 10} {"total": 10} ')
+
+
+@pytest.mark.parametrize(
+    ("output", "written"),
+    [
+        ({"due": date(2026, 3, 1)}, '{"due": "2026-03-01"}'),
+        ({date(2026, 3, 1): 5}, "{datetime.date(2026, 3, 1): 5}"),
+    ],
+)
+def test_an_output_with_dates_is_still_scored(output: Any, written: str) -> None:
+    run = EXECUTION.model_copy(update={"workload_output": output})
+    legacy_prompt(LEGACY_TRAJECTORY_PROMPT, 3, 7, run)
+    prompt = "{{ActualOutput}} {{ExpectedAgentBehavior}} {{AgentRunHistory}}"
+    assert legacy_prompt(prompt, 3, 7, run).startswith(written)
 
 
 def test_an_unknown_placeholder_stays_as_typed() -> None:

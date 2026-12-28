@@ -447,6 +447,39 @@ class TestEvaluatorSpanCreation:
         assert call.args[0].simulation_instructions == instructions
 
     @pytest.mark.asyncio
+    async def test_run_evaluator_passes_the_input_the_agent_got(
+        self,
+        mock_trace_manager: MagicMock,
+        mock_factory: MagicMock,
+        mock_event_bus: MagicMock,
+        mock_evaluator: MagicMock,
+        mock_eval_item: MagicMock,
+        mock_execution_output: MagicMock,
+    ) -> None:
+        """An input override reaches the evaluator as it reached the agent."""
+        runtime = UiPathEvalRuntime(
+            context=create_eval_context(
+                eval_set="test.json",
+                entrypoint="main.py:main",
+                input_overrides={mock_eval_item.id: {"input": "overridden"}},
+            ),
+            factory=mock_factory,
+            trace_manager=mock_trace_manager,
+            event_bus=mock_event_bus,
+        )
+
+        await runtime.run_evaluator(
+            evaluator=mock_evaluator,
+            execution_output=mock_execution_output,
+            eval_item=mock_eval_item,
+            evaluation_criteria=None,
+        )
+
+        call = mock_evaluator.validate_and_evaluate_criteria.await_args
+        assert call.args[0].agent_input == {"input": "overridden"}
+        assert mock_eval_item.inputs == {"input": "test"}
+
+    @pytest.mark.asyncio
     async def test_multiple_evaluators_create_multiple_spans(
         self,
         capturing_tracer: SpanCapturingTracer,

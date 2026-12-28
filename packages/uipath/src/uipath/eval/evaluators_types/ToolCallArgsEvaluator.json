@@ -3,7 +3,7 @@
   "evaluatorConfigSchema": {
     "$defs": {
       "ToolCall": {
-        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When the expected criterion has an `id`,\nscorers match by `id` only, so a rename of `name` does not break eval sets\nand a call without an `id` does not match. When the criterion has no `id`,\nits `name` is matched with the `id` or the `name` of the call.",
+        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When the expected criterion and the call both\nhave an `id`, scorers match by `id` only, so a rename of `name` does not\nbreak eval sets. When the call has no `id`, they match by `name`. When the\ncriterion has no `id`, its `name` is matched with the `id` or the `name` of\nthe call.",
         "properties": {
           "name": {
             "title": "Name",
@@ -93,7 +93,7 @@
   "evaluationCriteriaSchema": {
     "$defs": {
       "ToolCall": {
-        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When the expected criterion has an `id`,\nscorers match by `id` only, so a rename of `name` does not break eval sets\nand a call without an `id` does not match. When the criterion has no `id`,\nits `name` is matched with the `id` or the `name` of the call.",
+        "description": "Represents a tool call with its arguments.\n\n`id` is the stable identifier from the tool's resource definition (e.g. a\nUUID from `bindings.json`). When the expected criterion and the call both\nhave an `id`, scorers match by `id` only, so a rename of `name` does not\nbreak eval sets. When the call has no `id`, they match by `name`. When the\ncriterion has no `id`, its `name` is matched with the `id` or the `name` of\nthe call.",
         "properties": {
           "name": {
             "title": "Name",

@@ -10,6 +10,7 @@ A catalog of the releases most relevant to UiPath Python SDK users (breaking cha
 
 | Release | Date | What's relevant | Notes |
 |---------|------|-----------------|-------|
+| [v2.17.24](https://github.com/UiPath/uipath-python/releases/tag/v2.17.24) | 2026-12-28 | The legacy trajectory judge gets the input and the simulation instructions, which its default prompt already asked for, so **its scores can change**. Both kinds of trajectory evaluators get the simulation instructions in `uipath eval`, and the input after `--input-overrides` | Fix |
 | [v2.12.0](https://github.com/UiPath/uipath-python/releases/tag/v2.12.0) | 2026-06-30 | Eval framework: `AgentExecution` → `WorkloadExecution`; fields `agent_trace`/`agent_output` → `workload_trace`/`workload_output`; `evaluate()`/`validate_and_evaluate_criteria()` keyword `agent_execution` → `workload_execution` | 🚨 Breaking — see [migration](#migration-v2120-eval-workloadexecution-rename) |
 | [v2.10.0](https://github.com/UiPath/uipath-python/releases/tag/v2.10.0) | 2026-02-27 | Coded function schema `type` changed from `"agent"` to `"function"` | 🚨 Breaking |
 | [v2.9.0](https://github.com/UiPath/uipath-python/releases/tag/v2.9.0) | 2026-02-23 | `platform` extracted to `uipath-platform`, context grounding contract changes, `uipath dev` defaults to `web` | 🚨 Breaking |

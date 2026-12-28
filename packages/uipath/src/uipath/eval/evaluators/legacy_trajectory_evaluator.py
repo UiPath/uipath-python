@@ -21,6 +21,7 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
+from ._number_text import with_plain_numbers
 from ._prompt_placeholders import as_prompt_json, fill_placeholders
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
@@ -160,8 +161,12 @@ class LegacyTrajectoryEvaluator(BaseLegacyEvaluator[LegacyTrajectoryEvaluatorCon
                 self.simulation_instructions_placeholder: simulation_instructions,
                 self.expected_agent_behavior_placeholder: str(expected_agent_behavior),
                 self.agent_run_history_placeholder: agent_run_history,
-                self.actual_output_placeholder: as_prompt_json(workload_output),
-                self.expected_output_placeholder: as_prompt_json(expected_output),
+                self.actual_output_placeholder: as_prompt_json(
+                    with_plain_numbers(workload_output)
+                ),
+                self.expected_output_placeholder: as_prompt_json(
+                    with_plain_numbers(expected_output)
+                ),
             },
         )
 

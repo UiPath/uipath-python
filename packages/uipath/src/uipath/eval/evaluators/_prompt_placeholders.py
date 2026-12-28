@@ -17,4 +17,8 @@ def as_prompt_json(value: Any) -> str:
     """Write a value the way the prompts expect it, with nothing for a missing one."""
     if value is None:
         return ""
-    return json.dumps(value, ensure_ascii=False, default=str)
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        # A coded agent can return a dict whose keys are dates.
+        return str(value)
