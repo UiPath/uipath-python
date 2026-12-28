@@ -28,6 +28,8 @@ def _output_of(value: Any) -> str:
         {"data": {"price": 3}},
         {"data": None},
         {"blocks": 2},
+        {"blocks": ["a"], "raw_output": 1},
+        {"update": {"messages": 2}},
         {},
     ],
 )
@@ -37,6 +39,20 @@ def test_live_and_stored_object_read_as_the_same_json(result: dict[str, Any]) ->
     assert _output_of(json.dumps(result)) == expected
     assert _output_of(json.dumps(result, separators=(",", ":"))) == expected
     assert _output_of(result) == expected
+
+
+def test_langgraph_command_reads_the_tool_message() -> None:
+    tool = {"type": "tool", "data": {"content": '{"price":3}', "id": "lc_1"}}
+    human = {"type": "human", "data": {"content": "note"}}
+    command: dict[str, Any] = {
+        "graph": None,
+        "update": {"messages": [human, tool]},
+        "resume": None,
+        "goto": [],
+    }
+
+    assert _output_of(command) == '{"price":3}'
+    assert _output_of(json.dumps(command)) == '{"price":3}'
 
 
 @pytest.mark.parametrize("message", [{"content": ""}, {"data": {"content": ""}}])
@@ -68,3 +84,15 @@ def test_llamaindex_result_reads_its_text_blocks(
 
     assert _output_of(message) == expected
     assert _output_of(json.dumps(message)) == expected
+
+
+@pytest.mark.parametrize("blocks", [{"price": 3}, ["a"], None])
+def test_result_with_other_blocks_is_a_plain_object(blocks: Any) -> None:
+    result = {"blocks": blocks, "tool_name": "lookup", "raw_output": 3}
+
+    assert _output_of(result) == json.dumps(result)
+
+
+@pytest.mark.parametrize("result", [[{"price": 3}], ["a", None], []])
+def test_stored_list_keeps_its_python_text(result: list[Any]) -> None:
+    assert _output_of(result) == str(result)

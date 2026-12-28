@@ -44,11 +44,18 @@ The Tool Call Output Evaluator validates that tools return the expected outputs.
 ```python
 {
     "name": "tool_name",        # Tool name
-    "output": {...}             # Expected output value
+    "output": "..."             # Expected output as text
 }
 ```
 
-The comparison is on text. When a tool returns an object, write the expected output as its JSON, with the keys in the same order: `'{"price": 3}'`.
+The comparison is on text, so spaces and the order of the keys count. When a tool returns an object, write the expected output as its JSON with a space after each `:` and `,`, and letters like `é` as they are: `'{"price": 3}'`.
+
+Some results are compared as another text:
+
+- An object in a `content` field, `{"content": {"price": 3}}`, is compared as its Python text: `"{'price': 3}"`.
+- In a trace that was read back from the platform, a list, and an object in a span that UiPath wrote itself, are also compared as their Python text.
+- A LlamaIndex tool is compared as the text LlamaIndex gives the model, for an object also the Python text: `"{'price': 3}"`.
+- A LangChain or LangGraph tool that an agent calls is compared as the content of its tool message, with the spaces it has there.
 
 ## Scoring Algorithm
 
@@ -149,7 +156,7 @@ result = await evaluator.validate_and_evaluate_criteria(
         "tool_outputs": [
             {
                 "name": "calculate_total",
-                "output": {"total": 99.99, "currency": "USD"}
+                "output": '{"total": 99.99, "currency": "USD"}'
             }
         ]
     }
@@ -291,15 +298,15 @@ result = await evaluator.validate_and_evaluate_criteria(
         "tool_outputs": [
             {
                 "name": "fetch_data",
-                "output": {"records": 150, "status": "success"}
+                "output": '{"records": 150, "status": "success"}'
             },
             {
                 "name": "process_data",
-                "output": {"processed": 150, "errors": 0}
+                "output": '{"processed": 150, "errors": 0}'
             },
             {
                 "name": "save_results",
-                "output": {"saved": 150, "location": "/data/results.csv"}
+                "output": '{"saved": 150, "location": "/data/results.csv"}'
             }
         ]
     }
@@ -311,6 +318,8 @@ print(f"Score: {result.score}")  # 1.0 (all outputs match)
 ### Complex Nested Outputs
 
 ```python
+import json
+
 from opentelemetry.sdk.trace import ReadableSpan
 
 mock_spans = [
@@ -345,7 +354,7 @@ result = await evaluator.validate_and_evaluate_criteria(
         "tool_outputs": [
             {
                 "name": "generate_report",
-                "output": {
+                "output": json.dumps({
                     "report_id": "RPT-001",
                     "summary": {
                         "total_records": 1000,
@@ -361,7 +370,7 @@ result = await evaluator.validate_and_evaluate_criteria(
                         "generated_at": "2024-01-01T12:00:00Z",
                         "version": "1.0"
                     }
-                }
+                })
             }
         ]
     }
