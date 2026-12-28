@@ -1,5 +1,6 @@
 """Reading the grounding judges' replies: an unusable one is asked again, never scored."""
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -19,21 +20,31 @@ def is_list_of(value: Any, valid: Callable[[Any], bool]) -> bool:
     return isinstance(value, list) and all(map(valid, value))
 
 
+def _with_plain_lists(reply: Reply, properties: dict[str, Any]) -> Reply:
+    """Read lists sent as JSON text; Claude Sonnet 5 writes {"items": '{"items": [...]}'}."""
+    plain = dict(reply)
+    for key, value in reply.items():
+        if properties.get(key, {}).get("type") == "array" and isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                continue
+            plain[key] = parsed.get(key) if isinstance(parsed, dict) else parsed
+    return plain
+
+
 async def ask_for_reply(
     llm: Any, request_data: dict[str, Any], valid: Callable[[Reply], bool]
 ) -> Reply:
     """Return the judge's tool arguments, or raise when no attempt gave a complete reply."""
     tool = request_data["tools"][0]
     required = tool["parameters"].get("required", [])
+    properties = tool["parameters"].get("properties", {})
 
     def read(response: Any, model: str) -> Reply:
         calls = response.choices[0].message.tool_calls if response.choices else None
-        reply = calls[0].arguments if calls else None
-        if (
-            not isinstance(reply, dict)
-            or any(key not in reply for key in required)
-            or not valid(reply)
-        ):
+        reply = _with_plain_lists(calls[0].arguments, properties) if calls else {}
+        if any(key not in reply for key in required) or not valid(reply):
             # Logged, so it must not quote the reply.
             raise ValueError(f"Incomplete {tool['name']} reply from model {model}")
         return reply

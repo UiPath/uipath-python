@@ -94,6 +94,7 @@ async def score(
 BAD_REPLIES = [
     (FAITHFULNESS, "claim_selection", {}),
     (FAITHFULNESS, "claim_selection", {"sentences": "The total is 240 USD."}),
+    (FAITHFULNESS, "claim_selection", {"sentences": '{"other": []}'}),
     (FAITHFULNESS, "claim_disambiguation", {}),
     (FAITHFULNESS, "claim_disambiguation", {"disambiguated": []}),
     (FAITHFULNESS, "claim_disambiguation", {"disambiguated": [{"original": "It"}]}),
@@ -152,6 +153,23 @@ async def test_one_unusable_line_is_an_error_and_not_a_zero_in_the_average(
     judge = Judge(**{tool: [GOOD[tool], *[NO_TOOL_CALL] * MAX_JUDGE_ATTEMPTS]})
     result = await score(kind, judge, "120 USD\n3 March", lines=True)
     assert isinstance(result, ErrorEvaluationResult)
+
+
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize(
+    ("kind", "tool"),
+    [(PRECISION, "submit_context_precision_evaluation")]
+    + [(FAITHFULNESS, tool) for tool in list(GOOD)[:3]],
+)
+async def test_a_list_sent_as_json_text_is_read(
+    kind: int, tool: str, nested: bool
+) -> None:
+    [(key, items)] = GOOD[tool].items()
+    text = json.dumps({key: items} if nested else items)
+    judge = Judge(**{tool: [{key: text}]})
+    result = await score(kind, judge)
+    assert not isinstance(result, ErrorEvaluationResult)
+    assert result.score == (50 if kind == PRECISION else 0) and judge.asked(tool) == 1
 
 
 async def test_an_empty_sentence_list_still_means_no_claims() -> None:
