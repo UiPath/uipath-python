@@ -139,6 +139,23 @@ async def test_a_criterion_with_an_id_scores_a_trace_without_ids(
     assert await _score(ToolCallOutputEvaluator, output, spans) == score
 
 
+async def test_ids_of_two_tools_score_a_trace_without_ids() -> None:
+    spans = [
+        *_call("GetPrice", 0, result="3")[:1],
+        *_call("GetStock", 20, framework_input='{"item": "pear"}', result="7")[:1],
+    ]
+    tools = [{"name": "GetPrice", "id": "id1"}, {"name": "GetStock", "id": "id2"}]
+    for items, outputs, score in (
+        (("apple", "pear"), ("3", "7"), 1.0),
+        (("pear", "apple"), ("7", "3"), 0.0),
+    ):
+        args = [{**t, "args": {"item": i}} for t, i in zip(tools, items, strict=True)]
+        assert await _score(ToolCallArgsEvaluator, {"toolCalls": args}, spans) == score
+        output = [{**t, "output": o} for t, o in zip(tools, outputs, strict=True)]
+        criteria = {"toolOutputs": output}
+        assert await _score(ToolCallOutputEvaluator, criteria, spans) == score
+
+
 class TestCriteriaThatUseBothTheNameAndTheId:
     """An older eval set can hold names, and an entry added later the id."""
 
