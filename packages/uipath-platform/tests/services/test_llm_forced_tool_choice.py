@@ -104,7 +104,7 @@ def clear_cache():
     _reset_cache()
 
 
-async def ask(gateway: Gateway, model: str, **kwargs: Any):
+async def ask(gateway: Any, model: str, **kwargs: Any):
     service = UiPathLlmChatService(
         config=UiPathApiConfig(base_url="https://example.com", secret="s"),
         execution_context=UiPathExecutionContext(),
@@ -203,7 +203,7 @@ async def test_other_errors_are_raised_as_they_are():
         return Gateway.fail(400, {"error": {"message": "max_tokens is too large"}})
 
     with pytest.raises(EnrichedException, match="max_tokens"):
-        await ask(bad_request, ACCEPTS)  # type: ignore[arg-type]
+        await ask(bad_request, ACCEPTS)
     assert len(gateway.bodies) == 1
 
 
@@ -212,3 +212,22 @@ async def test_an_automatic_choice_is_left_alone():
     await ask(gateway, FLAGGED, tool_choice=AutoToolChoice())
     assert gateway.bodies[0]["messages"] == MESSAGES
     assert len(gateway.bodies) == 1
+
+
+async def test_a_model_that_also_rejects_temperature_still_answers():
+    gateway = Gateway(GOOD, GOOD)
+
+    async def without_temperature(method, endpoint, **kwargs):
+        if "temperature" in kwargs.get("json", {}):
+            request = httpx.Request("POST", "https://example.com")
+            text = "`temperature` is deprecated for this model."
+            response = httpx.Response(400, text=text, request=request)
+            raise EnrichedException(
+                httpx.HTTPStatusError("400", request=request, response=response)
+            )
+        return await gateway(method, endpoint, **kwargs)
+
+    for _ in range(2):
+        response = await ask(without_temperature, UNLISTED)
+        assert response.choices[0].message.tool_calls
+    assert gateway.choices == ["required", "auto", "auto"]
