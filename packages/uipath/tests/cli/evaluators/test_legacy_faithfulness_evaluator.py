@@ -195,7 +195,7 @@ class TestLegacyFaithfulnessEvaluator:
         mock_response = {
             "disambiguated": [
                 {
-                    "original": "It is located in Western Europe.",
+                    "number": 1,
                     "disambiguated": "France is located in Western Europe.",
                 }
             ]
@@ -210,34 +210,27 @@ class TestLegacyFaithfulnessEvaluator:
                 verifiable_sentences, full_output
             )
 
-            assert len(result) == 1
-            assert result[0]["disambiguated"] == "France is located in Western Europe."
+            assert result == ["France is located in Western Europe."]
 
     @pytest.mark.asyncio
     async def test_decompose_to_claims(self, evaluator_with_mocked_llm) -> None:
         """Test Stage 3: Decomposition into standalone claims."""
         evaluator = evaluator_with_mocked_llm
 
-        disambiguated = [
-            {
-                "original": "Paris and Lyon have populations over 1 million.",
-                "disambiguated": "Paris and Lyon have populations over 1 million.",
-            }
-        ]
+        disambiguated = ["Paris and Lyon have populations over 1 million."]
         full_output = (
             "France has major cities. Paris and Lyon have populations over 1 million."
         )
 
         mock_response = {
-            "claims": [
+            "sentences": [
                 {
-                    "claim": "Paris has a population over 1 million",
-                    "original_sentence": "1",
-                },
-                {
-                    "claim": "Lyon has a population over 1 million",
-                    "original_sentence": "1",
-                },
+                    "number": 1,
+                    "claims": [
+                        "Paris has a population over 1 million",
+                        "Lyon has a population over 1 million",
+                    ],
+                }
             ]
         }
 
@@ -461,7 +454,7 @@ class TestLegacyFaithfulnessEvaluator:
                     expected_output="Different reference", expected_agent_behavior=""
                 ),
             )
-            claims.assert_awaited_once_with(evaluator._serialize_content(actual))
+            claims.assert_awaited_once_with(evaluator._serialize_content(actual), "{}")
 
     @pytest.mark.parametrize(
         ("key", "expected"),
@@ -826,27 +819,6 @@ class TestLegacyFaithfulnessEvaluator:
         # Test list
         result = evaluator._serialize_content(["item1", "item2"])
         assert "item1" in result and "item2" in result
-
-    @pytest.mark.asyncio
-    async def test_evaluate_claim_stance_with_invalid_response(
-        self, evaluator_with_mocked_llm
-    ) -> None:
-        """Test that invalid stance responses default to IRRELEVANT."""
-        evaluator = evaluator_with_mocked_llm
-
-        claim = "Test claim"
-        context = "Test context"
-
-        mock_response = {"stance": "INVALID_STANCE"}
-
-        with patch.object(
-            evaluator, "_get_structured_llm_response", new_callable=AsyncMock
-        ) as mock_llm:
-            mock_llm.return_value = mock_response
-
-            stance = await evaluator._evaluate_claim_stance(claim, context)
-
-            assert stance == "IRRELEVANT"
 
     @pytest.mark.asyncio
     async def test_format_justification_structure(
