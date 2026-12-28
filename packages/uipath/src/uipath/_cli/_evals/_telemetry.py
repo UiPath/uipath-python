@@ -151,12 +151,10 @@ class EvalTelemetrySubscriber:
             self._eval_run_start_times[event.execution_id] = time.time()
             self._eval_run_info[event.execution_id] = {
                 "eval_item_id": event.eval_item.id,
-                "eval_item_name": event.eval_item.name,
             }
 
             properties: dict[str, Any] = {
                 "EvalId": event.eval_item.id,
-                "EvalName": event.eval_item.name,
                 "Runtime": "URT",
             }
 
@@ -209,7 +207,6 @@ class EvalTelemetrySubscriber:
 
             properties: dict[str, Any] = {
                 "EvalId": run_info.get("eval_item_id", event.eval_item.id),
-                "EvalName": run_info.get("eval_item_name", event.eval_item.name),
                 "Success": event.success,
                 "EvaluatorCount": len(event.eval_results),
                 "Runtime": "URT",
@@ -240,8 +237,8 @@ class EvalTelemetrySubscriber:
 
             if event.exception_details:
                 exception = event.exception_details.exception
+                # The exception text can hold inputs or outputs, so it is not sent.
                 properties["ErrorType"] = type(exception).__name__
-                properties["ErrorMessage"] = str(exception)[:500]
                 properties["IsRuntimeException"] = (
                     event.exception_details.runtime_exception
                 )
@@ -300,12 +297,6 @@ class EvalTelemetrySubscriber:
 
             if avg_score is not None:
                 properties["AverageScore"] = avg_score
-
-            # Add individual evaluator scores
-            for evaluator_id, score in event.evaluator_scores.items():
-                # Sanitize evaluator ID for use as property key
-                safe_key = f"Score_{evaluator_id.replace('-', '_')[:50]}"
-                properties[safe_key] = score
 
             self._enrich_properties(properties)
 
