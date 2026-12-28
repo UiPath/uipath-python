@@ -46,14 +46,17 @@ def _is_not_found(error: Exception) -> bool:
     return False
 
 
+def _blob_status_message(response: Response) -> str:
+    # Not httpx's own message: it names the URL, whose query string is the signature.
+    url = response.request.url.copy_with(query=None)
+    return f"Blob storage returned {response.status_code} for {url}"
+
+
 def _raise_for_blob_status(response: Response) -> None:
     if response.is_success:
         return
-    url = response.request.url.copy_with(query=None)
     raise httpx.HTTPStatusError(
-        f"Blob storage returned {response.status_code} for {url}",
-        request=response.request,
-        response=response,
+        _blob_status_message(response), request=response.request, response=response
     )
 
 
@@ -158,6 +161,11 @@ class AttachmentsService(FolderContext, BaseService):
                         content=content,
                     ) as response:
                         yield resource, response
+        except httpx.HTTPStatusError as e:
+            # The caller's raise_for_status(): rebuilt without the signed URL.
+            raise Exception(
+                f"Attachment access failed with error: {_blob_status_message(e.response)}"
+            ) from None
         except Exception as e:
             # Re-raise the original exception if we can't find it locally
             raise Exception(f"Attachment access failed with error: {e}") from e
@@ -233,6 +241,11 @@ class AttachmentsService(FolderContext, BaseService):
                             content=content,
                         ) as response:
                             yield resource, response
+        except httpx.HTTPStatusError as e:
+            # The caller's raise_for_status(): rebuilt without the signed URL.
+            raise Exception(
+                f"Attachment access failed with error: {_blob_status_message(e.response)}"
+            ) from None
         except Exception as e:
             # Re-raise the original exception if we can't find it locally
             raise Exception(f"Attachment access failed with error: {e}") from e

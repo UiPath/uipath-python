@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import threading
+import traceback
 import uuid
 from typing import TYPE_CHECKING, Any, Generator, Tuple
 
@@ -1009,6 +1010,48 @@ class TestAttachmentsService:
         assert stream_request is not None
         assert stream_request.method == "GET"
         assert stream_request.url == blob_uri_response["BlobFileAccess"]["Uri"]
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    async def test_a_failed_open_keeps_the_signature_out_of_the_error(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        blob_uri_response: dict[str, Any],
+        mode: str,
+    ) -> None:
+        """httpx's own status error names the URL, query string included."""
+        attachment_key = uuid.UUID("12345678-1234-1234-1234-123456789012")
+        signed_url = "https://test-storage.com/test-container/test-blob?sig=SECRET"
+        blob_uri_response["BlobFileAccess"]["Uri"] = signed_url
+        attachment = Attachment(  # type: ignore[call-arg]
+            ID=attachment_key, FullName="test_file.txt", MimeType="text/plain"
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments({attachment_key})",
+            json=blob_uri_response,
+        )
+        httpx_mock.add_response(url=signed_url, status_code=403)
+
+        with pytest.raises(Exception, match="Attachment access failed") as error:
+            if mode == "async":
+                async with service.open_async(
+                    attachment=attachment, mode=AttachmentMode.READ
+                ) as (_, response):
+                    response.raise_for_status()
+            else:
+                with service.open(attachment=attachment, mode=AttachmentMode.READ) as (
+                    _,
+                    response,
+                ):
+                    response.raise_for_status()
+
+        assert "403" in str(error.value)
+        assert "https://test-storage.com/test-container/test-blob" in str(error.value)
+        # The whole chain, as a traceback prints it.
+        assert "SECRET" not in "".join(traceback.format_exception(error.value))
 
     def test_open_write_mode(
         self,
