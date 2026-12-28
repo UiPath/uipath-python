@@ -23,6 +23,10 @@ CacheKey = tuple[str, str | None]
 # asyncio.Lock pinned to whichever event loop touched it first.
 _model_details: dict[CacheKey, dict[str, dict[str, Any]]] = {}
 
+# (base_url, model) that answered a forced tool call with a 400. Discovery does not
+# list every model the gateway serves.
+_refused_forced_tool_choice: set[tuple[str, str]] = set()
+
 
 async def should_skip_temperature(
     service: BaseService, model: str, agenthub_config: str | None
@@ -39,6 +43,31 @@ async def should_skip_temperature(
         Unknown models, unreachable discovery, and any unexpected failure return
         False, leaving the caller's request untouched.
     """
+    return await _is_flagged(service, model, agenthub_config, "shouldSkipTemperature")
+
+
+async def should_skip_forced_tool_choice(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> bool:
+    """Whether `model` rejects a required or specific `tool_choice`.
+
+    True when discovery says so or the model already refused one in this process.
+    """
+    if (service._config.base_url, model) in _refused_forced_tool_choice:
+        return True
+    return await _is_flagged(
+        service, model, agenthub_config, "shouldSkipForcedToolChoice"
+    )
+
+
+def remember_forced_tool_choice_refusal(service: BaseService, model: str) -> None:
+    """Record that `model` answered a forced tool call with a 400."""
+    _refused_forced_tool_choice.add((service._config.base_url, model))
+
+
+async def _is_flagged(
+    service: BaseService, model: str, agenthub_config: str | None, flag: str
+) -> bool:
     try:
         details = await _details_for(service, model, agenthub_config)
     except Exception as e:
@@ -50,7 +79,7 @@ async def should_skip_temperature(
         )
         return False
 
-    return bool(details.get("shouldSkipTemperature", False))
+    return bool(details.get(flag, False))
 
 
 async def _details_for(
@@ -96,3 +125,4 @@ async def _fetch_model_details(
 def _reset_cache() -> None:
     """Clear the discovery cache. For tests."""
     _model_details.clear()
+    _refused_forced_tool_choice.clear()
