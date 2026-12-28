@@ -11,6 +11,13 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .search_results import (
+    describe_search,
+    recorded_result,
+    result_as_json,
+    search_of,
+    searches_by_tool_span,
+)
 
 TOOL_NAME_ATTR = "tool.name"
 # Set on the merged attributes of a call that has two spans, never on a span.
@@ -106,6 +113,7 @@ def _tool_call_attributes(
     pairs = _pair_with_framework_spans(tool_spans)
     reported_by_framework = {id(span) for span, _ in pairs}
     uipath_span_of = {id(other): span for span, other in pairs}
+    searches = searches_by_tool_span(spans)
 
     calls: list[Mapping[str, Any]] = []
     for span in tool_spans:
@@ -120,6 +128,11 @@ def _tool_call_attributes(
             if tool_id is not None:
                 attrs["tool.id"] = tool_id
                 attrs[_NAMED_BY_ID_OR_NAME] = True
+        if not attrs.get("output.value") and not attrs.get("output"):
+            result = recorded_result(search_of(span, searches) or {})
+            if result is not None:
+                attrs.pop("output.value", None)
+                attrs["output"] = result_as_json(result)
         calls.append(attrs)
     return calls
 
@@ -734,7 +747,9 @@ def trace_to_str(
     platform_history = []
     seen_tool_calls = set()
 
+    searches = searches_by_tool_span(workload_trace)
     pairs = _pair_with_framework_spans(workload_trace)
+    uipath_span_of = {id(other): span for span, other in pairs}
     reported_by_framework = {id(span) for span, _ in pairs}
     # The UiPath span names every argument, the framework's may hold only a value.
     arguments_by_span = {
@@ -773,9 +788,14 @@ def trace_to_str(
                 id(span),
                 span.attributes.get("input.value", span.attributes.get("input", {})),
             )
-            tool_result = str(
-                span.attributes.get("output.value", span.attributes.get("output", {}))
-            ).strip()
+            own_result = span.attributes.get(
+                "output.value", span.attributes.get("output", {})
+            )
+            search = search_of(uipath_span_of.get(id(span), span), searches)
+            if search and (not own_result or recorded_result(search) is not None):
+                tool_result = describe_search(search)
+            else:
+                tool_result = str(own_result).strip()
 
             span_id = (
                 span.context.span_id
