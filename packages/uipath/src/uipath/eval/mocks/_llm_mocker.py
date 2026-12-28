@@ -295,7 +295,9 @@ class LLMMocker(Mocker):
             output_value = attributes.get("output.value")
             telemetry_filter = attributes.get("telemetry.filter")
 
-            if not input_value or not output_value or telemetry_filter == "drop":
+            if not input_value or output_value in (None, ""):
+                continue
+            if telemetry_filter == "drop":
                 continue
             if _is_conversation_span(span.name, attributes):
                 continue

@@ -11,9 +11,10 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .renamed_keyword import accepts_old_keyword
 
 TOOL_NAME_ATTR = "tool.name"
-# Set on the merged attributes of a call that has two spans, never on a span.
+# Set on the attributes of a call that a UiPath span reports with an id, never on a span.
 _NAMED_BY_ID_OR_NAME = "uipath.eval.named_by_id_or_name"
 
 # Mirrors uipath_langchain.agent.tools.utils.sanitize_tool_name; pinned by TestSanitizedNameMatch.
@@ -100,7 +101,8 @@ def _tool_call_attributes(
 
     The two spans of a low-code agent's call become one entry, with the id and
     the named arguments of the UiPath span and the output of the framework span.
-    Criteria can name such a call by id or by name, so it is marked for that.
+    A call that UiPath answers without the framework has only the UiPath span.
+    Criteria can name either call by id or by name, so both are marked for that.
     """
     tool_spans = [s for s in spans if _unsynthesized_tool_attrs(s) is not None]
     pairs = _pair_with_framework_spans(tool_spans)
@@ -120,6 +122,8 @@ def _tool_call_attributes(
             if tool_id is not None:
                 attrs["tool.id"] = tool_id
                 attrs[_NAMED_BY_ID_OR_NAME] = True
+        elif attrs.get("uipath.custom_instrumentation") and _tool_id_from(attrs):
+            attrs[_NAMED_BY_ID_OR_NAME] = True
         calls.append(attrs)
     return calls
 
@@ -137,8 +141,8 @@ def _match_key(
 
 
 def _calls_match(actual, expected) -> bool:
-    """Id-only when expected has an id, by `_match_key` otherwise."""
-    if expected.id is not None:
+    """By id when both have one. By name when the trace has no id for the call."""
+    if expected.id is not None and actual.id is not None:
         return actual.id == expected.id
     # Picker stores the id under `expected.name` when an id was chosen.
     return _match_key(actual.name, actual.id, expected.name, actual._id_or_name)
@@ -244,8 +248,9 @@ def _framework_tool_output(output: Any) -> Any:
             parsed = json.loads(output)
         except ValueError:  # JSONDecodeError is a ValueError
             return output
-    if not isinstance(parsed, dict):
-        return output
+    # An empty object is a result too, a message always has fields.
+    if not isinstance(parsed, dict) or not parsed:
+        return str(output)
     if "content" in parsed:
         return parsed["content"]
     message = parsed.get("data")
@@ -273,7 +278,7 @@ def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput
 
         tool_output = ToolOutput(
             name=tool_name,
-            output=str(final_output) if final_output else "",
+            output="" if final_output is None else str(final_output),
             id=tool_id,
         )
         tool_output._id_or_name = _NAMED_BY_ID_OR_NAME in attrs
@@ -709,6 +714,7 @@ def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
         return str(workload_output)
 
 
+@accepts_old_keyword
 def trace_to_str(
     workload_trace: Sequence[ReadableSpan],
     workload_output: dict[str, Any] | str | None = None,

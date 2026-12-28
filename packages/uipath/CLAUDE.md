@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with th
 
 ## Package Purpose
 
-The top-level SDK package that users `uv pip install`. Contains the CLI (`uipath` command), agent framework, evaluation framework, tracing, telemetry, and function utilities. Depends on `uipath-platform` and `uipath-core`.
+The top-level SDK package that users `uv pip install`. Contains the CLI (`uipath` command), agent framework, evaluation framework, tracing, telemetry, and function utilities. Depends on `uipath-platform`, `uipath-core` and `uipath-evals`. Rules that turn values into a score belong in `uipath-evals`.
 
 ## Development Commands
 

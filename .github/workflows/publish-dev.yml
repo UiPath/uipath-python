@@ -148,13 +148,16 @@ jobs:
             $overrideBlock = "`n[tool.uv]`noverride-dependencies = [$overrideItems]`n"
           }
 
+          # uipath-evals is uploaded by a later job of this run
+          $exactVersionHint = if ($PROJECT_NAME -eq "uipath-evals") { "on TestPyPI once this run is green" } else { "copy-paste ready" }
+
           $dependencyMessage = @"
           ### $PROJECT_NAME
 
           ``````toml
           [project]
           dependencies = [
-            # Exact version (copy-paste ready):
+            # Exact version ($exactVersionHint):
             "$PROJECT_NAME==$DEV_VERSION",
 
             # Any version from this PR (uncomment to use a range instead):
@@ -260,7 +263,82 @@ jobs:
       - name: Build package
         run: uv build --no-sources --package ${{ matrix.package }}
 
+      - name: Hand uipath-evals to its publish job
+        if: matrix.package == 'uipath-evals'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dev-dists-uipath-evals
+          path: packages/uipath-evals/dist/
+          if-no-files-found: error
+
       - name: Publish
+        if: matrix.package != 'uipath-evals'
         run: uv publish --index testpypi
         env:
-          UV_PUBLISH_TOKEN: ${{ matrix.package == 'uipath' && secrets.TESTPYPI_TOKEN || matrix.package == 'uipath-platform' && secrets.TESTPYPI_TOKEN_PLATFORM || matrix.package == 'uipath-evals' && secrets.TESTPYPI_TOKEN_EVALS || secrets.TESTPYPI_TOKEN_CORE }}
+          UV_PUBLISH_TOKEN: ${{ matrix.package == 'uipath' && secrets.TESTPYPI_TOKEN || matrix.package == 'uipath-platform' && secrets.TESTPYPI_TOKEN_PLATFORM || secrets.TESTPYPI_TOKEN_CORE }}
+
+  # Trusted publishing, in its own job so that no PR code runs with the id-token.
+  publish-uipath-evals:
+    name: Publish uipath-evals to TestPyPI
+    needs: [detect-changed-packages, publish-dev]
+    if: |
+      !cancelled() &&
+      contains(github.event.pull_request.labels.*.name, 'build:dev') &&
+      needs.detect-changed-packages.result == 'success' &&
+      contains(fromJson(needs.detect-changed-packages.outputs.packages), 'uipath-evals')
+    runs-on: uipath-ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Retrieve the dev distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dev-dists-uipath-evals
+          path: dist/
+
+      - name: Publish package distributions to TestPyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          verbose: true
+          skip-existing: true
+
+  try-uipath-evals:
+    name: Install uipath-evals from TestPyPI
+    needs: publish-uipath-evals
+    if: "!cancelled() && needs.publish-uipath-evals.result == 'success'"
+    runs-on: uipath-ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: '3.11'
+
+      - name: Retrieve the dev distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dev-dists-uipath-evals
+          path: dist/
+
+      - name: Install that version and score with it
+        run: |
+          version=$(basename dist/*.whl | cut -d- -f2)
+          python -m venv venv
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            venv/bin/pip install --no-cache-dir --no-deps --index-url https://test.pypi.org/simple/ "uipath-evals==$version" && break
+            sleep 15
+          done
+          venv/bin/python -I - "$version" <<'EOF'
+          import sys
+          from importlib.metadata import version
+
+          from uipath_evals.scoring.json_similarity import compare_tokens
+
+          assert version("uipath-evals") == sys.argv[1]
+          score = compare_tokens({"total": 10, "city": "Paris"}, {"total": 10, "city": "Rome"})
+          print("uipath-evals", sys.argv[1], "scored", score)
+          assert score[1] == 2.0 and 1.0 <= score[0] < 2.0
+          EOF

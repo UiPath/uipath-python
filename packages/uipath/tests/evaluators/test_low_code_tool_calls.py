@@ -119,6 +119,43 @@ async def test_a_criterion_with_another_id_does_not_match_by_name() -> None:
         assert await _score(ToolCallArgsEvaluator, criteria, spans) == score
 
 
+@pytest.mark.parametrize(
+    "spans",
+    [
+        _call("GetPrice", 0, result="3"),
+        _call("GetPrice", 0, result="3")[:1],
+        _call("GetPrice", 0, result="3")[1:],
+    ],
+    ids=["two spans", "framework span", "uipath span"],
+)
+@pytest.mark.parametrize(("value", "score"), [("apple", 1.0), ("pear", 0.0)])
+async def test_a_criterion_with_an_id_scores_a_trace_without_ids(
+    spans: list[ReadableSpan], value: str, score: float
+) -> None:
+    tool = {"name": "GetPrice", "id": "id1"}
+    args = {"toolCalls": [{**tool, "args": {"item": value}}]}
+    assert await _score(ToolCallArgsEvaluator, args, spans) == score
+    output = {"toolOutputs": [{**tool, "output": "3" if score else "4"}]}
+    assert await _score(ToolCallOutputEvaluator, output, spans) == score
+
+
+async def test_ids_of_two_tools_score_a_trace_without_ids() -> None:
+    spans = [
+        *_call("GetPrice", 0, result="3")[:1],
+        *_call("GetStock", 20, framework_input='{"item": "pear"}', result="7")[:1],
+    ]
+    tools = [{"name": "GetPrice", "id": "id1"}, {"name": "GetStock", "id": "id2"}]
+    for items, outputs, score in (
+        (("apple", "pear"), ("3", "7"), 1.0),
+        (("pear", "apple"), ("7", "3"), 0.0),
+    ):
+        args = [{**t, "args": {"item": i}} for t, i in zip(tools, items, strict=True)]
+        assert await _score(ToolCallArgsEvaluator, {"toolCalls": args}, spans) == score
+        output = [{**t, "output": o} for t, o in zip(tools, outputs, strict=True)]
+        criteria = {"toolOutputs": output}
+        assert await _score(ToolCallOutputEvaluator, criteria, spans) == score
+
+
 class TestCriteriaThatUseBothTheNameAndTheId:
     """An older eval set can hold names, and an entry added later the id."""
 
@@ -153,14 +190,33 @@ async def test_two_real_calls_are_counted_twice() -> None:
         assert await _score(ToolCallCountEvaluator, criteria, spans) == 1.0
 
 
-async def test_call_with_only_the_uipath_span_has_its_args_and_output() -> None:
+@pytest.mark.parametrize("key", ["id1", "GetPrice"])
+async def test_call_with_only_the_uipath_span_matches_by_id_or_name(key: str) -> None:
+    """An agent called over A2A runs outside the framework, which adds no span."""
     spans = _call("GetPrice", 0, "id1")[1:]
-    criteria: dict[str, Any] = {
-        "toolCalls": [{"name": "id1", "args": {"item": "apple"}}]
-    }
-    assert await _score(ToolCallArgsEvaluator, criteria, spans) == 1.0
-    criteria = {"toolOutputs": [{"name": "id1", "output": '{"price": 3}'}]}
-    assert await _score(ToolCallOutputEvaluator, criteria, spans) == 1.0
+    for evaluator, criteria in (
+        (ToolCallCountEvaluator, {"toolCallsCount": {key: ("==", 1)}}),
+        (ToolCallOrderEvaluator, {"toolCallsOrder": [key]}),
+        (
+            ToolCallArgsEvaluator,
+            {"toolCalls": [{"name": key, "args": {"item": "apple"}}]},
+        ),
+        (
+            ToolCallOutputEvaluator,
+            {"toolOutputs": [{"name": key, "output": '{"price": 3}'}]},
+        ),
+    ):
+        assert await _score(evaluator, criteria, spans) == 1.0
+
+
+@pytest.mark.parametrize(("key", "score"), [("id1", 1.0), ("GetPrice", 0.0)])
+async def test_a_span_uipath_did_not_write_matches_by_id_only(
+    key: str, score: float
+) -> None:
+    attributes = {"tool.name": "GetPrice", "tool.id": "id1"}
+    spans = [ReadableSpan(name="GetPrice", attributes=attributes)]
+    criteria = {"toolCallsCount": {key: ("==", 1)}}
+    assert await _score(ToolCallCountEvaluator, criteria, spans) == score
 
 
 @pytest.mark.parametrize("result", ["ok", "3", '{"content": "q"}', '{"data": {}}'])

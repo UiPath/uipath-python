@@ -2,11 +2,7 @@
 
 from typing import Any
 
-from uipath_evals.scoring.json_similarity import (
-    check_text_size,
-    compare_strings,
-    compare_tokens,
-)
+from uipath_evals.scoring.json_similarity import check_text_size, compare_tokens
 
 from .._helpers.helpers import to_json_value
 from ..models import (
@@ -49,8 +45,6 @@ class JsonSimilarityEvaluator(
     numerical score in the range [0, 100]. The comparison is token-based
     and tolerant for numbers and strings (via Levenshtein distance).
     """
-
-    _compare_strings = staticmethod(compare_strings)
 
     @classmethod
     def get_evaluator_id(cls) -> str:

@@ -32,11 +32,13 @@ from uipath.eval.models import (
 from uipath.eval.models.evaluation_set import EvaluationItem
 from uipath.eval.models.models import LegacyEvaluatorCategory, LegacyEvaluatorType
 from uipath.eval.runtime.events import (
+    EvalItemExceptionDetails,
     EvalRunCreatedEvent,
     EvalRunUpdatedEvent,
     EvalSetRunCreatedEvent,
     EvalSetRunUpdatedEvent,
 )
+from uipath.runtime.errors import UiPathErrorCode, UiPathRuntimeError
 from uipath.tracing import LlmOpsHttpExporter
 
 # Test fixtures - simple mocks without full evaluator instantiation
@@ -1153,6 +1155,16 @@ class TestProjectFilesSourcePropagation:
         assert "projectFilesSource" not in spec.json
 
 
+def _runtime_error(detail: str, cause: Exception | None = None) -> UiPathRuntimeError:
+    """Build the error of a coded function that raised."""
+    try:
+        raise cause or ValueError(detail)
+    except Exception:
+        return UiPathRuntimeError(
+            UiPathErrorCode.FUNCTION_EXECUTION_ERROR, "Function failed", detail
+        )
+
+
 class TestCodedAgentWithLegacyEvaluators:
     """A coded agent's results are saved to its coded run, whatever its evaluators.
 
@@ -1191,6 +1203,7 @@ class TestCodedAgentWithLegacyEvaluators:
         results: list[EvalItemResult],
         agent_type: str | None,
         eval_set_run_id: str | None = RUN_ID,
+        error: Exception | None = None,
     ) -> list[tuple[str, str, Any]]:
         """Report one evaluation and return the requests that were sent."""
         requests: list[tuple[str, str, Any]] = []
@@ -1226,14 +1239,222 @@ class TestCodedAgentWithLegacyEvaluators:
                     execution_id="run-execution",
                     eval_item=item,
                     eval_results=results,
-                    success=True,
-                    agent_output={"b": 2},
+                    success=error is None,
+                    exception_details=EvalItemExceptionDetails(exception=error)
+                    if error
+                    else None,
+                    agent_output={"detail": str(error), "status": 500}
+                    if error
+                    else {"b": 2},
                     agent_execution_time=1.0,
                     spans=[],
                     logs=[],
                 )
             )
         return requests
+
+    @pytest.mark.parametrize("agent_type", ["uipath_coded", "uipath_lowcode"])
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            (ValueError("The process was not found"), "The process was not found"),
+            (TimeoutError(), "TimeoutError"),
+            (_runtime_error("price list is empty"), "price list is empty"),
+            (
+                _runtime_error(
+                    "two tasks failed",
+                    ExceptionGroup("tasks", [_runtime_error("a"), ValueError("b")]),
+                ),
+                "two tasks failed",
+            ),
+            (
+                ValueError("404 for url 'https://host/a.pdf?sig=abc' (main)"),
+                "404 for url 'https://host/a.pdf' (main)",
+            ),
+            (
+                ValueError("no route to postgres://me:p@ss@db/x and HTTPS://h/a#t=1"),
+                "no route to postgres://db/x and HTTPS://h/a",
+            ),
+            (
+                ValueError("""{"url":"https://h/it's?q='a'&sig=b","error":"gone"}"""),
+                """{"url":"https://h/it's","error":"gone"}""",
+            ),
+            (
+                ValueError(
+                    "GET 'https://h/Items('x')?$filter=(Name='x')&sig=b', status 403"
+                ),
+                "GET 'https://h/Items('x')', status 403",
+            ),
+            (
+                ValueError("Max retries exceeded with url: /c/a.pdf?sv=1&sig=b (why?)"),
+                "Max retries exceeded with url: /c/a.pdf (why?)",
+            ),
+            (
+                ValueError("see -my-long-package.source+https://me:pw@h/a?sig=b"),
+                "see -my-long-package.source+https://h/a",
+            ),
+            (
+                ValueError("x" * 3980 + " https://me:secret@host/a"),
+                "x" * 3980 + " https://host/a",
+            ),
+            (
+                ValueError(
+                    "401 for {'Authorization': 'Bearer abcdefghij0123456789=='}"
+                ),
+                "401 for {'Authorization': '[redacted]'}",
+            ),
+            (
+                ValueError("Authorization: Basic bWU6cHc=\ngot eyJh.eyJz.c2ln"),
+                "Authorization: [redacted]\ngot [redacted]",
+            ),
+            (
+                ValueError(
+                    """{"access_token": "a\\"b c", "OPENAI_API_KEY":"k", "n": 1}"""
+                ),
+                """{"access_token": "[redacted]", "OPENAI_API_KEY":"[redacted]", "n": 1}""",
+            ),
+            (
+                ValueError(
+                    r"""body: {\"client_secret\": \"s1\\\"s2\", \"token\": [\"a]b\", \"c\"]}"""
+                ),
+                r"""body: {\"client_secret\": \"[redacted]\", \"token\": [redacted]}""",
+            ),
+            (
+                ValueError(
+                    "Server=db;Password=(my) p1;User=me x-api-key: [k]2, api_key='k 3'"
+                ),
+                "Server=db;Password=[redacted];User=me x-api-key: [redacted], "
+                "api_key='[redacted]'",
+            ),
+            (
+                ValueError(
+                    "Password=p,1}&\\2;User=me token=a&n=1 {'x-api-key': b'k'} {pwd=c}"
+                ),
+                "Password=[redacted];User=me token=[redacted]&n=1 "
+                "{'x-api-key': b'[redacted]'} {pwd=[redacted]}",
+            ),
+            (
+                ValueError(
+                    "Authorization: SharedKey a:b=\n(b'Authorization', b'Basic a='), "
+                    """{'Proxy-Authorization': 'Digest user="u", response="r"', """
+                    """"authorization": ["Basic a=", "b]"], "token": ("t", 'u'), "n": 1}\n"""
+                    r"""{\"Authorization\": \"Custom \\\"a\\\"\"}"""
+                ),
+                "Authorization: [redacted]\n(b'Authorization', b'[redacted]'), "
+                "{'Proxy-Authorization': '[redacted]', "
+                """"authorization": [redacted], "token": [redacted], "n": 1}\n"""
+                r"""{\"Authorization\": \"[redacted]\"}""",
+            ),
+            (
+                ValueError(
+                    f"wrong API key provided: sk-{'a1' * 10}, ghp_{'a1' * 10}. API key: k1\n"
+                    "Cookie: a=k1; b=k2\nkey -----BEGIN PRIVATE KEY-----\nk1\nk2\n"
+                    "-----END PRIVATE KEY----- end"
+                ),
+                "wrong API key provided: [redacted], [redacted]. API key: [redacted]\n"
+                "Cookie: [redacted]\nkey [redacted] end",
+            ),
+            (
+                ValueError("PWD={foo;b}}ar};UID=me PWD={it's;b};UID=me"),
+                "PWD=[redacted];UID=me PWD=[redacted]",
+            ),
+            (
+                ValueError(
+                    """{"password": {"value": "}k1"}, "token": [["a"], "k1"], "n": 1}\n"""
+                    """{"secret": {\n  "value": "k1"\n}, "n": 1} token: (k1\nk2"""
+                ),
+                """{"password": [redacted], "token": [redacted], "n": 1}\n"""
+                """{"secret": [redacted], "n": 1} token: [redacted]""",
+            ),
+            (
+                ValueError(
+                    '{"token": [\n' + '  "k1",\n' * 200 + '  "k2"\n], "n": 1}\nend'
+                ),
+                '{"token": [redacted], "n": 1}\nend',
+            ),
+            (
+                ValueError(
+                    "[('x-api-key', 'k1'), (b'x-api-key', b'k1')], "
+                    "missing 'password', 'username' fields"
+                ),
+                "[('x-api-key', '[redacted]'), (b'x-api-key', b'[redacted]')], "
+                "missing 'password', 'username' fields",
+            ),
+            (
+                ValueError(
+                    "Authorization: Basic a= failed: 403, scope X is missing\n"
+                    """{"access_token": "invalid-abc123"} token: invalid-abc123 """
+                    "password: missing.k1 password: is k1"
+                ),
+                "Authorization: [redacted] failed: 403, scope X is missing\n"
+                """{"access_token": "[redacted]"} token: [redacted] """
+                "password: [redacted] password: [redacted] k1",
+            ),
+            (
+                ValueError(
+                    "Unexpected token: expected ','. Bearer token is missing. "
+                    "Secret: not found. Invalid signature: expected 3 args"
+                ),
+                "Unexpected token: expected ','. Bearer token is missing. "
+                "Secret: not found. Invalid signature: expected 3 args",
+            ),
+            (ValueError("x" * 5000), "x" * 4000),
+            (ValueError("half \ud83d"), "half ?"),
+            (None, None),
+        ],
+        ids=[
+            "failed",
+            "error without text",
+            "error with traceback",
+            "error with the traceback of a group",
+            "signed link",
+            "links with a password and a token",
+            "link with apostrophes",
+            "link with a quoted key",
+            "link without a host",
+            "link after a long prefix",
+            "link at the cut",
+            "bearer token",
+            "basic credentials and a JWT",
+            "secrets in JSON",
+            "secret in JSON inside a string",
+            "secrets in a connection string and headers",
+            "secrets with punctuation and in bytes",
+            "authorization headers of any form",
+            "keys without a name, cookies and a private key",
+            "passwords in braces",
+            "secrets in nested JSON",
+            "secrets in long JSON",
+            "header pairs and a list of names",
+            "text after a header and a secret that starts with a word",
+            "words that look like a secret",
+            "long text",
+            "half an emoji",
+            "completed",
+        ],
+    )
+    async def test_a_failed_row_says_why(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        agent_type: str,
+        error: Exception | None,
+        message: str | None,
+    ) -> None:
+        evaluator = self._legacy(LegacyExactMatchEvaluator)
+        requests = await self._run(
+            progress_reporter, [evaluator], [], agent_type, error=error
+        )
+
+        method, url, update = requests[-1]
+        assert method == "PUT"
+        assert ("/coded/" in url) == (agent_type == "uipath_coded")
+        assert update["status"] == (3 if error else 2)
+        assert update.get("errorMessage") == message
+        output = json.dumps(update, ensure_ascii=False)
+        assert "sig=" not in output
+        assert "Traceback" not in output
+        output.encode("utf-8")
+        assert '"status": 500' in output if error else '"b": 2' in output
 
     async def test_provided_run_of_coded_agent_uses_coded_endpoints(
         self, progress_reporter: StudioWebProgressReporter
@@ -1375,6 +1596,24 @@ class TestCodedAgentWithLegacyEvaluators:
             self._legacy(evaluator_class), result
         )
         assert (score_type, score) == expected
+
+    def test_secrets_in_the_error_of_an_evaluator_are_masked(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        text = progress_reporter._serialize_justification(
+            ErrorEvaluationResult.from_exception(ValueError("password=k1 was refused"))
+        )
+        assert text == (
+            "Exception thrown by evaluator: password=[redacted] was refused"
+        )
+
+    def test_the_justification_of_a_score_is_not_masked(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        text = progress_reporter._serialize_justification(
+            NumericEvaluationResult(score=1.0, details="token: 5 of 6 match")
+        )
+        assert text == "token: 5 of 6 match"
 
     def test_coded_scores_are_unchanged(self) -> None:
         score_type, score = StudioWebProgressReporter._coded_score(
