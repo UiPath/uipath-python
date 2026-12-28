@@ -1243,7 +1243,9 @@ class TestCodedAgentWithLegacyEvaluators:
                     exception_details=EvalItemExceptionDetails(exception=error)
                     if error
                     else None,
-                    agent_output={"b": 2},
+                    agent_output={"detail": str(error), "status": 500}
+                    if error
+                    else {"b": 2},
                     agent_execution_time=1.0,
                     spans=[],
                     logs=[],
@@ -1277,6 +1279,10 @@ class TestCodedAgentWithLegacyEvaluators:
                 "GET 'https://h/Items('x')', status 403",
             ),
             (
+                ValueError("Max retries exceeded with url: /c/a.pdf?sv=1&sig=b (why?)"),
+                "Max retries exceeded with url: /c/a.pdf (why?)",
+            ),
+            (
                 ValueError("see -my-long-package.source+https://me:pw@h/a?sig=b"),
                 "see -my-long-package.source+https://h/a",
             ),
@@ -1296,6 +1302,7 @@ class TestCodedAgentWithLegacyEvaluators:
             "links with a password and a token",
             "link with apostrophes",
             "link with a quoted key",
+            "link without a host",
             "link after a long prefix",
             "link at the cut",
             "long text",
@@ -1320,6 +1327,11 @@ class TestCodedAgentWithLegacyEvaluators:
         assert ("/coded/" in url) == (agent_type == "uipath_coded")
         assert update["status"] == (3 if error else 2)
         assert update.get("errorMessage") == message
+        output = json.dumps(update, ensure_ascii=False)
+        assert "sig=" not in output
+        assert "Traceback" not in output
+        output.encode("utf-8")
+        assert '"status": 500' in output if error else '"b": 2' in output
 
     async def test_provided_run_of_coded_agent_uses_coded_endpoints(
         self, progress_reporter: StudioWebProgressReporter

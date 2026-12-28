@@ -83,21 +83,40 @@ _LINK_CHAR = r"""[^\s"'%s]|'(?![\])},:;.]*(?:[\s"]|$))"""
 _LINK_QUERY = re.compile(rf"(://(?:{_LINK_CHAR % '?#'})+)[?#](?:{_LINK_CHAR % ''})*")
 
 
+# HTTP libraries also print a link without its host, as in "url: /a.pdf?sig=…".
+_QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
+
+
+def _clean_failure_text(text: str) -> str:
+    """Return an error's text without its traceback, secrets in links and half emojis."""
+    # UiPathRuntimeError appends the traceback to its text.
+    text = text.split("\n\nTraceback (most recent call last):")[0]
+    # Longer than what is sent, so that a link at the cut is still recognized.
+    text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
+    text = _LINK_PASSWORD.sub(r"\1", text)
+    text = _LINK_QUERY.sub(r"\1", text)
+    text = _QUERY.sub("", text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    # Half an emoji can't be sent as JSON.
+    return text.encode("utf-8", "replace").decode()
+
+
 def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
     """Return why the row failed, or None when it didn't."""
     if payload.success or payload.exception_details is None:
         return None
     exception = payload.exception_details.exception
-    # UiPathRuntimeError appends the traceback to its text.
-    text = str(exception).split("\n\nTraceback (most recent call last):")[0]
-    # Longer than what is sent, so that a link at the cut is still recognized.
-    text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
-    text = _LINK_PASSWORD.sub(r"\1", text)
-    text = _LINK_QUERY.sub(r"\1", text)[:_MAX_FAILURE_MESSAGE_LENGTH]
-    # Half an emoji can't be sent as JSON.
-    text = text.encode("utf-8", "replace").decode()
     # Timeouts often have no text.
-    return text or type(exception).__name__
+    return _clean_failure_text(str(exception)) or type(exception).__name__
+
+
+def _reported_output(payload: EvalRunUpdatedEvent) -> dict[str, Any]:
+    """Return the row's output. The output of a failed row is its error, which needs the same cleanup."""
+    if payload.success or payload.exception_details is None:
+        return payload.agent_output
+    return {
+        key: _clean_failure_text(value) if isinstance(value, str) else value
+        for key, value in payload.agent_output.items()
+    }
 
 
 def gracefully_handle_errors(func):
@@ -848,7 +867,7 @@ class StudioWebProgressReporter:
                         eval_run_id=eval_run_id,
                         eval_results=payload.eval_results,
                         success=payload.success,
-                        agent_output=payload.agent_output,
+                        agent_output=_reported_output(payload),
                         agent_execution_time=payload.agent_execution_time,
                         error_message=_failure_message(payload),
                     ),
