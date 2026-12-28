@@ -106,6 +106,7 @@ def require_retrieved_content(trace: Iterable[Any]) -> None:
             raise UiPathEvaluationError(
                 code="RETRIEVED_CONTENT_MISSING",
                 title="The retrieved content is missing from the trace",
-                detail=f"The agent searched for '{search[0]}', but the trace has no documents for that search, so it can't be scored.",
+                # Logged, so it must not quote the query.
+                detail="A search in the trace has no stored documents, so it can't be scored.",
                 category=UiPathEvaluationErrorCategory.SYSTEM,
             )

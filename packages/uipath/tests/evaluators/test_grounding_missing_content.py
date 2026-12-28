@@ -71,7 +71,6 @@ async def test_search_without_stored_documents_is_an_error(
     result, judged = await score(kind, OUTER_CALL, span, lines=lines)
     assert isinstance(result, ErrorEvaluationResult) and result.error_info
     assert result.error_info.code == "Python.RETRIEVED_CONTENT_MISSING"
-    assert "INV-42" in result.error_info.detail
     assert not judged
 
 
@@ -107,3 +106,18 @@ async def test_one_missing_search_among_others_is_an_error(kind: int) -> None:
     other = {**SEMANTIC, "query": "due date", "output": DOCUMENTS}
     result, _ = await score(kind, other, SEMANTIC)
     assert isinstance(result, ErrorEvaluationResult)
+
+
+@pytest.mark.parametrize("kind", [8, 9])
+async def test_the_error_and_the_logs_hold_no_customer_text(
+    kind: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    missing = {**SEMANTIC, "query": "salary of Jane Doe", "output": "cut off docu"}
+    other = {**SEMANTIC, "query": "due date", "output": DOCUMENTS}
+    result, _ = await score(kind, other, missing)
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Evaluator raised an exception" in caplog.text
+    written = result.model_dump_json() + caplog.text
+    for text in ("Jane Doe", "cut off docu", "due date", "120 USD", "due today"):
+        assert text not in written
