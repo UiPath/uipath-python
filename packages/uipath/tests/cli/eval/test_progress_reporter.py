@@ -32,6 +32,7 @@ from uipath.eval.models import (
 from uipath.eval.models.evaluation_set import EvaluationItem
 from uipath.eval.models.models import LegacyEvaluatorCategory, LegacyEvaluatorType
 from uipath.eval.runtime.events import (
+    EvalItemExceptionDetails,
     EvalRunCreatedEvent,
     EvalRunUpdatedEvent,
     EvalSetRunCreatedEvent,
@@ -1191,6 +1192,7 @@ class TestCodedAgentWithLegacyEvaluators:
         results: list[EvalItemResult],
         agent_type: str | None,
         eval_set_run_id: str | None = RUN_ID,
+        error: Exception | None = None,
     ) -> list[tuple[str, str, Any]]:
         """Report one evaluation and return the requests that were sent."""
         requests: list[tuple[str, str, Any]] = []
@@ -1226,7 +1228,10 @@ class TestCodedAgentWithLegacyEvaluators:
                     execution_id="run-execution",
                     eval_item=item,
                     eval_results=results,
-                    success=True,
+                    success=error is None,
+                    exception_details=EvalItemExceptionDetails(exception=error)
+                    if error
+                    else None,
                     agent_output={"b": 2},
                     agent_execution_time=1.0,
                     spans=[],
@@ -1234,6 +1239,34 @@ class TestCodedAgentWithLegacyEvaluators:
                 )
             )
         return requests
+
+    @pytest.mark.parametrize("agent_type", ["uipath_coded", "uipath_lowcode"])
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            (ValueError("The process was not found"), "The process was not found"),
+            (TimeoutError(), "TimeoutError"),
+            (None, None),
+        ],
+        ids=["failed", "error without text", "completed"],
+    )
+    async def test_a_failed_row_says_why(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        agent_type: str,
+        error: Exception | None,
+        message: str | None,
+    ) -> None:
+        evaluator = self._legacy(LegacyExactMatchEvaluator)
+        requests = await self._run(
+            progress_reporter, [evaluator], [], agent_type, error=error
+        )
+
+        method, url, update = requests[-1]
+        assert method == "PUT"
+        assert ("/coded/" in url) == (agent_type == "uipath_coded")
+        assert update["status"] == (3 if error else 2)
+        assert update.get("errorMessage") == message
 
     async def test_provided_run_of_coded_agent_uses_coded_endpoints(
         self, progress_reporter: StudioWebProgressReporter

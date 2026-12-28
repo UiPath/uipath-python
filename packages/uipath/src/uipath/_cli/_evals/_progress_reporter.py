@@ -63,6 +63,7 @@ class StudioWebProgressItem(BaseModel):
     success: bool
     agent_output: dict[str, Any]
     agent_execution_time: float
+    error_message: str | None = None
 
 
 class StudioWebAgentSnapshot(BaseModel):
@@ -70,6 +71,15 @@ class StudioWebAgentSnapshot(BaseModel):
 
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+
+
+def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
+    """Return why the row failed, or None when it didn't."""
+    if payload.success or payload.exception_details is None:
+        return None
+    exception = payload.exception_details.exception
+    # Timeouts often have no text.
+    return str(exception).strip() or type(exception).__name__
 
 
 def gracefully_handle_errors(func):
@@ -562,12 +572,17 @@ class StudioWebProgressReporter:
                 success=sw_progress_item.success,
                 is_coded=is_coded,
             )
+        failure = (
+            {"errorMessage": sw_progress_item.error_message}
+            if sw_progress_item.error_message
+            else {}
+        )
 
         await self._client.request_async(
             method=spec.method,
             url=spec.endpoint,
             params=spec.params,
-            json=spec.json,
+            json={**(spec.json or {}), **failure},
             headers=spec.headers,
             scoped="org" if self._is_localhost() else "tenant",
         )
@@ -817,6 +832,7 @@ class StudioWebProgressReporter:
                         success=payload.success,
                         agent_output=payload.agent_output,
                         agent_execution_time=payload.agent_execution_time,
+                        error_message=_failure_message(payload),
                     ),
                     self.evaluators,
                     is_coded=is_coded,
