@@ -89,29 +89,35 @@ _QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
 _REDACTED = "[redacted]"
 # Shorter words after "Bearer" are prose, as in "bearer token is missing".
 _BEARER = re.compile(r"\b(Bearer\s+)[\w\-.~+/]{20,}=*", re.IGNORECASE)
+# A quoted value without its closing quote. In JSON inside a string the quotes have backslashes, and those of a quote
+# within the value have more.
+_QUOTED = r"""(?P<quote>b?(?P<escaped>\\+["']))(?:(?!(?<!\\)(?P=escaped))[^\r\n])*
+    |(?P<double>b?")(?:[^"\\\r\n]|\\.)*|(?P<single>b?')(?:[^'\\\r\n]|\\.)*"""
 # Schemes differ in how many words and parameters they have, so the whole value goes: to its closing quote, or to
 # the end of the line.
 _AUTHORIZATION = re.compile(
-    r"""(Authorization(?:\\*["']\s*,|\\*["']?\s*[:=])\s*[\[(]*\s*)
-    (?:(b?\\+["'])[^\r\n]*|(b?")(?:[^"\\\r\n]|\\.)*|(b?')(?:[^'\\\r\n]|\\.)*|[^\r\n]+)""",
+    rf"""(Authorization(?:\\*["']\s*,|\\*["']?\s*[:=])\s*[\[(]*\s*)
+    (?:{_QUOTED}|[^\r\n]+)""",
     re.IGNORECASE | re.VERBOSE,
 )
 _JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+")
-# The value may be quoted, also inside a JSON string. A parser's "token: expected" is kept.
+# In a connection string the value can have spaces and ends at the semicolon. A parser's "token: expected" is kept.
 _ASSIGNMENT = re.compile(
-    r"""((?!token\s*:\s*(?:expected|unexpected|invalid|missing|found|end|eof)\b)
+    rf"""((?!token\s*:\s*(?:expected|unexpected|invalid|missing|found|end|eof)\b)
     (?:password|passwd|pwd|secret|token|signature
     |(?:api|access|account|private|secret|subscription)[_-]?key)
     \\*["']?\s*[:=]\s*[\[(]*\s*)
-    (?:(b?\\+["'])[^"'\\\r\n]*|(b?")(?:[^"\\\r\n]|\\.)*|(b?')(?:[^'\\\r\n]|\\.)*
-    |(?:[^\s"'&;,}\\]|\\(?!["'])|[&,}](?![,;}"']|\s|$|[\w-]+=))+)""",
+    (?:{_QUOTED}
+    |[^;"'\r\n]{{1,128}}(?=;)
+    |(?:[^\s"'&;,}}\\]|\\(?!["'])|[&,}}](?![,;}}"']|\s|$|[\w-]+=))+)""",
     re.IGNORECASE | re.VERBOSE,
 )
 
 
 def _redact_value(match: re.Match[str]) -> str:
     # The closing quote isn't part of the match.
-    return f"{match[1]}{match[2] or match[3] or match[4] or ''}{_REDACTED}"
+    quote = match["quote"] or match["double"] or match["single"] or ""
+    return f"{match[1]}{quote}{_REDACTED}"
 
 
 def _clean_failure_text(text: str) -> str:

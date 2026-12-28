@@ -1307,12 +1307,12 @@ class TestCodedAgentWithLegacyEvaluators:
                 """{"access_token": "[redacted]", "OPENAI_API_KEY":"[redacted]", "n": 1}""",
             ),
             (
-                ValueError(r"""body: {\"client_secret\": \"s1\", \"n\": 1}"""),
+                ValueError(r"""body: {\"client_secret\": \"s1\\\"s2\", \"n\": 1}"""),
                 r"""body: {\"client_secret\": \"[redacted]\", \"n\": 1}""",
             ),
             (
                 ValueError(
-                    "Server=db;Password=p1;User=me x-api-key: k2, api_key='k 3'"
+                    "Server=db;Password=my p1;User=me x-api-key: k2, api_key='k 3'"
                 ),
                 "Server=db;Password=[redacted];User=me x-api-key: [redacted], "
                 "api_key='[redacted]'",
@@ -1334,7 +1334,7 @@ class TestCodedAgentWithLegacyEvaluators:
                 "Authorization: [redacted]\n(b'Authorization', b'[redacted]'), "
                 "{'Proxy-Authorization': '[redacted]', "
                 """"authorization": ["[redacted]"], "token": ["[redacted]"], "n": 1}\n"""
-                r"""{\"Authorization\": \"[redacted]""",
+                r"""{\"Authorization\": \"[redacted]\"}""",
             ),
             (
                 ValueError("Unexpected token: expected ','. Bearer token is missing"),
