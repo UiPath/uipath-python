@@ -1155,11 +1155,11 @@ class TestProjectFilesSourcePropagation:
         assert "projectFilesSource" not in spec.json
 
 
-def _runtime_error(detail: str) -> UiPathRuntimeError:
+def _runtime_error(detail: str, cause: Exception | None = None) -> UiPathRuntimeError:
     """Build the error of a coded function that raised."""
     try:
-        raise ValueError(detail)
-    except ValueError:
+        raise cause or ValueError(detail)
+    except Exception:
         return UiPathRuntimeError(
             UiPathErrorCode.FUNCTION_EXECUTION_ERROR, "Function failed", detail
         )
@@ -1261,6 +1261,13 @@ class TestCodedAgentWithLegacyEvaluators:
             (TimeoutError(), "TimeoutError"),
             (_runtime_error("price list is empty"), "price list is empty"),
             (
+                _runtime_error(
+                    "two tasks failed",
+                    ExceptionGroup("tasks", [_runtime_error("a"), ValueError("b")]),
+                ),
+                "two tasks failed",
+            ),
+            (
                 ValueError("404 for url 'https://host/a.pdf?sig=abc' (main)"),
                 "404 for url 'https://host/a.pdf' (main)",
             ),
@@ -1290,6 +1297,107 @@ class TestCodedAgentWithLegacyEvaluators:
                 ValueError("x" * 3980 + " https://me:secret@host/a"),
                 "x" * 3980 + " https://host/a",
             ),
+            (
+                ValueError(
+                    "401 for {'Authorization': 'Bearer abcdefghij0123456789=='}"
+                ),
+                "401 for {'Authorization': '[redacted]'}",
+            ),
+            (
+                ValueError("Authorization: Basic bWU6cHc=\ngot eyJh.eyJz.c2ln"),
+                "Authorization: [redacted]\ngot [redacted]",
+            ),
+            (
+                ValueError(
+                    """{"access_token": "a\\"b c", "OPENAI_API_KEY":"k", "n": 1}"""
+                ),
+                """{"access_token": "[redacted]", "OPENAI_API_KEY":"[redacted]", "n": 1}""",
+            ),
+            (
+                ValueError(
+                    r"""body: {\"client_secret\": \"s1\\\"s2\", \"token\": [\"a]b\", \"c\"]}"""
+                ),
+                r"""body: {\"client_secret\": \"[redacted]\", \"token\": [redacted]}""",
+            ),
+            (
+                ValueError(
+                    "Server=db;Password=(my) p1;User=me x-api-key: [k]2, api_key='k 3'"
+                ),
+                "Server=db;Password=[redacted];User=me x-api-key: [redacted], "
+                "api_key='[redacted]'",
+            ),
+            (
+                ValueError(
+                    "Password=p,1}&\\2;User=me token=a&n=1 {'x-api-key': b'k'} {pwd=c}"
+                ),
+                "Password=[redacted];User=me token=[redacted]&n=1 "
+                "{'x-api-key': b'[redacted]'} {pwd=[redacted]}",
+            ),
+            (
+                ValueError(
+                    "Authorization: SharedKey a:b=\n(b'Authorization', b'Basic a='), "
+                    """{'Proxy-Authorization': 'Digest user="u", response="r"', """
+                    """"authorization": ["Basic a=", "b]"], "token": ("t", 'u'), "n": 1}\n"""
+                    r"""{\"Authorization\": \"Custom \\\"a\\\"\"}"""
+                ),
+                "Authorization: [redacted]\n(b'Authorization', b'[redacted]'), "
+                "{'Proxy-Authorization': '[redacted]', "
+                """"authorization": [redacted], "token": [redacted], "n": 1}\n"""
+                r"""{\"Authorization\": \"[redacted]\"}""",
+            ),
+            (
+                ValueError(
+                    f"wrong API key provided: sk-{'a1' * 10}, ghp_{'a1' * 10}. API key: k1\n"
+                    "Cookie: a=k1; b=k2\nkey -----BEGIN PRIVATE KEY-----\nk1\nk2\n"
+                    "-----END PRIVATE KEY----- end"
+                ),
+                "wrong API key provided: [redacted], [redacted]. API key: [redacted]\n"
+                "Cookie: [redacted]\nkey [redacted] end",
+            ),
+            (
+                ValueError("PWD={foo;b}}ar};UID=me PWD={it's;b};UID=me"),
+                "PWD=[redacted];UID=me PWD=[redacted]",
+            ),
+            (
+                ValueError(
+                    """{"password": {"value": "}k1"}, "token": [["a"], "k1"], "n": 1}\n"""
+                    """{"secret": {\n  "value": "k1"\n}, "n": 1} token: (k1\nk2"""
+                ),
+                """{"password": [redacted], "token": [redacted], "n": 1}\n"""
+                """{"secret": [redacted], "n": 1} token: [redacted]""",
+            ),
+            (
+                ValueError(
+                    '{"token": [\n' + '  "k1",\n' * 200 + '  "k2"\n], "n": 1}\nend'
+                ),
+                '{"token": [redacted], "n": 1}\nend',
+            ),
+            (
+                ValueError(
+                    "[('x-api-key', 'k1'), (b'x-api-key', b'k1')], "
+                    "missing 'password', 'username' fields"
+                ),
+                "[('x-api-key', '[redacted]'), (b'x-api-key', b'[redacted]')], "
+                "missing 'password', 'username' fields",
+            ),
+            (
+                ValueError(
+                    "Authorization: Basic a= failed: 403, scope X is missing\n"
+                    """{"access_token": "invalid-abc123"} token: invalid-abc123 """
+                    "password: missing.k1 password: is k1"
+                ),
+                "Authorization: [redacted] failed: 403, scope X is missing\n"
+                """{"access_token": "[redacted]"} token: [redacted] """
+                "password: [redacted] password: [redacted] k1",
+            ),
+            (
+                ValueError(
+                    "Unexpected token: expected ','. Bearer token is missing. "
+                    "Secret: not found. Invalid signature: expected 3 args"
+                ),
+                "Unexpected token: expected ','. Bearer token is missing. "
+                "Secret: not found. Invalid signature: expected 3 args",
+            ),
             (ValueError("x" * 5000), "x" * 4000),
             (ValueError("half \ud83d"), "half ?"),
             (None, None),
@@ -1298,6 +1406,7 @@ class TestCodedAgentWithLegacyEvaluators:
             "failed",
             "error without text",
             "error with traceback",
+            "error with the traceback of a group",
             "signed link",
             "links with a password and a token",
             "link with apostrophes",
@@ -1305,6 +1414,20 @@ class TestCodedAgentWithLegacyEvaluators:
             "link without a host",
             "link after a long prefix",
             "link at the cut",
+            "bearer token",
+            "basic credentials and a JWT",
+            "secrets in JSON",
+            "secret in JSON inside a string",
+            "secrets in a connection string and headers",
+            "secrets with punctuation and in bytes",
+            "authorization headers of any form",
+            "keys without a name, cookies and a private key",
+            "passwords in braces",
+            "secrets in nested JSON",
+            "secrets in long JSON",
+            "header pairs and a list of names",
+            "text after a header and a secret that starts with a word",
+            "words that look like a secret",
             "long text",
             "half an emoji",
             "completed",
@@ -1473,6 +1596,24 @@ class TestCodedAgentWithLegacyEvaluators:
             self._legacy(evaluator_class), result
         )
         assert (score_type, score) == expected
+
+    def test_secrets_in_the_error_of_an_evaluator_are_masked(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        text = progress_reporter._serialize_justification(
+            ErrorEvaluationResult.from_exception(ValueError("password=k1 was refused"))
+        )
+        assert text == (
+            "Exception thrown by evaluator: password=[redacted] was refused"
+        )
+
+    def test_the_justification_of_a_score_is_not_masked(
+        self, progress_reporter: StudioWebProgressReporter
+    ) -> None:
+        text = progress_reporter._serialize_justification(
+            NumericEvaluationResult(score=1.0, details="token: 5 of 6 match")
+        )
+        assert text == "token: 5 of 6 match"
 
     def test_coded_scores_are_unchanged(self) -> None:
         score_type, score = StudioWebProgressReporter._coded_score(
