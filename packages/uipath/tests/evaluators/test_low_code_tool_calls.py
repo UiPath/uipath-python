@@ -119,6 +119,26 @@ async def test_a_criterion_with_another_id_does_not_match_by_name() -> None:
         assert await _score(ToolCallArgsEvaluator, criteria, spans) == score
 
 
+@pytest.mark.parametrize(
+    "spans",
+    [
+        _call("GetPrice", 0, result="3"),
+        _call("GetPrice", 0, result="3")[:1],
+        _call("GetPrice", 0, result="3")[1:],
+    ],
+    ids=["two spans", "framework span", "uipath span"],
+)
+@pytest.mark.parametrize(("value", "score"), [("apple", 1.0), ("pear", 0.0)])
+async def test_a_criterion_with_an_id_scores_a_trace_without_ids(
+    spans: list[ReadableSpan], value: str, score: float
+) -> None:
+    tool = {"name": "GetPrice", "id": "id1"}
+    args = {"toolCalls": [{**tool, "args": {"item": value}}]}
+    assert await _score(ToolCallArgsEvaluator, args, spans) == score
+    output = {"toolOutputs": [{**tool, "output": "3" if score else "4"}]}
+    assert await _score(ToolCallOutputEvaluator, output, spans) == score
+
+
 class TestCriteriaThatUseBothTheNameAndTheId:
     """An older eval set can hold names, and an entry added later the id."""
 
