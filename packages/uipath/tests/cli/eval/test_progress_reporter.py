@@ -1736,3 +1736,73 @@ class TestRowOfAJobThatSeemedToNeverStart:
             "created-id" if created else "listed-id"
         )
         assert ("eval-1" in progress_reporter.eval_run_ids) is not created
+
+    @pytest.mark.parametrize(
+        ("create_event", "create_works", "reported_id"),
+        [
+            (True, True, "created-id"),
+            # The create request fails
+            (True, False, "listed-id"),
+            # A resumed job sends no create event
+            (False, True, "listed-id"),
+        ],
+    )
+    @pytest.mark.parametrize("agent_type", ["uipath_coded", "uipath_lowcode"])
+    async def test_the_result_is_always_reported(
+        self,
+        progress_reporter: StudioWebProgressReporter,
+        agent_type: str,
+        create_event: bool,
+        create_works: bool,
+        reported_id: str,
+    ) -> None:
+        updates: list[dict[str, Any]] = []
+
+        async def respond(method: str, url: Any, **kwargs: Any) -> Mock:
+            if method == "PUT":
+                updates.append(kwargs["json"])
+            if method == "POST" and not create_works:
+                raise RuntimeError("The request failed")
+            snapshot = {"id": "eval-1", "neverStarted": True}
+            body: Any = (
+                [{"id": "listed-id", "evalSnapshot": snapshot}]
+                if method == "GET"
+                else {"id": "created-id"}
+            )
+            return Mock(status_code=200, content=json.dumps(body).encode())
+
+        item = EvaluationItem(
+            id="eval-1", name="Eval 1", inputs={"a": 1}, evaluation_criterias={}
+        )
+        with patch.object(
+            progress_reporter._client, "request_async", side_effect=respond
+        ):
+            await progress_reporter.handle_create_eval_set_run(
+                EvalSetRunCreatedEvent(
+                    execution_id="set-execution",
+                    entrypoint="main",
+                    eval_set_id="eval-set",
+                    eval_set_run_id="7f1f0b0e-7c39-4a55-9d43-9c3f6b8f1f11",
+                    no_of_evals=1,
+                    agent_type=agent_type,
+                    evaluators=[],
+                )
+            )
+            if create_event:
+                await progress_reporter.handle_create_eval_run(
+                    EvalRunCreatedEvent(execution_id="eval-1", eval_item=item)
+                )
+            await progress_reporter.handle_update_eval_run(
+                EvalRunUpdatedEvent(
+                    execution_id="eval-1",
+                    eval_item=item,
+                    eval_results=[],
+                    success=True,
+                    agent_output={"b": 2},
+                    agent_execution_time=1.0,
+                    spans=[],
+                    logs=[],
+                )
+            )
+
+        assert [update["evalRunId"] for update in updates] == [reported_id]

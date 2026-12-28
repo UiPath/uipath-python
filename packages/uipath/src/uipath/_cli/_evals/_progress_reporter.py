@@ -174,6 +174,8 @@ class StudioWebProgressReporter:
         self.evaluators: dict[str, Any] = {}
         self.evaluator_scores: dict[str, list[float]] = {}
         self.eval_run_ids: dict[str, str] = {}
+        # Rows to report to when no run is created in their place, by evaluation id
+        self.never_started_run_ids: dict[str, str] = {}
         self.is_coded_eval: dict[str, bool] = {}  # Track coded vs legacy per execution
         self.is_resume_mode: dict[str, bool] = {}  # Track resume mode per execution
         self.eval_spans: dict[
@@ -343,7 +345,9 @@ class StudioWebProgressReporter:
             evaluation_id = str(eval_snapshot.get("id", ""))
             eval_run_id = eval_run.get("id")
 
-            if evaluation_id and eval_run_id and not _never_started(eval_run):
+            if evaluation_id and eval_run_id and _never_started(eval_run):
+                self.never_started_run_ids[evaluation_id] = eval_run_id
+            elif evaluation_id and eval_run_id:
                 # Cache using evaluation_id as the key
                 # Since we don't have execution_id yet, we'll need to map by evaluation_id
                 # Store in a temporary mapping that will be used when CREATE_EVAL_RUN would have fired
@@ -823,7 +827,9 @@ class StudioWebProgressReporter:
                 f"success={payload.success}"
             )
 
-            eval_run_id = self.eval_run_ids.get(payload.execution_id)
+            eval_run_id = self.eval_run_ids.get(
+                payload.execution_id
+            ) or self.never_started_run_ids.get(str(payload.eval_item.id))
 
             if not eval_run_id:
                 logger.warning(
