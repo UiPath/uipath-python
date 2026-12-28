@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import shutil
 import threading
@@ -455,6 +456,40 @@ class TestAttachmentsService:
         assert download_request is not None
 
     @pytest.mark.asyncio
+    def test_the_signature_stays_out_of_the_httpx_log(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        tmp_path: Any,
+        blob_uri_response: dict[str, Any],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """httpx logs every request URL at INFO, query string included."""
+        attachment_key = uuid.UUID("12345678-1234-1234-1234-123456789012")
+        signed_url = "https://test-storage.com/test-container/test-blob?sig=SECRET"
+        blob_uri_response["BlobFileAccess"]["Uri"] = signed_url
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments({attachment_key})",
+            json=blob_uri_response,
+        )
+        httpx_mock.add_response(url=signed_url, content=b"content")
+
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            service.download(
+                key=attachment_key,
+                destination_path=os.path.join(tmp_path, "downloaded_file.txt"),
+            )
+
+        lines = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+        assert any(
+            "GET https://test-storage.com/test-container/test-blob " in line
+            for line in lines
+        )
+        assert "SECRET" not in "\n".join(lines)
+
     async def test_download_async(
         self,
         httpx_mock: HTTPXMock,

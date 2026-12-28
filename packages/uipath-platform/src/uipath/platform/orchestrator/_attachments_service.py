@@ -20,7 +20,7 @@ from ..common._base_service import BaseService
 from ..common._config import UiPathApiConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
-from ..common._http_config import get_httpx_client_kwargs
+from ..common._http_config import get_httpx_client_kwargs, hide_request_url
 from ..common._models import Endpoint, RequestSpec
 from ..errors import EnrichedException
 
@@ -147,7 +147,10 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             else:
                 http_verb = "GET" if mode == AttachmentMode.READ else "PUT"
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                with (
+                    hide_request_url(),
+                    httpx.Client(**get_httpx_client_kwargs()) as client,
+                ):
                     with client.stream(
                         http_verb,
                         resource_uri,
@@ -221,14 +224,15 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             else:
                 http_verb = "GET" if mode == AttachmentMode.READ else "PUT"
-                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                    async with client.stream(
-                        http_verb,
-                        resource_uri,
-                        headers=headers,
-                        content=content,
-                    ) as response:
-                        yield resource, response
+                with hide_request_url():
+                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                        async with client.stream(
+                            http_verb,
+                            resource_uri,
+                            headers=headers,
+                            content=content,
+                        ) as response:
+                            yield resource, response
         except Exception as e:
             # Re-raise the original exception if we can't find it locally
             raise Exception(f"Attachment access failed with error: {e}") from e
@@ -303,7 +307,10 @@ class AttachmentsService(FolderContext, BaseService):
                     for chunk in response.iter_bytes(chunk_size=8192):
                         file.write(chunk)
             else:
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                with (
+                    hide_request_url(),
+                    httpx.Client(**get_httpx_client_kwargs()) as client,
+                ):
                     with client.stream(
                         "GET", download_uri, headers=headers
                     ) as response:
@@ -416,16 +423,19 @@ class AttachmentsService(FolderContext, BaseService):
                     async for chunk in response.aiter_bytes(chunk_size=8192):
                         await file.write(chunk)
             else:
-                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                    async with client.stream(
-                        "GET", download_uri, headers=headers
-                    ) as response:
-                        _raise_for_blob_status(response)
-                        async with await anyio.open_file(
-                            destination_path, "wb"
-                        ) as file:
-                            async for chunk in response.aiter_bytes(chunk_size=8192):
-                                await file.write(chunk)
+                with hide_request_url():
+                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                        async with client.stream(
+                            "GET", download_uri, headers=headers
+                        ) as response:
+                            _raise_for_blob_status(response)
+                            async with await anyio.open_file(
+                                destination_path, "wb"
+                            ) as file:
+                                async for chunk in response.aiter_bytes(
+                                    chunk_size=8192
+                                ):
+                                    await file.write(chunk)
 
             return attachment_name
         except Exception as e:
@@ -564,7 +574,10 @@ class AttachmentsService(FolderContext, BaseService):
                         "PUT", upload_uri, headers=headers, content=file_content
                     )
                 else:
-                    with httpx.Client(**get_httpx_client_kwargs()) as client:
+                    with (
+                        hide_request_url(),
+                        httpx.Client(**get_httpx_client_kwargs()) as client,
+                    ):
                         _raise_for_blob_status(
                             client.put(
                                 upload_uri, headers=headers, content=file_content
@@ -579,7 +592,10 @@ class AttachmentsService(FolderContext, BaseService):
             if result["BlobFileAccess"]["RequiresAuth"]:
                 self.request("PUT", upload_uri, headers=headers, content=content)
             else:
-                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                with (
+                    hide_request_url(),
+                    httpx.Client(**get_httpx_client_kwargs()) as client,
+                ):
                     _raise_for_blob_status(
                         client.put(upload_uri, headers=headers, content=content)
                     )
@@ -698,12 +714,13 @@ class AttachmentsService(FolderContext, BaseService):
                     "PUT", upload_uri, headers=headers, content=file_content
                 )
             else:
-                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                    _raise_for_blob_status(
-                        await client.put(
-                            upload_uri, headers=headers, content=file_content
+                with hide_request_url():
+                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                        _raise_for_blob_status(
+                            await client.put(
+                                upload_uri, headers=headers, content=file_content
+                            )
                         )
-                    )
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -715,10 +732,13 @@ class AttachmentsService(FolderContext, BaseService):
                     "PUT", upload_uri, headers=headers, content=content
                 )
             else:
-                async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                    _raise_for_blob_status(
-                        await client.put(upload_uri, headers=headers, content=content)
-                    )
+                with hide_request_url():
+                    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
+                        _raise_for_blob_status(
+                            await client.put(
+                                upload_uri, headers=headers, content=content
+                            )
+                        )
 
         return attachment_key
 

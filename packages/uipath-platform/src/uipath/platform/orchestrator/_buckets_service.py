@@ -451,7 +451,7 @@ class BucketsService(FolderContext, BaseService):
             bucket.id, blob_file_path, folder_key, folder_path
         )
 
-        with open(destination_path, "wb") as file:
+        with open(destination_path, "wb") as file, hide_request_url():
             if access.requires_auth:
                 file_content = self.request(
                     "GET", access.uri, headers=access.headers
@@ -495,14 +495,17 @@ class BucketsService(FolderContext, BaseService):
             bucket.id, blob_file_path, folder_key, folder_path
         )
 
-        if access.requires_auth:
-            file_content = (
-                await self.request_async("GET", access.uri, headers=access.headers)
-            ).content
-        else:
-            file_content = (
-                await self.custom_client_async.get(access.uri, headers=access.headers)
-            ).content
+        with hide_request_url():
+            if access.requires_auth:
+                file_content = (
+                    await self.request_async("GET", access.uri, headers=access.headers)
+                ).content
+            else:
+                file_content = (
+                    await self.custom_client_async.get(
+                        access.uri, headers=access.headers
+                    )
+                ).content
 
         await asyncio.to_thread(Path(destination_path).write_bytes, file_content)
 
@@ -660,22 +663,24 @@ class BucketsService(FolderContext, BaseService):
             if isinstance(content, str):
                 content = content.encode("utf-8")
 
-            if result["RequiresAuth"]:
-                self.request("PUT", write_uri, headers=headers, content=content)
-            else:
-                self.custom_client.put(write_uri, headers=headers, content=content)
+            with hide_request_url():
+                if result["RequiresAuth"]:
+                    self.request("PUT", write_uri, headers=headers, content=content)
+                else:
+                    self.custom_client.put(write_uri, headers=headers, content=content)
 
         if source_path is not None:
             with open(source_path, "rb") as file:
                 file_content = file.read()
-                if result["RequiresAuth"]:
-                    self.request(
-                        "PUT", write_uri, headers=headers, content=file_content
-                    )
-                else:
-                    self.custom_client.put(
-                        write_uri, headers=headers, content=file_content
-                    )
+                with hide_request_url():
+                    if result["RequiresAuth"]:
+                        self.request(
+                            "PUT", write_uri, headers=headers, content=file_content
+                        )
+                    else:
+                        self.custom_client.put(
+                            write_uri, headers=headers, content=file_content
+                        )
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_upload", run_type="uipath")
@@ -754,25 +759,27 @@ class BucketsService(FolderContext, BaseService):
             if isinstance(content, str):
                 content = content.encode("utf-8")
 
-            if result["RequiresAuth"]:
-                await self.request_async(
-                    "PUT", write_uri, headers=headers, content=content
-                )
-            else:
-                await self.custom_client_async.put(
-                    write_uri, headers=headers, content=content
-                )
+            with hide_request_url():
+                if result["RequiresAuth"]:
+                    await self.request_async(
+                        "PUT", write_uri, headers=headers, content=content
+                    )
+                else:
+                    await self.custom_client_async.put(
+                        write_uri, headers=headers, content=content
+                    )
 
         if source_path is not None:
             file_content = await asyncio.to_thread(Path(source_path).read_bytes)
-            if result["RequiresAuth"]:
-                await self.request_async(
-                    "PUT", write_uri, headers=headers, content=file_content
-                )
-            else:
-                await self.custom_client_async.put(
-                    write_uri, headers=headers, content=file_content
-                )
+            with hide_request_url():
+                if result["RequiresAuth"]:
+                    await self.request_async(
+                        "PUT", write_uri, headers=headers, content=file_content
+                    )
+                else:
+                    await self.custom_client_async.put(
+                        write_uri, headers=headers, content=file_content
+                    )
 
     @resource_override(resource_type="bucket")
     @traced(name="buckets_retrieve", run_type="uipath")
