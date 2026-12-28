@@ -43,6 +43,11 @@ def create_order_sync() -> dict[str, Any]:
 
 
 @mockable()
+async def find_order() -> dict[str, Any] | None:
+    raise NotImplementedError()
+
+
+@mockable()
 async def describe() -> str:
     raise NotImplementedError()
 
@@ -92,6 +97,15 @@ async def test_value_that_is_not_an_object(simulate, tool, value, kind):
         "Change what the simulation returns for this tool."
     )
     assert raised.value.__suppress_context__
+
+
+async def test_optional_object(simulate):
+    simulate("secret-text")
+    with pytest.raises(UiPathSimulationUserError):
+        await find_order()
+
+    simulate(None)
+    assert await find_order() is None
 
 
 def test_sync_tool(simulate):
