@@ -26,17 +26,25 @@ def levenshtein_distance(source: str, target: str) -> int:
     if not target_len:
         return source_end - start
 
-    target_middle = target[start:target_end]
-    previous = list(range(target_len + 1))
-    current = [0] * (target_len + 1)
+    # Myers (1999), as extended to whole strings by Hyyro (2003). Each int holds one
+    # row of the DP table, one bit per character, so a row costs a few int operations.
+    positions: dict[str, int] = {}
+    for bit, char in enumerate(target[start:target_end]):
+        positions[char] = positions.get(char, 0) | 1 << bit
+
+    mask = (1 << target_len) - 1
+    last = target_len - 1
+    distance = target_len
+    increases, decreases = mask, 0
     for i in range(start, source_end):
-        current[0] = i - start + 1
-        source_char = source[i]
-        for j, target_char in enumerate(target_middle, start=1):
-            current[j] = min(
-                previous[j] + 1,
-                current[j - 1] + 1,
-                previous[j - 1] + (source_char != target_char),
-            )
-        previous, current = current, previous
-    return previous[-1]
+        matches = positions.get(source[i], 0)
+        diagonal = (((matches & increases) + increases) ^ increases) | matches
+        row_up = decreases | (mask & ~(diagonal | increases))
+        row_down = increases & diagonal
+        distance += (row_up >> last) - (row_down >> last)
+        row_up = ((row_up << 1) | 1) & mask
+        row_down = (row_down << 1) & mask
+        vertical = matches | decreases
+        increases = row_down | (mask & ~(vertical | row_up))
+        decreases = row_up & vertical
+    return distance

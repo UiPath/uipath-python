@@ -297,6 +297,20 @@ class TestLevenshtein:
                 source, target
             )
 
+    @pytest.mark.parametrize("length", [63, 64, 65, 130, 400])
+    def test_matches_reference_on_longer_strings(self, length: int) -> None:
+        rng = random.Random(length)
+        for alphabet in ("ab", "abcé漢𐐀 \n"):
+            source = "".join(rng.choices(alphabet, k=length))
+            target = "".join(rng.choices(alphabet, k=rng.randint(1, length)))
+            assert levenshtein_distance(source, target) == _reference_levenshtein(
+                source, target
+            )
+
+    @pytest.mark.timeout(60)
+    def test_long_strings_that_differ_everywhere_are_fast(self) -> None:
+        assert levenshtein_distance("ab" * 50_000, "cd" * 50_000) == 100_000
+
     def test_long_identical_strings_do_no_matrix_work(self) -> None:
         text = "lorem ipsum " * 170
         tracemalloc.start()
