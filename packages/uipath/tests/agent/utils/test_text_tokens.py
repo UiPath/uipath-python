@@ -166,6 +166,14 @@ class TestBuildStringFromTokens:
         ]
         assert build_string_from_tokens(tokens, input_arguments) == "Value: "
 
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(0, "0"), (False, "false"), ("", ""), ([], "[]")]
+    )
+    def test_falsy_input_is_shown(self, value: Any, expected: str) -> None:
+        """Test only a missing value is left out."""
+        tokens = [TextToken(type=TextTokenType.VARIABLE, raw_string="input.value")]
+        assert build_string_from_tokens(tokens, {"value": value}) == expected
+
     @pytest.mark.parametrize("raw_string", ["input.person.agee", "input.tags.first"])
     def test_misspelled_nested_input_returns_raw_string(self, raw_string: str) -> None:
         """Test a path that is not in the input stays visible."""

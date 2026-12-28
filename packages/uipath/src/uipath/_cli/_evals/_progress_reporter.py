@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 import uuid
 from enum import IntEnum
 from typing import Any
@@ -73,13 +74,23 @@ class StudioWebAgentSnapshot(BaseModel):
     output_schema: dict[str, Any]
 
 
+_MAX_FAILURE_MESSAGE_LENGTH = 4000
+
+
 def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
     """Return why the row failed, or None when it didn't."""
     if payload.success or payload.exception_details is None:
         return None
     exception = payload.exception_details.exception
+    # UiPathRuntimeError appends the traceback to its text.
+    text = str(exception).split("\n\nTraceback (most recent call last):")[0]
+    text = text.strip()[:_MAX_FAILURE_MESSAGE_LENGTH]
+    # The query of a signed link holds its signature.
+    text = re.sub(r"(https?://[^\s?'\"]+)\?[^\s'\"]*", r"\1", text)
+    # Half an emoji can't be sent as JSON.
+    text = text.encode("utf-8", "replace").decode()
     # Timeouts often have no text.
-    return str(exception).strip() or type(exception).__name__
+    return text or type(exception).__name__
 
 
 def gracefully_handle_errors(func):

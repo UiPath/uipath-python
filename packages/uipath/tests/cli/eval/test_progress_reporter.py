@@ -38,6 +38,7 @@ from uipath.eval.runtime.events import (
     EvalSetRunCreatedEvent,
     EvalSetRunUpdatedEvent,
 )
+from uipath.runtime.errors import UiPathErrorCode, UiPathRuntimeError
 from uipath.tracing import LlmOpsHttpExporter
 
 # Test fixtures - simple mocks without full evaluator instantiation
@@ -1154,6 +1155,16 @@ class TestProjectFilesSourcePropagation:
         assert "projectFilesSource" not in spec.json
 
 
+def _runtime_error(detail: str) -> UiPathRuntimeError:
+    """Build the error of a coded function that raised."""
+    try:
+        raise ValueError(detail)
+    except ValueError:
+        return UiPathRuntimeError(
+            UiPathErrorCode.FUNCTION_EXECUTION_ERROR, "Function failed", detail
+        )
+
+
 class TestCodedAgentWithLegacyEvaluators:
     """A coded agent's results are saved to its coded run, whatever its evaluators.
 
@@ -1246,9 +1257,24 @@ class TestCodedAgentWithLegacyEvaluators:
         [
             (ValueError("The process was not found"), "The process was not found"),
             (TimeoutError(), "TimeoutError"),
+            (_runtime_error("price list is empty"), "price list is empty"),
+            (
+                ValueError("404 for url 'https://host/a.pdf?sig=abc' (main)"),
+                "404 for url 'https://host/a.pdf' (main)",
+            ),
+            (ValueError("x" * 5000), "x" * 4000),
+            (ValueError("half \ud83d"), "half ?"),
             (None, None),
         ],
-        ids=["failed", "error without text", "completed"],
+        ids=[
+            "failed",
+            "error without text",
+            "error with traceback",
+            "signed link",
+            "long text",
+            "half an emoji",
+            "completed",
+        ],
     )
     async def test_a_failed_row_says_why(
         self,
