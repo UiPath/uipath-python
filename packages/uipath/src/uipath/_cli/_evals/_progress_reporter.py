@@ -76,6 +76,14 @@ class StudioWebAgentSnapshot(BaseModel):
 
 _MAX_FAILURE_MESSAGE_LENGTH = 4000
 
+# A link can hold a password before its host, and a signature or token after its path.
+_SCHEME = r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,20}://"
+_LINK_PASSWORD = re.compile(_SCHEME + r""")[^\s/?#"]*@""")
+# An apostrophe belongs to the link unless it closes it.
+_LINK_QUERY = re.compile(
+    _SCHEME + r"""(?:[^\s?#'"]|'(?=\w))+)[?#](?:[^\s'"]|'(?=[\w%&=]))*"""
+)
+
 
 def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
     """Return why the row failed, or None when it didn't."""
@@ -84,12 +92,10 @@ def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
     exception = payload.exception_details.exception
     # UiPathRuntimeError appends the traceback to its text.
     text = str(exception).split("\n\nTraceback (most recent call last):")[0]
-    text = text.strip()[:_MAX_FAILURE_MESSAGE_LENGTH]
-    # A link can hold a password before its host, and a signature or token after its path.
-    text = re.sub(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^\s/?#'\"]*@", r"\1", text)
-    text = re.sub(
-        r"(?i)\b([a-z][a-z0-9+.-]{0,20}://[^\s?#'\"]+)[?#][^\s'\"]*", r"\1", text
-    )
+    # Longer than what is sent, so that a link at the cut is still recognized.
+    text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
+    text = _LINK_PASSWORD.sub(r"\1", text)
+    text = _LINK_QUERY.sub(r"\1", text)[:_MAX_FAILURE_MESSAGE_LENGTH]
     # Half an emoji can't be sent as JSON.
     text = text.encode("utf-8", "replace").decode()
     # Timeouts often have no text.

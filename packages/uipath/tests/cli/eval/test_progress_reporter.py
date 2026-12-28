@@ -1266,6 +1266,14 @@ class TestCodedAgentWithLegacyEvaluators:
                 ValueError("no route to postgres://me:p@ss@db/x and HTTPS://h/a#t=1"),
                 "no route to postgres://db/x and HTTPS://h/a",
             ),
+            (
+                ValueError("""{"url":"https://h/it's?q='a'&sig=b","error":"gone"}"""),
+                """{"url":"https://h/it's","error":"gone"}""",
+            ),
+            (
+                ValueError("x" * 3980 + " https://me:secret@host/a"),
+                "x" * 3980 + " https://host/a",
+            ),
             (ValueError("x" * 5000), "x" * 4000),
             (ValueError("half \ud83d"), "half ?"),
             (None, None),
@@ -1276,6 +1284,8 @@ class TestCodedAgentWithLegacyEvaluators:
             "error with traceback",
             "signed link",
             "links with a password and a token",
+            "link with apostrophes",
+            "link at the cut",
             "long text",
             "half an emoji",
             "completed",
