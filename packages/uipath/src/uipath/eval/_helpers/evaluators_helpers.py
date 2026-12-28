@@ -121,7 +121,7 @@ def _tool_call_attributes(
             if tool_id is not None:
                 attrs["tool.id"] = tool_id
                 attrs[_NAMED_BY_ID_OR_NAME] = True
-        elif attrs.get("uipath.custom_instrumentation") and "tool.id" in attrs:
+        elif attrs.get("uipath.custom_instrumentation") and _tool_id_from(attrs):
             attrs[_NAMED_BY_ID_OR_NAME] = True
         calls.append(attrs)
     return calls
