@@ -10,6 +10,7 @@ A catalog of the releases most relevant to UiPath Python SDK users (breaking cha
 
 | Release | Date | What's relevant | Notes |
 |---------|------|-----------------|-------|
+| [v2.17.26](https://github.com/UiPath/uipath-python/releases/tag/v2.17.26) | 2026-12-28 | Evals: Exact Match ignores the citations of an agent reply when the expected reply lists none. Citations the test lists are still compared | Scores of cited replies can go from 0 to 1 |
 | [v2.12.0](https://github.com/UiPath/uipath-python/releases/tag/v2.12.0) | 2026-06-30 | Eval framework: `AgentExecution` → `WorkloadExecution`; fields `agent_trace`/`agent_output` → `workload_trace`/`workload_output`; `evaluate()`/`validate_and_evaluate_criteria()` keyword `agent_execution` → `workload_execution` | 🚨 Breaking — see [migration](#migration-v2120-eval-workloadexecution-rename) |
 | [v2.10.0](https://github.com/UiPath/uipath-python/releases/tag/v2.10.0) | 2026-02-27 | Coded function schema `type` changed from `"agent"` to `"function"` | 🚨 Breaking |
 | [v2.9.0](https://github.com/UiPath/uipath-python/releases/tag/v2.9.0) | 2026-02-23 | `platform` extracted to `uipath-platform`, context grounding contract changes, `uipath dev` defaults to `web` | 🚨 Breaking |
