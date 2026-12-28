@@ -10,6 +10,9 @@ import pytest
 from uipath.eval.evaluators import evaluator_factory
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.evaluators.evaluator_factory import EvaluatorFactory
+from uipath.eval.evaluators.llm_judge_trajectory_evaluator import (
+    TrajectoryEvaluationCriteria,
+)
 from uipath.eval.models.models import WorkloadExecution
 
 PLACEHOLDER = re.compile(r"\{\{\s*\w+\s*\}\}")
@@ -164,6 +167,26 @@ def test_a_placeholder_inside_the_input_is_not_filled() -> None:
     run = EXECUTION.model_copy(update={"agent_input": {"q": "{{AgentRunHistory}}"}})
     filled = legacy_prompt(LEGACY_TRAJECTORY_PROMPT, 3, 7, run)
     assert '{"q": "{{AgentRunHistory}}"}' in filled
+
+
+@pytest.mark.parametrize("kind", ["similarity", "simulation"])
+def test_the_newer_evaluators_keep_a_placeholder_inside_the_input(kind: str) -> None:
+    evaluator: Any = EvaluatorFactory.create_evaluator(
+        {
+            "id": "new",
+            "version": "1.0",
+            "evaluatorTypeId": f"uipath-llm-judge-trajectory-{kind}",
+            "evaluatorConfig": {"name": "new", "model": "some-model"},
+        }
+    )
+    typed = "{{SimulationInstructions}} {{ExpectedAgentBehavior}} {{AgentRunHistory}}"
+    run = EXECUTION.model_copy(update={"agent_input": {"q": typed}})
+    criteria = TrajectoryEvaluationCriteria(
+        expected_agent_behavior="the expected behavior"
+    )
+    filled = evaluator._create_evaluation_prompt(run, criteria)
+    assert str({"q": typed}) in filled
+    assert ("the simulation text" in filled) == (kind == "simulation")
 
 
 async def test_evaluate_passes_the_whole_run_to_the_prompt(
