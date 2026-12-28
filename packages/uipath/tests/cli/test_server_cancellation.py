@@ -362,6 +362,32 @@ async def test_an_early_stop_is_used_once() -> None:
     assert (await start(quick_command))["ExitCode"] == 0
 
 
+async def test_an_early_stop_preserves_opaque_key_case() -> None:
+    assert await stop_execution("Job-A")
+    assert (await start(quick_command, job_key="job-a"))["ExitCode"] == 0
+    result = await start(quick_command, job_key="Job-A")
+    assert result["ExitCode"] == EXIT_CODE_STOPPED
+
+
+async def test_http_stop_matches_an_ipc_start_by_guid_and_resume_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(_server_core.COMMANDS, "quick", quick_command)
+    service = cli_server_ipc.PythonRuntimeService()
+    async with TestClient(TestServer(cli_server.create_app())) as client:
+        key = JOB_KEY.upper()
+        response = await client.post(f"/jobs/{key}/stop", json={"resumeVersion": 0})
+        assert (await response.json())["job_key"] == key
+
+    request = cli_server_ipc.PythonServerRunRequest(
+        jobKey=JOB_KEY.replace("-", ""), command="quick"
+    )
+    assert (await service.RunJob(request)).reason == "completed"
+    request.resumeVersion = 0
+    assert (await service.RunJob(request)).reason == "stopped"
+    assert request.jobKey == JOB_KEY.replace("-", "")
+
+
 async def test_an_early_stop_expires(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_server_core, "EARLY_STOP_TTL_SECONDS", 0.0)
     assert await stop_execution(JOB_KEY) is True
@@ -458,8 +484,10 @@ async def test_ipc_stop_job_stops_a_running_run_job(
     assert result.error == "Stopped on request"
 
 
+@pytest.mark.parametrize("stop_key", [JOB_KEY, "{" + JOB_KEY.upper() + "}"])
 async def test_http_stop_route_stops_a_running_execution(
     monkeypatch: pytest.MonkeyPatch,
+    stop_key: str,
 ) -> None:
     monkeypatch.setitem(_server_core.COMMANDS, "long", long_command)
     async with TestClient(TestServer(cli_server.create_app())) as client:
@@ -468,11 +496,11 @@ async def test_http_stop_route_stops_a_running_execution(
         )
         await wait_until(started)
 
-        stop = await client.post(f"/jobs/{JOB_KEY}/stop", json={"forceStop": True})
+        stop = await client.post(f"/jobs/{stop_key}/stop", json={"forceStop": True})
         assert stop.status == 200
         assert (await stop.json())["stopped"] is True
 
-        response = await start_request
+        response = await asyncio.wait_for(start_request, timeout=5)
         body = await response.json()
         assert body["success"] is False
         assert body["exitCode"] == EXIT_CODE_STOPPED

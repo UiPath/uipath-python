@@ -8,8 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.cli.chat.conftest import SocketIOEndpoint
+from tests.conftest import START_TOKEN, FakeJobTokenHost, host_token
 from uipath._cli._chat._bridge import SocketIOChatBridge, get_chat_bridge
 from uipath._cli._debug._bridge import SignalRDebugBridge
+from uipath._cli._utils import _auth_header
 from uipath.core.chat import UiPathConversationMessageEvent
 from uipath.core.triggers import UiPathApiTrigger, UiPathResumeTrigger
 from uipath.platform.constants import (
@@ -905,6 +908,33 @@ class TestWaitForResumeEndToolCall:
         assert result["tool_call_id"] == "tc-100"
 
     @pytest.mark.anyio
+    async def test_end_tool_call_local_execution_unavailable_reaches_resume_value(
+        self,
+    ) -> None:
+        """A client endToolCall with localExecutionUnavailable is passed on as local_execution_unavailable."""
+        bridge = self._make_bridge()
+        await self._register(bridge, "tc-local")
+
+        event = self._make_end_event(
+            "tc-local",
+            output={"code": "LocalRobotUnavailable", "reason": "not installed"},
+        )
+        end = event["exchange"]["message"]["toolCall"]["endToolCall"]
+        end["isError"] = True
+        end["localExecutionUnavailable"] = True
+        await bridge._handle_conversation_event(event, "sid-1")
+
+        result = await bridge.wait_for_resume()
+
+        assert result["local_execution_unavailable"] is True
+        assert result["is_error"] is True
+        assert result["output"] == {
+            "code": "LocalRobotUnavailable",
+            "reason": "not installed",
+        }
+        assert result["tool_call_id"] == "tc-local"
+
+    @pytest.mark.anyio
     async def test_concurrent_tool_calls_all_early(self) -> None:
         """Multiple endToolCall responses arriving before any wait_for_resume are all preserved."""
         bridge = self._make_bridge()
@@ -1202,47 +1232,57 @@ class TestWaitForResumeEdgeCases:
         assert len(bridge._expected_tool_call_ids) == 0
 
 
-class TestConnectUsesTheCurrentToken:
-    """The bearer sent on connect is the token in the environment at that moment."""
+class TestConnectFollowsTheJobsToken:
+    """Each connect and reconnect sends the job's token of that moment."""
 
-    @pytest.mark.anyio
-    async def test_connect_sends_the_renewed_token(
-        self, monkeypatch: pytest.MonkeyPatch, token_renewal_running: None
+    async def test_a_reconnect_sends_the_jobs_current_token(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_token_host: FakeJobTokenHost,
+        socketio_endpoint: SocketIOEndpoint,
     ) -> None:
-        from unittest.mock import patch
-
+        monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
+        monkeypatch.setenv("CAS_WEBSOCKET_HOST", socketio_endpoint.host)
         monkeypatch.delenv("CAS_WEBSOCKET_DISABLED", raising=False)
-        monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "renewed-token")
-        bridge = SocketIOChatBridge(
-            websocket_url="wss://test.example.com",
-            websocket_path="/socket.io",
-            conversation_id="conv-123",
-            exchange_id="exch-456",
-            headers={"Authorization": "Bearer startup-token", "X-Keep": "yes"},
+        bridge = cast(
+            SocketIOChatBridge, get_chat_bridge(cast(Any, MockRuntimeContext()))
         )
-        seen: dict[str, Any] = {}
+        await bridge.connect(timeout=5)
+        client = bridge._require_client()
+        client.reconnection_delay = 0
+        client.randomization_factor = 0
+        try:
+            await socketio_endpoint.drop()
+            await socketio_endpoint.wait_for_connects(2)
+        finally:
+            # shutdown() only stops a reconnect still connecting; disconnect() then closes it.
+            await client.shutdown()
+            await client.disconnect()
 
-        class FakeClient:
-            def __init__(self, **_: Any) -> None:
-                self.handlers: dict[str, Any] = {}
+        first, reconnect = socketio_endpoint.handshakes
+        assert first["Authorization"] == f"Bearer {host_token(1)}"
+        assert reconnect["Authorization"] == f"Bearer {host_token(2)}"
+        assert reconnect["X-UiPath-ConversationId"] == "test-conversation-id"
+        assert job_token_host.requests == [None, None]
 
-            def on(self, event: str, handler: Any) -> None:
-                self.handlers[event] = handler
+    async def test_a_host_that_does_not_answer_leaves_time_to_connect(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_token_host: FakeJobTokenHost,
+        socketio_endpoint: SocketIOEndpoint,
+    ) -> None:
+        monkeypatch.setattr(_auth_header, "_FIRST_LOOKUP_S", 0.1)
+        job_token_host.silent = True
+        monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.com/org/tenant")
+        monkeypatch.setenv("CAS_WEBSOCKET_HOST", socketio_endpoint.host)
+        monkeypatch.delenv("CAS_WEBSOCKET_DISABLED", raising=False)
+        bridge = cast(
+            SocketIOChatBridge, get_chat_bridge(cast(Any, MockRuntimeContext()))
+        )
 
-            async def connect(self, **kwargs: Any) -> None:
-                seen.update(kwargs)
-                await self.handlers["connect"]()
+        await bridge.connect(timeout=2)
+        await bridge._require_client().disconnect()
 
-            async def disconnect(self) -> None:
-                pass
-
-        with patch("socketio.AsyncClient", FakeClient):
-            await bridge.connect(timeout=1.0)
-
-        headers = seen["headers"]()
-        assert headers["Authorization"] == "Bearer renewed-token"
-        assert headers["X-Keep"] == "yes"
-        assert bridge.headers["Authorization"] == "Bearer startup-token"
-        # Asked again, as on a reconnect, it carries the token of that moment.
-        monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "newer-token")
-        assert seen["headers"]()["Authorization"] == "Bearer newer-token"
+        [handshake] = socketio_endpoint.handshakes
+        assert handshake["Authorization"] == f"Bearer {START_TOKEN}"
+        assert job_token_host.requests == [None]

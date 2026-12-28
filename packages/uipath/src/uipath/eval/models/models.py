@@ -6,7 +6,7 @@ from enum import Enum, IntEnum
 from typing import Annotated, Any, Literal, Union
 
 from opentelemetry.sdk.trace import ReadableSpan
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_serializer
 from pydantic.alias_generators import to_camel
 from pydantic_core import core_schema
 
@@ -361,15 +361,17 @@ class ToolCall(BaseModel):
     """Represents a tool call with its arguments.
 
     `id` is the stable identifier from the tool's resource definition (e.g. a
-    UUID from `bindings.json`). When present on both the actual call and the
-    expected criterion, scorers match by `id` so a rename of `name` does not
-    break eval sets. When `id` is absent on either side, scorers fall back to
-    matching by `name` (the legacy behavior).
+    UUID from `bindings.json`). When the expected criterion has an `id`,
+    scorers match by `id` only, so a rename of `name` does not break eval sets
+    and a call without an `id` does not match. When the criterion has no `id`,
+    its `name` is matched with the `id` or the `name` of the call.
     """
 
     name: str
     args: dict[str, Any]
     id: str | None = None
+    # Set on an actual call that criteria can name by its id or by its name.
+    _id_or_name: bool = PrivateAttr(default=False)
 
 
 class ToolOutput(BaseModel):
@@ -381,6 +383,8 @@ class ToolOutput(BaseModel):
     name: str
     output: str
     id: str | None = None
+    # See `ToolCall._id_or_name`.
+    _id_or_name: bool = PrivateAttr(default=False)
 
 
 class UiPathEvaluationError(Exception):

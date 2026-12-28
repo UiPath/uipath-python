@@ -712,7 +712,7 @@ class ConnectionExecutionMixin(BaseService):
         )
 
     def _execute_call(
-        self, request: _exec.ExecuteRequest
+        self, request: _exec.ExecuteRequest, *, authorize: bool = True
     ) -> tuple[str, dict[str, Any]]:
         """The URL and httpx arguments of one execute call."""
         headers: dict[str, str] = {
@@ -724,8 +724,8 @@ class ConnectionExecutionMixin(BaseService):
         if job_key := UiPathConfig.job_key:
             headers[HEADER_ACTIVITY_JOB_ID] = job_key
         _inject_trace_context(headers)
-        # The token of the moment: a renewed one replaces the client's own
-        self._add_authorization(headers)
+        if authorize:
+            self._add_authorization(headers)
 
         override = resolve_service_url(request.endpoint)
         if override:
@@ -788,7 +788,8 @@ class ConnectionExecutionMixin(BaseService):
         while True:
             attempt += 1
             # Built for each attempt, so a retry carries the current token
-            url, kwargs = self._execute_call(request)
+            url, kwargs = self._execute_call(request, authorize=False)
+            await self._add_authorization_async(kwargs["headers"])
             try:
                 response = await self._client_async.request(
                     request.method, url, **kwargs

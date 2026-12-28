@@ -109,6 +109,7 @@ from .session import (
 )
 from .tool import (
     UiPathConversationExecutingToolCallEvent,
+    UiPathConversationLocalExecution,
     UiPathConversationToolCall,
     UiPathConversationToolCallConfirmation,
     UiPathConversationToolCallConfirmationData,
@@ -175,6 +176,7 @@ __all__ = [
     "UiPathConversationCitation",
     # Tool
     "UiPathConversationExecutingToolCallEvent",
+    "UiPathConversationLocalExecution",
     "UiPathConversationToolCallStartEvent",
     "UiPathConversationToolCallEndEvent",
     "UiPathConversationToolCallConfirmation",

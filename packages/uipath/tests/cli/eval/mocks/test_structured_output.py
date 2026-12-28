@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from uipath.eval.mocks._structured_output import (
@@ -223,6 +224,25 @@ async def test_generate_structured_output_falls_back_when_response_format_raises
     )
     assert result == "ok"
     assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_generate_structured_output_does_not_fall_back_after_a_timeout():
+    # The model did not answer in time; a forced tool call would wait as long
+    # again for the same answer (PC-5780).
+    llm = _FakeLLM([httpx.ReadTimeout("LLM Gateway did not answer within 895 s")])
+
+    with pytest.raises(httpx.ReadTimeout):
+        await generate_structured_output(
+            llm,
+            [{"role": "user", "content": "x"}],
+            schema={"type": "string"},
+            response_format_name="OutputSchema",
+            description="d",
+            completion_kwargs={},
+        )
+
+    assert len(llm.calls) == 1
 
 
 def test_build_response_tool_merges_ref_sibling_keys():

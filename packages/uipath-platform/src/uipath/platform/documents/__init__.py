@@ -17,6 +17,8 @@ from .documents import (
     FieldType,
     FieldValueProjection,
     FileContent,
+    ModelDigitizationResponse,
+    ModelDocumentResponse,
     ModelExtractionResponse,
     ProjectType,
     Reference,
@@ -53,4 +55,6 @@ __all__ = [
     "StartExtractionValidationResponse",
     "StartModelExtractionResponse",
     "ModelExtractionResponse",
+    "ModelDigitizationResponse",
+    "ModelDocumentResponse",
 ]

@@ -72,7 +72,10 @@ from uipath.platform.documents import (
     ValidateExtractionAction,
 )
 from uipath.platform.documents.documents import DocumentsApiVersion
-from uipath.platform.errors import ContextGroundingIndexNotFoundError
+from uipath.platform.errors import (
+    AppNotFoundError,
+    ContextGroundingIndexNotFoundError,
+)
 from uipath.platform.orchestrator import Job, JobErrorInfo
 from uipath.platform.orchestrator.job import JobState
 from uipath.platform.resume_triggers import (
@@ -1288,6 +1291,40 @@ class TestHitlProcessor:
             )
 
     @pytest.mark.anyio
+    async def test_missing_task_app_is_deployment_error(
+        self,
+        setup_test_env: None,
+    ) -> None:
+        """A missing Action Center app is the caller's deployment, not a system fault."""
+        create_action = CreateTask(
+            title="Test Action",
+            app_name="TestApp",
+            app_folder_path="/test/path",
+            data={"input": "test-input"},
+        )
+        missing_app = AppNotFoundError(
+            "App 'TestApp' was not found in folder with fully qualified name "
+            "'/test/path'"
+        )
+
+        with patch(
+            "uipath.platform.action_center._tasks_service.TasksService.create_async",
+            new=AsyncMock(side_effect=missing_app),
+        ):
+            with pytest.raises(UiPathFaultedTriggerError) as exc_info:
+                await UiPathResumeTriggerCreator().create_trigger(create_action)
+
+        error = exc_info.value
+        assert error.category == ErrorCategory.DEPLOYMENT
+        assert error.message == (
+            "App 'TestApp' was not found in folder with fully qualified name "
+            "'/test/path'. Check that the app is deployed and available in the "
+            "configured folder."
+        )
+        assert error.detail == str(missing_app)
+        assert error.__cause__ is missing_app
+
+    @pytest.mark.anyio
     async def test_create_resume_trigger_wait_task(
         self,
         setup_test_env: None,
@@ -1341,6 +1378,7 @@ class TestHitlProcessor:
                 folder_path=invoke_process.process_folder_path,
                 folder_key=None,
                 entry_point_path=None,
+                simulation=None,
             )
 
     @pytest.mark.anyio
@@ -1374,6 +1412,25 @@ class TestHitlProcessor:
                 mock_process_invoke_async.call_args.kwargs["entry_point_path"]
                 == "content/functions/get-purchase-order.ts"
             )
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("model", [InvokeProcess, InvokeProcessRaw])
+    async def test_create_resume_trigger_invoke_process_simulation(
+        self, setup_test_env: None, model: type[InvokeProcess]
+    ) -> None:
+        """A suspending caller can start an agent with the simulations of its tools."""
+        simulation = {"enabled": True, "components": [{"componentId": "AddNumbers"}]}
+        mock_invoke = AsyncMock(return_value=Job(id=1, key="k", folder_key="f"))
+
+        with patch(
+            "uipath.platform.orchestrator._processes_service.ProcessesService.invoke_async",
+            new=mock_invoke,
+        ):
+            await UiPathResumeTriggerCreator().create_trigger(
+                model(name="Inner", input_arguments=None, simulation=simulation)
+            )
+
+        assert mock_invoke.call_args.kwargs["simulation"] == simulation
 
     @pytest.mark.anyio
     async def test_create_resume_trigger_wait_job(

@@ -1,5 +1,6 @@
 """Where a project keeps its declarations and bindings files."""
 
+import errno
 import hashlib
 import os
 import shutil
@@ -7,9 +8,10 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Iterator, TypeVar
 
 from uipath.platform.constants import PYTHON_CONFIGURATION_FILE, UIPATH_BINDINGS_FILE
 
@@ -76,8 +78,40 @@ def find_declarations_path(root: str) -> str | None:
     return None
 
 
+_T = TypeVar("_T")
+_WINDOWS_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08) if sys.platform == "win32" else ()
+
+
+def _retry_sharing_error(relative_path: str, action: Callable[[], _T]) -> _T:
+    """On Windows, opening a file and replacing it can briefly block each other."""
+    delays = iter(_WINDOWS_RETRY_DELAYS)
+    while True:
+        try:
+            return action()
+        except PermissionError as exc:
+            # open() may report only EACCES, while os.replace() gives a WinError.
+            code = getattr(exc, "winerror", None)
+            sharing_error = exc.errno == errno.EACCES and code in (None, 5, 32, 33)
+            delay = next(delays, None) if sharing_error else None
+            if delay is None:
+                raise DeclarationsLockedError(
+                    f"Cannot access {relative_path}. Check permissions and close any "
+                    "program using the file, then run the command again."
+                ) from exc
+            time.sleep(delay)
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
 def read_declarations_file(root: str) -> DeclarationsFile:
-    """The project's declarations file, read, or the one ``uipath resources add`` would create."""
+    """Read the project's declarations file, or return the one to create.
+
+    Raises:
+        DeclarationsLockedError: Access to the declarations file was denied.
+    """
     path = find_declarations_path(root)
     if path is None:
         return DeclarationsFile(
@@ -86,18 +120,17 @@ def read_declarations_file(root: str) -> DeclarationsFile:
             content="",
             exists=False,
         )
-    with open(path, encoding="utf-8", newline="") as f:
-        content = f.read()
+    relative_path = os.path.relpath(path, root)
     return DeclarationsFile(
         path=path,
-        relative_path=os.path.relpath(path, root),
-        content=content,
+        relative_path=relative_path,
+        content=_retry_sharing_error(relative_path, lambda: _read_text(path)),
         exists=True,
     )
 
 
 class DeclarationsLockedError(Exception):
-    """Another command is editing the declarations file and did not finish in time."""
+    """The declarations file could not be locked or accessed."""
 
 
 class UnsafePathError(Exception):
@@ -255,20 +288,21 @@ def write_declarations_file(file: DeclarationsFile, content: str) -> None:
     Raises:
         DeclarationsChangedError: The file no longer reads as it did when the
             command started.
-        DeclarationsLockedError: Another command holds the file's lock for
-            longer than the wait allows.
+        DeclarationsLockedError: The lock timed out or access to the file was denied.
     """
-    with _exclusive_lock(file.path):
-        current = ""
-        if os.path.isfile(file.path):
-            with open(file.path, encoding="utf-8", newline="") as f:
-                current = f.read()
+
+    def write_if_unchanged() -> None:
+        current = _read_text(file.path) if os.path.isfile(file.path) else ""
         if current != file.content:
             raise DeclarationsChangedError(
                 f"{file.relative_path} changed while the command ran; nothing was written. "
                 f"Run the command again."
             )
         replace_file(file.path, content, newline="")
+
+    with _exclusive_lock(file.path):
+        # An editor outside the CLI may have saved the file during the wait.
+        _retry_sharing_error(file.relative_path, write_if_unchanged)
 
 
 def bindings_path(root: str) -> str:

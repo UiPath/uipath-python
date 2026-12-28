@@ -70,7 +70,7 @@ class UiPath:
         scope: Optional[str] = None,
         debug: bool = False,
     ) -> None:
-        # A secret read from the environment is re-read on every request.
+        # A secret read from the environment follows the job's token on every request.
         secret_from_environment = False
         try:
             if _has_valid_client_credentials(

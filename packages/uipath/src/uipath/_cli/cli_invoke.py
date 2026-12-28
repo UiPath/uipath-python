@@ -10,6 +10,7 @@ from uipath.platform.constants import PYTHON_CONFIGURATION_FILE
 
 from .._utils._ssl_context import get_httpx_client_kwargs
 from ._telemetry import track_command
+from ._utils._auth_header import bearer_header
 from ._utils._common import get_env_vars
 from ._utils._console import ConsoleLogger
 from ._utils._folders import get_personal_workspace_info_async
@@ -81,7 +82,7 @@ def invoke(entrypoint: str | None, input: str | None, file: str | None) -> None:
             }
         }
         headers = {
-            "Authorization": f"Bearer {token}",
+            **bearer_header(token),
             "x-uipath-organizationunitid": str(personal_workspace_folder_id),
         }
 

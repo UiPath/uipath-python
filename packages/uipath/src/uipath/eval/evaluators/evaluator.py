@@ -121,11 +121,17 @@ def coded_evaluator_discriminator(data: Any) -> str:
                 return "ExactMatchEvaluator"
             case EvaluatorType.JSON_SIMILARITY:
                 return "JsonSimilarityEvaluator"
-            case EvaluatorType.LLM_JUDGE_OUTPUT_SEMANTIC_SIMILARITY:
+            case (
+                EvaluatorType.LLM_JUDGE_OUTPUT
+                | EvaluatorType.LLM_JUDGE_OUTPUT_SEMANTIC_SIMILARITY
+            ):
                 return "LLMJudgeOutputEvaluator"
             case EvaluatorType.LLM_JUDGE_OUTPUT_STRICT_JSON_SIMILARITY:
                 return "LLMJudgeStrictJSONSimilarityOutputEvaluator"
-            case EvaluatorType.LLM_JUDGE_TRAJECTORY_SIMILARITY:
+            case (
+                EvaluatorType.LLM_JUDGE_TRAJECTORY
+                | EvaluatorType.LLM_JUDGE_TRAJECTORY_SIMILARITY
+            ):
                 return "LLMJudgeTrajectoryEvaluator"
             case EvaluatorType.LLM_JUDGE_TRAJECTORY_SIMULATION:
                 return "LLMJudgeTrajectorySimulationEvaluator"

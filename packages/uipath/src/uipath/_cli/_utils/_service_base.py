@@ -336,10 +336,10 @@ class ServiceCommandBase:
                     "Authentication required. Set the UIPATH_ACCESS_TOKEN environment variable or run 'uipath auth'."
                 )
 
-            cli_ctx._client = UiPath(
-                base_url=base_url,
-                secret=secret,
-                debug=cli_ctx.debug,
-            )
+            client = UiPath(base_url=base_url, debug=cli_ctx.debug)
+            # UiPath() reads UNATTENDED_USER_ACCESS_TOKEN first. Service commands send
+            # UIPATH_ACCESS_TOKEN, or in a job the job's current token.
+            client._config.secret = secret
+            cli_ctx._client = client
 
         return cli_ctx._client

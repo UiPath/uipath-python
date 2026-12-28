@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 import pytest
@@ -1254,6 +1254,40 @@ class TestLiveSpanEndTime:
 
         assert uipath_span.end_time is not None
         assert uipath_span.to_dict()["EndTime"] == uipath_span.end_time
+
+
+class TestSpanTimestampsUtc:
+    """Span times are written in UTC with a ``Z``, whatever the machine's time zone.
+
+    They used to be the machine's local time (StartTime/EndTime with no offset,
+    CreatedAt/UpdatedAt with a ``Z`` that claimed UTC), which the server stores as
+    UTC: a run on a UTC+2 machine landed two hours in the future.
+    """
+
+    # 2026-01-01T00:00:00Z
+    _EPOCH_NS = 1_767_225_600 * 1_000_000_000
+
+    @patch.dict(os.environ, {"UIPATH_ORGANIZATION_ID": "test-org"})
+    def test_start_and_end_time_are_utc(self) -> None:
+        mock_span = _make_otel_span({})
+        mock_span.start_time = self._EPOCH_NS
+        mock_span.end_time = self._EPOCH_NS + 1_500_000_000
+
+        span_dict = _SpanUtils.otel_span_to_uipath_span(mock_span).to_dict()
+
+        assert span_dict["StartTime"] == "2026-01-01T00:00:00Z"
+        assert span_dict["EndTime"] == "2026-01-01T00:00:01.500000Z"
+
+    def test_default_timestamps_are_utc(self) -> None:
+        before = datetime.now(timezone.utc)
+        span = UiPathSpan(id="0" * 16, trace_id="0" * 32, name="span", attributes={})
+        after = datetime.now(timezone.utc)
+
+        for value in (span.start_time, span.created_at, span.updated_at):
+            assert value.endswith("Z")
+            assert "+" not in value
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            assert before <= parsed <= after
 
 
 class TestSpanAttachmentMimeType:
