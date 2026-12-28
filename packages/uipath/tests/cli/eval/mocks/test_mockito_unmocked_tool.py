@@ -30,7 +30,7 @@ def find_order_sync() -> dict[str, Any]:
 def only_another_tool_is_mocked():
     answer = MockingAnswer(type=MockingAnswerType.RETURN, value={})
     behavior = MockingBehavior(function="other_tool", then=[answer])
-    strategy = MockitoMockingStrategy(config=[behavior])
+    strategy = MockitoMockingStrategy(behaviors=[behavior])
     mocker_context.set(
         MockitoMocker(MockingContext(strategy=strategy, inputs={}, name="row"))
     )
