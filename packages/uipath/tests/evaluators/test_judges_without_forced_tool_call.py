@@ -7,10 +7,6 @@ import httpx
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan
 
-from uipath.eval.evaluators import (
-    LegacyContextPrecisionEvaluator,
-    LegacyFaithfulnessEvaluator,
-)
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.evaluators.evaluator_factory import EvaluatorFactory
 from uipath.eval.mocks._structured_output import generate_structured_output
@@ -30,11 +26,7 @@ MODEL = "claude-sonnet-5-5"
 ANSWERS: dict[str, dict[str, Any]] = {
     "submit_evaluation": {"score": 80, "justification": "Close enough."},
     "submit_context_precision_evaluation": {"relevancies": [{"relevancy_score": 80}]},
-    "claim_selection": {"sentences": ["Paris is the capital."]},
-    "claim_disambiguation": {
-        "disambiguated": [{"original": "Paris", "disambiguated": "Paris"}]
-    },
-    "claim_decomposition": {"claims": [{"claim": "Paris", "original_sentence": "1"}]},
+    "answer_statements": {"statements": ["The capital of France is Paris."]},
     "claim_stance_evaluation": {"stance": "SUPPORTS"},
     "submit_tool_response": {"response": {"city": "Paris"}},
 }
@@ -127,18 +119,8 @@ JUDGES: dict[str, dict[str, Any]] = {
 }
 
 
-GROUNDING: dict[str, Any] = {
-    "faithfulness": LegacyFaithfulnessEvaluator,
-    "context precision": LegacyContextPrecisionEvaluator,
-}
-
-
 async def _evaluate(name: str, gateway: Any) -> Any:
-    evaluator: Any = (
-        GROUNDING[name](**JUDGES[name])
-        if name in GROUNDING
-        else EvaluatorFactory.create_evaluator(JUDGES[name])
-    )
+    evaluator: Any = EvaluatorFactory.create_evaluator(JUDGES[name])
     service = _service(gateway)
     if hasattr(evaluator, "llm_service"):
         evaluator.llm_service = service.chat_completions
