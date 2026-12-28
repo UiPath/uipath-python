@@ -45,6 +45,8 @@ _UNSUPPORTED_TEMPERATURE = re.compile(
     re.IGNORECASE,
 )
 
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
 
 async def should_skip_temperature(
     service: BaseService, model: str, agenthub_config: str | None
@@ -119,6 +121,15 @@ async def _fetch_model_details(
     }
 
 
+def _unescaped(body: str) -> str:
+    r"""`body` with JSON `\uXXXX` escapes undone, at any nesting depth.
+
+    The gateway sends quotes escaped (`\u0027temperature\u0027`), which the
+    pattern would otherwise never see.
+    """
+    return _UNICODE_ESCAPE.sub(lambda m: chr(int(m[1], 16)), body)
+
+
 def _cache_key(service: BaseService, agenthub_config: str | None) -> CacheKey:
     return (service._config.base_url, agenthub_config)
 
@@ -148,7 +159,7 @@ def drop_rejected_temperature(
         "temperature" not in request_body
         or not isinstance(error, EnrichedException)
         or error.status_code != 400
-        or not _UNSUPPORTED_TEMPERATURE.search(error._response_body or "")
+        or not _UNSUPPORTED_TEMPERATURE.search(_unescaped(error._response_body or ""))
     ):
         return False
 

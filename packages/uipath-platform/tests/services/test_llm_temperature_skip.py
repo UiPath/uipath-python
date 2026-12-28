@@ -309,6 +309,31 @@ class TestLearnTemperatureRejection:
     def openai_service(self, config, execution_context):
         return UiPathOpenAIService(config=config, execution_context=execution_context)
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # As the gateway sends them: quotes and backticks JSON-escaped.
+            '{"error": {"message": "Unsupported value: \\u0027temperature\\u0027'
+            ' does not support 0 with this model.", "code": "unsupported_value"}}',
+            '{"message": "\\u0060temperature\\u0060 is deprecated for this model."}',
+        ],
+    )
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_resends_when_the_gateway_escapes_the_quotes(
+        self, mock_request, llm_service, body
+    ):
+        respond, sent = _rejecting_responder([_status_error(400, body)])
+        mock_request.side_effect = respond
+
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in sent_body for sent_body in sent] == [True, False]
+
     @patch(
         "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
     )
