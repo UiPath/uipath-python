@@ -9,13 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ..errors import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ..execution import WorkloadExecution
 from ..results import EvaluationResult, EvaluationResultDto
-from .metrics import track_evaluation_metrics
 from .models import (
     BaseEvaluationCriteria,
     BaseEvaluatorConfig,
     BaseEvaluatorJustification,
     T,
 )
+from .tracking import track_evaluation_metrics
 
 C = TypeVar("C", bound=BaseEvaluatorConfig[Any])
 

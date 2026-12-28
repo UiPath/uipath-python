@@ -22,7 +22,7 @@ MOVED = {
         "uipath_evals.evaluators.models",
     ],
     "uipath.eval._helpers.helpers": [
-        "uipath_evals.evaluators.metrics",
+        "uipath_evals.evaluators.tracking",
         "uipath_evals.evaluators.values",
     ],
 }
@@ -56,7 +56,7 @@ def test_the_cli_shows_the_log_of_the_package() -> None:
         "import logging\n"
         "from uipath._utils import setup_logging\n"
         "setup_logging()\n"
-        "logging.getLogger('uipath_evals.evaluators.metrics').warning('it broke')\n"
+        "logging.getLogger('uipath_evals.evaluators.tracking').warning('it broke')\n"
     )
     run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert run.stderr.splitlines().count("it broke") == 1
