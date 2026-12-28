@@ -458,8 +458,14 @@ class TestLearnTemperatureRejection:
         "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
     )
     @pytest.mark.asyncio
-    async def test_resends_at_most_once(self, mock_request, llm_service):
-        rejection = _status_error(400, AZURE_TEMPERATURE_REJECTION)
+    async def test_resends_at_most_once_and_remembers_nothing_if_it_fails(
+        self, mock_request, llm_service
+    ):
+        # Reads like a refusal, but is about a tool schema: dropping temperature
+        # doesn't help, so the model must not be remembered.
+        rejection = _status_error(
+            400, '{"message": "Invalid schema: property temperature is not supported"}'
+        )
         respond, sent = _rejecting_responder([rejection, rejection])
         mock_request.side_effect = respond
 
@@ -467,5 +473,8 @@ class TestLearnTemperatureRejection:
             await llm_service.chat_completions(
                 messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
             )
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Again"}], model=BYO_MODEL
+        )
 
-        assert len(sent) == 2
+        assert ["temperature" in body for body in sent] == [True, False, True]

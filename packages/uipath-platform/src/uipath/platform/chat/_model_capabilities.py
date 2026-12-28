@@ -135,19 +135,17 @@ def _cache_key(service: BaseService, agenthub_config: str | None) -> CacheKey:
 
 
 def drop_rejected_temperature(
-    error: Exception,
-    service: BaseService,
-    model: str,
-    agenthub_config: str | None,
-    request_body: dict[str, Any],
+    error: Exception, model: str, request_body: dict[str, Any]
 ) -> bool:
     """Remove `temperature` from `request_body` if `error` says the model rejected it.
 
+    Nothing is remembered yet: call `remember_rejected_temperature` once the
+    request without it succeeds, so a 400 that only looked like a refusal can't
+    change later requests.
+
     Args:
         error: What sending `request_body` raised.
-        service: Service that sent it; its base URL scopes what is learnt.
         model: Model name as sent to the gateway.
-        agenthub_config: AgentHub config the request was sent with.
         request_body: The request that failed; changed in place.
 
     Returns:
@@ -167,11 +165,23 @@ def drop_rejected_temperature(
         "Model %s rejected the temperature parameter; sending again without it",
         model,
     )
+    del request_body["temperature"]
+    return True
+
+
+def remember_rejected_temperature(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> None:
+    """Skip `temperature` for `model` from now on, for this gateway and config.
+
+    Args:
+        service: Service that sent the request; its base URL scopes what is learnt.
+        model: Model name as sent to the gateway.
+        agenthub_config: AgentHub config the request was sent with.
+    """
     _rejects_temperature.setdefault(_cache_key(service, agenthub_config), set()).add(
         model
     )
-    del request_body["temperature"]
-    return True
 
 
 def _reset_cache() -> None:
