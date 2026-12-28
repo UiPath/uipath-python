@@ -1,4 +1,5 @@
 import json
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -524,6 +525,41 @@ class TestStart:
 
         assert uploaded.document_id == DOCUMENT_ID
         assert uploaded.size == 4
+
+    async def test_upload_async_reads_the_file_off_the_event_loop(
+        self,
+        httpx_mock: HTTPXMock,
+        service: SummarizationService,
+        api: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        document = tmp_path / "scan.tiff"
+        document.write_bytes(b"II*\x00")
+        httpx_mock.add_response(
+            url=f"{api}/upload?{VERSION}",
+            status_code=201,
+            json={"DocumentId": DOCUMENT_ID, "Size": 4},
+        )
+        read_bytes = Path.read_bytes
+        reading_threads: list[int] = []
+
+        def record_thread(path: Path) -> bytes:
+            if path == document:
+                reading_threads.append(threading.get_ident())
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", record_thread)
+
+        uploaded = await service.upload_async(str(document), folder_key=FOLDER_KEY)
+
+        assert uploaded.document_id == DOCUMENT_ID
+        assert len(reading_threads) == 1
+        assert reading_threads[0] != threading.get_ident()
+        request = httpx_mock.get_request()
+        assert request is not None
+        assert b'name="file"; filename="scan.tiff"' in request.content
+        assert b"II*\x00" in request.content
 
 
 class TestRetrieveResult:

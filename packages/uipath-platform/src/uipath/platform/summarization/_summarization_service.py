@@ -409,11 +409,12 @@ class SummarizationService(FolderContext, BaseService):
         resolved_folder_key = await self._resolve_folder_key_async(
             folder_key, folder_path
         )
+        file = await asyncio.to_thread(self._upload_file, source_path)
         response = await self.request_async(
             "POST",
             _documents_url("upload"),
             params=_API_VERSION,
-            files={"file": self._upload_file(source_path)},
+            files={"file": file},
             headers=self._headers(resolved_folder_key),
         )
         return UploadedDocument.model_validate(response.json())
