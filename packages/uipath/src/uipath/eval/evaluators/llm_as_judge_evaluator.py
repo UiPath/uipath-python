@@ -14,6 +14,7 @@ from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.helpers import to_json_value
+from .._helpers.renamed_keyword import accepts_old_keyword, execution_keyword
 from ..models import (
     EvaluationResult,
     LLMResponse,
@@ -143,6 +144,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
                 category=UiPathEvaluationErrorCategory.SYSTEM,
             ) from e
 
+    @accepts_old_keyword
     @abstractmethod
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution. Must be implemented by concrete evaluator classes."""
@@ -159,10 +161,12 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         evaluation_criteria: T,
     ) -> EvaluationResult:
         """Evaluate using an LLM as a judge."""
-        evaluation_prompt = self._create_evaluation_prompt(
-            workload_execution=workload_execution,
-            evaluation_criteria=evaluation_criteria,
-        )
+        # By name, because an override may take **kwargs or another order.
+        prompt_arguments: dict[str, Any] = {
+            execution_keyword(self._create_evaluation_prompt): workload_execution,
+            "evaluation_criteria": evaluation_criteria,
+        }
+        evaluation_prompt = self._create_evaluation_prompt(**prompt_arguments)
 
         llm_response = await self._get_llm_response(evaluation_prompt)
         validated_justification = self.validate_justification(
@@ -180,6 +184,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
             details=validated_justification,
         )
 
+    @accepts_old_keyword
     def _create_evaluation_prompt(
         self,
         workload_execution: WorkloadExecution,
