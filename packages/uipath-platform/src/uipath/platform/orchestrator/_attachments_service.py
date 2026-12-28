@@ -153,14 +153,11 @@ class AttachmentsService(FolderContext, BaseService):
                 with (
                     hide_request_url(),
                     httpx.Client(**get_httpx_client_kwargs()) as client,
+                    client.stream(
+                        http_verb, resource_uri, headers=headers, content=content
+                    ) as response,
                 ):
-                    with client.stream(
-                        http_verb,
-                        resource_uri,
-                        headers=headers,
-                        content=content,
-                    ) as response:
-                        yield resource, response
+                    yield resource, response
         except httpx.HTTPStatusError as e:
             # The caller's raise_for_status(): rebuilt without the signed URL.
             raise Exception(
@@ -323,14 +320,12 @@ class AttachmentsService(FolderContext, BaseService):
                 with (
                     hide_request_url(),
                     httpx.Client(**get_httpx_client_kwargs()) as client,
+                    client.stream("GET", download_uri, headers=headers) as response,
                 ):
-                    with client.stream(
-                        "GET", download_uri, headers=headers
-                    ) as response:
-                        _raise_for_blob_status(response)
-                        with open(destination_path, "wb") as file:
-                            for chunk in response.iter_bytes(chunk_size=8192):
-                                file.write(chunk)
+                    _raise_for_blob_status(response)
+                    with open(destination_path, "wb") as file:
+                        for chunk in response.iter_bytes(chunk_size=8192):
+                            file.write(chunk)
 
             return attachment_name
         except Exception as e:
