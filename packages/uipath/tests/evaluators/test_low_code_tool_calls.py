@@ -190,14 +190,23 @@ async def test_two_real_calls_are_counted_twice() -> None:
         assert await _score(ToolCallCountEvaluator, criteria, spans) == 1.0
 
 
-async def test_call_with_only_the_uipath_span_has_its_args_and_output() -> None:
+@pytest.mark.parametrize("key", ["id1", "GetPrice"])
+async def test_call_with_only_the_uipath_span_matches_by_id_or_name(key: str) -> None:
+    """An agent called over A2A runs outside the framework, which adds no span."""
     spans = _call("GetPrice", 0, "id1")[1:]
-    criteria: dict[str, Any] = {
-        "toolCalls": [{"name": "id1", "args": {"item": "apple"}}]
-    }
-    assert await _score(ToolCallArgsEvaluator, criteria, spans) == 1.0
-    criteria = {"toolOutputs": [{"name": "id1", "output": '{"price": 3}'}]}
-    assert await _score(ToolCallOutputEvaluator, criteria, spans) == 1.0
+    for evaluator, criteria in (
+        (ToolCallCountEvaluator, {"toolCallsCount": {key: ("==", 1)}}),
+        (ToolCallOrderEvaluator, {"toolCallsOrder": [key]}),
+        (
+            ToolCallArgsEvaluator,
+            {"toolCalls": [{"name": key, "args": {"item": "apple"}}]},
+        ),
+        (
+            ToolCallOutputEvaluator,
+            {"toolOutputs": [{"name": key, "output": '{"price": 3}'}]},
+        ),
+    ):
+        assert await _score(evaluator, criteria, spans) == 1.0
 
 
 @pytest.mark.parametrize("result", ["ok", "3", '{"content": "q"}', '{"data": {}}'])
