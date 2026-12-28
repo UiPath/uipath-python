@@ -3,8 +3,8 @@
 This module contains models related to UiPath Entities service.
 """
 
+from ..ontology.ontology import DataFabricOntologyItem
 from ._entities_service import EntitiesService
-from ._entity_ontology_service import DataFabricOntologyItem
 from .entities import (
     AggregateRow,
     ChoiceSetValue,

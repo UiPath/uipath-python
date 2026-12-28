@@ -20,3 +20,22 @@ to `retrieval_attributes`. Supply explicit column names. Consecutive equal
 queries form a group, so split independent calls before conversion. Only use
 this layout for one document per row. The caller must preserve original trace
 metadata and enforce attachment size limits. A job ID is not evidence.
+
+## Adding evaluators
+
+Keep independent functions under `src/uipath_eval_core` with contract
+tests in `tests`. Put numeric dispatch, target resolution and conversion to
+SDK results in `uipath.eval.evaluators`. Preserve the legacy wire type.
+Use the SDK factory in the integration test so a missing discriminator fails.
+
+| Entry point | Inputs | Result |
+| --- | --- | --- |
+| `csv_match.csv_record_scores` | Resolved CSV text and selected columns | One boolean per aligned record |
+| `precision.context_precision` | One sequence of numeric chunk scores per retrieval | Percentage, equal weight per call |
+| `faithfulness.faithfulness` | One grounded flag per evaluated claim | Percentage |
+| `patterns.contains` | Selected text or list and expected value | Boolean |
+| `patterns.regex_match` | Selected text and pattern | Boolean |
+
+Install `uipath-eval-core[patterns]` for regular expressions. The SDK
+selects this extra. Match time is limited to two seconds. Python and .NET
+have different regex dialects. Validate saved expressions before cutover.

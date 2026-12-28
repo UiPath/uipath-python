@@ -21,6 +21,7 @@ from . import (
     LegacyFaithfulnessEvaluator,
     LegacyJsonSimilarityEvaluator,
     LegacyLlmAsAJudgeEvaluator,
+    LegacyPatternEvaluator,
     LegacyTrajectoryEvaluator,
     LLMJudgeOutputEvaluator,
     LLMJudgeStrictJSONSimilarityOutputEvaluator,
@@ -71,6 +72,8 @@ def legacy_evaluator_discriminator(data: Any) -> str:
                 return "LegacyTrajectoryEvaluator"
             case LegacyEvaluatorCategory.Deterministic:
                 match evaluator_type:
+                    case LegacyEvaluatorType.Contains | LegacyEvaluatorType.Regex:
+                        return "LegacyPatternEvaluator"
                     case LegacyEvaluatorType.Equals:
                         return "LegacyEqualsEvaluator"
                     case LegacyEvaluatorType.JsonSimilarity:
@@ -104,6 +107,10 @@ LegacyEvaluator = Annotated[
             Tag("LegacyTrajectoryEvaluator"),
         ],
         Annotated[
+            LegacyPatternEvaluator,
+            Tag("LegacyPatternEvaluator"),
+        ],
+        Annotated[
             LegacyExactMatchEvaluator,
             Tag("LegacyEqualsEvaluator"),
         ],
@@ -135,11 +142,17 @@ def coded_evaluator_discriminator(data: Any) -> str:
                 return "ExactMatchEvaluator"
             case EvaluatorType.JSON_SIMILARITY:
                 return "JsonSimilarityEvaluator"
-            case EvaluatorType.LLM_JUDGE_OUTPUT_SEMANTIC_SIMILARITY:
+            case (
+                EvaluatorType.LLM_JUDGE_OUTPUT
+                | EvaluatorType.LLM_JUDGE_OUTPUT_SEMANTIC_SIMILARITY
+            ):
                 return "LLMJudgeOutputEvaluator"
             case EvaluatorType.LLM_JUDGE_OUTPUT_STRICT_JSON_SIMILARITY:
                 return "LLMJudgeStrictJSONSimilarityOutputEvaluator"
-            case EvaluatorType.LLM_JUDGE_TRAJECTORY_SIMILARITY:
+            case (
+                EvaluatorType.LLM_JUDGE_TRAJECTORY
+                | EvaluatorType.LLM_JUDGE_TRAJECTORY_SIMILARITY
+            ):
                 return "LLMJudgeTrajectoryEvaluator"
             case EvaluatorType.LLM_JUDGE_TRAJECTORY_SIMULATION:
                 return "LLMJudgeTrajectorySimulationEvaluator"

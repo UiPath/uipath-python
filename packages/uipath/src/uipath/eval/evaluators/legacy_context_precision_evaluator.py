@@ -299,45 +299,35 @@ class LegacyContextPrecisionEvaluator(
         self, evaluation_prompt: str
     ) -> dict[str, Any]:
         """Get structured LLM response using function calling."""
-        from uipath.platform.chat.llm_gateway import (
-            RequiredToolChoice,
-            ToolDefinition,
-            ToolFunctionDefinition,
-            ToolParametersDefinition,
-        )
+        from uipath.platform.chat.llm_gateway import RequiredToolChoice
 
         model = self.model
 
-        # Create tool definition for context precision evaluation
-        # Note: We pass the array schema as a raw dict because ToolPropertyDefinition
-        # doesn't support the 'items' field needed for array types
-        tool = ToolDefinition(
-            type="function",
-            function=ToolFunctionDefinition(
-                name="submit_context_precision_evaluation",
-                description="Submit relevancy scores for context chunks",
-                parameters=ToolParametersDefinition(
-                    type="object",
-                    properties={
-                        "relevancies": {  # type: ignore[dict-item]
-                            "type": "array",
-                            "description": "List of relevancy scores for each context chunk",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "relevancy_score": {
-                                        "type": "number",
-                                        "description": "Relevancy score for the chunk (0-100).",
-                                    }
-                                },
-                                "required": ["relevancy_score"],
+        # A dict keeps "items"; ToolDefinition drops it and Gemini rejects the request.
+        tool = {
+            "name": "submit_context_precision_evaluation",
+            "description": "Submit relevancy scores for context chunks",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "relevancies": {
+                        "type": "array",
+                        "description": "List of relevancy scores for each context chunk",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "relevancy_score": {
+                                    "type": "number",
+                                    "description": "Relevancy score for the chunk (0-100).",
+                                }
                             },
-                        }
-                    },
-                    required=["relevancies"],
-                ),
-            ),
-        )
+                            "required": ["relevancy_score"],
+                        },
+                    }
+                },
+                "required": ["relevancies"],
+            },
+        }
 
         tool_choice = RequiredToolChoice()
 
