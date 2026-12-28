@@ -4,7 +4,6 @@ import functools
 import json
 import logging
 import os
-import re
 import uuid
 from enum import IntEnum
 from typing import Any
@@ -15,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from rich.console import Console
 
+from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
@@ -76,50 +76,6 @@ class StudioWebAgentSnapshot(BaseModel):
 
 _MAX_FAILURE_MESSAGE_LENGTH = 4000
 
-# A link can hold a password before its host, and a signature or token after its path.
-_LINK_PASSWORD = re.compile(r"""(://)[^\s/?#"]*@""")
-# An apostrophe ends the link only where the quoted text ends, as in 'https://…', or 'https://…').
-_LINK_CHAR = r"""[^\s"'%s]|'(?![\])},:;.]*(?:[\s"]|$))"""
-_LINK_QUERY = re.compile(rf"(://(?:{_LINK_CHAR % '?#'})+)[?#](?:{_LINK_CHAR % ''})*")
-
-
-# HTTP libraries also print a link without its host, as in "url: /a.pdf?sig=…".
-_QUERY = re.compile(rf"\?(?=[\w$%.~\[\]-]{{1,64}}=)(?:{_LINK_CHAR % ''})*")
-
-_REDACTED = "[redacted]"
-# Shorter words after "Bearer" are prose, as in "bearer token is missing".
-_BEARER = re.compile(r"\b(Bearer\s+)[\w\-.~+/]{20,}=*", re.IGNORECASE)
-# A quoted value without its closing quote, or a whole list. In JSON inside a string the quotes have backslashes, and those of a quote
-# within the value have more.
-_VALUE = r"""(?P<quote>b?(?P<escaped>\\{1,16}["']))(?:(?!(?<!\\)(?P=escaped))[^\r\n])*
-    |(?P<double>b?")(?:[^"\\\r\n]|\\.)*|(?P<single>b?')(?:[^'\\\r\n]|\\.)*
-    |[\[(](?:(?P<item>\\{1,16}["'])(?:(?!(?<!\\)(?P=item))[^\r\n])*(?P=item)|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\])\r\n])*[\])]?[^\s"'&;,}\\]*"""
-# Schemes differ in how many words and parameters they have, so the whole value goes: to its closing quote, or to
-# the end of the line.
-_AUTHORIZATION = re.compile(
-    rf"""(Authorization(?:\\*["']\s*,|\\*["']?\s*[:=])\s*)
-    (?:{_VALUE}|[^\r\n]+)""",
-    re.IGNORECASE | re.VERBOSE,
-)
-_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+")
-# In a connection string the value can have spaces and ends at the semicolon. A parser's "token: expected" is kept.
-_ASSIGNMENT = re.compile(
-    rf"""((?!token\s*:\s*(?:expected|unexpected|invalid|missing|found|end|eof)\b)
-    (?:password|passwd|pwd|secret|token|signature
-    |(?:api|access|account|private|secret|subscription)[_-]?key)
-    \\*["']?\s*[:=]\s*)
-    (?:[^;"'\r\n]{{1,128}}(?=;)
-    |{_VALUE}
-    |(?:[^\s"'&;,}}\\]|\\(?!["'])|[&,}}](?![,;}}"']|\s|$|[\w-]+=))+)""",
-    re.IGNORECASE | re.VERBOSE,
-)
-
-
-def _redact_value(match: re.Match[str]) -> str:
-    # The closing quote isn't part of the match.
-    quote = match["quote"] or match["double"] or match["single"] or ""
-    return f"{match[1]}{quote}{_REDACTED}"
-
 
 def _clean_failure_text(text: str) -> str:
     """Return an error's text without its traceback, secrets and half emojis."""
@@ -127,13 +83,7 @@ def _clean_failure_text(text: str) -> str:
     text = text.split("\n\nTraceback (most recent call last):")[0]
     # Longer than what is sent, so that a secret at the cut is still recognized.
     text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
-    text = _LINK_PASSWORD.sub(r"\1", text)
-    text = _LINK_QUERY.sub(r"\1", text)
-    text = _QUERY.sub("", text)
-    text = _BEARER.sub(rf"\1{_REDACTED}", text)
-    for pattern in (_AUTHORIZATION, _ASSIGNMENT):
-        text = pattern.sub(_redact_value, text)
-    text = _JWT.sub(_REDACTED, text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    text = remove_secrets(text)[:_MAX_FAILURE_MESSAGE_LENGTH]
     # Half an emoji can't be sent as JSON.
     return text.encode("utf-8", "replace").decode()
 
