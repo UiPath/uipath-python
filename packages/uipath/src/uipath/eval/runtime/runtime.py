@@ -1191,10 +1191,18 @@ class UiPathEvalRuntime:
                     output_data = execution_output.result.output
 
             workload_execution = WorkloadExecution(
-                agent_input=eval_item.inputs,
+                # The input the agent got, so a judge doesn't grade another question.
+                agent_input=apply_input_overrides(
+                    eval_item.inputs,
+                    self.context.input_overrides or {},
+                    eval_id=eval_item.id,
+                ),
                 workload_output=output_data,
                 workload_trace=execution_output.spans,
                 expected_agent_behavior=eval_item.expected_agent_behavior,
+                simulation_instructions=eval_item.mocking_strategy.prompt
+                if isinstance(eval_item.mocking_strategy, LLMMockingStrategy)
+                else "",
             )
 
             # Pass positionally so custom evaluators that still declare the old
