@@ -6,12 +6,12 @@ from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from pydantic import Field
+from uipath_evals.scoring.output_path import resolve_output_path
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
-from .._helpers.output_path import resolve_output_path
 from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import NumericEvaluationResult
 from ..models.models import EvaluationResult, WorkloadExecution

@@ -4,6 +4,8 @@ import logging
 from typing import Any, Optional
 
 from pydantic import Field, field_validator
+from uipath_evals.scoring.number_text import with_plain_numbers
+from uipath_evals.scoring.output_path import resolve_output_path
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
@@ -11,7 +13,6 @@ from uipath.platform.chat.llm_gateway import RequiredToolChoice
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.helpers import is_empty_value
-from .._helpers.output_path import resolve_output_path
 from ..models import NumericEvaluationResult
 from ..models.models import (
     EvaluationResult,
@@ -20,7 +21,6 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
-from ._number_text import with_plain_numbers
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
