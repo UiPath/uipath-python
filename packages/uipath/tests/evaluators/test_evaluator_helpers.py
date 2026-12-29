@@ -7,6 +7,7 @@ including functions for tool call extraction (`extract_tool_calls`, `extract_too
 These tests ensure consistent behavior and proper justification structures for each helper.
 """
 
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -295,6 +296,36 @@ class TestToolCallsArgsScore:
 
         assert score == 1.0
         assert "Score: 1.0" in justification["explained_tool_calls_args"]["tool1_0"]
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("order", list(permutations(range(3))))
+    def test_subset_score_does_not_depend_on_the_order_of_the_expected_calls(
+        self, order: tuple[int, ...], strict: bool
+    ) -> None:
+        """A loose expectation leaves a call for the stricter one that needs it."""
+        actual = [
+            ToolCall(name="tool", args=args)
+            for args in ({"x": 1, "y": 2, "z": 3}, {"x": 1, "y": 2}, {"x": 1})
+        ]
+        score, justification = tool_calls_args_score(
+            actual, [actual[i] for i in order], strict=strict, subset=True
+        )
+
+        assert score == 1.0
+        assert len(justification["explained_tool_calls_args"]) == 3
+
+    @pytest.mark.parametrize(
+        "expected_count, score", [(1100, 1.0), (1200, 1100 / 1200)]
+    )
+    def test_many_identical_calls_are_matched(
+        self, expected_count: int, score: float
+    ) -> None:
+        """The match does not recurse once per call."""
+        call = ToolCall(name="tool", args={"x": 1})
+
+        assert tool_calls_args_score([call] * 1100, [call] * expected_count)[
+            0
+        ] == pytest.approx(score)
 
     def test_mismatch_exact_mode(self) -> None:
         """Test mismatch in exact mode."""
@@ -1236,6 +1267,15 @@ class TestSanitizedNameMatch:
         expected = ToolCall(name="totally different", id="webSearch1", args={})
         assert _calls_match(actual, expected) is True
 
+    def test_calls_match_by_name_when_the_call_has_no_id(self) -> None:
+        call = ToolCall(name="GetPrice", args={})
+        output = ToolOutput(name="GetPrice", output="x")
+        for name, matches in (("GetPrice", True), ("GetStock", False)):
+            expected_call = ToolCall(name=name, id="id1", args={})
+            assert _calls_match(call, expected_call) is matches
+            expected_output = ToolOutput(name=name, id="id1", output="x")
+            assert _calls_match(output, expected_output) is matches
+
     def test_calls_match_output_display_vs_sanitised(self) -> None:
         actual = ToolOutput(name="Web_Search", output="x")
         expected = ToolOutput(name="Web Search", output="x")
@@ -1326,3 +1366,76 @@ class TestTraceToStrAgentOutput:
 
         assert "Agent Output:" in history
         assert repr(sentinel) in history
+
+    @staticmethod
+    def _low_code_spans(name: str, second: int) -> list[Any]:
+        """Return the two spans that a low-code agent writes for one tool call."""
+        from opentelemetry.sdk.trace import ReadableSpan
+
+        start = (1_756_233_000 + second) * 1_000_000_000
+        end = start + 5_000_000_000
+        return [
+            ReadableSpan(
+                name=f"Tool call - {name}",
+                start_time=start,
+                end_time=end,
+                attributes={
+                    "tool.name": name,
+                    "uipath.custom_instrumentation": True,
+                    "input": '{"item": "apple"}',
+                    "output": '{"price": 3}',
+                },
+            ),
+            ReadableSpan(
+                name=name,
+                start_time=start + 1,
+                end_time=end + 1,
+                attributes={
+                    "tool.name": name,
+                    "openinference.span.kind": "TOOL",
+                    "input.value": '{"item": "apple"}',
+                    "output.value": '{"content": "3"}',
+                },
+            ),
+        ]
+
+    def test_a_call_with_two_spans_is_rendered_once(self) -> None:
+        spans = [
+            *self._low_code_spans("GetPrice", 10),
+            *self._low_code_spans("GetPrice", 30),
+        ]
+
+        history = trace_to_str(spans)
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 2
+        assert history.count('{"content": "3"}') == 2
+
+    def test_a_call_with_only_a_uipath_span_keeps_its_arguments(self) -> None:
+        uipath_span, _ = self._low_code_spans("GetPrice", 10)
+        _, later_call = self._low_code_spans("GetPrice", 30)
+
+        history = trace_to_str([uipath_span, later_call])
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 2
+        assert '{"price": 3}' in history
+
+    def test_parallel_calls_are_paired_one_to_one(self) -> None:
+        """A framework span accounts for one call, even when both calls overlap."""
+        apple, _ = self._low_code_spans("GetPrice", 10)
+        pear, pear_framework = self._low_code_spans("GetPrice", 11)
+        pear._attributes = {**pear.attributes, "input": '{"item": "pear"}'}
+        # The framework reports a tool's only text argument without its name.
+        pear_framework._attributes = {
+            **pear_framework.attributes,
+            "input.value": "pear",
+        }
+
+        history = trace_to_str([apple, pear, pear_framework])
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 1
+        assert history.count('Arguments: {"item": "pear"}') == 1
+        assert history.count('{"price": 3}') == 1
+        assert history.count('{"content": "3"}') == 1

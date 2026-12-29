@@ -28,7 +28,9 @@ class ConsoleProgressReporter:
         self.console = Console()
         self.evaluators: dict[str, GenericBaseEvaluator[Any, Any, Any]] = {}
         self.display_started = False
-        self.eval_results_by_name: dict[str, list[Any]] = {}
+        self.eval_results: dict[str, tuple[str, list[Any]]] = {}
+        self.updated_evaluations: set[str] = set()
+        self.failed_evaluations: set[str] = set()
 
     def _convert_score_to_numeric(self, eval_result) -> float:
         """Convert evaluation result score to numeric value."""
@@ -139,9 +141,15 @@ class ConsoleProgressReporter:
 
     async def handle_update_eval_run(self, payload: EvalRunUpdatedEvent) -> None:
         """Handle evaluation run updates."""
+        self.updated_evaluations.add(payload.execution_id)
+        if not payload.success:
+            self.failed_evaluations.add(payload.execution_id)
         try:
             if payload.success:
-                self.eval_results_by_name[payload.eval_item.name] = payload.eval_results
+                self.eval_results[payload.execution_id] = (
+                    payload.eval_item.name,
+                    payload.eval_results,
+                )
                 self._display_successful_evaluation(
                     payload.eval_item.name, payload.eval_results
                 )
@@ -178,8 +186,8 @@ class ConsoleProgressReporter:
         if hasattr(self, "final_results") and self.final_results:
             from rich.table import Table
 
-            # Group evaluators by ID to organize display
-            evaluator_ids = list(self.final_results.keys())
+            # Averages are by evaluator name, the results of each evaluation by id
+            evaluator_names = list(self.final_results.keys())
 
             # Print title
             self.console.print("[bold]Evaluation Results[/bold]")
@@ -190,26 +198,25 @@ class ConsoleProgressReporter:
             summary_table.add_column("Evaluation", style="cyan")
 
             # Add column for each evaluator
-            for evaluator_id in evaluator_ids:
-                evaluator_name = self._get_evaluator_name(evaluator_id)
+            for evaluator_name in evaluator_names:
                 summary_table.add_column(evaluator_name, justify="right")
 
             # Add row for each evaluation
-            for eval_name, eval_results in self.eval_results_by_name.items():
+            for eval_name, eval_results in self.eval_results.values():
                 row_values = [eval_name]
 
                 # Get score for each evaluator
-                for evaluator_id in evaluator_ids:
-                    score_found = False
-                    for eval_result in eval_results:
-                        if eval_result.evaluator_id == evaluator_id:
-                            score_value = self._convert_score_to_numeric(eval_result)
-                            row_values.append(f"{score_value:.1f}")
-                            score_found = True
-                            break
-
-                    if not score_found:
-                        row_values.append("-")
+                for evaluator_name in evaluator_names:
+                    # The average merges the scores of evaluators that share a name
+                    scores = [
+                        self._convert_score_to_numeric(eval_result)
+                        for eval_result in eval_results
+                        if self._get_evaluator_name(eval_result.evaluator_id)
+                        == evaluator_name
+                    ]
+                    row_values.append(
+                        f"{sum(scores) / len(scores):.1f}" if scores else "-"
+                    )
 
                 summary_table.add_row(*row_values)
 
@@ -218,17 +225,24 @@ class ConsoleProgressReporter:
 
             # Add average row
             avg_row_values = ["[bold]Average[/bold]"]
-            for evaluator_id in evaluator_ids:
-                avg_score = self.final_results[evaluator_id]
+            for evaluator_name in evaluator_names:
+                avg_score = self.final_results[evaluator_name]
                 avg_row_values.append(f"[bold]{avg_score:.1f}[/bold]")
 
             summary_table.add_row(*avg_row_values)
 
             self.console.print(summary_table)
             self.console.print()
-        else:
+        elif not self.failed_evaluations:
             self.console.print(
                 "→ [bold green]All evaluations completed successfully![/bold green]"
+            )
+            self.console.print()
+
+        if self.failed_evaluations:
+            self.console.print(
+                f"→ [bold red]{len(self.failed_evaluations)} of "
+                f"{len(self.updated_evaluations)} evaluations failed to run[/bold red]"
             )
             self.console.print()
 

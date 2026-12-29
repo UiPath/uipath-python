@@ -30,7 +30,10 @@ from ._mocker import (
     UiPathNoMockFoundError,
     format_exception_message,
 )
-from ._simulation_model import simulation_completion_kwargs
+from ._simulation_model import (
+    SIMULATION_TIMEOUT_SECONDS,
+    simulation_completion_kwargs,
+)
 from ._structured_output import generate_structured_output
 from ._types import (
     ExampleCall,
@@ -162,6 +165,7 @@ class LLMMocker(Mocker):
                 requesting_feature="agents-evaluations",
                 agenthub_config="agentsevals",
                 action_id=eval_set_run_id_context.get(),
+                timeout=SIMULATION_TIMEOUT_SECONDS,
             )
             return_type: Any = func.__annotations__.get("return", None)
             if return_type is None:
@@ -291,7 +295,9 @@ class LLMMocker(Mocker):
             output_value = attributes.get("output.value")
             telemetry_filter = attributes.get("telemetry.filter")
 
-            if not input_value or not output_value or telemetry_filter == "drop":
+            if not input_value or output_value in (None, ""):
+                continue
+            if telemetry_filter == "drop":
                 continue
             if _is_conversation_span(span.name, attributes):
                 continue

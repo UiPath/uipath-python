@@ -2,52 +2,18 @@
 
 from typing import TYPE_CHECKING, Any, Callable
 
+from uipath_evals.scoring.lines import split_into_lines, wrap_line_in_structure
+
 if TYPE_CHECKING:
     from ..models import EvaluationResult, WorkloadExecution
 
-
-def split_into_lines(
-    text: Any, delimiter: str, target_output_key: str | None = None
-) -> list[str]:
-    """Split text into lines using the configured delimiter.
-
-    Args:
-        text: The text to split (can be str or dict)
-        delimiter: The delimiter to split on
-        target_output_key: Optional key to extract from dict before splitting
-
-    Returns:
-        List of lines (empty lines filtered out)
-    """
-    # Handle dict case (when target_output_key is provided and != "*")
-    if target_output_key and target_output_key != "*":
-        if isinstance(text, dict) and target_output_key in text:
-            text = text[target_output_key]
-
-    # Convert to string if needed
-    if not isinstance(text, str):
-        text = str(text)
-
-    # Split by delimiter and filter empty lines
-    lines = text.split(delimiter)
-    return [line for line in lines if line.strip()]
-
-
-def wrap_line_in_structure(
-    line: str, target_output_key: str | None = None
-) -> str | dict[str, str]:
-    """Wrap a line in the appropriate structure based on target_output_key.
-
-    Args:
-        line: The line to wrap
-        target_output_key: The target output key (use "*" or None for no wrapping)
-
-    Returns:
-        Either the line directly (if "*") or wrapped in a dict
-    """
-    if not target_output_key or target_output_key == "*":
-        return line
-    return {target_output_key: line}
+__all__ = [
+    "aggregate_line_scores",
+    "build_line_by_line_result",
+    "evaluate_lines",
+    "split_into_lines",
+    "wrap_line_in_structure",
+]
 
 
 def aggregate_line_scores(line_results: list[tuple[int, Any]]) -> float:
@@ -76,12 +42,12 @@ def aggregate_line_scores(line_results: list[tuple[int, Any]]) -> float:
 
 
 async def evaluate_lines(
-    actual_lines: list[str],
-    expected_lines: list[str],
+    actual_lines: list[Any],
+    expected_lines: list[Any],
     target_output_key: str,
     workload_execution: "WorkloadExecution",
     evaluate_fn: Callable[[Any, Any], Any],
-    create_line_criteria_fn: Callable[[str], Any],
+    create_line_criteria_fn: Callable[[Any], Any],
 ) -> tuple[list[Any], list[tuple[int, "EvaluationResult"]]]:
     """Evaluate each line and return details and results.
 
@@ -136,8 +102,8 @@ async def evaluate_lines(
         line_details.append(
             LineEvaluationDetail(
                 line_number=i + 1,
-                actual=actual_line,
-                expected=expected_line,
+                actual=str(actual_line),
+                expected=str(expected_line),
                 score=score_value,
                 details=line_result.details
                 if hasattr(line_result, "details")
