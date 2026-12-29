@@ -28,7 +28,9 @@ class ConsoleProgressReporter:
         self.console = Console()
         self.evaluators: dict[str, GenericBaseEvaluator[Any, Any, Any]] = {}
         self.display_started = False
-        self.eval_results_by_name: dict[str, list[Any]] = {}
+        self.eval_results: dict[str, tuple[str, list[Any]]] = {}
+        self.updated_evaluations: set[str] = set()
+        self.failed_evaluations: set[str] = set()
 
     def _convert_score_to_numeric(self, eval_result) -> float:
         """Convert evaluation result score to numeric value."""
@@ -139,9 +141,15 @@ class ConsoleProgressReporter:
 
     async def handle_update_eval_run(self, payload: EvalRunUpdatedEvent) -> None:
         """Handle evaluation run updates."""
+        self.updated_evaluations.add(payload.execution_id)
+        if not payload.success:
+            self.failed_evaluations.add(payload.execution_id)
         try:
             if payload.success:
-                self.eval_results_by_name[payload.eval_item.name] = payload.eval_results
+                self.eval_results[payload.execution_id] = (
+                    payload.eval_item.name,
+                    payload.eval_results,
+                )
                 self._display_successful_evaluation(
                     payload.eval_item.name, payload.eval_results
                 )
@@ -194,7 +202,7 @@ class ConsoleProgressReporter:
                 summary_table.add_column(evaluator_name, justify="right")
 
             # Add row for each evaluation
-            for eval_name, eval_results in self.eval_results_by_name.items():
+            for eval_name, eval_results in self.eval_results.values():
                 row_values = [eval_name]
 
                 # Get score for each evaluator
@@ -225,9 +233,16 @@ class ConsoleProgressReporter:
 
             self.console.print(summary_table)
             self.console.print()
-        else:
+        elif not self.failed_evaluations:
             self.console.print(
                 "→ [bold green]All evaluations completed successfully![/bold green]"
+            )
+            self.console.print()
+
+        if self.failed_evaluations:
+            self.console.print(
+                f"→ [bold red]{len(self.failed_evaluations)} of "
+                f"{len(self.updated_evaluations)} evaluations failed to run[/bold red]"
             )
             self.console.print()
 
