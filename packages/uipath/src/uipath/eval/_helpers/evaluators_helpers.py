@@ -535,6 +535,53 @@ def tool_calls_count_score(
     return score / len(expected_tool_calls_count), justifications
 
 
+def _arguments_match(actual: ToolCall, expected: ToolCall, subset: bool) -> bool:
+    """Whether the call has the expected arguments, and no others unless subset."""
+    if not subset:
+        return actual.args == expected.args
+    return all(
+        key in actual.args and actual.args[key] == value
+        for key, value in expected.args.items()
+    )
+
+
+def _assign_calls(
+    actual_tool_calls: list[ToolCall],
+    expected_tool_calls: list[ToolCall],
+    subset: bool,
+) -> dict[int, int]:
+    """Give as many expected calls as possible an actual call of their own.
+
+    With subset, one actual call can match several expected calls, so taking the
+    first match would make the score depend on the order of the expected calls.
+    """
+    candidates = [
+        [
+            index
+            for index, call in enumerate(actual_tool_calls)
+            if _calls_match(call, expected) and _arguments_match(call, expected, subset)
+        ]
+        for expected in expected_tool_calls
+    ]
+    expected_by_actual: dict[int, int] = {}
+
+    def assign(expected_index: int, asked: set[int]) -> bool:
+        for index in candidates[expected_index]:
+            if index in asked:
+                continue
+            asked.add(index)
+            holder = expected_by_actual.get(index)
+            if holder is None or assign(holder, asked):
+                expected_by_actual[index] = expected_index
+                return True
+        return False
+
+    for expected_index in range(len(expected_tool_calls)):
+        assign(expected_index, set())
+
+    return {expected: actual for actual, expected in expected_by_actual.items()}
+
+
 def tool_calls_args_score(
     actual_tool_calls: list[ToolCall],
     expected_tool_calls: list[ToolCall],
@@ -581,22 +628,22 @@ def tool_calls_args_score(
         justification_key: {},
     }
     tool_counters: dict[str, int] = {}
+    assigned = _assign_calls(actual_tool_calls, expected_tool_calls, subset)
 
-    for expected_tool_call in expected_tool_calls:
+    for expected_idx, expected_tool_call in enumerate(expected_tool_calls):
         for idx, call in enumerate(actual_tool_calls):
             if _calls_match(call, expected_tool_call) and idx not in visited:
+                args_match = assigned.get(expected_idx) == idx
+                if not args_match and _arguments_match(
+                    call, expected_tool_call, subset
+                ):
+                    # It matches, but another expected call needs it.
+                    continue
+
                 # Get or initialize counter for this tool name
                 tool_counters[call.name] = tool_counters.get(call.name, 0)
                 tool_key = f"{call.name}_{tool_counters[call.name]}"
                 tool_counters[call.name] += 1
-
-                if subset:
-                    args_match = all(
-                        key in call.args and call.args[key] == value
-                        for key, value in expected_tool_call.args.items()
-                    )
-                else:
-                    args_match = call.args == expected_tool_call.args
 
                 justifications[justification_key][tool_key] = (
                     f"Actual: {call.args}, Expected: {expected_tool_call.args}, Score: {float(args_match)}"

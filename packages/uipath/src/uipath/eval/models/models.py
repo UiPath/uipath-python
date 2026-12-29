@@ -207,6 +207,8 @@ class EvaluationResultDto(BaseModel):
     score: float
     details: str | dict[str, Any] | None = None
     evaluation_time: float | None = None
+    # The class a classification evaluator should have found, on a failed result.
+    missed_class: str | None = Field(default=None, exclude=True)
 
     @model_serializer(mode="wrap")
     def serialize_model(

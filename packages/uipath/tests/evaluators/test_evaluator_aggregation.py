@@ -839,6 +839,14 @@ class TestMulticlassClassificationReduceScores:
             ).model_dump(),
         )
 
+    @pytest.mark.parametrize("averaging", ["micro", "macro"])
+    def test_a_failed_row_lowers_recall(self, averaging: str) -> None:
+        """A row without a usable prediction is a miss for its expected class."""
+        evaluator = self._make_multiclass_evaluator(["cat"], "recall", averaging)
+        failed = EvaluationResultDto(score=0, details="it failed", missed_class="Cat")
+
+        assert evaluator.reduce_scores([self._dp("cat", "cat"), failed]) == 0.5
+
     def test_multiclass_macro_precision_perfect(self) -> None:
         """All correct predictions → macro precision = 1.0."""
         classes = ["cat", "dog", "bird"]

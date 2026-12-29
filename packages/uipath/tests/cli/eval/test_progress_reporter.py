@@ -9,6 +9,8 @@ This module tests the progress reporting functionality including:
 """
 
 import json
+import math
+from datetime import date
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -1760,7 +1762,7 @@ class TestRowOfAJobThatSeemedToNeverStart:
 
         async def respond(method: str, url: Any, **kwargs: Any) -> Mock:
             if method == "PUT":
-                updates.append(kwargs["json"])
+                updates.append(json.loads(json.dumps(kwargs["json"], allow_nan=False)))
             if method == "POST" and not create_works:
                 raise RuntimeError("The request failed")
             snapshot = {"id": "eval-1", "neverStarted": True}
@@ -1798,7 +1800,7 @@ class TestRowOfAJobThatSeemedToNeverStart:
                     eval_item=item,
                     eval_results=[],
                     success=True,
-                    agent_output={"b": 2},
+                    agent_output={"nan": math.nan, "date": date(2026, 1, 2)},
                     agent_execution_time=1.0,
                     spans=[],
                     logs=[],
@@ -1806,3 +1808,4 @@ class TestRowOfAJobThatSeemedToNeverStart:
             )
 
         assert [update["evalRunId"] for update in updates] == [reported_id]
+        assert '{"nan": null, "date": "2026-01-02"}' in json.dumps(updates[0])
