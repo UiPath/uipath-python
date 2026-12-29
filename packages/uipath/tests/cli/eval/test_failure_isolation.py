@@ -34,6 +34,7 @@ from uipath.runtime import (
     UiPathRuntimeStorageProtocol,
     UiPathStreamOptions,
 )
+from uipath.runtime.errors import UiPathErrorContract
 from uipath.runtime.schema import UiPathRuntimeSchema
 
 _agent_inputs: list[dict[str, Any] | None] = []
@@ -50,6 +51,11 @@ class _EchoRuntime:
         _agent_inputs.append(input)
         if (input or {}).get("crash"):
             raise RuntimeError("the agent crashed")
+        if (input or {}).get("fault"):
+            return UiPathRuntimeResult(
+                status=UiPathRuntimeStatus.FAULTED,
+                error=UiPathErrorContract(code="X", title="Failed", detail="no"),
+            )
         return UiPathRuntimeResult(output=input, status=UiPathRuntimeStatus.SUCCESSFUL)
 
     async def stream(
@@ -193,6 +199,40 @@ async def test_a_crashed_agent_fails_only_its_row(verbose: bool) -> None:
     assert [r.evaluator_id for r in crashed] == ["exact"]
     assert averages == {"exact": 0.5, "contains": 1.0}
     assert [run.success for run in runs] == [False, True]
+
+
+@pytest.mark.parametrize("failure", ["crash", "fault"])
+async def test_a_negated_evaluator_does_not_pass_a_failed_agent(failure: str) -> None:
+    negated = ContainsEvaluator.model_validate(
+        {"id": "contains", "evaluatorConfig": {"name": "contains", "negated": True}}
+    )
+
+    _, runs, averages = await _run(
+        {
+            "inputs": {failure: True},
+            "evaluationCriterias": {"contains": {"searchText": "secret"}},
+        },
+        evaluators=[negated],
+    )
+
+    assert averages == {"contains": 0.0}
+    assert not runs[0].success
+
+
+async def test_rows_that_share_an_id_count_one_by_one() -> None:
+    _, _, averages = await _run(
+        *(
+            {
+                "id": row_id,
+                "name": name,
+                "inputs": {"a": value},
+                "evaluationCriterias": {"exact": {"expectedOutput": {"a": 1}}},
+            }
+            for row_id, name, value in (("x", "a", 1), ("x", "b", 0), ("y", "c", 0))
+        )
+    )
+
+    assert averages == {"exact": pytest.approx(1 / 3)}
 
 
 async def test_rows_that_share_a_name_count_one_by_one() -> None:

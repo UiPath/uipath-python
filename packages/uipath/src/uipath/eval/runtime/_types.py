@@ -66,8 +66,8 @@ class UiPathEvalRunResult(BaseModel):
 
     @property
     def datapoint_key(self) -> str:
-        """What tells the evaluations of a set apart. Two can share a name."""
-        return self.evaluation_id or self.evaluation_name
+        """What tells the evaluations of a set apart. Two can share a name, or an id."""
+        return f"{self.evaluation_id}:{self.evaluation_name}"
 
     @property
     def score(self) -> float:

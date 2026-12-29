@@ -1181,8 +1181,13 @@ class UiPathEvalRuntime:
         """Score one evaluation with one evaluator.
 
         An error, such as criteria the evaluator can't read, becomes the result of
-        this evaluator, so the others keep their scores.
+        this evaluator, so the others keep their scores. An agent that reports a
+        fault scores 0, like one that raises: a negated evaluator would pass it.
         """
+        if execution_output.result.status == UiPathRuntimeStatus.FAULTED:
+            return ErrorEvaluationResult(
+                details="The agent failed, so there is no output to score."
+            )
         start_time = time()
         try:
             evaluation_criteria = eval_item.evaluation_criterias[evaluator.id]

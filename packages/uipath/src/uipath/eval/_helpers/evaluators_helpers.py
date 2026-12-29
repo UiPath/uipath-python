@@ -1,6 +1,7 @@
 import ast
 import json
 import re
+from collections import deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -563,23 +564,34 @@ def _assign_calls(
         ]
         for expected in expected_tool_calls
     ]
+    actual_by_expected: dict[int, int] = {}
     expected_by_actual: dict[int, int] = {}
 
-    def assign(expected_index: int, asked: set[int]) -> bool:
-        for index in candidates[expected_index]:
-            if index in asked:
-                continue
-            asked.add(index)
-            holder = expected_by_actual.get(index)
-            if holder is None or assign(holder, asked):
-                expected_by_actual[index] = expected_index
-                return True
-        return False
+    for start in range(len(expected_tool_calls)):
+        if len(expected_by_actual) == len(actual_tool_calls):
+            break
+        # Look for a free call, asking the holders of taken calls to move to another.
+        asked_by: dict[int, int] = {}
+        free: int | None = None
+        queue = deque([start])
+        while queue and free is None:
+            asker = queue.popleft()
+            for index in candidates[asker]:
+                if index in asked_by:
+                    continue
+                asked_by[index] = asker
+                if index not in expected_by_actual:
+                    free = index
+                    break
+                queue.append(expected_by_actual[index])
+        while free is not None:
+            asker = asked_by[free]
+            left = actual_by_expected.get(asker)
+            expected_by_actual[free] = asker
+            actual_by_expected[asker] = free
+            free = left
 
-    for expected_index in range(len(expected_tool_calls)):
-        assign(expected_index, set())
-
-    return {expected: actual for actual, expected in expected_by_actual.items()}
+    return actual_by_expected
 
 
 def tool_calls_args_score(

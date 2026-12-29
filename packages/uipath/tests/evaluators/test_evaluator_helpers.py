@@ -314,6 +314,19 @@ class TestToolCallsArgsScore:
         assert score == 1.0
         assert len(justification["explained_tool_calls_args"]) == 3
 
+    @pytest.mark.parametrize(
+        "expected_count, score", [(1100, 1.0), (1200, 1100 / 1200)]
+    )
+    def test_many_identical_calls_are_matched(
+        self, expected_count: int, score: float
+    ) -> None:
+        """The match does not recurse once per call."""
+        call = ToolCall(name="tool", args={"x": 1})
+
+        assert tool_calls_args_score([call] * 1100, [call] * expected_count)[
+            0
+        ] == pytest.approx(score)
+
     def test_mismatch_exact_mode(self) -> None:
         """Test mismatch in exact mode."""
         actual = [ToolCall(name="tool1", args={"arg1": "val1"})]
