@@ -671,8 +671,12 @@ class UiPathLlmChatService(BaseService):
         # Only add OpenAI-specific parameters for non-Claude and non-reasoning models
         if not is_claude_model and not is_reasoning_model:
             request_body["n"] = n
-            request_body["frequency_penalty"] = frequency_penalty
-            request_body["presence_penalty"] = presence_penalty
+            # Some customer gateways reject these two even at 0, which is what
+            # the model uses when they are left out.
+            if frequency_penalty:
+                request_body["frequency_penalty"] = frequency_penalty
+            if presence_penalty:
+                request_body["presence_penalty"] = presence_penalty
             if top_p is not None:
                 request_body["top_p"] = top_p
 
