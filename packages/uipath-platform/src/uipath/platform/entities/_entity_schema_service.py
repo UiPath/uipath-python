@@ -48,10 +48,13 @@ def _schema_base(use_v3: bool) -> str:
     return _V3_ENTITIES if use_v3 else _V1_ENTITIES
 
 
-_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9]*$")
-"""Entity and field name pattern: must start with a letter, then letters and digits only.
+_ENTITY_NAME_RE = re.compile(r"^[a-zA-Z]\w*$", re.ASCII)
+"""Entity name pattern: must start with a letter, then letters, digits and underscores."""
 
-Matches the UI's create-entity / create-field form validators so any name accepted
+_FIELD_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9]*$")
+"""Field name pattern: must start with a letter, then letters and digits only.
+
+Both match the UI's create-entity / create-field form validators so any name accepted
 here can later be displayed or edited through the Data Service UI.
 """
 
@@ -614,9 +617,9 @@ class EntitySchemaService(BaseService):
         r"""Validate an entity or field name against the UI's create-form rules.
 
         Entity names must be 1-30 characters; field names must be 3-100
-        characters. Both must match ``^[a-zA-Z][a-zA-Z0-9]*$`` — start with a
-        letter, then letters or digits only (underscores are not permitted, to
-        stay consistent with the UI's entity / field creation forms).
+        characters. Both must start with a letter, then hold letters or digits
+        only; entity names may also hold underscores, as in the UI's entity /
+        field creation forms.
 
         Field names additionally cannot collide with the system-reserved field
         names in `RESERVED_FIELD_NAMES`; the reserved-name check runs
@@ -629,13 +632,15 @@ class EntitySchemaService(BaseService):
                     f"Field name {name!r} is reserved. Reserved names: {reserved}."
                 )
             min_len, max_len = _FIELD_NAME_MIN_LENGTH, _FIELD_NAME_MAX_LENGTH
+            pattern, allowed = _FIELD_NAME_RE, "letters and digits"
         else:
             min_len, max_len = _ENTITY_NAME_MIN_LENGTH, _ENTITY_NAME_MAX_LENGTH
+            pattern, allowed = _ENTITY_NAME_RE, "letters, digits and underscores"
 
-        if not (min_len <= len(name) <= max_len) or not _NAME_RE.match(name):
+        if not (min_len <= len(name) <= max_len) or not pattern.match(name):
             raise ValueError(
                 f"Invalid {context} name {name!r}. Must start with a letter, "
-                f"contain only letters and digits, and be {min_len}-{max_len} "
+                f"contain only {allowed}, and be {min_len}-{max_len} "
                 "characters."
             )
 

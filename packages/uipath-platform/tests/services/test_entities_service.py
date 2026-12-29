@@ -2241,10 +2241,33 @@ class TestEntitiesServiceCreateEntitySqlTypeMapping:
 class TestEntitiesServiceValidation:
     """Client-side validation rejects bad entity / field definitions before any HTTP call."""
 
-    def test_create_entity_rejects_invalid_entity_name(self, service) -> None:
+    @pytest.mark.parametrize(
+        "name", ["1bad", "_bad", "bad-name", "bad name", "Société"]
+    )
+    def test_create_entity_rejects_invalid_entity_name(self, service, name) -> None:
 
         with pytest.raises(ValueError, match="Invalid entity name"):
-            service.create_entity(name="1bad", fields=[])
+            service.create_entity(name=name, fields=[])
+
+    @pytest.mark.parametrize("use_v3", [False, True])
+    def test_entity_name_takes_an_underscore_and_field_name_does_not(
+        self, use_v3
+    ) -> None:
+        from uipath.platform.entities import EntityCreateFieldOptions
+        from uipath.platform.entities._entity_schema_service import EntitySchemaService
+
+        spec = EntitySchemaService._create_entity_spec(
+            "Order_Status",
+            [EntityCreateFieldOptions(field_name="title")],
+            use_v3=use_v3,
+        )
+        assert "Order_Status" in str(spec.json)
+
+        fields = [EntityCreateFieldOptions(field_name="line_total")]
+        with pytest.raises(ValueError, match="Invalid field name"):
+            EntitySchemaService._create_entity_spec(
+                "Order_Status", fields, use_v3=use_v3
+            )
 
     def test_create_entity_rejects_invalid_field_name(self, service) -> None:
         from uipath.platform.entities import EntityCreateFieldOptions
