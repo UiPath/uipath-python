@@ -2241,7 +2241,9 @@ class TestEntitiesServiceCreateEntitySqlTypeMapping:
 class TestEntitiesServiceValidation:
     """Client-side validation rejects bad entity / field definitions before any HTTP call."""
 
-    @pytest.mark.parametrize("name", ["1bad", "_bad", "bad-name", "bad name"])
+    @pytest.mark.parametrize(
+        "name", ["1bad", "_bad", "bad-name", "bad name", "Société"]
+    )
     def test_create_entity_rejects_invalid_entity_name(self, service, name) -> None:
 
         with pytest.raises(ValueError, match="Invalid entity name"):
@@ -2261,11 +2263,10 @@ class TestEntitiesServiceValidation:
         )
         assert "Order_Status" in str(spec.json)
 
+        fields = [EntityCreateFieldOptions(field_name="line_total")]
         with pytest.raises(ValueError, match="Invalid field name"):
             EntitySchemaService._create_entity_spec(
-                "Order_Status",
-                [EntityCreateFieldOptions(field_name="line_total")],
-                use_v3=use_v3,
+                "Order_Status", fields, use_v3=use_v3
             )
 
     def test_create_entity_rejects_invalid_field_name(self, service) -> None:

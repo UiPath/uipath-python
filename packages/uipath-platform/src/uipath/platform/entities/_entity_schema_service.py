@@ -48,7 +48,7 @@ def _schema_base(use_v3: bool) -> str:
     return _V3_ENTITIES if use_v3 else _V1_ENTITIES
 
 
-_ENTITY_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
+_ENTITY_NAME_RE = re.compile(r"^[a-zA-Z]\w*$", re.ASCII)
 """Entity name pattern: must start with a letter, then letters, digits and underscores."""
 
 _FIELD_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9]*$")
