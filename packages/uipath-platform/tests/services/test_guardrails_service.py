@@ -1486,7 +1486,7 @@ class TestGuardrailFlaggedAttachmentIds:
         }
 
 
-_SERVICE_LOGGER = "uipath.platform.guardrails._guardrails_service"
+_SERVICE_LOGGER = "uipath.platform._guardrails_service._guardrails_service"
 
 
 class TestGuardrailErrorType:
