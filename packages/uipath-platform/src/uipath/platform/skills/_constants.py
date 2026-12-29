@@ -8,6 +8,12 @@ MANIFEST_FILE_NAME = ".uipath-skills-manifest.json"
 OVERWRITE_TYPE = "skillBundle"
 """Prefix of a bundle entry in ``resourceOverwrites`` (``skillBundle.<name>``)."""
 
+VERSION_OVERWRITE_TYPE = "version"
+"""Prefix of a ``Version`` sub-binding entry (``version.<name>.Version``)."""
+
+VERSION_OVERWRITE_SUFFIX = "Version"
+"""Last part of a ``Version`` sub-binding key, after the parent binding's key."""
+
 BUNDLE_FILE_NAME = "bundle.json"
 SKILL_FILE_NAME = "SKILL.md"
 MAX_FILE_BYTES = 512 * 1024

@@ -134,6 +134,7 @@ At deploy time the binding can be overridden per environment. The job receives t
 
 - An override gives `name` and `folderPath`, and optionally `version`. `latest` (in any case) takes the newest version; any other value pins that version. Without `version`, the declared version is kept: a debug run inside a solution receives only `name` and `folderPath`.
 - A key qualified with the design-time folder, `skillBundle.finance.Shared/Skills`, wins over the bare key `skillBundle.finance`.
+- A `Version` sub-binding sets the version on its own: `"version.finance.Version": { "version": "latest" }`. Its version wins over the version of the `skillBundle.finance` override, and it applies when there is no such override too. The bundle name and `Version` in the key match in any case, and `version.finance.Shared/Skills.Version` wins over `version.finance.Version`. A blank version is ignored; an invalid entry fails the bundle as `invalid`.
 - An override's `name` only changes which bundle is fetched. The agent still sees the bundle as `finance`: in `names()`, in the prompt section and on disk.
 - An incomplete or invalid override (for instance one without a `folderPath`) fails that bundle as `invalid`, with the reason in the failure's `detail`; the agent runs without it. The declared binding is not used instead, so a broken pin never loads a different version.
 

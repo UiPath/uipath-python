@@ -1,11 +1,16 @@
 """Tests for the typed resource handles a ``uipath_resources.py`` declares."""
 
 import inspect
+from typing import get_args
 
 import pytest
 from pydantic import ValidationError
 
-from uipath.platform.common._bindings import _KNOWN_RESOURCE_TYPES, VersionMode
+from uipath.platform.common._bindings import (
+    _KNOWN_RESOURCE_TYPES,
+    VersionMode,
+    VersionResourceOverwrite,
+)
 from uipath.resources import (
     KIND_METHODS,
     METHOD_BY_KIND,
@@ -21,7 +26,11 @@ from uipath.resources import (
 
 
 def test_kinds_are_the_overwrite_kinds_the_sdk_knows() -> None:
-    assert set(RESOURCE_KINDS) == _KNOWN_RESOURCE_TYPES
+    # A Version sub-binding sets its parent binding's version; nothing declares it.
+    sub_binding_kinds = set(
+        get_args(VersionResourceOverwrite.model_fields["resource_type"].annotation)
+    )
+    assert set(RESOURCE_KINDS) == _KNOWN_RESOURCE_TYPES - sub_binding_kinds
     assert len(RESOURCE_KINDS) == len(set(RESOURCE_KINDS))
 
 
