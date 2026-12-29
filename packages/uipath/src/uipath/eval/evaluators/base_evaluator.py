@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from pydantic.alias_generators import to_camel
 
 from .._helpers.helpers import track_evaluation_metrics
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import EvaluationResult, WorkloadExecution
 from ..models.models import (
     EvaluationResultDto,
@@ -646,6 +647,7 @@ class BaseEvaluator(GenericBaseEvaluator[T, C, J]):
         if not self.description:
             self.description = self.evaluator_config.description
 
+    @accepts_old_keyword
     async def validate_and_evaluate_criteria(
         self, workload_execution: WorkloadExecution, evaluation_criteria: Any
     ) -> EvaluationResult:

@@ -17,6 +17,7 @@ from uipath.core.tracing import UiPathSpanUtils
 
 from ._mock_context import get_mocked_response
 from ._mocker import UiPathNoMockFoundError
+from ._result_validation import validate_result
 from ._types import ExampleCall
 
 _event_loop = None
@@ -49,7 +50,9 @@ def mocked_response_decorator(func, params: dict[str, Any]):
         return_type: Any = func.__annotations__.get("return", None)
 
         if return_type is not None:
-            mocked_response = TypeAdapter(return_type).validate_python(mocked_response)
+            mocked_response = validate_result(
+                params["name"], return_type, mocked_response
+            )
         return mocked_response
 
     is_async = inspect.iscoroutinefunction(func)
@@ -98,9 +101,23 @@ def mockable(
     input_schema: dict[str, Any] | None = None,
     output_schema: dict[str, Any] | None = None,
     example_calls: list[ExampleCall] | None = None,
+    passes_child_simulations: bool = False,
     **kwargs,
 ):
-    """Decorate a function to be a mockable."""
+    """Decorate a function to be a mockable.
+
+    Args:
+        name: The name that simulations match on. Defaults to the function's name.
+        description: What the function does. Defaults to its docstring.
+        input_schema: The JSON schema of the input. Defaults to the signature's.
+        output_schema: The JSON schema of the output. Defaults to the return type's.
+        example_calls: Example calls that a simulated answer can follow.
+        passes_child_simulations: Whether the function starts the agent it calls
+            with the config from ``get_child_simulation``. When only the tools of
+            that agent are simulated, the function then runs. Otherwise it fails,
+            so that those tools never run for real.
+        **kwargs: Further parameters for the mocker.
+    """
 
     def decorator(func):
         params = {
@@ -109,6 +126,7 @@ def mockable(
             "input_schema": input_schema or get_input_schema(func),
             "output_schema": output_schema or get_output_schema(func),
             "example_calls": example_calls,
+            "passes_child_simulations": passes_child_simulations,
             **kwargs,
         }
         return mocked_response_decorator(func, params)

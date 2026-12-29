@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 from uipath.platform.chat._llm_gateway_service import _cleanup_schema
 from uipath.platform.common import UiPathConfig
+from uipath.platform.errors import EnrichedException
 
 from .._execution_context import execution_id_context, span_collector_context
 from ._llm_mocker import LLMMocker
@@ -20,11 +21,33 @@ from ._mocker import (
     T,
     UiPathMockResponseGenerationError,
     UiPathNoMockFoundError,
+    format_exception_message,
 )
 from ._simulate_component_service import _create_simulate_component_service
+from ._simulated_error import (
+    SIMULATED_ERROR,
+    UiPathSimulatedToolError,
+    UiPathSimulationUserError,
+)
 from ._types import ComponentSimulationConfig, MockingContext
 
 logger = logging.getLogger(__name__)
+
+# SimulationErrorType.User on the wire.
+_USER_ERROR = 0
+
+
+def _describes_output(schema: dict[str, Any] | None) -> bool:
+    """Return whether a schema says anything about the output.
+
+    A tool without a configured output is saved with an empty object schema.
+    """
+    if not schema:
+        return False
+    if schema.get("type", "object") != "object":
+        return True
+    labels = {"type", "title", "$schema"}
+    return any(value for key, value in schema.items() if key not in labels)
 
 
 def _named_arguments(
@@ -50,6 +73,13 @@ def _named_arguments(
             if extra := named.pop(name):
                 named[name] = list(extra)
     return named
+
+
+def _failure_reason(error: Exception) -> str:
+    """Return why the API call failed, on one line and without the response body."""
+    if isinstance(error, EnrichedException):
+        return f"HTTP {error.status_code}"
+    return format_exception_message(error)
 
 
 def _current_run_id() -> str | None:
@@ -92,11 +122,17 @@ class SimulateComponentMocker(Mocker):
             raise UiPathNoMockFoundError(f"No simulation config for '{tool_name}'.")
 
         if component.child_simulations:
+            if params.get("passes_child_simulations"):
+                raise UiPathNoMockFoundError(
+                    f"'{tool_name}' runs for real and simulates its own tools."
+                )
             # Running it for real would also run the tools meant to be simulated.
             raise UiPathMockResponseGenerationError(
-                f"'{tool_name}' was not run: simulating only the tools of a called "
-                "agent is not supported yet. Simulate the whole agent, or remove "
-                "the simulations of its tools."
+                f"'{tool_name}' was not run: it doesn't pass the simulations of the "
+                "called agent's tools on to that agent. Simulate the whole agent, or "
+                "remove the simulations of its tools. In a coded tool, start the agent "
+                "with get_child_simulation() and declare "
+                "@mockable(passes_child_simulations=True)."
             )
 
         args, kwargs = invocation
@@ -105,7 +141,11 @@ class SimulateComponentMocker(Mocker):
         raw_output_schema = (
             params.get("output_schema") or TypeAdapter(return_type).json_schema()
         )
-        output_schema = component.output_schema or _cleanup_schema(raw_output_schema)
+        output_schema = (
+            component.output_schema
+            if _describes_output(component.output_schema)
+            else _cleanup_schema(raw_output_schema)
+        )
         input_payload = _named_arguments(func, args, kwargs)
         input_schema = component.input_schema or params.get("input_schema")
 
@@ -163,7 +203,8 @@ class SimulateComponentMocker(Mocker):
                 "simulate-component: API call failed for '%s': %s", tool_name, e
             )
             raise UiPathMockResponseGenerationError(
-                f"simulate-component API call failed for '{tool_name}'"
+                f"simulate-component API call failed for '{tool_name}': "
+                f"{_failure_reason(e)}"
             ) from e
 
         status = result.get("status")
@@ -172,9 +213,18 @@ class SimulateComponentMocker(Mocker):
             return cast(R, result.get("simulatedOutput"))
 
         error = result.get("error") or {}
-        error_message = error.get("message", f"Simulation failed for '{tool_name}'")
+        error_message = error.get("message") or "The simulator gave no reason."
         logger.error("simulate-component: '%s' failed — %s", tool_name, error_message)
-        raise UiPathMockResponseGenerationError(error_message)
+        code = error.get("title") or "SIMULATION_FAILED"
+        if code == SIMULATED_ERROR:
+            raise UiPathSimulatedToolError(tool_name, error_message)
+        if error.get("errorType") == _USER_ERROR:
+            raise UiPathSimulationUserError(
+                code, f"Could not simulate '{tool_name}'", error_message
+            )
+        raise UiPathMockResponseGenerationError(
+            f"Simulation of '{tool_name}' failed: {error_message}"
+        )
 
     def _build_execution_history(self) -> str | None:
         span_collector = span_collector_context.get()
