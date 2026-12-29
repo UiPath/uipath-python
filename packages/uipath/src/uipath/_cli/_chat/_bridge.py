@@ -77,6 +77,11 @@ _CAS_ERROR_ID_MAP: dict[str, str] = {
     "INPUT_INVALID_JSON": CASErrorId.INVALID_INPUT,
 }
 
+_GUARDRAIL_ERROR_CODES = (
+    "TERMINATION_GUARDRAIL_VIOLATION",
+    "TERMINATION_GUARDRAIL_ERROR",
+)
+
 
 def _extract_error_info(error: Exception) -> tuple[str, str]:
     """Extract an error code and a user-facing message from an exception.
@@ -117,6 +122,9 @@ def _resolve_cas_error(error: Exception) -> tuple[str, str]:
 
 def _exchange_outcome(error: Exception) -> str | None:
     """What a runtime that blocked on a guardrail wants done with the exchange."""
+    error_code, _ = _extract_error_info(error)
+    if error_code.rsplit(".", 1)[-1] not in _GUARDRAIL_ERROR_CODES:
+        return None
     outcome = getattr(error, "exchange_outcome", None)
     return outcome if outcome in ("reverted", "kept") else None
 
@@ -425,7 +433,7 @@ class SocketIOChatBridge:
         CAS-specific error IDs and messages matching the Temporal backend
         for frontend consistency.
 
-        An error with an ``exchange_outcome`` attribute is a guardrail block.
+        A guardrail error can have an ``exchange_outcome`` attribute.
         When this bridge owns the exchange end, ``"reverted"`` asks CAS to
         delete the exchange and ``"kept"`` ends it normally instead.
 

@@ -112,11 +112,21 @@ async def test_a_bridge_that_does_not_end_the_exchange_never_asks_for_a_revert(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("end_exchange", [True, False])
-@pytest.mark.parametrize("outcome", [None, "deleted", True, ["reverted"]])
-async def test_without_a_known_outcome_the_error_is_sent_as_before(
-    outcome: Any, end_exchange: bool
+@pytest.mark.parametrize(
+    ("code", "outcome"),
+    [
+        (_BLOCKED, None),
+        (_BLOCKED, "deleted"),
+        (_BLOCKED, True),
+        (_BLOCKED, ["reverted"]),
+        ("AGENT_RUNTIME.LLM_ERROR", "reverted"),
+        ("AGENT_RUNTIME.LLM_ERROR", "kept"),
+    ],
+)
+async def test_without_a_guardrails_known_outcome_the_error_is_sent_as_before(
+    code: str, outcome: Any, end_exchange: bool
 ) -> None:
-    sent = await _sent(_bridge(end_exchange), _error(_BLOCKED, outcome))
+    sent = await _sent(_bridge(end_exchange), _error(code, outcome))
 
     assert sent == _exchange_error(
         "AGENT_RUNTIME_ERROR", "An unexpected error has occurred."
