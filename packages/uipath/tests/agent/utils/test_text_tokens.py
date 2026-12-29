@@ -8,6 +8,7 @@ import pytest
 from uipath.agent.models.agent import TextToken, TextTokenType
 from uipath.agent.utils.text_tokens import (
     build_string_from_tokens,
+    is_empty_input,
     safe_get_nested,
     serialize_argument,
 )
@@ -344,3 +345,20 @@ class TestSubagentTokens:
             == "subagents.ghost"
         )
         assert build_string_from_tokens(tokens, {}) == "subagents.ghost"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("left_out", True),
+        ("left_out.name", True),
+        ("user.name", True),
+        ("zero", False),
+        ("misspelled", False),
+        ("user.misspelled", False),
+    ],
+)
+def test_is_empty_input(path: str, expected: bool) -> None:
+    """Only a known input without a value is empty; an unknown name is not."""
+    inputs = {"left_out": None, "user": {"name": None}, "zero": 0}
+    assert is_empty_input(inputs, path) is expected
