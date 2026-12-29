@@ -1,0 +1,248 @@
+"""How the output evaluators match numbers and repeated tool calls."""
+
+import uuid
+from typing import Any
+
+import pytest
+
+from uipath.eval._helpers._number_similarity import compare_numbers
+from uipath.eval._helpers.evaluators_helpers import (
+    tool_calls_args_score,
+    tool_calls_output_score,
+)
+from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
+from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
+from uipath.eval.evaluators.json_similarity_evaluator import JsonSimilarityEvaluator
+from uipath.eval.evaluators.multiclass_classification_evaluator import (
+    MulticlassClassificationEvaluator,
+)
+from uipath.eval.models.models import ToolCall, ToolOutput, WorkloadExecution
+
+
+async def _score(
+    evaluator_type: Any, output: Any, criteria: dict[str, Any], **config: Any
+) -> float:
+    evaluator = evaluator_type.model_validate(
+        {
+            "evaluatorConfig": {"name": "test", "targetOutputKey": "a", **config},
+            "id": str(uuid.uuid4()),
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"a": output}, workload_trace=[]
+    )
+    result = await evaluator.validate_and_evaluate_criteria(execution, criteria)
+    return result.score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (10, "10", 1.0),
+        ("10", 10, 1.0),
+        (10, "10.0", 1.0),
+        (10.0, "10", 1.0),
+        (10.0, "10.0", 1.0),
+        (10.5, "10.5", 1.0),
+        (10, 10.0, 1.0),
+        ([1, {"b": 2}], [1.0, {"b": 2.0}], 1.0),
+        (10, "11", 0.0),
+        (10, "1_0", 0.0),
+        (10, "ten", 0.0),
+        (True, "1", 0.0),
+        (9007199254740993, 9007199254740992, 0.0),
+        (9007199254740993, "9007199254740993", 1.0),
+        ("010", "10", 0.0),
+        (10, "010", 0.0),
+        (-10, "-10.0", 1.0),
+        ({"b": 10}, {"b": "10"}, 0.0),
+        (True, 1, 0.0),
+        (0, False, 0.0),
+        ({"b": [True]}, {"b": [1]}, 0.0),
+        ({"b": [True]}, {"b": [True]}, 1.0),
+        ({"b": 1}, {"b": 1, "c": 2}, 0.0),
+        ([1, 2], [1], 0.0),
+        (True, "true", 1.0),
+        (None, "None", 0.0),
+        (None, None, 1.0),
+    ],
+)
+async def test_exact_match(output: Any, expected: Any, score: float) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    assert await _score(ExactMatchEvaluator, output, criteria) == score
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (10, 10.0, 1.0),
+        (10.0, 10, 1.0),
+        (10, "10.0", 1.0),
+        ("10.0", 10, 1.0),
+        ({"n": 10}, {"n": 10.0}, 1.0),
+        ({"n": [1, {"m": 2.0}]}, {"n": [1.0, {"m": 2}]}, 1.0),
+        ([1, 2], [1.0, 2.0], 1.0),
+        (10, "10\n20", 0.5),
+        (10, "010", 0.0),
+        ("10\n20", "10\n20", 1.0),
+    ],
+)
+async def test_line_by_line_compares_a_number_by_value(
+    evaluator: Any, output: Any, expected: Any, score: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    assert await _score(evaluator, output, criteria, lineByLineEvaluator=True) == score
+
+
+@pytest.mark.parametrize(
+    ("output", "text", "score"),
+    [
+        (12345678901234567890, "12345678901234567890", 1.0),
+        (10, ".0", 0.0),
+        (10.5, "10.5", 1.0),
+    ],
+)
+async def test_contains(output: Any, text: str, score: float) -> None:
+    assert await _score(ContainsEvaluator, output, {"searchText": text}) == score
+
+
+@pytest.mark.parametrize(
+    ("text", "score"),
+    [
+        ("C:\\temp\\report.csv", 1.0),
+        ("first line\nsecond", 1.0),
+        ('It\'s "done"', 1.0),
+        ('"n": "Ada"', 1.0),
+        ('"n":"Ada"', 1.0),
+        ("'n': 'Ada'", 1.0),
+        ('"ok": true', 1.0),
+        ("café", 1.0),
+        ("Bob", 0.0),
+    ],
+)
+async def test_contains_in_the_whole_output(text: str, score: float) -> None:
+    output = {
+        "path": "C:\\temp\\report.csv",
+        "lines": ["first line\nsecond line"],
+        "said": 'It\'s "done"',
+        "who": {"n": "Ada", "ok": True, "at": "café"},
+    }
+
+    criteria = {"searchText": text}
+
+    whole = {"targetOutputKey": "*"}
+    assert await _score(ContainsEvaluator, output, criteria, **whole) == score
+    negated = {**whole, "negated": True}
+    assert await _score(ContainsEvaluator, output, criteria, **negated) == 1.0 - score
+
+
+async def test_classification_label_of_a_whole_number() -> None:
+    evaluator = MulticlassClassificationEvaluator.model_validate(
+        {
+            "evaluatorConfig": {
+                "name": "test",
+                "targetOutputKey": "a",
+                "classes": ["1", "2"],
+            },
+            "id": str(uuid.uuid4()),
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"a": 1}, workload_trace=[]
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        execution, {"expectedClass": "1"}
+    )
+    assert result.score == 1.0
+
+
+def _outputs(*values: str) -> list[ToolOutput]:
+    return [ToolOutput(name="t", output=value) for value in values]
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected", "score"),
+    [
+        (("x", "y"), ("y", "x"), 1.0),
+        (("x", "y"), ("y",), 1.0),
+        (("x", "y"), ("y", "z"), 0.0),
+        (("x",), ("x", "x"), 0.0),
+    ],
+)
+def test_strict_tool_output_does_not_depend_on_call_order(
+    actual: tuple[str, ...], expected: tuple[str, ...], score: float
+) -> None:
+    result, _ = tool_calls_output_score(
+        _outputs(*actual), _outputs(*expected), strict=True
+    )
+    assert result == score
+
+
+@pytest.mark.parametrize(
+    ("actual_args", "subset", "score"),
+    [
+        ({"id": 1}, False, 1.0),
+        ({"id": 1, "force": True}, False, 0.0),
+        ({"id": 1, "force": True}, True, 1.0),
+        ({"force": True}, False, 0.0),
+        ({"force": True}, True, 0.0),
+    ],
+)
+def test_extra_tool_arguments_need_subset(
+    actual_args: dict[str, Any], subset: bool, score: float
+) -> None:
+    result, _ = tool_calls_args_score(
+        [ToolCall(name="delete", args=actual_args)],
+        [ToolCall(name="delete", args={"id": 1})],
+        subset=subset,
+    )
+
+    assert result == score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (9007199254740993, 9007199254740992, 1.0 - 1e-9),
+        (9007199254740993, 9007199254740993, 1.0),
+        ([9007199254740993, 1], [9007199254740992, 1], 1.0 - 5e-10),
+        (10**400 + 1, 10**400, 1.0 - 1e-9),
+        (10, 10.0, 1.0),
+        (9, 10, 0.9),
+        (25, 10, 0.0),
+        ([25, 1], [10, 1], 0.5),
+        (0, 0, 1.0),
+        (1, 0, 0.0),
+        (-9, -10, 0.9),
+    ],
+)
+async def test_json_similarity_of_integers(
+    output: Any, expected: Any, score: float
+) -> None:
+    result = await _score(
+        JsonSimilarityEvaluator, output, {"expectedOutput": {"a": expected}}
+    )
+
+    assert result == pytest.approx(score, abs=1e-12)
+    assert (result == 1.0) is (output == expected)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (float("nan"), 5, 0.0),
+        (5.5, float("nan"), 0.0),
+        (float("nan"), float("nan"), 1.0),
+        (float("inf"), 5, 0.0),
+        (5.5, float("inf"), 0.0),
+        (float("inf"), float("inf"), 1.0),
+        (float("-inf"), float("inf"), 0.0),
+        (10**400, 1.5, 0.0),
+        (1.5, 10**400, 0.0),
+    ],
+)
+def test_compare_numbers_without_a_finite_float(
+    output: int | float, expected: int | float, score: float
+) -> None:
+    assert compare_numbers(expected, output) == score

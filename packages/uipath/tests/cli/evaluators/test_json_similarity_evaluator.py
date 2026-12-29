@@ -9,10 +9,10 @@ import tracemalloc
 from typing import Any
 
 import pytest
+from uipath_evals.scoring.json_similarity import compare_strings
 
 from uipath.eval._helpers._edit_distance import levenshtein_distance
 from uipath.eval.evaluators import (
-    JsonSimilarityEvaluator,
     LegacyJsonSimilarityEvaluator,
 )
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
@@ -297,6 +297,25 @@ class TestLevenshtein:
                 source, target
             )
 
+    @pytest.mark.parametrize("length", [63, 64, 65, 130, 600])
+    def test_matches_reference_on_longer_strings(self, length: int) -> None:
+        rng = random.Random(length)
+        many = "".join(chr(0x4E00 + i) for i in range(1000))
+        for alphabet in ("ab", "abcé漢𐐀 \n", many[:300], many):
+            source = "".join(rng.choices(alphabet, k=length))
+            target = "".join(rng.choices(alphabet, k=rng.randint(1, length)))
+            assert levenshtein_distance(source, target) == _reference_levenshtein(
+                source, target
+            )
+
+    def test_characters_that_are_not_prepared_still_match(self) -> None:
+        many = "".join(chr(0x4E00 + i) for i in range(1000))
+        assert levenshtein_distance(many, many[1:] + many[0]) == 2
+
+    @pytest.mark.timeout(60)
+    def test_long_strings_that_differ_everywhere_are_fast(self) -> None:
+        assert levenshtein_distance("ab" * 50_000, "cd" * 50_000) == 100_000
+
     def test_long_identical_strings_do_no_matrix_work(self) -> None:
         text = "lorem ipsum " * 170
         tracemalloc.start()
@@ -306,6 +325,17 @@ class TestLevenshtein:
         finally:
             tracemalloc.stop()
         assert peak < 1_000_000
+
+    def test_memory_stays_low_with_many_different_characters(self) -> None:
+        source = "".join(chr(0x10000 + i) for i in range(20_000))
+        target = source[1::2] + source[::2]
+        tracemalloc.start()
+        try:
+            levenshtein_distance(source, target)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 20_000_000
 
     def test_memory_stays_linear_for_long_different_strings(self) -> None:
         source, target = "ab" * 750, "ba" * 750
@@ -320,16 +350,10 @@ class TestLevenshtein:
         assert peak < 1_000_000
 
 
-@pytest.mark.parametrize(
-    "evaluator_type", [JsonSimilarityEvaluator, LegacyJsonSimilarityEvaluator]
-)
-def test_long_document_similarity_uses_shared_distance(
-    evaluator_type: type[JsonSimilarityEvaluator] | type[LegacyJsonSimilarityEvaluator],
-) -> None:
-    evaluator = evaluator_type.__new__(evaluator_type)
+def test_long_document_similarity_uses_shared_distance() -> None:
     expected = "a" * 3500 + "x" + "é" * 3682
     actual = "a" * 3500 + "y" + "é" * 3682
-    assert evaluator._compare_strings(expected, actual) == (
+    assert compare_strings(expected, actual) == (
         pytest.approx(1 - 1 / len(expected)),
         1.0,
     )
@@ -345,3 +369,21 @@ def test_empty_against_long_unicode_string_skips_buffer_allocation() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 32_768
+
+
+async def test_legacy_json_similarity_tells_long_integers_apart() -> None:
+    evaluator = LegacyJsonSimilarityEvaluator(**_make_base_params())
+
+    result = await evaluator.evaluate(
+        WorkloadExecution(
+            agent_input={},
+            workload_output={"id": 9007199254740993},
+            workload_trace=[],
+        ),
+        LegacyEvaluationCriteria(
+            expected_output={"id": 9007199254740992},
+            expected_agent_behavior="",
+        ),
+    )
+
+    assert 99.0 < result.score < 100.0

@@ -1027,6 +1027,7 @@ class UiPathResumeTriggerCreator:
                 folder_path=value.process_folder_path,
                 folder_key=value.process_folder_key,
                 entry_point_path=value.entry_point_path,
+                simulation=value.simulation,
             )
             if not job:
                 raise Exception("Failed to invoke process")

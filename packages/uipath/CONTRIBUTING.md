@@ -106,3 +106,8 @@ For additional commands related to linting, formatting, and building, run `just 
 - If you want to publish a `dev` build, please add a `build:dev` label to your PR.
   - You can then use the published `dev` version from the PR description/comments to use as needed <img width="880" height="433" alt="image" src="https://github.com/user-attachments/assets/b670bb08-a469-454f-a5f6-10d60477c033" />
 
+### Changing a score
+Say in the PR description which scores move, and why the new ones are right.
+
+- **The rule is in `packages/uipath-evals`:** raise its minor version, add a file to its `tests/known_scores/`, and move the `uipath-evals` pin in `packages/uipath/pyproject.toml` in the same PR. SDKs that are already released keep their scores. The package's README has the details.
+- **The rule is still in `uipath`,** for example tool call matching or a judge prompt: no pin protects the scores, everybody gets the new ones with the next release. Name the change in the release notes.

@@ -347,7 +347,10 @@ def test_mockito_mockable_sync():
     assert foo() == "bar2"
     assert foo() == "bar2"
 
-    with pytest.raises(UiPathMockResponseGenerationError):
+    with pytest.raises(
+        UiPathMockResponseGenerationError,
+        match="The mock of 'foo' failed: InvocationError",
+    ):
         assert foo(x=1)
 
     with pytest.raises(NotImplementedError):
@@ -1147,16 +1150,17 @@ class TestUiPathMockRuntime:
         from unittest.mock import patch
 
         from uipath.eval._execution_context import ExecutionSpanCollector
-        from uipath.eval.mocks._mock_context import mocker_context
+        from uipath.eval.mocks._mock_context import mocker_context, mocking_context
         from uipath.eval.mocks._mock_runtime import set_execution_context
+        from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
 
         context = self._make_context()
         with patch(
             "uipath.eval.mocks._mock_runtime.MockerFactory.create",
             side_effect=RuntimeError("boom"),
         ):
-            set_execution_context(context, ExecutionSpanCollector(), "test-id")
+            with pytest.raises(UiPathMockResponseGenerationError, match="boom"):
+                set_execution_context(context, ExecutionSpanCollector(), "test-id")
 
-        # mocking_context is set, but mocker_context must be None on failure
         assert mocker_context.get() is None
-        clear_execution_context()
+        assert mocking_context.get() is None
