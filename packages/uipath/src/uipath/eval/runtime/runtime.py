@@ -53,12 +53,18 @@ from ..evaluators.base_evaluator import (
     BaseEvaluatorJustification,
     GenericBaseEvaluator,
 )
+from ..evaluators.binary_classification_evaluator import (
+    BinaryClassificationEvaluator,
+)
 from ..evaluators.dataset_evaluator_factory import (
     build_dataset_evaluator,
     dataset_result_key,
     unique_aggregator_specs,
 )
 from ..evaluators.exact_match_evaluator import ExactMatchEvaluatorConfig
+from ..evaluators.multiclass_classification_evaluator import (
+    MulticlassClassificationEvaluator,
+)
 from ..evaluators.output_evaluator import OutputEvaluationCriteria
 from ..helpers import get_agent_model
 from ..mocks._cache_manager import CacheManager
@@ -73,12 +79,17 @@ from ..mocks._simulation_model import (
     simulation_model_settings,
 )
 from ..mocks._types import LLMMockingStrategy, MockingContext
-from ..models import EvaluationResult
+from ..models import ErrorEvaluationResult, EvaluationResult
 from ..models.evaluation_set import (
     EvaluationItem,
     EvaluationSet,
 )
-from ..models.models import EvalItemResult, EvaluationResultDto, WorkloadExecution
+from ..models.models import (
+    EvalItemResult,
+    EvaluationResultDto,
+    ScoreType,
+    WorkloadExecution,
+)
 from ._exporters import (
     ExecutionLogsExporter,
     ExecutionSpanExporter,
@@ -127,6 +138,24 @@ def _is_user_facing_error(exception: BaseException) -> bool:
     )
 
 
+def _expected_class(
+    evaluator: GenericBaseEvaluator[Any, Any, Any], eval_item: EvaluationItem
+) -> str | None:
+    """The class a classification evaluator expects, or None for other evaluators."""
+    if not isinstance(
+        evaluator, (BinaryClassificationEvaluator, MulticlassClassificationEvaluator)
+    ):
+        return None
+    criteria = eval_item.evaluation_criterias.get(evaluator.id)
+    try:
+        if criteria:
+            return evaluator.evaluation_criteria_type(**criteria).expected_class
+        default = evaluator.evaluator_config.default_evaluation_criteria
+        return default.expected_class if default else None
+    except ValidationError:
+        return None
+
+
 def compute_evaluator_scores(
     evaluation_set_results: list[UiPathEvalRunResult],
     evaluators: Iterable[GenericBaseEvaluator[Any, Any, Any]],
@@ -169,7 +198,7 @@ def compute_evaluator_scores(
     ] = defaultdict(lambda: defaultdict(list))
 
     for eval_run_result in evaluation_set_results:
-        datapoint_id = eval_run_result.evaluation_name
+        datapoint_id = eval_run_result.datapoint_key
         for eval_run_result_dto in eval_run_result.evaluation_run_results:
             evaluator_name = eval_run_result_dto.evaluator_name
             # Skip validation for line-by-line sub-results
@@ -180,7 +209,7 @@ def compute_evaluator_scores(
                 known = sorted(evaluator_reducers.keys())
                 raise ValueError(
                     f"Evaluator '{evaluator_name}' found in results for "
-                    f"datapoint '{datapoint_id}' but no matching evaluator "
+                    f"datapoint '{eval_run_result.evaluation_name}' but no matching evaluator "
                     f"instance was provided. Known evaluators: {known}"
                 )
             grouped_by_datapoint_evaluator[datapoint_id][evaluator_name].append(
@@ -200,6 +229,7 @@ def compute_evaluator_scores(
                         EvaluationResultDto(
                             score=avg_score,
                             details=results_list[0].details,
+                            missed_class=results_list[0].missed_class,
                         ),
                     )
                 )
@@ -265,7 +295,7 @@ def compute_dataset_evaluator_results(
     # details parse into an expected/actual justification.
     latest_by_dp_eval: dict[tuple[str, str], EvaluationResultDto] = {}
     for eval_run_result in evaluation_set_results:
-        datapoint_id = eval_run_result.evaluation_name
+        datapoint_id = eval_run_result.datapoint_key
         for eval_run_result_dto in eval_run_result.evaluation_run_results:
             if eval_run_result_dto.is_line_result:
                 continue
@@ -500,13 +530,6 @@ class UiPathEvalRuntime:
                         evaluation_set_results=eval_run_result_list,
                     )
 
-                    # Check for failures
-                    any_failed = any(
-                        eval_run_result.agent_execution_output
-                        and eval_run_result.agent_execution_output.result.error
-                        for eval_run_result in results.evaluation_set_results
-                    )
-
                     # Compute evaluator averages using each evaluator's reducer
                     _, evaluator_averages = compute_evaluator_scores(
                         results.evaluation_set_results,
@@ -527,7 +550,7 @@ class UiPathEvalRuntime:
                         evaluator_averages=evaluator_averages,
                         execution_id=self.execution_id,
                         schema=await self.get_schema(),
-                        success=not any_failed,
+                        success=True,
                     )
 
                     await self.event_bus.publish(
@@ -535,7 +558,7 @@ class UiPathEvalRuntime:
                         EvalSetRunUpdatedEvent(
                             execution_id=self.execution_id,
                             evaluator_scores=evaluator_averages,
-                            success=not any_failed,
+                            success=True,
                         ),
                         wait_for_completion=False,
                     )
@@ -571,7 +594,7 @@ class UiPathEvalRuntime:
 
                     # Determine overall status - propagate status from inner runtime
                     # This is critical for serverless executor to know to save state and suspend job
-                    # Priority: SUSPENDED > FAULTED > SUCCESSFUL
+                    # A crashed agent fails its own evaluation, not the whole run
                     overall_status = UiPathRuntimeStatus.SUCCESSFUL
                     for eval_run_result in results.evaluation_set_results:
                         if (
@@ -586,10 +609,7 @@ class UiPathEvalRuntime:
                                 logger.debug(
                                     "EVAL RUNTIME: Propagating SUSPENDED status from inner runtime"
                                 )
-                                break  # SUSPENDED takes highest priority, stop checking
-                            elif inner_status == UiPathRuntimeStatus.FAULTED:
-                                overall_status = UiPathRuntimeStatus.FAULTED
-                                # Continue checking in case a later eval is SUSPENDED
+                                break
 
                     result = UiPathRuntimeResult(
                         output={**results.model_dump(by_alias=True)},
@@ -647,26 +667,30 @@ class UiPathEvalRuntime:
             await self._save_span_context_for_resume(span, eval_item.id, "Evaluation")
 
             evaluation_run_results = UiPathEvalRunResult(
-                evaluation_name=eval_item.name, evaluation_run_results=[]
+                evaluation_name=eval_item.name,
+                evaluation_id=execution_id,
+                evaluation_run_results=[],
             )
 
             try:
                 try:
                     # Generate LLM-based input if input_mocking_strategy is defined
-                    if eval_item.input_mocking_strategy:
-                        eval_item = await self._generate_input_for_eval(eval_item)
-
-                    # Only create eval run entry if NOT resuming from a checkpoint
-                    # When resuming, the entry already exists from the suspend phase
-                    # The progress reporter will load the eval_run_id from persisted state
-                    if not self.context.resume:
-                        await self.event_bus.publish(
-                            EvaluationEvents.CREATE_EVAL_RUN,
-                            EvalRunCreatedEvent(
-                                execution_id=execution_id,
-                                eval_item=eval_item,
-                            ),
-                        )
+                    # The run is created also when that fails, so the failure is reported
+                    try:
+                        if eval_item.input_mocking_strategy:
+                            eval_item = await self._generate_input_for_eval(eval_item)
+                    finally:
+                        # Only create eval run entry if NOT resuming from a checkpoint
+                        # When resuming, the entry already exists from the suspend phase
+                        # The progress reporter will load the eval_run_id from persisted state
+                        if not self.context.resume:
+                            await self.event_bus.publish(
+                                EvaluationEvents.CREATE_EVAL_RUN,
+                                EvalRunCreatedEvent(
+                                    execution_id=execution_id,
+                                    eval_item=eval_item,
+                                ),
+                            )
                     # Set agent model on the mocking strategy if not already set
                     mocking_strategy = eval_item.mocking_strategy
                     if (
@@ -803,34 +827,8 @@ class UiPathEvalRuntime:
                     if evaluator.id not in eval_item.evaluation_criterias:
                         # Skip!
                         continue
-                    evaluation_criteria = eval_item.evaluation_criterias[evaluator.id]
-
-                    # Inject eval-level expectedOutput for output-based evaluators
-                    if eval_item.expected_output is not None and issubclass(
-                        evaluator.evaluation_criteria_type,
-                        OutputEvaluationCriteria,
-                    ):
-                        if evaluation_criteria is None:
-                            evaluation_criteria = {
-                                "expectedOutput": eval_item.expected_output
-                            }
-                        elif "expectedOutput" not in evaluation_criteria:
-                            evaluation_criteria = {
-                                **evaluation_criteria,
-                                "expectedOutput": eval_item.expected_output,
-                            }
-                        # else: per-evaluator expectedOutput takes precedence
-
-                    evaluation_result = await self.run_evaluator(
-                        evaluator=evaluator,
-                        execution_output=agent_execution_output,
-                        eval_item=eval_item,
-                        # If evaluation criteria is None, validate_and_evaluate defaults to the default
-                        evaluation_criteria=evaluator.evaluation_criteria_type(
-                            **evaluation_criteria
-                        )
-                        if evaluation_criteria
-                        else None,
+                    evaluation_result = await self._score_with_evaluator(
+                        evaluator, agent_execution_output, eval_item
                     )
 
                     # Check if this is a line-by-line evaluation result
@@ -864,6 +862,8 @@ class UiPathEvalRuntime:
                     dto_result = EvaluationResultDto.from_evaluation_result(
                         evaluation_result
                     )
+                    if evaluation_result.score_type == ScoreType.ERROR:
+                        dto_result.missed_class = _expected_class(evaluator, eval_item)
 
                     evaluation_run_results.evaluation_run_results.append(
                         UiPathEvalRunResultDto(
@@ -919,12 +919,24 @@ class UiPathEvalRuntime:
                     runtime_exception=not _is_user_facing_error(root_exception),
                 )
 
+                scored_ids = {
+                    dto.evaluator_id
+                    for dto in evaluation_run_results.evaluation_run_results
+                }
                 for evaluator in evaluators:
+                    if (
+                        evaluator.id not in eval_item.evaluation_criterias
+                        or evaluator.id in scored_ids
+                    ):
+                        continue
                     evaluation_run_results.evaluation_run_results.append(
                         UiPathEvalRunResultDto(
                             evaluator_name=evaluator.name,
                             evaluator_id=evaluator.id,
-                            result=EvaluationResultDto(score=0),
+                            result=EvaluationResultDto(
+                                score=0,
+                                missed_class=_expected_class(evaluator, eval_item),
+                            ),
                         )
                     )
 
@@ -1159,6 +1171,60 @@ class UiPathEvalRuntime:
         execution_log_handler = UiPathRuntimeExecutionLogHandler(eval_item_id)
         self.logs_exporter.register(eval_item_id, execution_log_handler)
         return execution_log_handler
+
+    async def _score_with_evaluator(
+        self,
+        evaluator: GenericBaseEvaluator[Any, Any, Any],
+        execution_output: UiPathEvalRunExecutionOutput,
+        eval_item: EvaluationItem,
+    ) -> EvaluationResult:
+        """Score one evaluation with one evaluator.
+
+        An error, such as criteria the evaluator can't read, becomes the result of
+        this evaluator, so the others keep their scores. An agent that reports a
+        fault scores 0, like one that raises: a negated evaluator would pass it.
+        """
+        if execution_output.result.status == UiPathRuntimeStatus.FAULTED:
+            return ErrorEvaluationResult(
+                details="The agent failed, so there is no output to score."
+            )
+        start_time = time()
+        try:
+            evaluation_criteria = eval_item.evaluation_criterias[evaluator.id]
+
+            # Inject eval-level expectedOutput for output-based evaluators
+            if eval_item.expected_output is not None and issubclass(
+                evaluator.evaluation_criteria_type,
+                OutputEvaluationCriteria,
+            ):
+                if evaluation_criteria is None:
+                    evaluation_criteria = {"expectedOutput": eval_item.expected_output}
+                elif "expectedOutput" not in evaluation_criteria:
+                    evaluation_criteria = {
+                        **evaluation_criteria,
+                        "expectedOutput": eval_item.expected_output,
+                    }
+                # else: per-evaluator expectedOutput takes precedence
+
+            return await self.run_evaluator(
+                evaluator=evaluator,
+                execution_output=execution_output,
+                eval_item=eval_item,
+                # If evaluation criteria is None, validate_and_evaluate defaults to the default
+                evaluation_criteria=evaluator.evaluation_criteria_type(
+                    **evaluation_criteria
+                )
+                if evaluation_criteria
+                else None,
+            )
+        except Exception as e:
+            logger.warning(
+                f"Evaluator '{evaluator.name}' could not score '{eval_item.name}'",
+                exc_info=True,
+            )
+            return ErrorEvaluationResult.from_exception(
+                e, evaluation_time=time() - start_time
+            )
 
     async def run_evaluator(
         self,

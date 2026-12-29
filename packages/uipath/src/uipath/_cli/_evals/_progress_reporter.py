@@ -19,6 +19,7 @@ from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
+from uipath.eval._helpers.helpers import to_json_value
 from uipath.eval.evaluators import (
     BaseEvaluator,
     BaseLegacyEvaluator,
@@ -1314,7 +1315,7 @@ class StudioWebProgressReporter:
             # Backend expects integer status
             "status": status.value,
             "result": {
-                "output": dict(actual_output),
+                "output": to_json_value(dict(actual_output)),
                 "evaluatorScores": evaluator_scores,
             },
             "completionMetrics": {"duration": int(execution_time * 1000)},
@@ -1366,7 +1367,7 @@ class StudioWebProgressReporter:
             # For coded evaluations, use integer status; for legacy, use string
             "status": status.value,
             "result": {
-                "output": dict(actual_output),
+                "output": to_json_value(dict(actual_output)),
                 "scores": evaluator_scores,
             },
             "completionMetrics": {"duration": int(execution_time * 1000)},

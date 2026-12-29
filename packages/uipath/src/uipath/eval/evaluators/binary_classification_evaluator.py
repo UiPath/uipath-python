@@ -105,6 +105,10 @@ class BinaryClassificationEvaluator(
                     details = BaseEvaluatorJustification.model_validate(r.details)
                 except Exception:
                     continue
+            elif r.missed_class is not None:
+                # No prediction, so a miss when it should have been the positive class.
+                fn += r.missed_class.lower() == positive_class
+                continue
             else:
                 continue
             pred = details.actual

@@ -113,6 +113,8 @@ class MulticlassClassificationEvaluator(
 
         # Reconstruct confusion matrix: confusion[pred_idx][exp_idx]
         confusion = [[0] * k for _ in range(k)]
+        # Rows without a usable prediction, by the class they should have had
+        missed = [0] * k
         for r in results:
             if isinstance(r.details, BaseEvaluatorJustification):
                 details = r.details
@@ -121,6 +123,10 @@ class MulticlassClassificationEvaluator(
                     details = BaseEvaluatorJustification.model_validate(r.details)
                 except Exception:
                     continue
+            elif r.missed_class is not None:
+                if r.missed_class.lower() in classes:
+                    missed[classes.index(r.missed_class.lower())] += 1
+                continue
             else:
                 continue
             pred = details.actual
@@ -131,13 +137,14 @@ class MulticlassClassificationEvaluator(
                 confusion[classes.index(pred)][classes.index(exp)] += 1
 
         if averaging == "micro":
-            return _micro_metric(confusion, k, metric_type, f_value)
+            return _micro_metric(confusion, missed, k, metric_type, f_value)
         else:
-            return _macro_metric(confusion, k, metric_type, f_value)
+            return _macro_metric(confusion, missed, k, metric_type, f_value)
 
 
 def _micro_metric(
     confusion: list[list[int]],
+    missed: list[int],
     k: int,
     metric_type: str,
     f_value: float,
@@ -149,7 +156,8 @@ def _micro_metric(
         sum(confusion[i][j] for j in range(k)) - confusion[i][i] for i in range(k)
     )
     total_fn = sum(
-        sum(confusion[j][i] for j in range(k)) - confusion[i][i] for i in range(k)
+        sum(confusion[j][i] for j in range(k)) - confusion[i][i] + missed[i]
+        for i in range(k)
     )
 
     if metric_type == "precision":
@@ -169,6 +177,7 @@ def _micro_metric(
 
 def _macro_metric(
     confusion: list[list[int]],
+    missed: list[int],
     k: int,
     metric_type: str,
     f_value: float,
@@ -179,7 +188,7 @@ def _macro_metric(
     for c in range(k):
         tp = confusion[c][c]
         fp = sum(confusion[c][j] for j in range(k)) - tp
-        fn = sum(confusion[j][c] for j in range(k)) - tp
+        fn = sum(confusion[j][c] for j in range(k)) - tp + missed[c]
 
         if metric_type == "precision":
             denom = tp + fp
