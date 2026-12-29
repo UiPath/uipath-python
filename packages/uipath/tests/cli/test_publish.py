@@ -7,6 +7,7 @@ import pytest
 from click.testing import CliRunner
 from pytest_httpx import HTTPXMock
 
+from tests.conftest import FakeJobTokenHost, host_token
 from uipath._cli import cli
 
 
@@ -538,3 +539,37 @@ class TestPublish:
                 assert result.exit_code == 0
                 assert "Package published successfully!" in result.output
                 assert f"Using feed: {folder_feed_name}" in result.output
+
+    def test_publish_sends_the_jobs_current_token_with_each_request(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        monkeypatch: pytest.MonkeyPatch,
+        httpx_mock: HTTPXMock,
+        job_token_host: FakeJobTokenHost,
+    ) -> None:
+        base_url = "https://cloud.uipath.com/organization/tenant"
+        monkeypatch.setenv("UIPATH_URL", base_url)
+        feed = {"name": "Shared", "id": "shared-feed-id", "purpose": "Processes"}
+        httpx_mock.add_response(
+            url=f"{base_url}/orchestrator_/api/PackageFeeds/GetFeeds", json=[feed]
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}/orchestrator_/odata/Processes/UiPath.Server.Configuration.OData.UploadPackage()?feedId=shared-feed-id",
+        )
+
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            os.makedirs(".uipath")
+            with open(os.path.join(".uipath", "test.1.0.0.nupkg"), "wb") as f:
+                f.write(b"dummy package content")
+            with patch(
+                "uipath._cli.cli_publish.get_personal_workspace_info_async"
+            ) as mock_workspace:
+                mock_workspace.return_value = ("personal-feed-id", "folder-id")
+                result = runner.invoke(cli, ["publish", "--folder", "Shared"])
+
+        assert result.exit_code == 0, result.output
+        assert [r.headers["Authorization"] for r in httpx_mock.get_requests()] == [
+            f"Bearer {host_token(1)}",
+            f"Bearer {host_token(2)}",
+        ]

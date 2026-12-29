@@ -14,13 +14,26 @@ from ._bindings import (
     ResourceOverwrite,
     ResourceOverwriteParser,
     ResourceOverwritesContext,
+    SkillBundleResourceOverwrite,
+    VersionMode,
     resource_override,
 )
-from ._config import UiPathApiConfig, UiPathConfig
+from ._config import (
+    UiPathApiConfig,
+    UiPathConfig,
+    resolve_coded_agenthub_config,
+    resolve_execution_type,
+)
 from ._endpoints_manager import EndpointManager
 from ._execution_context import ExecutionSourceContext, UiPathExecutionContext
 from ._folder_context import FolderContext, header_folder
 from ._http_config import get_ca_bundle_path, get_httpx_client_kwargs
+from ._job_access_token import (
+    get_access_token,
+    get_access_token_async,
+    get_host_access_token,
+    get_host_access_token_async,
+)
 from ._models import Endpoint, RequestSpec
 from ._reference_context import (
     ReferenceContext,
@@ -85,7 +98,13 @@ __all__ = [
     "ExecutionSourceContext",
     "FolderContext",
     "TokenData",
+    "get_access_token",
+    "get_access_token_async",
+    "get_host_access_token",
+    "get_host_access_token_async",
     "UiPathConfig",
+    "resolve_coded_agenthub_config",
+    "resolve_execution_type",
     "CreateTask",
     "CreateEscalation",
     "WaitEscalation",
@@ -131,6 +150,8 @@ __all__ = [
     "ResourceOverwrite",
     "ResourceOverwriteParser",
     "ResourceOverwritesContext",
+    "SkillBundleResourceOverwrite",
+    "VersionMode",
     "ReferenceEntry",
     "ReferenceContext",
     "ReferenceContextAccessor",

@@ -13,6 +13,13 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import header_folder
 from ..common._models import Endpoint, RequestSpec
 from ..orchestrator._folder_service import FolderService
+from ._execution_service import (
+    _ORIGINATOR_VALUE,
+    HEADER_ACTIVITY_JOB_ID,
+    HEADER_ORIGINATOR,
+    HEADER_SOURCE,
+    ConnectionExecutionMixin,
+)
 from .connections import (
     ActivityMetadata,
     Connection,
@@ -24,19 +31,30 @@ from .connections import (
 
 logger: logging.Logger = logging.getLogger("uipath")
 
-HEADER_ORIGINATOR = "x-uipath-originator"
-HEADER_SOURCE = "x-uipath-source"
-# Sent on outbound Integration Service activity invocations so GenAI activities
-# can be stitched back to the parent job for licensing attribution.
-HEADER_ACTIVITY_JOB_ID = "x-uipath-job-id"
-_ORIGINATOR_VALUE = "uipath-python"
+__all__ = [
+    "HEADER_ACTIVITY_JOB_ID",
+    "HEADER_ORIGINATOR",
+    "HEADER_SOURCE",
+    "ConnectionsService",
+]
 
 
-class ConnectionsService(BaseService):
+def _to_param_str(value: Any) -> str:
+    """Convert an activity parameter value to its wire string; booleans become lowercase."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value if isinstance(value, str) else str(value)
+
+
+class ConnectionsService(ConnectionExecutionMixin, BaseService):
     """Service for managing UiPath external service connections.
 
     This service provides methods to retrieve direct connection information retrieval
     and secure token management.
+
+    It also runs calls through a connection: `execute_activity` for one
+    operation on a connector object, and `execute_http` for a raw HTTP request
+    to the vendor. Neither raises on a non-2xx response.
     """
 
     def __init__(
@@ -754,7 +772,7 @@ class ConnectionsService(BaseService):
             if value is None:
                 continue
 
-            value_str = str(value) if not isinstance(value, str) else value
+            value_str = _to_param_str(value)
 
             if param_name in activity_metadata.parameter_location_info.query_params:
                 query_params[param_name] = value_str
@@ -812,7 +830,7 @@ class ConnectionsService(BaseService):
                     # Scalar (string/number/etc.) — send as a plain multipart
                     # form field, not a file part. The (None, value) shape tells
                     # httpx to omit `filename=...` from the Content-Disposition.
-                    files[key] = (None, str(val))
+                    files[key] = (None, _to_param_str(val))
 
             files[json_section] = (
                 "",

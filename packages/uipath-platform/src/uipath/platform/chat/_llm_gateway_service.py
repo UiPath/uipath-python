@@ -16,20 +16,33 @@ Classes:
     UiPathLlmChatService: Service using UiPath's normalized API format
 """
 
+import math
 from typing import Any, Optional
 
+from httpx import ReadTimeout, Timeout
 from opentelemetry import trace
 from pydantic import BaseModel
+from tenacity import retry_if_exception, retry_if_result
 from uipath.core.tracing import traced
 
-from uipath.platform.constants import HEADER_AGENTHUB_CONFIG
+from uipath.platform.constants import (
+    HEADER_AGENTHUB_CONFIG,
+    HEADER_LLMGATEWAY_TIMEOUT_SECONDS,
+)
 
 from ..common._base_service import BaseService
 from ..common._config import UiPathApiConfig
 from ..common._endpoints_manager import EndpointManager
 from ..common._execution_context import UiPathExecutionContext
 from ..common._models import Endpoint
-from ._model_capabilities import should_skip_temperature
+from ..common.retry import is_retryable_response, is_retryable_unless_read_timeout
+from ..errors import EnrichedException
+from ._forced_tool_choice import with_tool_choice_fallback
+from ._model_capabilities import (
+    drop_rejected_temperature,
+    remember_rejected_temperature,
+    should_skip_temperature,
+)
 from .llm_gateway import (
     ChatCompletion,
     SpecificToolChoice,
@@ -49,10 +62,42 @@ NORMALIZED_API_VERSION = (
 DEFAULT_REQUESTING_PRODUCT = "uipath-python-sdk"
 DEFAULT_REQUESTING_FEATURE = "llm-call"
 
+_LLM_GATEWAY_MAX_RETRY_AFTER_DELAY: float = 600.0
+
 # Models that only accept function tools with a specific reasoning effort (keyed by
 # lowercase model name). gpt-5.6-terra requires reasoning_effort "none" when tools
 # are present; see SRE-636507 / SRE-639489.
 TOOL_CALL_MODEL_REASONING_EFFORT = {"gpt-5.6-terra": "none"}
+
+# Connecting keeps the client's default wait when a caller sets the response wait.
+_CONNECT_TIMEOUT_SECONDS = 30.0
+
+# Statuses that say the gateway, or a proxy in front of it, gave up waiting.
+_TIMEOUT_STATUS_CODES: frozenset[int] = frozenset({408, 504, 524})
+
+
+def _is_timeout_status(exception: BaseException) -> bool:
+    return (
+        isinstance(exception, EnrichedException)
+        and exception.status_code in _TIMEOUT_STATUS_CODES
+    )
+
+
+def _is_retryable_unless_timed_out(exception: BaseException) -> bool:
+    return not _is_timeout_status(exception) and is_retryable_unless_read_timeout(
+        exception
+    )
+
+
+# The retries of ``BaseService.request_async``, minus the ones after a timeout,
+# whether the client or the gateway stopped waiting: sending the request again
+# makes the model write the same answer over, under the same wait.
+_request_async_without_timeout_retry = BaseService.request_async.retry_with(  # type: ignore[attr-defined]
+    retry=(
+        retry_if_exception(_is_retryable_unless_timed_out)
+        | retry_if_result(is_retryable_response)
+    )
+)
 
 
 def _build_llm_headers(
@@ -169,6 +214,8 @@ class UiPathOpenAIService(BaseService):
     LLM Gateway, including chat completions and text embeddings. It uses the OpenAI-compatible
     API format and is suitable for applications that need direct OpenAI API compatibility.
     """
+
+    _max_retry_after_delay = _LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
 
     def __init__(
         self,
@@ -369,14 +416,25 @@ class UiPathOpenAIService(BaseService):
                 # Use provided dictionary format directly
                 request_body["response_format"] = response_format
 
+        dropped_temperature = False
         async with get_llm_semaphore():
-            response = await self.request_async(
-                "POST",
-                endpoint,
-                json=request_body,
-                params={"api-version": API_VERSION},
-                headers={**self._llm_headers, **build_trace_context_headers()},
-            )
+            while True:
+                try:
+                    response = await self.request_async(
+                        "POST",
+                        endpoint,
+                        json=request_body,
+                        params={"api-version": API_VERSION},
+                        headers={**self._llm_headers, **build_trace_context_headers()},
+                    )
+                    break
+                except EnrichedException as e:
+                    if not drop_rejected_temperature(e, model, request_body):
+                        raise
+                    dropped_temperature = True
+
+        if dropped_temperature:
+            remember_rejected_temperature(self, model, self._agenthub_config)
 
         return ChatCompletion.model_validate(response.json())
 
@@ -393,6 +451,8 @@ class UiPathLlmChatService(BaseService):
     providers and includes enhanced features for enterprise use cases.
     """
 
+    _max_retry_after_delay = _LLM_GATEWAY_MAX_RETRY_AFTER_DELAY
+
     def __init__(
         self,
         config: UiPathApiConfig,
@@ -402,14 +462,36 @@ class UiPathLlmChatService(BaseService):
         requesting_feature: str = DEFAULT_REQUESTING_FEATURE,
         agenthub_config: Optional[str] = None,
         action_id: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> None:
+        """Create the service.
+
+        Args:
+            config: The API configuration.
+            execution_context: The execution context.
+            requesting_product: Sent as the LLM Gateway requesting product.
+            requesting_feature: Sent as the LLM Gateway requesting feature.
+            agenthub_config: Sent as the AgentHub config header, when set.
+            action_id: Sent as the LLM Gateway action id, when set.
+            timeout: Seconds a chat completion waits for the model's answer.
+                The gateway is told the same wait, and a call that times out
+                waiting, here or at the gateway (408, 504, 524), is not sent
+                again and raises ``httpx.ReadTimeout``: a resend has the model
+                write the same answer over. Connect failures and the other
+                retryable statuses are still retried. ``None``
+                keeps the client's default wait (30 s) and its retries.
+        """
         super().__init__(config=config, execution_context=execution_context)
+        if timeout is not None and timeout <= 0:
+            raise ValueError(f"timeout must be positive, got {timeout}")
         self._agenthub_config = agenthub_config
+        self._timeout = timeout
         self._llm_headers = _build_llm_headers(
             requesting_product, requesting_feature, agenthub_config, action_id
         )
 
     @traced(name="LLM call", run_type="uipath")
+    @with_tool_choice_fallback
     async def chat_completions(
         self,
         messages: list[dict[str, str]] | list[tuple[str, str]],
@@ -463,7 +545,8 @@ class UiPathLlmChatService(BaseService):
                 JSON schemas in its parameters. Defaults to None.
             tool_choice (Optional[ToolChoice], optional): Controls which tools the model can call.
                 Can be "auto" (model decides), "none" (no tools), or a specific tool choice.
-                Defaults to None.
+                A model that rejects a forced choice is told to call the tool instead, and
+                ToolCallMissingError is raised when it still does not. Defaults to None.
             response_format (Optional[Union[Dict[str, Any], type[BaseModel]]], optional):
                 An object specifying the format that the model must output. Can be either:
                 - A dictionary with response format configuration (traditional format)
@@ -694,14 +777,63 @@ class UiPathLlmChatService(BaseService):
         logger.info(json_module.dumps(log_body, indent=2))
         logger.info("=" * 80)
 
+        # Sent from here rather than a helper: the user agent names the method
+        # that calls request_async.
+        dropped_temperature = False
         async with get_llm_semaphore():
-            response = await self.request_async(
-                "POST",
-                endpoint,
-                json=request_body,
-                params={"api-version": NORMALIZED_API_VERSION},
-                headers=headers,
-            )
+            # Loops at most twice: a model that rejects temperature gets the
+            # request again without it.
+            while True:
+                try:
+                    if self._timeout is None:
+                        response = await self.request_async(
+                            "POST",
+                            endpoint,
+                            json=request_body,
+                            params={"api-version": NORMALIZED_API_VERSION},
+                            headers=headers,
+                        )
+                    else:
+                        headers[HEADER_LLMGATEWAY_TIMEOUT_SECONDS] = str(
+                            math.ceil(self._timeout)
+                        )
+                        try:
+                            response = await _request_async_without_timeout_retry(
+                                self,
+                                "POST",
+                                endpoint,
+                                json=request_body,
+                                params={"api-version": NORMALIZED_API_VERSION},
+                                headers=headers,
+                                timeout=Timeout(
+                                    _CONNECT_TIMEOUT_SECONDS, read=self._timeout
+                                ),
+                            )
+                        except ReadTimeout as e:
+                            # httpx's own message is often empty: say what timed out,
+                            # and keep the type so existing handlers still catch it.
+                            raise ReadTimeout(
+                                f"LLM Gateway did not answer within {self._timeout:g} s "
+                                f"(model {model})",
+                                request=e.request,
+                            ) from e
+                        except EnrichedException as e:
+                            if not _is_timeout_status(e):
+                                raise
+                            # The gateway can stop waiting first: it caps the wait it
+                            # is told. Raise what a client timeout raises.
+                            raise ReadTimeout(
+                                f"LLM Gateway timed out waiting for the model "
+                                f"(status {e.status_code}, model {model})"
+                            ) from e
+                    break
+                except EnrichedException as e:
+                    if not drop_rejected_temperature(e, model, request_body):
+                        raise
+                    dropped_temperature = True
+
+        if dropped_temperature:
+            remember_rejected_temperature(self, model, self._agenthub_config)
 
         logger.info(f"✅ Response received with status: {response.status_code}")
         return ChatCompletion.model_validate(response.json())

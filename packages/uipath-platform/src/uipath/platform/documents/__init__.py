@@ -4,6 +4,7 @@ This module contains models related to UiPath Document Understanding service.
 """
 
 from ._documents_service import DocumentsService  # type: ignore[attr-defined]
+from ._documents_service_v2 import DocumentsServiceV2
 from .documents import (
     ActionPriority,
     ClassificationResponse,
@@ -16,10 +17,14 @@ from .documents import (
     FieldType,
     FieldValueProjection,
     FileContent,
+    ModelDigitizationResponse,
+    ModelDocumentResponse,
+    ModelExtractionResponse,
     ProjectType,
     Reference,
     StartExtractionResponse,
     StartExtractionValidationResponse,
+    StartModelExtractionResponse,
     StartOperationResponse,
     ValidateClassificationAction,
     ValidateExtractionAction,
@@ -28,6 +33,7 @@ from .documents import (
 
 __all__ = [
     "DocumentsService",
+    "DocumentsServiceV2",
     "FieldType",
     "ActionPriority",
     "ProjectType",
@@ -47,4 +53,8 @@ __all__ = [
     "StartExtractionResponse",
     "StartOperationResponse",
     "StartExtractionValidationResponse",
+    "StartModelExtractionResponse",
+    "ModelExtractionResponse",
+    "ModelDigitizationResponse",
+    "ModelDocumentResponse",
 ]

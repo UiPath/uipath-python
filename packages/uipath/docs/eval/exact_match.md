@@ -135,6 +135,8 @@ result = await evaluator.validate_and_evaluate_criteria(
 print(f"Score: {result.score}")  # Output: 1.0
 ```
 
+A boolean matches only a boolean or its text (`true` matches `"true"`, not `1`), and `null` matches only `null`.
+
 ### Target Specific Field
 
 ```python
@@ -162,6 +164,25 @@ result = await evaluator.validate_and_evaluate_criteria(
 )
 
 print(f"Score: {result.score}")  # Output: 1.0
+```
+
+### Replies With Citations
+
+The reply of a conversational agent is in `uipath__agent_response_messages`, and each part of a message can list the
+sources it cites in `citations`. When the expected reply lists no citations, they are ignored, so a reply matches on its
+text and tool calls. When the expected reply lists citations, they are compared too. With `line_by_line_evaluator`, the
+citations are always compared.
+
+To compare only the sources, name them in the target key:
+
+```python
+evaluator = ExactMatchEvaluator(
+    id="exact-match-citations",
+    config={
+        "name": "ExactMatchEvaluator",
+        "target_output_key": "uipath__agent_response_messages[0].contentParts[0].citations"
+    }
+)
 ```
 
 ### Negated Mode
@@ -223,8 +244,8 @@ The evaluator returns a `NumericEvaluationResult` with:
 
 - **score** (`float`): 1.0 for match, 0.0 for mismatch
 - **details** (`BaseEvaluatorJustification`): Structured justification containing:
-    - `expected` (`str`): The expected output value (after case normalization if applicable)
-    - `actual` (`str`): The actual output value (after case normalization if applicable)
+    - `expected` (JSON value): The expected output value as JSON (object, array, string, number, boolean or null), before case normalization
+    - `actual` (JSON value): The actual output value as JSON, before case normalization
 
 ## Best Practices
 

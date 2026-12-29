@@ -91,6 +91,95 @@ class TestProcessesService:
             == f"UiPath.Python.Sdk/UiPath.Python.Sdk.Activities.ProcessesService.invoke/{version}"
         )
 
+    def test_invoke_includes_entry_point_path(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ProcessesService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        process_name = "test-process"
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Jobs/UiPath.Server.Configuration.OData.StartJobs",
+            status_code=200,
+            json={"value": [{"Key": "k", "State": "Running", "Id": 1}]},
+        )
+
+        service.invoke(process_name, entry_point_path="Workflows/Main.xaml")
+
+        sent_request = httpx_mock.get_request()
+        if sent_request is None:
+            raise Exception("No request was sent")
+
+        assert sent_request.content.decode("utf-8") == json.dumps(
+            {
+                "startInfo": {
+                    "ReleaseName": process_name,
+                    "InputArguments": "{}",
+                    "Source": "AgentService",
+                    "EntryPointPath": "Workflows/Main.xaml",
+                }
+            },
+            separators=(",", ":"),
+        )
+
+    async def test_a_simulation_is_sent_as_a_property_of_the_started_job(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ProcessesService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Jobs/UiPath.Server.Configuration.OData.StartJobs",
+            json={"value": [{"Key": "k", "State": "Running", "Id": 1}]},
+            is_reusable=True,
+        )
+        simulation = {
+            "enabled": True,
+            "components": [{"componentId": "AddNumbers", "mockValue": {"sum": None}}],
+        }
+
+        service.invoke("InnerAgent", simulation=simulation)
+        await service.invoke_async("InnerAgent", simulation=simulation)
+        service.invoke("InnerAgent")
+        service.invoke("InnerAgent", simulation={})
+
+        started = [
+            json.loads(request.content)["startInfo"]
+            for request in httpx_mock.get_requests()
+        ]
+        for job in started[:2]:
+            properties = json.loads(job["FpsProperties"])
+            assert list(properties) == ["simulations"]
+            assert json.loads(properties["simulations"]) == simulation
+        assert "FpsProperties" not in started[2]
+        assert json.loads(started[3]["FpsProperties"]) == {"simulations": "{}"}
+
+    def test_invoke_omits_an_empty_entry_point_path(
+        self,
+        httpx_mock: HTTPXMock,
+        service: ProcessesService,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Jobs/UiPath.Server.Configuration.OData.StartJobs",
+            status_code=200,
+            json={"value": [{"Key": "k", "State": "Running", "Id": 1}]},
+        )
+
+        service.invoke("test-process", entry_point_path="")
+
+        sent_request = httpx_mock.get_request()
+        if sent_request is None:
+            raise Exception("No request was sent")
+
+        assert "EntryPointPath" not in sent_request.content.decode("utf-8")
+
     def test_invoke_without_input_arguments(
         self,
         httpx_mock: HTTPXMock,

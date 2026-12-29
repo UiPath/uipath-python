@@ -13,29 +13,41 @@ wiring and env isolation without it.
 
 import asyncio
 import json
+import logging
 import os
-import sys
 import threading
 import time
-from typing import Any, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 import click
 import pytest
 from uipath_ipc import (
     IpcClient,
     IpcServer,
+    Message,
     NamedPipeClientTransport,
     NamedPipeServerTransport,
 )
 
 from uipath._cli import _server_core
+from uipath._cli._job_api import IPythonJobApi
+from uipath._cli._server_contract import runtime_version
 from uipath._cli.cli_server import (
     IPythonRuntimeServer,
-    RunJobResult,
+    PythonRuntimeService,
+    PythonServerRunJobResult,
     start_ipc_server,
 )
 
 _pipe_counter = 0
+
+
+@pytest.fixture(autouse=True)
+def forget_early_stops() -> Any:
+    # Every server these tests start shares the process-wide server state.
+    yield
+    _server_core._state.early_stops.clear()
 
 
 def _unique_pipe() -> str:
@@ -77,24 +89,30 @@ async def _with_proxy(pipe_name: str, fn: Callable[[Any], Awaitable[Any]]) -> An
         await client.aclose()
 
 
+async def _wait_until_entered(
+    entered: threading.Event, job: "asyncio.Task[Any]", timeout: float = 30.0
+) -> None:
+    """Wait for a job's command to start; fail if the job ends first or time runs out."""
+    deadline = time.monotonic() + timeout
+    while not entered.is_set():
+        if job.done():
+            pytest.fail(f"the job ended before its command started: {job.result()!r}")
+        if time.monotonic() > deadline:
+            pytest.fail(f"the command did not start within {timeout}s")
+        await asyncio.sleep(0.01)
+
+
 def _wait_until_ready(pipe_name: str, timeout: float = 10.0) -> None:
     """Poll the pipe until the IPC server answers, instead of a fixed sleep.
 
     A fixed ``sleep`` races the server's startup under load; this connects a real
-    client and calls the no-op ``StopJob`` until it succeeds (or times out).
+    client and calls ``Register`` until it succeeds (or times out).
     """
     deadline = time.monotonic() + timeout
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            asyncio.run(
-                _with_proxy(
-                    pipe_name,
-                    lambda p: p.StopJob(
-                        {"JobKey": "00000000-0000-0000-0000-000000000000"}
-                    ),
-                )
-            )
+            asyncio.run(_with_proxy(pipe_name, lambda p: p.Register()))
             return
         except Exception as e:  # server not accepting connections yet
             last_err = e
@@ -123,12 +141,7 @@ def main(input: Input) -> str:
 """
 
 
-def test_start_ipc_server_fails_fast_without_uipath_ipc(monkeypatch):
-    """--ipc-pipe with uipath-ipc absent must fail loudly, not silently no-op."""
-    monkeypatch.setitem(sys.modules, "uipath_ipc", None)
-    coro = start_ipc_server(_unique_pipe())
-    with pytest.raises(RuntimeError, match="uipath-ipc"):
-        asyncio.run(coro)
+JOB_ID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 
 
 class TestIpcServer:
@@ -154,60 +167,281 @@ class TestIpcServer:
         output_file = os.path.join(temp_dir, "output.json")
 
         request = {
-            "JobKey": "job-123",
-            "Command": "run",
-            "Args": ["main", "--input-file", input_file, "--output-file", output_file],
-            "WorkingDirectory": temp_dir,
-            "EnvironmentVariables": {},
+            "jobKey": "job-123",
+            "command": "run",
+            "args": ["main", "--input-file", input_file, "--output-file", output_file],
+            "workingDirectory": temp_dir,
+            "environmentVariables": {},
         }
         result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
 
-        assert result.ExitCode == 0
-        assert result.Error is None
+        assert result.exitCode == 0
+        assert result.error is None
+        assert result.reason == "completed"
         assert os.path.exists(output_file)
         with open(output_file, "r") as f:
             assert "Hello" in f.read()
 
     def test_run_job_unknown_command(self, pipe):
-        request = {"JobKey": "job-1", "Command": "does_not_exist"}
+        request = {"jobKey": "job-1", "command": "does_not_exist"}
         result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
-        assert result.ExitCode != 0
-        assert "Unknown command" in (result.Error or "")
+        assert result.exitCode != 0
+        assert "Unknown command" in (result.error or "")
 
     def test_run_job_missing_command(self, pipe):
         """Absent/empty Command is rejected before the job core is touched."""
-        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob({"JobKey": "job-1"})))
-        assert result.ExitCode != 0
-        assert "Command" in (result.Error or "")
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob({"jobKey": "job-1"})))
+        assert result.exitCode != 0
+        assert "command" in (result.error or "")
 
     def test_run_job_accepts_resume_version(self, pipe):
         request = {
-            "JobKey": "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
-            "ResumeVersion": 4,
-            "Command": "does_not_exist",
+            "jobKey": "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+            "resumeVersion": 4,
+            "command": "does_not_exist",
         }
         result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
 
-        assert "Unknown command" in (result.Error or "")
+        assert "Unknown command" in (result.error or "")
 
     def test_stop_job_accepts_resume_version_and_force_stop(self, pipe):
         request = {
-            "JobKey": "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
-            "ResumeVersion": 2,
-            "ForceStop": True,
+            "jobKey": "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+            "resumeVersion": 2,
+            "forceStop": True,
         }
         result = asyncio.run(_with_proxy(pipe, lambda p: p.StopJob(request)))
 
         assert result is True
 
-    def test_stop_job_returns_true(self, pipe):
-        """StopJob is a no-op stub today, but must ack (bool) so the call is awaitable."""
+    def test_stop_job_for_an_unknown_key_reports_it_is_not_running(self, pipe):
         result = asyncio.run(
             _with_proxy(
-                pipe, lambda p: p.StopJob({"JobKey": "job-1", "ForceStop": True})
+                pipe, lambda p: p.StopJob({"jobKey": "job-1", "forceStop": True})
             )
         )
         assert result is True
+
+    @pytest.fixture
+    def quick_command(self, monkeypatch: pytest.MonkeyPatch) -> str:
+        @click.command()
+        def quick() -> None:
+            pass
+
+        monkeypatch.setitem(_server_core.COMMANDS, "quick", quick)
+        return "quick"
+
+    @pytest.mark.parametrize("version", [True, False, 1.0, "1"])
+    def test_bad_resume_version_cannot_stop_an_integer_attempt(
+        self, pipe, version, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            stopped = await proxy.StopJob({"jobKey": JOB_ID, "resumeVersion": version})
+            run = await proxy.RunJob(
+                {
+                    "jobKey": JOB_ID,
+                    "resumeVersion": int(version),
+                    "command": quick_command,
+                }
+            )
+            return stopped, run
+
+        stopped, run = asyncio.run(_with_proxy(pipe, drive))
+        assert stopped is False
+        assert run.reason == "completed"
+
+    def test_bad_start_cannot_consume_a_pending_stop(self, pipe):
+        async def drive(proxy: Any) -> Any:
+            attempt = {"jobKey": JOB_ID, "resumeVersion": 1}
+            assert await proxy.StopJob(attempt)
+            invalid = await proxy.RunJob(
+                {"jobKey": JOB_ID, "resumeVersion": True, "command": "run"}
+            )
+            valid = await proxy.RunJob({**attempt, "command": "run"})
+            return invalid, valid
+
+        invalid, valid = asyncio.run(_with_proxy(pipe, drive))
+        assert invalid.reason == "failed"
+        assert "resumeVersion" in invalid.error
+        assert valid.reason == "stopped"
+
+    @pytest.mark.parametrize("fields", [{"forceStop": "false"}, {"jobKey": 1}])
+    def test_stop_rejects_malformed_fields(self, pipe, fields):
+        request = {"jobKey": JOB_ID, **fields}
+        assert asyncio.run(_with_proxy(pipe, lambda p: p.StopJob(request))) is False
+
+    @pytest.mark.parametrize("key", ["", None])
+    def test_stop_for_an_empty_key_cannot_cancel_an_anonymous_run(
+        self, pipe, key, quick_command
+    ):
+        async def drive(proxy: Any) -> Any:
+            assert await proxy.StopJob({"jobKey": key}) is True
+            return await proxy.RunJob({"jobKey": key, "command": quick_command})
+
+        assert asyncio.run(_with_proxy(pipe, drive)).reason == "completed"
+
+    def test_run_rejects_a_non_string_job_key(self, pipe):
+        request = {"jobKey": 1, "command": "run"}
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
+        assert result.reason == "failed"
+        assert "jobKey" in result.error
+
+    def test_get_server_info_describes_a_single_job_server(self, pipe):
+        info = asyncio.run(_with_proxy(pipe, lambda p: p.GetServerInfo()))
+
+        assert (info.protocolVersion, info.workerModel, info.maxConcurrentJobs) == (
+            2,
+            "inline",
+            1,
+        )
+        assert (info.runningJobs, info.readyWorkers) == (0, 1)
+        assert info.capabilities == ["completion-reason"]
+        assert info.runtimeVersion == runtime_version()
+
+    def test_run_job_names_the_reason_for_a_failure(self, pipe):
+        request = {"jobKey": "job-1", "command": "does_not_exist"}
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob(request)))
+
+        assert result.exitCode == 1
+        assert result.reason == "failed"
+
+    def test_run_job_names_the_reason_for_a_missing_command(self, pipe):
+        result = asyncio.run(_with_proxy(pipe, lambda p: p.RunJob({"jobKey": "job-1"})))
+
+        assert result.exitCode == 1
+        assert result.reason == "failed"
+
+    def test_run_job_names_the_reason_for_a_stop_before_the_start(self, pipe):
+        job_key = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+
+        async def stop_then_run(proxy: Any) -> Any:
+            await proxy.StopJob({"jobKey": job_key, "forceStop": True})
+            return await proxy.RunJob({"jobKey": job_key, "command": "run"})
+
+        result = asyncio.run(_with_proxy(pipe, stop_then_run))
+
+        assert (result.exitCode, result.reason) == (143, "stopped")
+
+    def test_a_job_that_exits_with_the_stop_code_by_itself_has_failed(self, pipe):
+        @click.command()
+        def exits_143() -> None:
+            raise SystemExit(143)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["exits_143"] = exits_143
+        try:
+            result = asyncio.run(
+                _with_proxy(pipe, lambda p: p.RunJob({"command": "exits_143"}))
+            )
+        finally:
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert (result.exitCode, result.reason) == (143, "failed")
+
+    def test_get_server_info_lists_the_job_scope_capability_only_with_a_provider(
+        self, pipe
+    ):
+        @asynccontextmanager
+        async def scope() -> AsyncIterator[None]:
+            yield
+
+        async def scenario(proxy: Any) -> tuple[Any, Any]:
+            without = await proxy.GetServerInfo()
+            _server_core.register_job_scope_provider(scope)
+            try:
+                with_provider = await proxy.GetServerInfo()
+            finally:
+                _server_core.register_job_scope_provider(None)
+            return without, with_provider
+
+        without, with_provider = asyncio.run(_with_proxy(pipe, scenario))
+
+        assert "job-scope" not in without.capabilities
+        assert with_provider.capabilities == ["completion-reason", "job-scope"]
+
+    @pytest.mark.timeout(120)
+    def test_get_server_info_keeps_the_version_the_server_started_with(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("UIPATH_SERVER_RUNTIME_VERSION", "start-label")
+        pipe_name = _unique_pipe()
+        _serve_in_background(pipe_name)
+        entered = threading.Event()
+        release = threading.Event()
+
+        @click.command()
+        def blocking_cmd() -> None:
+            entered.set()
+            release.wait(30)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["blocking"] = blocking_cmd
+
+        async def scenario(proxy: Any) -> tuple[Any, Any]:
+            job = asyncio.create_task(
+                proxy.RunJob(
+                    {
+                        "command": "blocking",
+                        "environmentVariables": {
+                            "UIPATH_SERVER_RUNTIME_VERSION": "job-label"
+                        },
+                    }
+                )
+            )
+            try:
+                await _wait_until_entered(entered, job)
+                during = await proxy.GetServerInfo()
+            finally:
+                release.set()
+            await job
+            after = await proxy.GetServerInfo()
+            return during, after
+
+        try:
+            during, after = asyncio.run(_with_proxy(pipe_name, scenario))
+        finally:
+            release.set()
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert during.runtimeVersion == "start-label"
+        assert after.runtimeVersion == "start-label"
+
+    @pytest.mark.timeout(120)
+    def test_get_server_info_counts_a_running_job_without_a_key(self, pipe):
+        entered = threading.Event()
+        release = threading.Event()
+
+        @click.command()
+        def blocking_cmd() -> None:
+            entered.set()
+            release.wait(30)
+
+        original = _server_core.COMMANDS.copy()
+        _server_core.COMMANDS["blocking"] = blocking_cmd
+
+        async def scenario(proxy: Any) -> tuple[Any, Any, Any]:
+            job = asyncio.create_task(proxy.RunJob({"command": "blocking"}))
+            try:
+                await _wait_until_entered(entered, job)
+                during = await proxy.GetServerInfo()
+            finally:
+                release.set()
+            result = await job
+            after = await proxy.GetServerInfo()
+            return during, result, after
+
+        try:
+            during, result, after = asyncio.run(_with_proxy(pipe, scenario))
+        finally:
+            release.set()
+            _server_core.COMMANDS.clear()
+            _server_core.COMMANDS.update(original)
+
+        assert (during.runningJobs, during.readyWorkers) == (1, 0)
+        assert result.exitCode == 0
+        assert (after.runningJobs, after.readyWorkers) == (0, 1)
 
 
 class TestIpcServerEnvIsolation:
@@ -238,16 +472,16 @@ class TestIpcServerEnvIsolation:
         async def run_two(proxy: Any) -> None:
             await proxy.RunJob(
                 {
-                    "JobKey": "job-1",
-                    "Command": "spy",
-                    "EnvironmentVariables": {"TEST_VAR_A": "a"},
+                    "jobKey": "job-1",
+                    "command": "spy",
+                    "environmentVariables": {"TEST_VAR_A": "a"},
                 }
             )
             await proxy.RunJob(
                 {
-                    "JobKey": "job-2",
-                    "Command": "spy",
-                    "EnvironmentVariables": {"TEST_VAR_B": "b"},
+                    "jobKey": "job-2",
+                    "command": "spy",
+                    "environmentVariables": {"TEST_VAR_B": "b"},
                 }
             )
 
@@ -291,9 +525,14 @@ class TestIpcContractFieldTransit:
         received: list[Any] = []
 
         class SpyService(IPythonRuntimeServer):
-            async def RunJob(self, request: Any) -> RunJobResult:
+            async def Register(self, message: Any) -> bool:
+                return True
+
+            async def RunJob(
+                self, request: Any, *, message: Any = None
+            ) -> PythonServerRunJobResult:
                 received.append(request)
-                return RunJobResult(ExitCode=0)
+                return PythonServerRunJobResult(exitCode=0)
 
             async def StopJob(self, request: Any) -> bool:
                 received.append(request)
@@ -308,28 +547,686 @@ class TestIpcContractFieldTransit:
         async def drive(proxy: Any) -> None:
             await proxy.RunJob(
                 {
-                    "JobKey": job_key,
-                    "ResumeVersion": 5,
-                    "Command": "run",
-                    "Args": "main --input-file in.json",
-                    "WorkingDirectory": "/tmp/wd",
-                    "EnvironmentVariables": {"A": "1"},
+                    "jobKey": job_key,
+                    "resumeVersion": 5,
+                    "command": "run",
+                    "args": "main --input-file in.json",
+                    "workingDirectory": "/tmp/wd",
+                    "environmentVariables": {"A": "1"},
                 }
             )
             await proxy.StopJob(
-                {"JobKey": job_key, "ResumeVersion": 5, "ForceStop": True}
+                {"jobKey": job_key, "resumeVersion": 5, "forceStop": True}
             )
 
         asyncio.run(_with_proxy(pipe, drive))
 
         run_request, stop_request = received
-        assert run_request.JobKey == job_key
-        assert run_request.ResumeVersion == 5
-        assert run_request.Command == "run"
-        assert run_request.Args == "main --input-file in.json"
-        assert run_request.WorkingDirectory == "/tmp/wd"
-        assert run_request.EnvironmentVariables == {"A": "1"}
+        assert run_request.jobKey == job_key
+        assert run_request.resumeVersion == 5
+        assert run_request.command == "run"
+        assert run_request.args == "main --input-file in.json"
+        assert run_request.workingDirectory == "/tmp/wd"
+        assert run_request.environmentVariables == {"A": "1"}
 
-        assert stop_request.JobKey == job_key
-        assert stop_request.ResumeVersion == 5
-        assert stop_request.ForceStop is True
+        assert stop_request.jobKey == job_key
+        assert stop_request.resumeVersion == 5
+        assert stop_request.forceStop is True
+
+
+class TestPooledSinks:
+    """Register is a readiness probe; RunJob derives the callback per request and installs sinks."""
+
+    def test_register_is_a_readiness_probe(self):
+        service = PythonRuntimeService()
+
+        async def scenario() -> None:
+            assert await service.Register(Message(client=cast(Any, object()))) is True
+
+        asyncio.run(scenario())
+
+    def test_register_without_a_client_is_a_noop(self):
+        service = PythonRuntimeService()
+
+        async def scenario() -> None:
+            assert await service.Register(Message()) is True
+
+        asyncio.run(scenario())
+
+    def test_runjob_fails_loud_when_not_invoked_over_ipc(self, monkeypatch):
+        """Only reachable by a direct call: the dispatcher always injects a Message with a client."""
+        from uipath._cli import cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        ran: list[bool] = []
+
+        async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            ran.append(True)
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        message: "Message[None]"
+        message = Message()
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=JOB_ID, command="run", args=[], streamOutputOverIpc=True
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(request, message=message)
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 1
+        assert "over IPC" in (result.error or "")
+        assert ran == []
+
+    @pytest.mark.parametrize(
+        "job_key", ["", "job-9", "00000000-0000-0000-0000-000000000000"]
+    )
+    def test_runjob_without_a_real_job_key_fails_loudly(self, monkeypatch, job_key):
+        from uipath._cli import _job_api, cli_server_ipc
+        from uipath._cli.cli_server_ipc import (
+            PythonRuntimeService,
+            PythonServerRunRequest,
+        )
+
+        events: list[Any] = []
+        monkeypatch.setattr(
+            _job_api,
+            "install_runtime_sinks",
+            lambda jid, rv, cb, loop: events.append(("install", jid)),
+        )
+
+        async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            events.append("run")
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=job_key, command="run", args=[], streamOutputOverIpc=True
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(
+                request, message=Message(client=cast(Any, _Client()))
+            )
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 1
+        assert "jobKey" in (result.error or "")
+        assert events == []
+
+    def test_runjob_without_streaming_does_not_need_a_job_key(self, monkeypatch):
+        from uipath._cli import cli_server_ipc
+        from uipath._cli.cli_server_ipc import (
+            PythonRuntimeService,
+            PythonServerRunRequest,
+        )
+
+        ran: list[bool] = []
+
+        async def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            ran.append(True)
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(jobKey="", command="run", args=[])
+
+        async def scenario() -> Any:
+            return await service.RunJob(request)
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 0
+        assert ran == [True]
+
+    def test_pooled_streaming_works_over_a_real_pipe(self, monkeypatch):
+        """No hand-fed ``message``: the dispatcher must inject it from the contract."""
+        from uipath._cli import _job_api, cli_server_ipc
+
+        installed: list[tuple[str, int | None]] = []
+        real_install = _job_api.install_runtime_sinks
+
+        def _record(
+            jid: str, rv: int | None, cb: Any, loop: asyncio.AbstractEventLoop
+        ) -> Any:
+            installed.append((jid, rv))
+            # Install for real: patching this away would leave the callback unused, so nothing
+            # would notice if RunJob asked the peer for the wrong contract.
+            return real_install(jid, rv, cb, loop)
+
+        monkeypatch.setattr(_job_api, "install_runtime_sinks", _record)
+
+        async def _fake_run(
+            cmd, args, env, wd, on_run_start=None, on_run_end=None, **_: Any
+        ):
+            if on_run_start:
+                on_run_start()
+            # Emit through the installed sink, so a log line actually crosses the pipe.
+            from uipath.runtime import output_sinks
+
+            handler = cast(Any, output_sinks.get_log_handler())
+            assert handler is not None, "the sinks were not installed for this job"
+            handler.emit(
+                logging.LogRecord(
+                    "job", logging.INFO, "p", 1, "pooled %s", ("line",), None
+                )
+            )
+            handler.flush_pending(timeout=10.0)
+            if on_run_end:
+                on_run_end()
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        delivered: list[tuple[str, Any]] = []
+
+        class _Callback:
+            async def SendLog(self, log: Any) -> None:
+                delivered.append((log.jobKey, log))
+
+            async def SetResult(self, result: Any) -> bool:
+                return True
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> Any:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return await proxy.RunJob(
+                    cast(
+                        Any,
+                        {
+                            "jobKey": JOB_ID,
+                            "resumeVersion": 2,
+                            "command": "run",
+                            "args": [],
+                            "streamOutputOverIpc": True,
+                        },
+                    )
+                )
+            finally:
+                await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert result.error is None, result.error
+        assert result.exitCode == 0
+        assert installed == [(JOB_ID, 2)]
+        # The contract passed to get_callback IS the endpoint key on the wire: ask for the wrong
+        # one and every send is addressed to something the peer does not host.
+        assert len(delivered) == 1, "no log line crossed the pooled callback"
+        assert (delivered[0][1].jobKey, delivered[0][1].resumeVersion) == (JOB_ID, 2)
+        assert delivered[0][1].message == "pooled line"
+
+    def test_runjob_installs_the_sinks_from_the_request_callback(self, monkeypatch):
+        from uipath._cli import _job_api, cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[tuple[Any, ...]] = []
+        monkeypatch.setattr(
+            _job_api,
+            "install_runtime_sinks",
+            lambda jid, rv, cb, loop: events.append(("install", jid, cb)),
+        )
+        monkeypatch.setattr(
+            _job_api, "clear_runtime_sinks", lambda: events.append(("clear",))
+        )
+
+        async def _fake_run(
+            cmd, args, env, wd, on_run_start=None, on_run_end=None, **_: Any
+        ):
+            if on_run_start:
+                on_run_start()
+            events.append(("run",))
+            if on_run_end:
+                on_run_end()
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=JOB_ID, command="run", args=[], streamOutputOverIpc=True
+        )
+
+        async def scenario() -> None:
+            await service.RunJob(request, message=Message(client=_Client()))
+
+        asyncio.run(scenario())
+        assert events == [("install", JOB_ID, "CALLBACK"), ("run",), ("clear",)]
+
+    def test_runjob_drains_pending_sends_before_returning(self, monkeypatch):
+        from uipath._cli import _job_api, cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[str] = []
+
+        class _Handler:
+            async def aflush_pending(self, *a: Any, **k: Any) -> None:
+                events.append("flush")
+
+        monkeypatch.setattr(
+            _job_api, "install_runtime_sinks", lambda jid, rv, cb, loop: _Handler()
+        )
+        monkeypatch.setattr(_job_api, "clear_runtime_sinks", lambda: None)
+
+        async def _fake_run(
+            cmd, args, env, wd, on_run_start=None, on_run_end=None, **_: Any
+        ):
+            if on_run_start:
+                on_run_start()
+            events.append("run")
+            if on_run_end:
+                on_run_end()
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=JOB_ID, command="run", args=[], streamOutputOverIpc=True
+        )
+
+        async def scenario() -> None:
+            await service.RunJob(request, message=Message(client=_Client()))
+
+        asyncio.run(scenario())
+        assert events == ["run", "flush"]
+
+    def test_runjob_skips_sinks_when_not_opted_in(self, monkeypatch):
+        from uipath._cli import _job_api, cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[tuple[Any, ...]] = []
+        monkeypatch.setattr(
+            _job_api,
+            "install_runtime_sinks",
+            lambda jid, rv, cb, loop: events.append(("install",)),
+        )
+        monkeypatch.setattr(
+            _job_api, "clear_runtime_sinks", lambda: events.append(("clear",))
+        )
+
+        async def _fake_run(
+            cmd, args, env, wd, on_run_start=None, on_run_end=None, **_: Any
+        ):
+            if on_run_start:
+                on_run_start()
+            events.append(("run",))
+            if on_run_end:
+                on_run_end()
+            return {"ExitCode": 0, "Error": None}
+
+        monkeypatch.setattr(cli_server_ipc, "_run_command_isolated", _fake_run)
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(jobKey="job-9", command="run", args=[])
+
+        async def scenario() -> None:
+            await service.RunJob(request, message=Message(client=None))
+
+        asyncio.run(scenario())
+        assert events == [("run",)]
+
+
+class TestPooledTokenRefresh:
+    """Every job run over IPC with a real job key asks the host for its token."""
+
+    @staticmethod
+    def _fake_run(events: list[Any]) -> Any:
+        async def run(
+            cmd: Any,
+            args: Any,
+            env: Any,
+            wd: Any,
+            on_run_start: Any = None,
+            on_run_end: Any = None,
+            **_: Any,
+        ) -> dict[str, Any]:
+            if on_run_start:
+                on_run_start()
+            events.append(("run",))
+            if on_run_end:
+                on_run_end()
+            return {"ExitCode": 0, "Error": None}
+
+        return run
+
+    @staticmethod
+    def _spy_token_refresher(
+        monkeypatch: pytest.MonkeyPatch, events: list[Any]
+    ) -> None:
+        from uipath._cli import _job_api
+
+        def install(jid: str, rv: int | None, cb: Any, loop: Any) -> Any:
+            events.append(("install-token", jid, rv, cb))
+            return lambda: events.append(("stop-token",))
+
+        monkeypatch.setattr(_job_api, "install_access_token_requests", install)
+
+    def test_runjob_installs_the_refresher_inside_the_run_and_removes_it_after(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from uipath._cli import _job_api, cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[Any] = []
+        self._spy_token_refresher(monkeypatch, events)
+        monkeypatch.setattr(
+            _job_api,
+            "install_runtime_sinks",
+            lambda *a: events.append(("install-sinks",)),
+        )
+        monkeypatch.setattr(
+            cli_server_ipc, "_run_command_isolated", self._fake_run(events)
+        )
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=JOB_ID,
+            resumeVersion=4,
+            command="run",
+            args=[],
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(
+                request, message=Message(client=cast(Any, _Client()))
+            )
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 0, result.error
+        # No sinks without streamOutputOverIpc; the refresher lives exactly as long as the run.
+        assert events == [
+            ("install-token", JOB_ID, 4, "CALLBACK"),
+            ("run",),
+            ("stop-token",),
+        ]
+
+    def test_both_opt_ins_install_both(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from uipath._cli import _job_api, cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[Any] = []
+        self._spy_token_refresher(monkeypatch, events)
+        monkeypatch.setattr(
+            _job_api,
+            "install_runtime_sinks",
+            lambda *a: events.append(("install-sinks",)),
+        )
+        monkeypatch.setattr(
+            _job_api, "clear_runtime_sinks", lambda: events.append(("clear",))
+        )
+        monkeypatch.setattr(
+            cli_server_ipc, "_run_command_isolated", self._fake_run(events)
+        )
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=JOB_ID,
+            command="run",
+            args=[],
+            streamOutputOverIpc=True,
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(
+                request, message=Message(client=cast(Any, _Client()))
+            )
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 0, result.error
+        assert events == [
+            ("install-sinks",),
+            ("install-token", JOB_ID, None, "CALLBACK"),
+            ("run",),
+            ("clear",),
+            ("stop-token",),
+        ]
+
+    @pytest.mark.parametrize(
+        ("job_key_variable", "job_key_seen"),
+        [({}, JOB_ID), ({"UIPATH_JOB_KEY": JOB_ID.upper()}, JOB_ID.upper())],
+        ids=["none", "upper"],
+    )
+    def test_a_job_gets_its_token_from_the_host_whatever_its_job_key_variable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job_key_variable: dict[str, str],
+        job_key_seen: str,
+    ) -> None:
+        from uipath.platform.common import get_access_token
+
+        environment = {"UIPATH_ACCESS_TOKEN": "start-token", **job_key_variable}
+        tokens: list[tuple[str, str | None]] = []
+
+        @click.command()
+        def token_cmd() -> None:
+            tokens.append((get_access_token(), os.environ.get("UIPATH_JOB_KEY")))
+
+        monkeypatch.setitem(_server_core.COMMANDS, "token", token_cmd)
+        asked: list[str] = []
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                asked.append(request.jobKey)
+                return "fresh"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> Any:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return await proxy.RunJob(
+                    cast(
+                        Any,
+                        {
+                            "jobKey": JOB_ID,
+                            "command": "token",
+                            "args": [],
+                            "environmentVariables": environment,
+                        },
+                    )
+                )
+            finally:
+                await client.aclose()
+
+        result = asyncio.run(scenario())
+        assert result.error is None, result.error
+        assert (tokens, asked) == ([("fresh", job_key_seen)], [JOB_ID])
+
+    @pytest.mark.parametrize(
+        "job_key_variable", [{}, {"UIPATH_JOB_KEY": ""}], ids=["none", "empty"]
+    )
+    def test_successive_jobs_without_a_job_key_variable_keep_their_clients_apart(
+        self, monkeypatch: pytest.MonkeyPatch, job_key_variable: dict[str, str]
+    ) -> None:
+        from uipath.platform import UiPath
+
+        second_job = "9b2d5c1a-7e3f-4a6b-8c9d-0e1f2a3b4c5d"
+        environment = {
+            "UIPATH_URL": "https://cloud.uipath.com/org/tenant",
+            "UIPATH_ACCESS_TOKEN": "start-token",
+            **job_key_variable,
+        }
+        kept: list[Any] = []
+        seen: list[tuple[str | None, str]] = []
+
+        def _see() -> None:
+            header = kept[0].api_client.auth_headers["Authorization"]
+            seen.append((os.environ.get("UIPATH_JOB_KEY"), header))
+
+        @click.command()
+        def first() -> None:
+            kept.append(UiPath())
+            _see()
+
+        @click.command()
+        def second() -> None:
+            _see()
+
+        monkeypatch.setitem(_server_core.COMMANDS, "first", first)
+        monkeypatch.setitem(_server_core.COMMANDS, "second", second)
+
+        class _Callback:
+            async def GetUserAccessToken(self, request: Any) -> str:
+                return f"token-of-{request.jobKey}"
+
+        pipe = _unique_pipe()
+        _serve_in_background(pipe)
+
+        async def scenario() -> list[Any]:
+            client = IpcClient(
+                transport=NamedPipeClientTransport(pipe),
+                callbacks={IPythonJobApi: _Callback()},
+            )
+            try:
+                proxy = client.get_proxy(IPythonRuntimeServer)  # type: ignore[type-abstract]
+                return [
+                    await proxy.RunJob(
+                        cast(
+                            Any,
+                            {
+                                "jobKey": job_key,
+                                "command": command,
+                                "args": [],
+                                "environmentVariables": environment,
+                            },
+                        )
+                    )
+                    for job_key, command in ((JOB_ID, "first"), (second_job, "second"))
+                ]
+            finally:
+                await client.aclose()
+
+        results = asyncio.run(scenario())
+        assert [result.error for result in results] == [None, None]
+        assert seen == [
+            (JOB_ID, f"Bearer token-of-{JOB_ID}"),
+            (second_job, f"Bearer token-of-{JOB_ID}"),
+        ]
+
+    @pytest.mark.parametrize(
+        "job_key", ["", "job-9", "00000000-0000-0000-0000-000000000000"]
+    )
+    def test_a_bad_job_key_runs_the_job_without_renewal(
+        self, monkeypatch: pytest.MonkeyPatch, job_key: str
+    ) -> None:
+        from uipath._cli import cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[Any] = []
+        self._spy_token_refresher(monkeypatch, events)
+        monkeypatch.setattr(
+            cli_server_ipc, "_run_command_isolated", self._fake_run(events)
+        )
+
+        class _Client:
+            def get_callback(self, contract: Any) -> Any:
+                return "CALLBACK"
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=job_key,
+            command="run",
+            args=[],
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(
+                request, message=Message(client=cast(Any, _Client()))
+            )
+
+        result = asyncio.run(scenario())
+        # Renewal is optional: the job runs, without a refresher.
+        assert result.exitCode == 0, result.error
+        assert events == [("run",)]
+
+    def test_without_ipc_the_job_runs_without_renewal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from uipath._cli import cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[Any] = []
+        self._spy_token_refresher(monkeypatch, events)
+        monkeypatch.setattr(
+            cli_server_ipc, "_run_command_isolated", self._fake_run(events)
+        )
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey=JOB_ID,
+            command="run",
+            args=[],
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(request, message=Message())
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 0, result.error
+        assert events == [("run",)]
+
+    def test_stream_output_still_needs_a_real_job_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from uipath._cli import cli_server_ipc
+        from uipath._cli.cli_server_ipc import PythonServerRunRequest
+
+        events: list[Any] = []
+        self._spy_token_refresher(monkeypatch, events)
+        monkeypatch.setattr(
+            cli_server_ipc, "_run_command_isolated", self._fake_run(events)
+        )
+
+        service = PythonRuntimeService()
+        request = PythonServerRunRequest(
+            jobKey="job-9",
+            command="run",
+            args=[],
+            streamOutputOverIpc=True,
+        )
+
+        async def scenario() -> Any:
+            return await service.RunJob(request, message=Message())
+
+        result = asyncio.run(scenario())
+        assert result.exitCode == 1
+        assert (result.error or "").startswith("streamOutputOverIpc needs a 'jobKey'")
+        assert events == []

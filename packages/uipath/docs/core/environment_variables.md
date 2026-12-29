@@ -49,6 +49,16 @@ To obtain the folder path, right-click on the folder in UiPath Orchestrator and 
   />
 </picture>
 
+### Skill Bundles
+Coded agents that load [skill bundles](./skills.md) choose where the bundles come from with these variables. None is required: without them an agent fetches bundles from Orchestrator.
+
+| Variable | Values | Default | Description |
+|----------|--------|---------|-------------|
+| `UIPATH_SKILLS_SOURCE` | `orchestrator`, `local` | `orchestrator` | `orchestrator` downloads bundles from Orchestrator; `local` copies them from a folder. An unknown value falls back to `orchestrator` with a warning. |
+| `UIPATH_SKILLS_LOCAL_ROOT` | path | `<cwd>/skills` | The folder the `local` source reads, laid out as `<bundle>/<skill>/SKILL.md` with an optional `<bundle>/bundle.json`. |
+
+A `SkillBundleRef` without a `folder_path` is looked up in the job's folder, which `UIPATH_FOLDER_PATH` or `UIPATH_FOLDER_KEY` supplies (see [Folder Configuration](#folder-configuration)).
+
 ### Telemetry
 To help us improve the developer experience, the CLI collects basic usage data about command invocations. For more details about UiPath's privacy practices, please review the [privacy statement](https://www.uipath.com/legal/privacy-policy).
 
@@ -57,6 +67,8 @@ Telemetry is enabled by default. You can opt out by setting the `UIPATH_TELEMETR
 ```bash
 UIPATH_TELEMETRY_ENABLED=false
 ```
+
+Setting `UIPATH_TELEMETRY_DISABLED=true` has the same effect and takes precedence over `UIPATH_TELEMETRY_ENABLED`.
 
 ## Runtime
 
@@ -113,3 +125,18 @@ The default value is `INFORMATION`
 
 ### Builtin Variables
 The runtime environment automatically includes certain variables (such as `UIPATH_FOLDER_KEY`, `UIPATH_ROBOT_KEY`), eliminating the need for manual configuration.
+
+### Access Token
+`UNATTENDED_USER_ACCESS_TOKEN` / `UIPATH_ACCESS_TOKEN` hold the token the job started with for the whole job. `UiPath()` clients configured from the environment, the trace exporter and the CLI get the job's current token right before each send. When your own code needs a token, call `get_access_token()`, or `await get_access_token_async()`, right before the call that uses it:
+
+```python
+from uipath.platform.common import get_access_token
+
+token = get_access_token()
+```
+
+In a job connected to its host, each call asks the host for a token with `scopes`, one space-separated string, or with the job's default scopes, and raises `TimeoutError` when the host does not answer within 30 seconds. For 30 seconds after a failed call without `scopes`, calls without `scopes` return the host's last answer to such a call at once, or raise `RuntimeError` when it has given none. The first such call after that asks the host again, and the others keep returning that answer, or raising, until it gets an answer. Elsewhere, and on a host that does not issue tokens, it returns the token in the environment.
+
+Code that keeps a token of its own calls `get_host_access_token()`, or `await get_host_access_token_async()`. It asks the same way and returns `None` where `get_access_token()` falls back to the environment.
+
+These functions need `uipath` 2.16.9 or later.

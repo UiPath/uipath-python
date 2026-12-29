@@ -7,6 +7,7 @@ including functions for tool call extraction (`extract_tool_calls`, `extract_too
 These tests ensure consistent behavior and proper justification structures for each helper.
 """
 
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from uipath.eval._helpers.evaluators_helpers import (
     tool_calls_count_score,
     tool_calls_order_score,
     tool_calls_output_score,
+    trace_to_str,
 )
 from uipath.eval.models.models import ToolCall, ToolOutput
 
@@ -103,6 +105,56 @@ class TestToolCallsOrderScore:
 class TestToolCallsCountScore:
     """Test tool_calls_count_score helper function."""
 
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_zero_expected_count_allows_other_tools(self, strict: bool) -> None:
+        """A zero scheduling count does not prohibit calendar lookups."""
+        score, justification = tool_calls_count_score(
+            {"calendar_lookup": 1}, {"schedule": ("=", 0)}, strict=strict
+        )
+
+        assert score == 1.0
+        assert (
+            "Actual: 0, Expected: 0, Score: 1.0"
+            == justification["explained_tool_calls_count"]["schedule"]
+        )
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize(
+        ("comparator", "count", "expected_score"),
+        [
+            ("=", 0, 1.0),
+            ("==", 0, 1.0),
+            ("<=", 1, 1.0),
+            ("<", 1, 1.0),
+            (">=", 0, 1.0),
+            ("!=", 1, 1.0),
+            ("=", 1, 0.0),
+            (">", 0, 0.0),
+        ],
+    )
+    def test_empty_actual_counts_use_comparator(
+        self, strict: bool, comparator: str, count: int, expected_score: float
+    ) -> None:
+        """Absent tool calls must be compared as zero calls."""
+        score, justification = tool_calls_count_score(
+            {}, {"schedule": (comparator, count)}, strict=strict
+        )
+
+        assert score == expected_score
+        assert "Actual: 0" in justification["explained_tool_calls_count"]["schedule"]
+
+    @pytest.mark.parametrize(("strict", "expected_score"), [(False, 0.5), (True, 0.0)])
+    def test_empty_actual_counts_mixed_expectations(
+        self, strict: bool, expected_score: float
+    ) -> None:
+        """An empty trace can satisfy some, but not all, count criteria."""
+        score, justification = tool_calls_count_score(
+            {}, {"schedule": ("=", 0), "lookup": ("=", 1)}, strict=strict
+        )
+
+        assert score == expected_score
+        assert "Score: 0.0" in justification["explained_tool_calls_count"]["lookup"]
+
     def test_empty_both_dicts(self) -> None:
         """Test when both expected and actual dicts are empty."""
         score, justification = tool_calls_count_score({}, {}, strict=False)
@@ -120,7 +172,10 @@ class TestToolCallsCountScore:
 
         assert score == 0.0
         assert isinstance(justification["explained_tool_calls_count"], dict)
-        assert "_result" in justification["explained_tool_calls_count"]
+        assert (
+            "Actual: 0, Expected: 1, Score: 0.0"
+            == justification["explained_tool_calls_count"]["tool1"]
+        )
 
     def test_empty_expected_dict(self) -> None:
         """Test when expected dict is empty but actual is not."""
@@ -241,6 +296,36 @@ class TestToolCallsArgsScore:
 
         assert score == 1.0
         assert "Score: 1.0" in justification["explained_tool_calls_args"]["tool1_0"]
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("order", list(permutations(range(3))))
+    def test_subset_score_does_not_depend_on_the_order_of_the_expected_calls(
+        self, order: tuple[int, ...], strict: bool
+    ) -> None:
+        """A loose expectation leaves a call for the stricter one that needs it."""
+        actual = [
+            ToolCall(name="tool", args=args)
+            for args in ({"x": 1, "y": 2, "z": 3}, {"x": 1, "y": 2}, {"x": 1})
+        ]
+        score, justification = tool_calls_args_score(
+            actual, [actual[i] for i in order], strict=strict, subset=True
+        )
+
+        assert score == 1.0
+        assert len(justification["explained_tool_calls_args"]) == 3
+
+    @pytest.mark.parametrize(
+        "expected_count, score", [(1100, 1.0), (1200, 1100 / 1200)]
+    )
+    def test_many_identical_calls_are_matched(
+        self, expected_count: int, score: float
+    ) -> None:
+        """The match does not recurse once per call."""
+        call = ToolCall(name="tool", args={"x": 1})
+
+        assert tool_calls_args_score([call] * 1100, [call] * expected_count)[
+            0
+        ] == pytest.approx(score)
 
     def test_mismatch_exact_mode(self) -> None:
         """Test mismatch in exact mode."""
@@ -485,8 +570,8 @@ class TestExtractionFunctions:
                 end_time=1,
                 attributes={  # pyright: ignore[reportArgumentType]
                     "tool.name": "dict_tool",
-                    "input.value": {"direct": "dict", "num": 456},  # type: ignore[dict-item]
-                    "output.value": {"content": "dict_result"},  # type: ignore[dict-item]
+                    "input.value": {"direct": "dict", "num": 456},
+                    "output.value": {"content": "dict_result"},
                 },
             ),
         ]
@@ -800,7 +885,7 @@ class TestExtractionFunctions:
             attributes={  # pyright: ignore[reportArgumentType]
                 "tool.name": "dict_output_tool",
                 "input.value": "{}",
-                "output.value": {"content": "dict output value"},  # type: ignore[dict-item]
+                "output.value": {"content": "dict output value"},
             },
         )
 
@@ -820,7 +905,7 @@ class TestExtractionFunctions:
             attributes={  # pyright: ignore[reportArgumentType]
                 "tool.name": "dict_no_content_tool",
                 "input.value": "{}",
-                "output.value": {"result": "some result", "status": "ok"},  # type: ignore[dict-item]
+                "output.value": {"result": "some result", "status": "ok"},
             },
         )
 
@@ -1182,6 +1267,15 @@ class TestSanitizedNameMatch:
         expected = ToolCall(name="totally different", id="webSearch1", args={})
         assert _calls_match(actual, expected) is True
 
+    def test_calls_match_by_name_when_the_call_has_no_id(self) -> None:
+        call = ToolCall(name="GetPrice", args={})
+        output = ToolOutput(name="GetPrice", output="x")
+        for name, matches in (("GetPrice", True), ("GetStock", False)):
+            expected_call = ToolCall(name=name, id="id1", args={})
+            assert _calls_match(call, expected_call) is matches
+            expected_output = ToolOutput(name=name, id="id1", output="x")
+            assert _calls_match(output, expected_output) is matches
+
     def test_calls_match_output_display_vs_sanitised(self) -> None:
         actual = ToolOutput(name="Web_Search", output="x")
         expected = ToolOutput(name="Web Search", output="x")
@@ -1198,3 +1292,150 @@ class TestSanitizedNameMatch:
         expected = {"webSearch1": (">=", 1)}
         score, _ = tool_calls_count_score(actual, expected)
         assert score == 1.0
+
+
+class TestTraceToStrAgentOutput:
+    """``trace_to_str`` must carry the workload's own output, not just its tool calls.
+
+    Regression guard for AE-2147: the trajectory judge reads the run through
+    ``{{AgentRunHistory}}`` only, so an output missing from this string is an
+    output the judge cannot grade.
+    """
+
+    @staticmethod
+    def _web_search_span() -> Any:
+        from opentelemetry.sdk.trace import ReadableSpan
+
+        return ReadableSpan(
+            name="Web_Search",
+            start_time=1_756_233_000_000_000_000,
+            end_time=1_756_233_007_000_000_000,
+            attributes={
+                "openinference.span.kind": "TOOL",
+                "tool.name": "Web_Search",
+                "input.value": "{}",
+                "output.value": "{}",
+            },
+        )
+
+    def test_includes_workload_output(self) -> None:
+        history = trace_to_str(
+            [self._web_search_span()],
+            workload_output={
+                "search_results_answer": "Argentina won the most recent FIFA World Cup."
+            },
+        )
+
+        assert "Tool Call Response - Web_Search" in history
+        assert "Agent Output:" in history
+        assert "Argentina won the most recent FIFA World Cup." in history
+
+    def test_output_comes_after_the_tool_calls(self) -> None:
+        history = trace_to_str(
+            [self._web_search_span()],
+            workload_output={"answer": "Argentina"},
+        )
+
+        assert history.index("Tool Call Response") < history.index("Agent Output:")
+
+    def test_string_output_is_rendered_verbatim(self) -> None:
+        history = trace_to_str([], workload_output="Argentina")
+
+        assert history.strip() == "Agent Output:\nArgentina"
+
+    def test_non_ascii_output_stays_readable(self) -> None:
+        history = trace_to_str([], workload_output={"answer": "¿cómo estás?"})
+
+        assert '"answer": "¿cómo estás?"' in history
+
+    def test_output_omitted_when_not_supplied(self) -> None:
+        history = trace_to_str([self._web_search_span()])
+
+        assert "Agent Output:" not in history
+
+    def test_empty_output_is_still_reported(self) -> None:
+        history = trace_to_str([self._web_search_span()], workload_output={})
+
+        assert "Agent Output:\n{}" in history
+
+    def test_unserialisable_output_falls_back_to_repr(self) -> None:
+        """A judge run must not die because an output holds a non-JSON value."""
+        sentinel = object()
+
+        history = trace_to_str([], workload_output={"handle": sentinel})
+
+        assert "Agent Output:" in history
+        assert repr(sentinel) in history
+
+    @staticmethod
+    def _low_code_spans(name: str, second: int) -> list[Any]:
+        """Return the two spans that a low-code agent writes for one tool call."""
+        from opentelemetry.sdk.trace import ReadableSpan
+
+        start = (1_756_233_000 + second) * 1_000_000_000
+        end = start + 5_000_000_000
+        return [
+            ReadableSpan(
+                name=f"Tool call - {name}",
+                start_time=start,
+                end_time=end,
+                attributes={
+                    "tool.name": name,
+                    "uipath.custom_instrumentation": True,
+                    "input": '{"item": "apple"}',
+                    "output": '{"price": 3}',
+                },
+            ),
+            ReadableSpan(
+                name=name,
+                start_time=start + 1,
+                end_time=end + 1,
+                attributes={
+                    "tool.name": name,
+                    "openinference.span.kind": "TOOL",
+                    "input.value": '{"item": "apple"}',
+                    "output.value": '{"content": "3"}',
+                },
+            ),
+        ]
+
+    def test_a_call_with_two_spans_is_rendered_once(self) -> None:
+        spans = [
+            *self._low_code_spans("GetPrice", 10),
+            *self._low_code_spans("GetPrice", 30),
+        ]
+
+        history = trace_to_str(spans)
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 2
+        assert history.count('{"content": "3"}') == 2
+
+    def test_a_call_with_only_a_uipath_span_keeps_its_arguments(self) -> None:
+        uipath_span, _ = self._low_code_spans("GetPrice", 10)
+        _, later_call = self._low_code_spans("GetPrice", 30)
+
+        history = trace_to_str([uipath_span, later_call])
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 2
+        assert '{"price": 3}' in history
+
+    def test_parallel_calls_are_paired_one_to_one(self) -> None:
+        """A framework span accounts for one call, even when both calls overlap."""
+        apple, _ = self._low_code_spans("GetPrice", 10)
+        pear, pear_framework = self._low_code_spans("GetPrice", 11)
+        pear._attributes = {**pear.attributes, "input": '{"item": "pear"}'}
+        # The framework reports a tool's only text argument without its name.
+        pear_framework._attributes = {
+            **pear_framework.attributes,
+            "input.value": "pear",
+        }
+
+        history = trace_to_str([apple, pear, pear_framework])
+
+        assert history.count("Tool: GetPrice") == 2
+        assert history.count('Arguments: {"item": "apple"}') == 1
+        assert history.count('Arguments: {"item": "pear"}') == 1
+        assert history.count('{"price": 3}') == 1
+        assert history.count('{"content": "3"}') == 1

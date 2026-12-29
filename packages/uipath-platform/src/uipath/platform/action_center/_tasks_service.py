@@ -3,6 +3,10 @@ import os
 import uuid
 from typing import Any, Dict, List, Optional
 
+from uipath.core.feature_flags import (
+    JIT_ESCALATION_APPS_FEATURE_FLAG,
+    FeatureFlags,
+)
 from uipath.core.tracing import traced
 
 from uipath.platform.constants import (
@@ -16,6 +20,8 @@ from ..common._config import UiPathApiConfig, UiPathConfig
 from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._models import Endpoint, RequestSpec
+from ..common._span_utils import _SpanUtils
+from ..errors import AppNotFoundError
 from .task_schema import TaskSchema
 from .tasks import Task, TaskRecipient, TaskRecipientType
 
@@ -27,18 +33,33 @@ def _ensure_string_value(value: Any) -> str:
     return str(value) if value else ""
 
 
+def _is_debug_app_task(app_name: Optional[str]) -> bool:
+    """Return whether this app task is created in debug mode.
+
+    Gated on the ``EnableJITEscalationApps`` feature flag.
+    """
+    if FeatureFlags.is_flag_enabled(JIT_ESCALATION_APPS_FEATURE_FLAG, default=False):
+        if not app_name:
+            return False
+        return UiPathConfig.is_studio_project
+    return False
+
+
 def _create_spec(
     data: Optional[Dict[str, Any]],
     action_schema: Optional[TaskSchema],
     title: str,
     app_key: Optional[str] = None,
+    app_name: Optional[str] = None,
     app_folder_key: Optional[str] = None,
     app_folder_path: Optional[str] = None,
     priority: Optional[str] = None,
     labels: Optional[List[str]] = None,
     is_actionable_message_enabled: Optional[bool] = None,
     actionable_message_metadata: Optional[Dict[str, Any]] = None,
+    task_source_metadata: Optional[Dict[str, Any]] = None,
     source_name: str = "Agent",
+    is_debug: bool = False,
 ) -> RequestSpec:
     field_list = []
     outcome_list = []
@@ -94,7 +115,6 @@ def _create_spec(
                 )
 
     json_payload: Dict[str, Any] = {
-        "appId": app_key,
         "title": title,
         "data": data if data is not None else {},
         "actionableMessageMetaData": actionable_message_metadata
@@ -119,10 +139,23 @@ def _create_spec(
         ),
     }
 
+    if is_debug:
+        json_payload["appName"] = app_name
+    else:
+        json_payload["appId"] = app_key
+
+    if app_folder_path:
+        json_payload["folderPath"] = app_folder_path
+
     _apply_priority_labels_and_actionable_toggle(
         json_payload, priority, labels, is_actionable_message_enabled
     )
-    _apply_task_source(json_payload, source_name)
+    _apply_task_source(
+        json_payload,
+        source_name,
+        is_debug=is_debug,
+        custom_metadata=task_source_metadata,
+    )
 
     return RequestSpec(
         method="POST",
@@ -159,26 +192,41 @@ def _apply_priority_labels_and_actionable_toggle(
         payload["isActionableMessageEnabled"] = is_actionable_message_enabled
 
 
-def _apply_task_source(payload: Dict[str, Any], source_name: str) -> None:
-    """Populate ``payload["taskSource"]`` when UiPathConfig has project_id + trace_id.
+def _apply_task_source(
+    payload: Dict[str, Any],
+    source_name: str,
+    is_debug: bool = False,
+    custom_metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Populate ``payload["taskSource"]`` when UiPathConfig has a trace_id.
 
     Shared between AppTask and QuickForm spec builders — the taskSource block is
     identical for both task types.
+
+    ``custom_metadata`` is merged into ``taskSourceMetadata`` on top of the built-in
+    InstanceId/FolderKey/JobKey/ProcessKey keys, so a caller-supplied key (e.g. a
+    conversational-agent id a HITL task should carry) wins on collision rather than
+    being silently dropped.
     """
-    project_id = UiPathConfig.project_id
     trace_id = UiPathConfig.trace_id
-    if not (project_id and trace_id):
+    if not trace_id:
         return
+    parent_span_id = _SpanUtils.current_span_id()
     payload["taskSource"] = {
         "sourceName": source_name,
-        "sourceId": project_id,
+        "sourceId": UiPathConfig.project_id,
         "taskSourceMetadata": {
             "InstanceId": trace_id,
             "FolderKey": UiPathConfig.folder_key,
             "JobKey": UiPathConfig.job_key,
             "ProcessKey": UiPathConfig.process_uuid,
+            **({"ParentSpanId": parent_span_id} if parent_span_id else {}),
+            **(custom_metadata or {}),
         },
+        "jobId": UiPathConfig.job_key,
     }
+    if is_debug:
+        payload["taskSource"]["isDebug"] = True
 
 
 def _normalize_priority(priority: str | None) -> str | None:
@@ -458,6 +506,7 @@ class TasksService(FolderContext, BaseService):
         labels: Optional[List[str]] = None,
         is_actionable_message_enabled: Optional[bool] = None,
         actionable_message_metadata: Optional[Dict[str, Any]] = None,
+        task_source_metadata: Optional[Dict[str, Any]] = None,
         source_name: str = "Agent",
     ) -> Task:
         """Creates a new action asynchronously.
@@ -477,6 +526,12 @@ class TasksService(FolderContext, BaseService):
             labels: Optional list of labels for the task
             is_actionable_message_enabled: Optional boolean indicating whether actionable notifications are enabled for this task
             actionable_message_metadata: Optional metadata for the action
+            task_source_metadata: Optional extra keys merged into taskSource.taskSourceMetadata,
+                on top of the built-in InstanceId/FolderKey/JobKey/ProcessKey (e.g. a
+                conversational-agent id a HITL task should carry downstream). Takes
+                effect only when taskSource itself is populated, which needs
+                UiPathConfig.trace_id set; otherwise this (like the rest of
+                taskSource) is silently dropped.
             source_name: The name of the source that created the task. Defaults to 'Agent'.
 
         Returns:
@@ -485,17 +540,24 @@ class TasksService(FolderContext, BaseService):
         Raises:
             Exception: If neither app_name nor app_key is provided for app-specific actions
         """
-        (key, action_schema) = (
-            (app_key, None)
-            if app_key
-            else await self._get_app_key_and_schema_async(
-                app_name, app_folder_path, app_folder_key
+        key: Optional[str]
+        action_schema: Optional[TaskSchema]
+        is_debug = _is_debug_app_task(app_name)
+        if is_debug:
+            key, action_schema = None, None
+        else:
+            (key, action_schema) = (
+                (app_key, None)
+                if app_key
+                else await self._get_app_key_and_schema_async(
+                    app_name, app_folder_path, app_folder_key
+                )
             )
-        )
         spec = _create_spec(
             title=title,
             data=data,
             app_key=key,
+            app_name=app_name,
             action_schema=action_schema,
             app_folder_key=app_folder_key,
             app_folder_path=app_folder_path,
@@ -503,7 +565,9 @@ class TasksService(FolderContext, BaseService):
             labels=labels,
             is_actionable_message_enabled=is_actionable_message_enabled,
             actionable_message_metadata=actionable_message_metadata,
+            task_source_metadata=task_source_metadata,
             source_name=source_name,
+            is_debug=is_debug,
         )
 
         response = await self.request_async(
@@ -544,6 +608,7 @@ class TasksService(FolderContext, BaseService):
         labels: Optional[List[str]] = None,
         is_actionable_message_enabled: Optional[bool] = None,
         actionable_message_metadata: Optional[Dict[str, Any]] = None,
+        task_source_metadata: Optional[Dict[str, Any]] = None,
         source_name: str = "Agent",
     ) -> Task:
         """Creates a new task synchronously.
@@ -563,6 +628,12 @@ class TasksService(FolderContext, BaseService):
             labels: Optional list of labels for the task
             is_actionable_message_enabled: Optional boolean indicating  whether actionable notifications are enabled for this task
             actionable_message_metadata: Optional metadata for the action
+            task_source_metadata: Optional extra keys merged into taskSource.taskSourceMetadata,
+                on top of the built-in InstanceId/FolderKey/JobKey/ProcessKey (e.g. a
+                conversational-agent id a HITL task should carry downstream). Takes
+                effect only when taskSource itself is populated, which needs
+                UiPathConfig.trace_id set; otherwise this (like the rest of
+                taskSource) is silently dropped.
             source_name: The name of the source that created the task. Defaults to 'Agent'.
 
         Returns:
@@ -571,15 +642,24 @@ class TasksService(FolderContext, BaseService):
         Raises:
             Exception: If neither app_name nor app_key is provided for app-specific actions
         """
-        (key, action_schema) = (
-            (app_key, None)
-            if app_key
-            else self._get_app_key_and_schema(app_name, app_folder_path, app_folder_key)
-        )
+        key: Optional[str]
+        action_schema: Optional[TaskSchema]
+        is_debug = _is_debug_app_task(app_name)
+        if is_debug:
+            key, action_schema = None, None
+        else:
+            (key, action_schema) = (
+                (app_key, None)
+                if app_key
+                else self._get_app_key_and_schema(
+                    app_name, app_folder_path, app_folder_key
+                )
+            )
         spec = _create_spec(
             title=title,
             data=data,
             app_key=key,
+            app_name=app_name,
             action_schema=action_schema,
             app_folder_key=app_folder_key,
             app_folder_path=app_folder_path,
@@ -587,7 +667,9 @@ class TasksService(FolderContext, BaseService):
             labels=labels,
             is_actionable_message_enabled=is_actionable_message_enabled,
             actionable_message_metadata=actionable_message_metadata,
+            task_source_metadata=task_source_metadata,
             source_name=source_name,
+            is_debug=is_debug,
         )
 
         response = self.request(
@@ -718,7 +800,7 @@ class TasksService(FolderContext, BaseService):
     ) -> Task:
         """Create a new QuickForm task synchronously.
 
-        See :meth:`create_quickform_async` for parameter docs.
+        See `create_quickform_async()` for parameter docs.
         """
         spec = _create_quickform_spec(
             title=title,
@@ -915,7 +997,9 @@ class TasksService(FolderContext, BaseService):
             app for app in deployed_apps if app["deploymentTitle"] == app_name
         ]
         if len(filtered_apps_by_name) < 1:
-            raise Exception(f"App '{app_name}' was not found in the current tenant")
+            raise AppNotFoundError(
+                f"App '{app_name}' was not found in the current tenant"
+            )
 
         # priority: app_folder_path -> app_folder_key -> self._folder_path -> self._folder_key
         candidates = [
@@ -935,7 +1019,7 @@ class TasksService(FolderContext, BaseService):
                     if app["deploymentFolder"][field] == value
                 )
             except StopIteration:
-                raise Exception(
+                raise AppNotFoundError(
                     f"App '{app_name}' was not found in folder with {label} '{value}'"
                 ) from StopIteration
 

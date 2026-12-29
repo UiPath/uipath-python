@@ -16,7 +16,9 @@ from uipath.platform.common._bindings import (
 from uipath.platform.entities import ChoiceSetValue, DataFabricEntityItem, Entity
 from uipath.platform.entities._entities_service import EntitiesService
 from uipath.platform.entities._entity_data_service import EntityDataService
+from uipath.platform.entities.entities import FieldMetadata
 from uipath.platform.errors import EnrichedException
+from uipath.platform.errors._datafabric_error import DataFabricSqlValidationError
 
 
 @pytest.fixture
@@ -446,6 +448,44 @@ class TestEntitiesService:
         with pytest.raises(ValueError, match=re.escape(error_message)):
             service._data._validate_sql_query(sql_query)
 
+    @pytest.mark.parametrize(
+        "sql_query,expected_code",
+        [
+            ("", "SQL_EMPTY"),
+            ("INSERT INTO Customers VALUES (1)", "SQL_STATEMENT_NOT_SELECT"),
+            (
+                "SELECT id FROM (SELECT id FROM Customers) c",
+                "SQL_SUBQUERY_NOT_ALLOWED",
+            ),
+            ("SELECT 1 LIMIT 1", "SQL_MISSING_FROM"),
+            (
+                "SELECT COUNT(*) FROM Customers",
+                "SQL_COUNT_STAR_NOT_SUPPORTED",
+            ),
+            (
+                "SELECT * FROM Customers LIMIT 10",
+                "SQL_SELECT_STAR_NOT_ALLOWED",
+            ),
+            (
+                "SELECT id FROM Customers",
+                "SQL_LIMIT_REQUIRED",
+            ),
+            (
+                "SELECT id, name, email, phone, address FROM Customers LIMIT 10",
+                "SQL_TOO_MANY_COLUMNS",
+            ),
+        ],
+    )
+    def test_validate_sql_query_raises_datafabric_error_with_code(
+        self,
+        sql_query: str,
+        expected_code: str,
+        service: EntitiesService,
+    ) -> None:
+        with pytest.raises(DataFabricSqlValidationError) as exc_info:
+            service._data._validate_sql_query(sql_query)
+        assert exc_info.value.error.code == expected_code
+
     def test_query_entity_records_rejects_invalid_sql_before_network_call(
         self,
         service: EntitiesService,
@@ -488,6 +528,43 @@ class TestEntitiesService:
         call_kwargs = service._data.request.call_args
         body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
         assert body["queryOptions"] == {"relationshipsAsScalar": True}
+
+    def test_query_entity_records_sets_resolve_choice_sets_option_when_true(
+        self,
+        service: EntitiesService,
+    ) -> None:
+        response = MagicMock()
+        response.json.return_value = {"results": []}
+        service._data.request = MagicMock(return_value=response)  # type: ignore[method-assign]
+
+        service.query_entity_records(
+            "SELECT id FROM Customers WHERE id > 0", resolve_choice_sets=True
+        )
+
+        call_kwargs = service._data.request.call_args
+        body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
+        assert body["queryOptions"] == {"resolveChoiceSets": True}
+
+    def test_query_entity_records_sets_both_query_options(
+        self,
+        service: EntitiesService,
+    ) -> None:
+        response = MagicMock()
+        response.json.return_value = {"results": []}
+        service._data.request = MagicMock(return_value=response)  # type: ignore[method-assign]
+
+        service.query_entity_records(
+            "SELECT id FROM Customers WHERE id > 0",
+            relationships_as_scalar=True,
+            resolve_choice_sets=True,
+        )
+
+        call_kwargs = service._data.request.call_args
+        body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
+        assert body["queryOptions"] == {
+            "relationshipsAsScalar": True,
+            "resolveChoiceSets": True,
+        }
 
     def test_query_entity_records_omits_query_options_by_default(
         self,
@@ -559,6 +636,45 @@ class TestEntitiesService:
         call_kwargs = service._data.request_async.call_args
         body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
         assert body["queryOptions"] == {"relationshipsAsScalar": True}
+
+    @pytest.mark.anyio
+    async def test_query_entity_records_async_sets_resolve_choice_sets_option(
+        self,
+        service: EntitiesService,
+    ) -> None:
+        response = MagicMock()
+        response.json.return_value = {"results": []}
+        service._data.request_async = AsyncMock(return_value=response)  # type: ignore[method-assign]
+
+        await service.query_entity_records_async(
+            "SELECT id FROM Customers WHERE id > 0", resolve_choice_sets=True
+        )
+
+        call_kwargs = service._data.request_async.call_args
+        body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
+        assert body["queryOptions"] == {"resolveChoiceSets": True}
+
+    @pytest.mark.anyio
+    async def test_query_entity_records_async_sets_both_query_options(
+        self,
+        service: EntitiesService,
+    ) -> None:
+        response = MagicMock()
+        response.json.return_value = {"results": []}
+        service._data.request_async = AsyncMock(return_value=response)  # type: ignore[method-assign]
+
+        await service.query_entity_records_async(
+            "SELECT id FROM Customers WHERE id > 0",
+            relationships_as_scalar=True,
+            resolve_choice_sets=True,
+        )
+
+        call_kwargs = service._data.request_async.call_args
+        body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
+        assert body["queryOptions"] == {
+            "relationshipsAsScalar": True,
+            "resolveChoiceSets": True,
+        }
 
     def test_query_entity_records_builds_routing_context_from_folders_map(
         self,
@@ -740,9 +856,8 @@ class TestEntitiesService:
         ) == {
             "entityRoutings": [
                 {
-                    "entityName": "Customers",
+                    "entityName": "Overwritten Customers",
                     "folderId": "known-folder-key",
-                    "overrideEntityName": "Overwritten Customers",
                 }
             ]
         }
@@ -750,6 +865,91 @@ class TestEntitiesService:
             "Overwritten Customers",
             "known-folder-key",
         )
+
+    def test_resolve_entity_set_chained_overwrites_route_by_resolved_names(
+        self,
+        config: UiPathApiConfig,
+        execution_context: UiPathExecutionContext,
+    ) -> None:
+        service = EntitiesService(
+            config=config,
+            execution_context=execution_context,
+        )
+        service.retrieve_by_name = MagicMock(  # type: ignore[method-assign]
+            return_value=MagicMock(spec=Entity)
+        )
+
+        token = _resource_overwrites.set(
+            {
+                "entity.entity-a": EntityResourceOverwrite(
+                    resource_type="entity", name="B", folder_id="folder-b"
+                ),
+                "entity.entity-b": EntityResourceOverwrite(
+                    resource_type="entity", name="C", folder_id="folder-c"
+                ),
+            }
+        )
+        try:
+            resolution = service.resolve_entity_set(
+                [
+                    DataFabricEntityItem(
+                        id="entity-a", name="A", folder_key="folder-a"
+                    ),
+                    DataFabricEntityItem(
+                        id="entity-b", name="B", folder_key="folder-a"
+                    ),
+                ]
+            )
+        finally:
+            _resource_overwrites.reset(token)
+
+        assert resolution.entities_service._routing_strategy.routing_context is not None
+        assert resolution.entities_service._routing_strategy.routing_context.model_dump(
+            by_alias=True, exclude_none=True
+        ) == {
+            "entityRoutings": [
+                {"entityName": "B", "folderId": "folder-b"},
+                {"entityName": "C", "folderId": "folder-c"},
+            ]
+        }
+
+    def test_resolve_entity_set_rejects_two_entities_resolving_to_same_name(
+        self,
+        config: UiPathApiConfig,
+        execution_context: UiPathExecutionContext,
+    ) -> None:
+        service = EntitiesService(
+            config=config,
+            execution_context=execution_context,
+        )
+        service.retrieve_by_name = MagicMock(  # type: ignore[method-assign]
+            return_value=MagicMock(spec=Entity)
+        )
+        service.retrieve = MagicMock(  # type: ignore[method-assign]
+            return_value=MagicMock(spec=Entity)
+        )
+
+        token = _resource_overwrites.set(
+            {
+                "entity.entity-a": EntityResourceOverwrite(
+                    resource_type="entity", name="B", folder_id="folder-b"
+                ),
+            }
+        )
+        try:
+            with pytest.raises(ValueError, match="both resolve to 'B'"):
+                service.resolve_entity_set(
+                    [
+                        DataFabricEntityItem(
+                            id="entity-a", name="A", folder_key="folder-a"
+                        ),
+                        DataFabricEntityItem(
+                            id="entity-b", name="B", folder_key="folder-a"
+                        ),
+                    ]
+                )
+        finally:
+            _resource_overwrites.reset(token)
 
     @pytest.mark.asyncio
     async def test_resolve_entity_set_async_resolves_folder_paths_before_fetch(
@@ -798,9 +998,8 @@ class TestEntitiesService:
         ) == {
             "entityRoutings": [
                 {
-                    "entityName": "Customers",
+                    "entityName": "Overwritten Customers",
                     "folderId": "resolved-folder-id",
-                    "overrideEntityName": "Overwritten Customers",
                 }
             ]
         }
@@ -1181,6 +1380,51 @@ class TestEntitiesService:
         values = service.get_choiceset_values(choiceset_id)
 
         assert values == []
+
+
+class TestFieldMetadataChoiceSetAlias:
+    """Verify FieldMetadata.choiceset_id accepts all server-side casing variants."""
+
+    _BASE_PAYLOAD: dict[str, object] = {
+        "name": "status",
+        "isPrimaryKey": False,
+        "isForeignKey": False,
+        "isExternalField": False,
+        "isHiddenField": False,
+        "isUnique": False,
+        "sqlType": {"name": "NVARCHAR"},
+        "isRequired": False,
+        "displayName": "Status",
+        "isSystemField": False,
+        "isAttachment": False,
+        "isRbacEnabled": False,
+    }
+
+    def test_parses_camel_case_choiceSetId(self) -> None:
+        payload = {**self._BASE_PAYLOAD, "choiceSetId": "cs-1"}
+        meta = FieldMetadata.model_validate(payload)
+        assert meta.choiceset_id == "cs-1"
+
+    def test_parses_lowercase_choicesetId(self) -> None:
+        payload = {**self._BASE_PAYLOAD, "choicesetId": "cs-2"}
+        meta = FieldMetadata.model_validate(payload)
+        assert meta.choiceset_id == "cs-2"
+
+    def test_parses_pascal_case_ChoiceSetId(self) -> None:
+        payload = {**self._BASE_PAYLOAD, "ChoiceSetId": "cs-3"}
+        meta = FieldMetadata.model_validate(payload)
+        assert meta.choiceset_id == "cs-3"
+
+    def test_defaults_to_none_when_absent(self) -> None:
+        meta = FieldMetadata.model_validate(self._BASE_PAYLOAD)
+        assert meta.choiceset_id is None
+
+    def test_serializes_as_choiceSetId(self) -> None:
+        payload = {**self._BASE_PAYLOAD, "choicesetId": "cs-4"}
+        meta = FieldMetadata.model_validate(payload)
+        dumped = meta.model_dump(by_alias=True)
+        assert "choiceSetId" in dumped
+        assert dumped["choiceSetId"] == "cs-4"
 
 
 class TestEntitiesServiceNewMethods:
@@ -1709,10 +1953,6 @@ class TestEntitiesServiceNewMethods:
             start=0,
             limit=3,
             expansion_level=2,
-            filter="status eq 'active'",
-            orderby="name asc",
-            select=["Id", "name"],
-            expand=["Company"],
         )
 
         # New pagination metadata: backend totalCount surfaced verbatim.
@@ -1729,11 +1969,37 @@ class TestEntitiesServiceNewMethods:
         sent = httpx_mock.get_request()
         assert sent is not None
         params = sent.url.params
+        assert params.get("start") == "0"
+        assert params.get("limit") == "3"
         assert params.get("expansionLevel") == "2"
-        assert params.get("$filter") == "status eq 'active'"
-        assert params.get("$orderby") == "name asc"
-        assert params.get("$select") == "Id,name"
-        assert params.get("$expand") == "Company"
+        # The /read endpoint implements paging and expansion only — it accepts
+        # OData params and silently ignores them, returning the unfiltered set.
+        # Sending them would promise filtering this endpoint cannot do.
+        assert [key for key in params if key.startswith("$")] == []
+
+    @pytest.mark.parametrize(
+        "kwarg,value",
+        [
+            ("filter", "status eq 'active'"),
+            ("orderby", "name asc"),
+            ("select", ["Id"]),
+            ("expand", ["Company"]),
+        ],
+    )
+    def test_list_records_rejects_odata_kwargs(
+        self,
+        service: EntitiesService,
+        kwarg: str,
+        value: object,
+    ) -> None:
+        """The /read endpoint cannot filter, sort or project.
+
+        Accepting these kwargs again — directly or via ``**kwargs`` — would
+        return the full unfiltered set while looking like it filtered. Failing
+        loudly points callers at ``retrieve_records`` instead.
+        """
+        with pytest.raises(TypeError, match=kwarg):
+            service.list_records(entity_key=str(uuid.uuid4()), **{kwarg: value})
 
     def test_insert_records_passes_expansion_level_and_fail_on_first(
         self,
@@ -2540,6 +2806,73 @@ class TestEntitiesServiceAsyncCoverage:
         )
         entities = await service.list_entities_async()
         assert len(entities) == 1
+
+    def test_list_entities_paginated_v3_returns_one_page(
+        self,
+        httpx_mock: HTTPXMock,
+        service: EntitiesService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        version: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/datafabric_/api/v3/entities/paginated?skip=2&top=2",
+            status_code=200,
+            json={
+                "totalCount": 5,
+                "results": [
+                    {
+                        "name": f"Entity{i}",
+                        "displayName": f"Entity{i}",
+                        "entityType": "Entity",
+                        "isRbacEnabled": False,
+                        "id": f"ent-{i}",
+                    }
+                    for i in (2, 3)
+                ],
+            },
+        )
+        page = service.list_entities_paginated_v3(skip=2, top=2)
+        assert [e.id for e in page.items] == ["ent-2", "ent-3"]
+        assert page.items[0].fields is None
+        assert page.has_more
+        assert (page.skip, page.top) == (2, 2)
+
+    async def test_list_entities_paginated_v3_async_last_page(
+        self,
+        httpx_mock: HTTPXMock,
+        service: EntitiesService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        version: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/datafabric_/api/v3/entities/paginated?skip=0&top=50",
+            status_code=200,
+            json={
+                "totalCount": 1,
+                "results": [
+                    {
+                        "name": "Customers",
+                        "displayName": "Customers",
+                        "entityType": "Entity",
+                        "isRbacEnabled": False,
+                        "id": "ent-1",
+                    }
+                ],
+            },
+        )
+        page = await service.list_entities_paginated_v3_async()
+        assert [e.name for e in page.items] == ["Customers"]
+        assert not page.has_more
+
+    def test_list_entities_paginated_v3_rejects_top_above_200(
+        self, service: EntitiesService
+    ) -> None:
+        with pytest.raises(ValueError, match="top must be <= 200"):
+            service.list_entities_paginated_v3(top=201)
 
     async def test_list_records_async(
         self,

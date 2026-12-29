@@ -7,6 +7,7 @@ per-datapoint evaluator configs' embedded ``aggregators`` lists.
 """
 
 import uuid
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -317,6 +318,28 @@ class TestSkippingAndEdgeCases:
         ]
         d = _details(_precision(["cat", "dog"]).evaluate(results))
         assert d.n_total == 3 and d.n_scored == 1 and d.n_skipped == 2
+
+    def test_non_string_labels_match_their_str_form(self) -> None:
+        # ExactMatch justifications hold JSON values, so a boolean output
+        # arrives as True; it must still match the "true" class.
+        results = [
+            EvaluationResultDto(
+                score=1.0,
+                details=BaseEvaluatorJustification(
+                    expected=True, actual=True
+                ).model_dump(),
+            ),
+            EvaluationResultDto(
+                score=0.0,
+                details=BaseEvaluatorJustification(
+                    expected=False, actual=True
+                ).model_dump(),
+            ),
+        ]
+        d = _details(_precision(["true", "false"]).evaluate(results))
+        assert d.n_scored == 2 and d.n_skipped == 0
+        assert _pc(d)["true"].tp == 1
+        assert _pc(d)["true"].fp == 1
 
     def test_case_insensitive(self) -> None:
         results = [_result("Cat", "CAT"), _result("DOG", "dog")]
@@ -646,3 +669,27 @@ class TestComputeDatasetEvaluatorResults:
         assert details["nScored"] == 1
         # confusion_matrix variant: scalar fields are absent, not null.
         assert "perClass" not in details and "macro" not in details
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "classes", "matrix"),
+    [
+        ("10", 10.0, ["10", "20"], [[1, 0], [0, 0]]),
+        (1.0, 1, ["0.0", "1.0"], [[0, 0], [0, 1]]),
+        (10, "10.0", ["10", "20"], [[1, 0], [0, 0]]),
+        (10, 20.0, ["10", "20"], [[0, 0], [1, 0]]),
+        # Two texts are compared as texts, so this one is a miss.
+        ("10", "10.0", ["10", "20"], [[0, 0], [0, 0]]),
+    ],
+)
+def test_number_labels_follow_the_exact_match_score(
+    expected: Any, actual: Any, classes: list[str], matrix: list[list[int]]
+) -> None:
+    justification = BaseEvaluatorJustification(expected=expected, actual=actual)
+    result = ClassificationDatasetEvaluator(
+        ConfusionMatrixAggregatorSpec(), source_evaluator="exact", classes=classes
+    ).evaluate([EvaluationResultDto(score=1.0, details=justification.model_dump())])
+
+    assert isinstance(result.details, ClassificationDetails)
+    assert result.details.confusion_matrix == matrix
+    assert result.details.n_scored == 1

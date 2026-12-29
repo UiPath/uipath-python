@@ -203,6 +203,12 @@ class ComponentSimulationConfig(BaseModel):
     behaviors: list[SimulationBehavior] | None = None
     input_schema: dict[str, Any] | None = Field(None, alias="inputSchema")
     output_schema: dict[str, Any] | None = Field(None, alias="outputSchema")
+    # Simulations for the tools of the agent this component calls. The tool passes
+    # them on to that agent when it starts it. A tool that can't do so fails, so
+    # that the tools meant to be simulated never run for real.
+    child_simulations: list["ComponentSimulationConfig"] | None = Field(
+        None, alias="childSimulations"
+    )
 
     model_config = ConfigDict(
         validate_by_name=True, validate_by_alias=True, extra="allow"

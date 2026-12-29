@@ -12,6 +12,7 @@ def build_string_from_tokens(
     tool_names: list[str] | None = None,
     escalation_names: list[str] | None = None,
     context_names: list[str] | None = None,
+    subagent_names: list[str] | None = None,
 ) -> str:
     """Build a string from text tokens with variable replacement.
 
@@ -21,6 +22,7 @@ def build_string_from_tokens(
         tool_names: Optional list of tool names for tool.* variable resolution
         escalation_names: Optional list of escalation names for escalation.* variable resolution
         context_names: Optional list of context names for context.* variable resolution
+        subagent_names: Optional list of subagent names for subagents.* variable resolution
     """
     parts: list[str] = []
 
@@ -36,6 +38,7 @@ def build_string_from_tokens(
                 tool_names,
                 escalation_names,
                 context_names,
+                subagent_names,
             )
             parts.append(resolved_value)
         else:
@@ -50,6 +53,7 @@ def _process_variable_token(
     tool_names: list[str] | None = None,
     escalation_names: list[str] | None = None,
     context_names: list[str] | None = None,
+    subagent_names: list[str] | None = None,
 ) -> str:
     """Process a variable token and return its resolved value.
 
@@ -71,7 +75,9 @@ def _process_variable_token(
 
     if prefix == "input":
         value = safe_get_nested(input_arguments, path)
-        return serialize_argument(value) if value is not None else raw_string
+        if value is None and not is_empty_input(input_arguments, path):
+            return raw_string
+        return serialize_argument(value)
     elif prefix == "output":
         return path
     elif prefix == "tools":
@@ -82,6 +88,9 @@ def _process_variable_token(
         return found_name if found_name else raw_string
     elif prefix == "contexts":
         found_name = _find_resource_name(path, context_names)
+        return found_name if found_name else raw_string
+    elif prefix == "subagents":
+        found_name = _find_resource_name(path, subagent_names)
         return found_name if found_name else raw_string
 
     return raw_string
@@ -123,6 +132,22 @@ def safe_get_nested(data: dict[str, Any], path: str) -> Any:
             return None
 
     return current
+
+
+def is_empty_input(input_arguments: dict[str, Any], path: str) -> bool:
+    """Whether the path leads to an input without a value.
+
+    An optional input that the run leaves out is in the arguments as None. A name that
+    is not in the arguments at all is most likely misspelled, so it stays visible.
+    """
+    current: Any = input_arguments
+    for key in path.split("."):
+        if not isinstance(current, dict) or key not in current:
+            return False
+        current = current[key]
+        if current is None:
+            return True
+    return False
 
 
 def serialize_argument(

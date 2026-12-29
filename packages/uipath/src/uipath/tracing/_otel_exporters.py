@@ -13,6 +13,7 @@ from opentelemetry.sdk.trace.export import (
 
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.platform.common import _SpanUtils
+from uipath.platform.common._job_access_token import follow_job_access_token
 from uipath.platform.common._span_utils import SpanSource, SpanStatus
 from uipath.platform.common.retry import NON_RETRYABLE_STATUS_CODES
 from uipath.platform.constants import (
@@ -116,6 +117,7 @@ class LlmOpsHttpExporter(SpanExporter):
         super().__init__()
         self.base_url = self._get_base_url()
         self.auth_token = os.environ.get(ENV_UIPATH_ACCESS_TOKEN)
+        self._start_token = self.auth_token
         self.headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.auth_token}",
@@ -395,11 +397,25 @@ class LlmOpsHttpExporter(SpanExporter):
         source = str(span_list[0].get("Source") or SpanSource.CODED_AGENTS)
         return f"{self.base_url}/api/Traces/v3/spans?traceId={trace_id}&source={source}"
 
+    def _refresh_auth_token(self) -> None:
+        """Follow the job's token when the exporter started with it."""
+        if not self._start_token:
+            return
+        token = follow_job_access_token(self._start_token)
+        # Without an answer, keep the last token.
+        if token is None:
+            return
+
+        self.auth_token = token
+        self.headers["Authorization"] = f"Bearer {token}"
+        self.http_client.headers["Authorization"] = f"Bearer {token}"
+
     def _send_with_retries(
         self, url: str, payload: list[Dict[str, Any]], max_retries: int = 4
     ) -> SpanExportResult:
         """Send the HTTP request with retry logic."""
         for attempt in range(max_retries):
+            self._refresh_auth_token()
             try:
                 response = self.http_client.post(url, json=payload)
                 if response.status_code == 200:

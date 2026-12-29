@@ -52,7 +52,7 @@ Each evaluator uses specific criteria to define what should be evaluated. Criter
 
 ### Evaluation Results
 
-Evaluators return a score (typically between 0 and 1) along with structured justification details. The justification type is determined by the evaluator's generic type parameter `J` and is always a `BaseEvaluatorJustification` subclass. The base class provides `expected` and `actual` fields, while specific evaluators extend it with additional fields (e.g., `LLMJudgeJustification` adds a `justification` field, `JsonSimilarityJustification` adds `matched_leaves`/`total_leaves`).
+Evaluators return a score (typically between 0 and 1) along with structured justification details. The justification type is determined by the evaluator's generic type parameter `J` and is always a `BaseEvaluatorJustification` subclass. The base class provides `expected` and `actual` fields, which hold JSON values (objects, arrays, strings, numbers, booleans or null), while specific evaluators extend it with additional fields (e.g., `LLMJudgeJustification` adds a `justification` field, `JsonSimilarityJustification` adds `matched_leaves`/`total_leaves`).
 
 ### Configuration
 

@@ -16,6 +16,8 @@ from ._mocker import (
     R,
     T,
     UiPathMockResponseGenerationError,
+    UiPathNoMockFoundError,
+    format_exception_message,
 )
 from ._types import (
     MockingAnswerType,
@@ -110,18 +112,14 @@ class MockitoMocker(Mocker):
 
         args, kwargs = invocation
 
-        # No behavior configured → call real function
+        # The decorator runs the real function, so its result is not checked as simulated.
         is_mocked = any(
             behavior.function == params["name"]
             for behavior in self.context.strategy.behaviors
         )
 
         if not is_mocked:
-            import inspect
-
-            if inspect.iscoroutinefunction(func):
-                return await func(*args, **kwargs)
-            return func(*args, **kwargs)
+            raise UiPathNoMockFoundError(f"No behavior for '{params['name']}'.")
 
         # Behavioral mocking
         try:
@@ -131,4 +129,6 @@ class MockitoMocker(Mocker):
             raise
 
         except Exception as e:
-            raise UiPathMockResponseGenerationError() from e
+            raise UiPathMockResponseGenerationError(
+                f"The mock of '{params['name']}' failed: {format_exception_message(e)}"
+            ) from e

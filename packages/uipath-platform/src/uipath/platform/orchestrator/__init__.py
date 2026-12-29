@@ -22,6 +22,18 @@ from .attachment import Attachment
 from .buckets import Bucket, BucketFile
 from .job import Job, JobErrorInfo, JobState
 from .mcp import McpServer, McpServerStatus, McpServerType
+from .mcp_tasks import (
+    McpTask,
+    McpTaskApiTrigger,
+    McpTaskCancelledError,
+    McpTaskFailedError,
+    McpTaskInputRequiredError,
+    McpTaskJob,
+    McpTaskStatus,
+    McpTaskWatch,
+    McpToolCallError,
+    McpToolCallOutcome,
+)
 from .processes import Process
 from .queues import (
     CommitType,
@@ -61,4 +73,14 @@ __all__ = [
     "McpServer",
     "McpServerStatus",
     "McpServerType",
+    "McpTask",
+    "McpTaskCancelledError",
+    "McpTaskFailedError",
+    "McpTaskInputRequiredError",
+    "McpTaskApiTrigger",
+    "McpTaskJob",
+    "McpTaskWatch",
+    "McpTaskStatus",
+    "McpToolCallError",
+    "McpToolCallOutcome",
 ]

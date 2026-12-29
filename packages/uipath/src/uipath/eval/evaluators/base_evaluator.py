@@ -4,10 +4,11 @@ import json
 from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar, Union, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from pydantic.alias_generators import to_camel
 
 from .._helpers.helpers import track_evaluation_metrics
+from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import EvaluationResult, WorkloadExecution
 from ..models.models import (
     EvaluationResultDto,
@@ -42,10 +43,15 @@ class BaseEvaluatorConfig(BaseModel, Generic[T]):
 
 
 class BaseEvaluatorJustification(BaseModel):
-    """Base class for all evaluator justifications."""
+    """Base class for all evaluator justifications.
 
-    expected: str
-    actual: str
+    ``expected`` and ``actual`` hold JSON values (objects, arrays, numbers,
+    booleans, null or strings). The output evaluators store the compared
+    values as JSON; the tool-call evaluators still store ``str()`` text.
+    """
+
+    expected: JsonValue
+    actual: JsonValue
 
     @classmethod
     def try_from(cls, details: object) -> "BaseEvaluatorJustification | None":
@@ -641,6 +647,7 @@ class BaseEvaluator(GenericBaseEvaluator[T, C, J]):
         if not self.description:
             self.description = self.evaluator_config.description
 
+    @accepts_old_keyword
     async def validate_and_evaluate_criteria(
         self, workload_execution: WorkloadExecution, evaluation_criteria: Any
     ) -> EvaluationResult:

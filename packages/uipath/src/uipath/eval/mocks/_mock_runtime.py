@@ -22,7 +22,9 @@ from .._execution_context import (
     span_collector_context,
 )
 from ._mock_context import mocker_context, mocking_context
+from ._mocker import UiPathMockResponseGenerationError, format_exception_message
 from ._mocker_factory import MockerFactory
+from ._simulation_model import simulation_model_settings
 from ._types import (
     LLMMockingStrategy,
     MockingContext,
@@ -35,9 +37,15 @@ logger = logging.getLogger(__name__)
 
 
 def build_mocking_context(
-    config: SimulationConfig, agent_model: str | None = None
+    config: SimulationConfig,
+    agent_model: str | None = None,
+    agent_max_tokens: int | None = None,
 ) -> MockingContext | None:
-    """Build a MockingContext from a validated SimulationConfig."""
+    """Build a MockingContext from a validated SimulationConfig.
+
+    Without a model in the config, the simulation uses the agent's model and
+    its max tokens (capped, see ``simulation_model_settings``).
+    """
     if not config.enabled:
         return None
 
@@ -68,7 +76,7 @@ def build_mocking_context(
     model = (
         ModelSettings(model=config.model)
         if config.model
-        else ModelSettings(model=agent_model)
+        else simulation_model_settings(agent_model, agent_max_tokens)
         if agent_model
         else None
     )
@@ -91,7 +99,9 @@ def build_mocking_context(
 
 
 def build_mocking_context_from_dict(
-    simulation_data: dict[str, Any], agent_model: str | None = None
+    simulation_data: dict[str, Any],
+    agent_model: str | None = None,
+    agent_max_tokens: int | None = None,
 ) -> MockingContext | None:
     """Build a MockingContext from a simulation config dictionary.
 
@@ -100,15 +110,18 @@ def build_mocking_context_from_dict(
     Args:
         simulation_data: Parsed simulation config (same schema as simulation.json).
         agent_model: Optional agent model name to use as fallback.
+        agent_max_tokens: Optional max tokens of the agent, used with agent_model.
 
     Returns:
         MockingContext if valid and enabled, None otherwise.
     """
     config = SimulationConfig.model_validate(simulation_data)
-    return build_mocking_context(config, agent_model)
+    return build_mocking_context(config, agent_model, agent_max_tokens)
 
 
-def load_simulation_config(agent_model: str | None = None) -> MockingContext | None:
+def load_simulation_config(
+    agent_model: str | None = None, agent_max_tokens: int | None = None
+) -> MockingContext | None:
     """Load simulation.json from current directory and convert to MockingContext.
 
     Returns:
@@ -124,7 +137,7 @@ def load_simulation_config(agent_model: str | None = None) -> MockingContext | N
         config = SimulationConfig.model_validate_json(
             simulation_path.read_text(encoding="utf-8")
         )
-        return build_mocking_context(config, agent_model)
+        return build_mocking_context(config, agent_model, agent_max_tokens)
 
     except Exception as e:
         logger.warning(f"Failed to load simulation.json: {e}")
@@ -137,7 +150,12 @@ def set_execution_context(
     execution_id: str | None = None,
     eval_set_run_id: str | None = None,
 ) -> None:
-    """Set the execution context for an evaluation run for mocking and trace access."""
+    """Set the execution context for an evaluation run for mocking and trace access.
+
+    Raises:
+        UiPathMockResponseGenerationError: The simulations can't be set up. Running
+            without them would call the real tools.
+    """
     mocking_context.set(context)
 
     try:
@@ -149,9 +167,12 @@ def set_execution_context(
             )
         else:
             mocker_context.set(None)
-    except Exception:
-        logger.warning("Failed to create mocker.", exc_info=True)
-        mocker_context.set(None)
+    except Exception as e:
+        clear_execution_context()
+        raise UiPathMockResponseGenerationError(
+            "The simulations could not be set up, so nothing was run: "
+            f"{format_exception_message(e)}"
+        ) from e
 
     span_collector_context.set(span_collector)
     execution_id_context.set(execution_id)

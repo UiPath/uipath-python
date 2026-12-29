@@ -6,6 +6,7 @@ import click
 from dotenv import load_dotenv
 
 from uipath._cli._utils._context import CliContext
+from uipath._cli._utils._httpx_no_proxy_patch import remove_unsupported_no_proxy_entries
 from uipath._utils._logs import setup_logging
 from uipath.platform.constants import DOTENV_FILE
 
@@ -46,12 +47,13 @@ _LAZY_COMMANDS = {
     "register": "cli_register",
     "debug": "cli_debug",
     "list-models": "cli_list_models",
+    "resources": "cli_resources",
     "assets": "services.cli_assets",
     "buckets": "services.cli_buckets",
     "context-grounding": "services.cli_context_grounding",
 }
 
-_RUNTIME_COMMANDS = {"init", "dev", "run", "eval", "debug", "server"}
+_RUNTIME_COMMANDS = {"init", "dev", "run", "eval", "debug"}
 
 _runtime_initialized = False
 
@@ -102,6 +104,7 @@ def load_environment_variables():
 
 
 load_environment_variables()
+remove_unsupported_no_proxy_entries()
 add_cwd_to_path()
 
 

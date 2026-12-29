@@ -11,7 +11,7 @@ from uipath.core.serialization import serialize_defaults
 from uipath.core.tracing import traced
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
-from uipath.platform.chat._llm_gateway_service import ChatModels, _cleanup_schema
+from uipath.platform.chat._llm_gateway_service import _cleanup_schema
 
 from .._execution_context import (
     eval_set_run_id_context,
@@ -29,6 +29,10 @@ from ._mocker import (
     UiPathMockResponseGenerationError,
     UiPathNoMockFoundError,
     format_exception_message,
+)
+from ._simulation_model import (
+    SIMULATION_TIMEOUT_SECONDS,
+    simulation_completion_kwargs,
 )
 from ._structured_output import generate_structured_output
 from ._types import (
@@ -89,6 +93,48 @@ def pydantic_to_dict_safe(obj: Any) -> Any:
     return obj  # Return other types as is
 
 
+# Bounds for the run history in a simulator prompt, in characters before the
+# prompt is JSON-encoded (roughly 25K tokens of typical JSON tool output).
+MAX_RUN_HISTORY_CHARS = 100_000
+MAX_RUN_HISTORY_VALUE_CHARS = 10_000
+
+# Spans whose input is the conversation so far (OpenInference and low-code runtime kinds).
+_CONVERSATION_SPAN_KINDS = frozenset({"LLM", "CHAIN", "AGENT", "EMBEDDING", "RERANKER"})
+_CONVERSATION_SPAN_TYPES = frozenset(
+    {
+        "agentRun",
+        "agentDefinition",
+        "completion",
+        "llmCall",
+        "llm_call",
+        "chain_execution",
+    }
+)
+
+
+# The SDK's own chat service spans (@traced on UiPathLlmChatService.chat_completions).
+_SDK_LLM_SPAN_NAMES = frozenset({"LLM call"})
+
+
+def _is_conversation_span(name: str, attributes: dict[str, Any]) -> bool:
+    return (
+        attributes.get("openinference.span.kind") in _CONVERSATION_SPAN_KINDS
+        or attributes.get("span_type") in _CONVERSATION_SPAN_TYPES
+        or (attributes.get("run_type") == "uipath" and name in _SDK_LLM_SPAN_NAMES)
+    )
+
+
+def _omitted_notice(omitted: int) -> str:
+    return f"({omitted} earlier steps omitted to fit the size limit)\n"
+
+
+def _truncate(value: str) -> str:
+    if len(value) <= MAX_RUN_HISTORY_VALUE_CHARS:
+        return value
+    dropped = len(value) - MAX_RUN_HISTORY_VALUE_CHARS
+    return f"{value[:MAX_RUN_HISTORY_VALUE_CHARS]}... [truncated {dropped} characters]"
+
+
 class LLMMocker(Mocker):
     """LLM Based Mocker."""
 
@@ -119,6 +165,7 @@ class LLMMocker(Mocker):
                 requesting_feature="agents-evaluations",
                 agenthub_config="agentsevals",
                 action_id=eval_set_run_id_context.get(),
+                timeout=SIMULATION_TIMEOUT_SECONDS,
             )
             return_type: Any = func.__annotations__.get("return", None)
             if return_type is None:
@@ -176,18 +223,12 @@ class LLMMocker(Mocker):
                     k: json.dumps(pydantic_to_dict_safe(v), default=serialize_defaults)
                     for k, v in prompt_input.items()
                 }
-                model_parameters = self.context.strategy.model
-                completion_kwargs = (
-                    model_parameters.model_dump(by_alias=False, exclude_none=True)
-                    if model_parameters
-                    else {}
-                )
-
-                simulation_model = completion_kwargs.get(
-                    "model", ChatModels.gpt_4_1_mini_2025_04_14
+                completion_kwargs = simulation_completion_kwargs(
+                    self.context.strategy.model
                 )
                 logger.info(
-                    f"Simulating tool '{function_name}' using model: {simulation_model}"
+                    f"Simulating tool '{function_name}' using model: "
+                    f"{completion_kwargs['model']}"
                 )
 
                 formatted_prompt = PROMPT.format(**prompt_generation_args)
@@ -239,11 +280,14 @@ class LLMMocker(Mocker):
 
     @staticmethod
     def spans_to_llm_context(spans: list[ReadableSpan]) -> str:
-        """Convert spans to a formatted conversation history string suitable for LLM context.
+        """Convert spans to a run history string for the simulator prompt.
 
-        Includes function calls (including LLM calls) with their inputs and outputs.
+        Includes tool and function calls with their inputs and outputs. LLM,
+        chain and agent-run spans are left out: their input is the whole message
+        list, so each one would repeat the system prompt and every earlier turn.
+        Values and the whole history are capped; the newest steps are kept.
         """
-        history = []
+        entries = []
         for span in spans:
             attributes = dict(span.attributes) if span.attributes else {}
 
@@ -251,15 +295,35 @@ class LLMMocker(Mocker):
             output_value = attributes.get("output.value")
             telemetry_filter = attributes.get("telemetry.filter")
 
-            if not input_value or not output_value or telemetry_filter == "drop":
+            if not input_value or output_value in (None, ""):
+                continue
+            if telemetry_filter == "drop":
+                continue
+            if _is_conversation_span(span.name, attributes):
                 continue
 
-            history.append(f"Function: {span.name}")
-            history.append(f"Input: {input_value}")
-            history.append(f"Output: {output_value}")
-            history.append("")
+            entries.append(
+                f"Function: {span.name}\n"
+                f"Input: {_truncate(str(input_value))}\n"
+                f"Output: {_truncate(str(output_value))}\n"
+            )
 
-        if not history:
+        if not entries:
             return "(empty)"
 
-        return "\n".join(history)
+        history = "\n".join(entries)
+        if len(history) <= MAX_RUN_HISTORY_CHARS:
+            return history
+
+        # Room for the notice (and the newline after it) when every step but one is dropped.
+        budget = MAX_RUN_HISTORY_CHARS - len(_omitted_notice(len(entries))) - 1
+        kept: list[str] = []
+        size = -1  # n entries are joined by n - 1 newlines.
+        for entry in reversed(entries):
+            if size + len(entry) + 1 > budget:
+                break
+            kept.append(entry)
+            size += len(entry) + 1
+        kept.reverse()
+
+        return "\n".join([_omitted_notice(len(entries) - len(kept)), *kept])

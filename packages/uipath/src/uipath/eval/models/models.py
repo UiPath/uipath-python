@@ -1,15 +1,48 @@
 """Models for evaluation framework including execution data and evaluation results."""
 
-import traceback
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, Self, Union
 
 from opentelemetry.sdk.trace import ReadableSpan
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 from pydantic_core import core_schema
+
+# Field names before uipath 2.12, kept for existing custom evaluators until 3.0.
+_RENAMED_EXECUTION_FIELDS = {
+    "agent_output": "workload_output",
+    "agent_trace": "workload_trace",
+}
+
+
+def _warn_renamed_field(old_name: str, stacklevel: int) -> None:
+    warnings.warn(
+        f"{old_name} is deprecated and will be removed in uipath 3.0; "
+        f"use {_RENAMED_EXECUTION_FIELDS[old_name]} instead.",
+        FutureWarning,
+        stacklevel=stacklevel + 1,
+    )
+
+
+def _with_new_names(values: Mapping[str, Any], stacklevel: int) -> dict[str, Any]:
+    renamed = dict(values)
+    for old_name, new_name in _RENAMED_EXECUTION_FIELDS.items():
+        if old_name not in renamed:
+            continue
+        _warn_renamed_field(old_name, stacklevel=stacklevel + 1)
+        # When code that supports both versions sets both, the new name wins.
+        renamed.setdefault(new_name, renamed.pop(old_name))
+    return renamed
 
 
 class WorkloadExecution(BaseModel):
@@ -22,6 +55,43 @@ class WorkloadExecution(BaseModel):
     workload_trace: list[ReadableSpan]
     expected_agent_behavior: str | None = None
     simulation_instructions: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_renamed_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        return _with_new_names(data, stacklevel=3)
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Self:
+        """Copy the execution. ``update`` also takes the deprecated field names."""
+        if update:
+            update = _with_new_names(update, stacklevel=2)
+        return super().model_copy(update=update, deep=deep)
+
+    @property
+    def agent_output(self) -> dict[str, Any] | str:
+        """Deprecated name of ``workload_output``."""
+        _warn_renamed_field("agent_output", stacklevel=2)
+        return self.workload_output
+
+    @agent_output.setter
+    def agent_output(self, value: dict[str, Any] | str) -> None:
+        _warn_renamed_field("agent_output", stacklevel=4)
+        self.workload_output = value
+
+    @property
+    def agent_trace(self) -> list[ReadableSpan]:
+        """Deprecated name of ``workload_trace``."""
+        _warn_renamed_field("agent_trace", stacklevel=2)
+        return self.workload_trace
+
+    @agent_trace.setter
+    def agent_trace(self, value: list[ReadableSpan]) -> None:
+        _warn_renamed_field("agent_trace", stacklevel=4)
+        self.workload_trace = value
 
 
 class LLMResponse(BaseModel):
@@ -37,6 +107,36 @@ class ScoreType(IntEnum):
     BOOLEAN = 0
     NUMERICAL = 1
     ERROR = 2
+
+
+class UiPathEvaluationErrorCategory(str, Enum):
+    """Categories of evaluation errors."""
+
+    SYSTEM = "System"
+    USER = "User"
+    UNKNOWN = "Unknown"
+
+
+class UiPathEvaluationErrorContract(BaseModel):
+    """Standard error contract used across the runtime."""
+
+    code: str  # Human-readable code uniquely identifying this error type across the platform.
+    # Format: <Component>.<PascalCaseErrorCode> (e.g. LangGraph.InvaliGraphReference)
+    # Only use alphanumeric characters [A-Za-z0-9] and periods. No whitespace allowed.
+
+    title: str  # Short, human-readable summary of the problem that should remain consistent
+    # across occurrences.
+
+    detail: (
+        str  # Human-readable explanation specific to this occurrence of the problem.
+    )
+    # May include context, recommended actions, or technical details like call stacks
+    # for technical users.
+
+    category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN
+
+
+EVALUATOR_FAILED_CODE = "Python.EVALUATOR_FAILED"
 
 
 class BaseEvaluationResult(BaseModel):
@@ -62,10 +162,35 @@ class NumericEvaluationResult(BaseEvaluationResult):
 
 
 class ErrorEvaluationResult(BaseEvaluationResult):
-    """Result of an error evaluation."""
+    """Result of an evaluator that raised instead of returning a score.
+
+    ``details`` keeps the legacy "Exception thrown by evaluator: ..." text;
+    ``error_info`` carries the structured code, title and message.
+    """
 
     score: float = 0.0
     score_type: Literal[ScoreType.ERROR] = ScoreType.ERROR
+    error_info: UiPathEvaluationErrorContract | None = None
+
+    @classmethod
+    def from_exception(
+        cls, exception: Exception, evaluation_time: float | None = None
+    ) -> "ErrorEvaluationResult":
+        """Build an error result that keeps the exception's error code."""
+        if isinstance(exception, UiPathEvaluationError):
+            error_info = exception.error_info.model_copy()
+        else:
+            error_info = UiPathEvaluationErrorContract(
+                code=EVALUATOR_FAILED_CODE,
+                title="The evaluator failed",
+                detail=f"{type(exception).__name__}: {exception}",
+                category=UiPathEvaluationErrorCategory.UNKNOWN,
+            )
+        return cls(
+            details=f"Exception thrown by evaluator: {exception}",
+            evaluation_time=evaluation_time,
+            error_info=error_info,
+        )
 
 
 EvaluationResult = Annotated[
@@ -82,6 +207,8 @@ class EvaluationResultDto(BaseModel):
     score: float
     details: str | dict[str, Any] | None = None
     evaluation_time: float | None = None
+    # The class a classification evaluator should have found, on a failed result.
+    missed_class: str | None = Field(default=None, exclude=True)
 
     @model_serializer(mode="wrap")
     def serialize_model(
@@ -266,9 +393,9 @@ class TrajectoryEvaluationTrace(BaseModel):
         """
         # Create a mapping of span IDs to names for parent lookup
         span_id_to_name = {
-            span.get_span_context().span_id: span.name  # pyright: ignore[reportOptionalMemberAccess]
+            span_context.span_id: span.name
             for span in spans
-            if span.get_span_context() is not None
+            if (span_context := span.get_span_context()) is not None
         }
 
         evaluation_spans = [
@@ -307,15 +434,18 @@ class ToolCall(BaseModel):
     """Represents a tool call with its arguments.
 
     `id` is the stable identifier from the tool's resource definition (e.g. a
-    UUID from `bindings.json`). When present on both the actual call and the
-    expected criterion, scorers match by `id` so a rename of `name` does not
-    break eval sets. When `id` is absent on either side, scorers fall back to
-    matching by `name` (the legacy behavior).
+    UUID from `bindings.json`). When the expected criterion and the call both
+    have an `id`, scorers match by `id` only, so a rename of `name` does not
+    break eval sets. When the call has no `id`, they match by `name`. When the
+    criterion has no `id`, its `name` is matched with the `id` or the `name` of
+    the call.
     """
 
     name: str
     args: dict[str, Any]
     id: str | None = None
+    # Set on an actual call that criteria can name by its id or by its name.
+    _id_or_name: bool = PrivateAttr(default=False)
 
 
 class ToolOutput(BaseModel):
@@ -327,33 +457,8 @@ class ToolOutput(BaseModel):
     name: str
     output: str
     id: str | None = None
-
-
-class UiPathEvaluationErrorCategory(str, Enum):
-    """Categories of evaluation errors."""
-
-    SYSTEM = "System"
-    USER = "User"
-    UNKNOWN = "Unknown"
-
-
-class UiPathEvaluationErrorContract(BaseModel):
-    """Standard error contract used across the runtime."""
-
-    code: str  # Human-readable code uniquely identifying this error type across the platform.
-    # Format: <Component>.<PascalCaseErrorCode> (e.g. LangGraph.InvaliGraphReference)
-    # Only use alphanumeric characters [A-Za-z0-9] and periods. No whitespace allowed.
-
-    title: str  # Short, human-readable summary of the problem that should remain consistent
-    # across occurrences.
-
-    detail: (
-        str  # Human-readable explanation specific to this occurrence of the problem.
-    )
-    # May include context, recommended actions, or technical details like call stacks
-    # for technical users.
-
-    category: UiPathEvaluationErrorCategory = UiPathEvaluationErrorCategory.UNKNOWN
+    # See `ToolCall._id_or_name`.
+    _id_or_name: bool = PrivateAttr(default=False)
 
 
 class UiPathEvaluationError(Exception):
@@ -368,15 +473,12 @@ class UiPathEvaluationError(Exception):
         prefix: str = "Python",
         include_traceback: bool = True,
     ):
-        """Initialize the UiPathEvaluationError."""
-        # Get the current traceback as a string
-        if include_traceback:
-            tb = traceback.format_exc()
-            if (
-                tb and tb.strip() != "NoneType: None"
-            ):  # Ensure there's an actual traceback
-                detail = f"{detail}\n\n{tb}"
+        """Initialize the UiPathEvaluationError.
 
+        ``detail`` is stored as given. ``include_traceback`` is kept for
+        backward compatibility and has no effect: the traceback stays on the
+        exception (``__traceback__``, ``__cause__``) for logging.
+        """
         self.error_info = UiPathEvaluationErrorContract(
             code=f"{prefix}.{code}",
             title=title,
@@ -394,7 +496,7 @@ class UiPathEvaluationError(Exception):
 # ── Backward-compatibility shim ──────────────────────────────────────────────
 # ``AgentExecution`` was renamed to ``WorkloadExecution`` (unified-evals naming).
 # Per the release policy's deprecation requirements, the old name keeps working
-# but emits a DeprecationWarning when accessed. Remove this shim in uipath 3.0.
+# but emits a FutureWarning when accessed. Remove this shim in uipath 3.0.
 _DEPRECATED_NAMES = {"AgentExecution": "WorkloadExecution"}
 
 
@@ -404,7 +506,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"{name} is deprecated and will be removed in uipath 3.0; "
             f"use {new_name} instead.",
-            DeprecationWarning,
+            FutureWarning,
             stacklevel=2,
         )
         return globals()[new_name]

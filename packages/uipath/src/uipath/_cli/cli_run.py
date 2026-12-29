@@ -1,4 +1,3 @@
-import asyncio
 from typing import Any
 
 import click
@@ -9,7 +8,10 @@ from uipath._cli._debug._bridge import ConsoleDebugBridge
 from uipath._cli._utils._common import read_resource_overwrites_from_file
 from uipath._cli._utils._debug import setup_debugging
 from uipath._cli._utils._tracing import create_trace_manager
+from uipath._utils._dispose import dispose_all
+from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
+from uipath.eval.mocks._simulation_model import get_agent_max_tokens
 from uipath.platform.common import (
     ExecutionSourceContext,
     ResourceOverwritesContext,
@@ -26,7 +28,7 @@ from uipath.runtime import (
 from uipath.runtime.chat import UiPathChatProtocol, UiPathChatRuntime
 from uipath.runtime.context import UiPathRuntimeContext
 from uipath.runtime.debug import UiPathDebugProtocol
-from uipath.runtime.errors import UiPathRuntimeError
+from uipath.runtime.errors import UiPathBaseRuntimeError
 from uipath.runtime.events import UiPathRuntimeStateEvent, UiPathRuntimeStatePhase
 from uipath.tracing import (
     JsonLinesFileExporter,
@@ -35,7 +37,9 @@ from uipath.tracing import (
 )
 
 from ._errors import EntrypointDiscoveryException
+from ._execution_control import run_execution_loop
 from ._governance_bootstrap import GovernanceBootstrap, resolve_governance
+from ._run_telemetry import RunTelemetry
 from ._telemetry import track_command
 from ._utils._console import ConsoleLogger
 from .middlewares import Middlewares
@@ -115,8 +119,15 @@ class _RunDiscoveryError(EntrypointDiscoveryException):
     default=None,
     help="Simulation config as a JSON object (same schema as simulation.json)",
 )
+@click.option(
+    "--handler-ipc-pipe",
+    required=False,
+    default=None,
+    hidden=True,  # set by the job executor, never by a person
+    help="Named pipe to stream this job's logs and result over uipath-ipc instead of writing them to files.",
+)
 @track_command("run")
-def run(
+def run(  # NOSONAR: one parameter per click option
     entrypoint: str | None,
     input: str | None,
     resume: bool,
@@ -129,6 +140,7 @@ def run(
     debug_port: int,
     keep_state_file: bool,
     simulation: str | None,
+    handler_ipc_pipe: str | None,
 ) -> None:
     """Execute the project."""
     input_file = file or input_file
@@ -161,6 +173,13 @@ def run(
 
     if result.error_message:
         console.error(result.error_message)
+        return
+
+    if not result.should_continue and handler_ipc_pipe is not None:
+        console.error(
+            "--handler-ipc-pipe was requested, but a plugin took over the run and cannot "
+            "stream the logs or the result over it."
+        )
         return
 
     if result.should_continue:
@@ -212,15 +231,23 @@ def run(
                         JsonLinesFileExporter(ctx.trace_file)
                     )
 
-                async with ResourceOverwritesContext(
-                    lambda: read_resource_overwrites_from_file(ctx.runtime_dir)
+                from ._job_api import handler_ipc_connection
+
+                async with (
+                    handler_ipc_connection(handler_ipc_pipe, ctx.job_id, None),
+                    ResourceOverwritesContext(
+                        lambda: read_resource_overwrites_from_file(ctx.runtime_dir)
+                    ),
                 ):
                     with ExecutionSourceContext(ctx.execution_source), ctx:
+                        factory_runtime: UiPathRuntimeProtocol | None = None
                         base_runtime: UiPathRuntimeProtocol | None = None
                         runtime: UiPathRuntimeProtocol | None = None
                         chat_runtime: UiPathRuntimeProtocol | None = None
                         factory: UiPathRuntimeFactoryProtocol | None = None
                         governance_bootstrap: GovernanceBootstrap | None = None
+                        run_telemetry: RunTelemetry | None = None
+                        failure: BaseException | None = None
                         try:
                             factory = UiPathRuntimeFactoryRegistry.get(context=ctx)
 
@@ -248,6 +275,15 @@ def run(
                                 if factory_settings
                                 else None
                             )
+                            run_telemetry = RunTelemetry.start(
+                                agent_type=agent_type,
+                                agent_framework=agent_framework,
+                                entrypoint=resolved_entrypoint,
+                                execution_source=ctx.execution_source,
+                                is_conversational=ctx.conversation_id is not None,
+                                factory=factory,
+                            )
+
                             governance_bootstrap = await resolve_governance(
                                 agent_framework=agent_framework,
                                 agent_type=agent_type,
@@ -262,11 +298,12 @@ def run(
                                     governance_bootstrap.evaluator
                                 )
 
-                            base_runtime = await factory.new_runtime(
+                            factory_runtime = await factory.new_runtime(
                                 resolved_entrypoint,
                                 governance_runtime_id,
                                 **new_runtime_kwargs,
                             )
+                            base_runtime = factory_runtime
 
                             if governance_bootstrap is not None:
                                 base_runtime = governance_bootstrap.wrap_runtime(
@@ -274,6 +311,15 @@ def run(
                                     agent_name=resolved_entrypoint,
                                     runtime_id=governance_runtime_id,
                                 )
+
+                            base_runtime = await wrap_with_managed_workspace(
+                                base_runtime,
+                                factory=factory,
+                                settings=factory_settings,
+                                runtime_id=governance_runtime_id,
+                                job_id=ctx.job_id,
+                                conversation_id=ctx.conversation_id,
+                            )
 
                             runtime = base_runtime
 
@@ -285,12 +331,17 @@ def run(
                                         "model"
                                     )
                                 mocking_context = build_mocking_context(
-                                    simulation_config, agent_model
+                                    simulation_config,
+                                    agent_model,
+                                    get_agent_max_tokens(schema),
                                 )
                                 if mocking_context:
                                     runtime = UiPathMockRuntime(
                                         delegate=base_runtime,
                                         mocking_context=mocking_context,
+                                        # The same after a resume, so a rule with
+                                        # several answers continues in order.
+                                        execution_id=ctx.job_id,
                                     )
 
                             if ctx.job_id:
@@ -315,22 +366,37 @@ def run(
                                 )
                             else:
                                 ctx.result = await debug_runtime(ctx, runtime)
+
+                            if run_telemetry is not None:
+                                run_telemetry.finished(ctx.result)
+                        except Exception as e:
+                            failure = e
+                            if run_telemetry is not None:
+                                run_telemetry.failed(e)
+                            raise
+                        except BaseException as e:
+                            failure = e
+                            raise
                         finally:
                             try:
-                                if chat_runtime:
-                                    await chat_runtime.dispose()
-                                if runtime is not None and runtime is not base_runtime:
-                                    await runtime.dispose()
-                                if base_runtime is not None:
-                                    await base_runtime.dispose()
+                                await dispose_all(
+                                    chat_runtime,
+                                    runtime if runtime is not base_runtime else None,
+                                    base_runtime,
+                                    factory_runtime
+                                    if governance_bootstrap is not None
+                                    and base_runtime is not factory_runtime
+                                    else None,
+                                    factory,
+                                    error=failure,
+                                    result=ctx.result,
+                                )
+                            finally:
                                 if governance_bootstrap is not None:
                                     governance_bootstrap.dispose()
-                                if factory:
-                                    await factory.dispose()
-                            finally:
                                 trace_manager.shutdown()
 
-            asyncio.run(execute())
+            run_execution_loop(execute())
 
         except _RunDiscoveryError as e:
             click.echo("\n".join(e.get_usage_help()))
@@ -340,8 +406,8 @@ def run(
                     "uipath.json spec:",
                     "https://github.com/UiPath/uipath-python/blob/main/packages/uipath/specs/uipath.spec.md",
                 )
-            return
-        except UiPathRuntimeError as e:
+            click.get_current_context().exit(1)
+        except UiPathBaseRuntimeError as e:
             console.error(f"{e.error_info.title} - {e.error_info.detail}")
         except Exception as e:
             console.error(

@@ -28,6 +28,8 @@ from uipath.platform.constants import (
 )
 from uipath.runtime.context import UiPathRuntimeContext
 
+from .._utils._auth_header import headers_on_connect
+
 logger = logging.getLogger(__name__)
 
 
@@ -109,7 +111,7 @@ class VoiceToolCallSession:
                 self._client.connect(
                     url=self._url,
                     socketio_path=self._socketio_path,
-                    headers=self._headers,
+                    headers=headers_on_connect(self._headers),
                     transports=["websocket"],
                 ),
                 timeout=_ATTEMPT_CAS_SOCKET_CONNECTION_TIMEOUT_SECONDS,

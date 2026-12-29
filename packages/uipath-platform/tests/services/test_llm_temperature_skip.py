@@ -8,11 +8,13 @@ deprecated for this model."
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from uipath.platform import UiPathApiConfig, UiPathExecutionContext
 from uipath.platform.chat import UiPathLlmChatService, UiPathOpenAIService
 from uipath.platform.chat._model_capabilities import _reset_cache
+from uipath.platform.errors import EnrichedException
 
 SKIP_TEMPERATURE_MODEL = "anthropic.claude-sonnet-5"
 
@@ -243,3 +245,236 @@ class TestSkipTemperatureFromDiscovery:
         )
 
         assert "temperature" not in _completion_body(mock_request)
+
+
+BYO_MODEL = "byo-gpt-5.6-luna"
+
+AZURE_TEMPERATURE_REJECTION = (
+    '{"error": {"message": "Unsupported value: \'temperature\' does not support 0 '
+    'with this model. Only the default (1) value is supported.", '
+    '"type": "invalid_request_error", "param": "temperature", '
+    '"code": "unsupported_value"}}'
+)
+
+
+def _status_error(status: int, body: str) -> EnrichedException:
+    request = httpx.Request("POST", "https://example.com/llm")
+    response = httpx.Response(status, content=body.encode(), request=request)
+    return EnrichedException(
+        httpx.HTTPStatusError("error", request=request, response=response)
+    )
+
+
+def _rejecting_responder(errors: list[Exception], model: str = BYO_MODEL):
+    """Discovery knows no model; completions raise `errors` in turn, then succeed.
+
+    Bodies are copied as sent: a resend changes the same dict in place.
+    """
+    pending = list(errors)
+    sent: list[dict[str, Any]] = []
+
+    async def respond(_method, endpoint, **kwargs):
+        if "discovery" in str(endpoint):
+            return _discovery_response([])
+        sent.append(dict(kwargs["json"]))
+        if pending:
+            raise pending.pop(0)
+        return _completion_response(model)
+
+    return respond, sent
+
+
+class TestLearnTemperatureRejection:
+    """Temperature is dropped on a 400 naming it, without discovery's help (AE-2003)."""
+
+    @pytest.fixture(autouse=True)
+    def clear_cache(self):
+        _reset_cache()
+        yield
+        _reset_cache()
+
+    @pytest.fixture
+    def config(self):
+        return UiPathApiConfig(base_url="https://example.com", secret="test_secret")
+
+    @pytest.fixture
+    def execution_context(self):
+        return UiPathExecutionContext()
+
+    @pytest.fixture
+    def llm_service(self, config, execution_context):
+        return UiPathLlmChatService(config=config, execution_context=execution_context)
+
+    @pytest.fixture
+    def openai_service(self, config, execution_context):
+        return UiPathOpenAIService(config=config, execution_context=execution_context)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # As the gateway sends them: quotes and backticks JSON-escaped.
+            '{"error": {"message": "Unsupported value: \\u0027temperature\\u0027'
+            ' does not support 0 with this model.", "code": "unsupported_value"}}',
+            '{"message": "\\u0060temperature\\u0060 is deprecated for this model."}',
+        ],
+    )
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_resends_when_the_gateway_escapes_the_quotes(
+        self, mock_request, llm_service, body
+    ):
+        respond, sent = _rejecting_responder([_status_error(400, body)])
+        mock_request.side_effect = respond
+
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in sent_body for sent_body in sent] == [True, False]
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_resends_without_temperature_and_remembers_the_model(
+        self, mock_request, llm_service
+    ):
+        respond, sent = _rejecting_responder(
+            [_status_error(400, AZURE_TEMPERATURE_REJECTION)]
+        )
+        mock_request.side_effect = respond
+
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Again"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in body for body in sent] == [True, False, False]
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathOpenAIService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_passthrough_resends_without_temperature(
+        self, mock_request, openai_service
+    ):
+        respond, sent = _rejecting_responder(
+            [
+                _status_error(
+                    400, '{"message": "`temperature` is deprecated for this model."}'
+                )
+            ]
+        )
+        mock_request.side_effect = respond
+
+        await openai_service.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in body for body in sent] == [True, False]
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_other_400s_are_raised_without_a_resend(
+        self, mock_request, llm_service
+    ):
+        respond, sent = _rejecting_responder(
+            [_status_error(400, '{"message": "max_tokens is too large"}')]
+        )
+        mock_request.side_effect = respond
+
+        with pytest.raises(EnrichedException):
+            await llm_service.chat_completions(
+                messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+            )
+
+        assert len(sent) == 1
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '{"error": {"message": "Invalid \'temperature\': decimal above maximum'
+            ' value. Expected a value <= 2, but got 5 instead.",'
+            ' "param": "temperature", "code": "decimal_above_max_value"}}',
+            '{"message": "Your prompt about the temperature was flagged by the'
+            ' content filter."}',
+        ],
+    )
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_400s_that_only_mention_temperature_are_raised(
+        self, mock_request, llm_service, body
+    ):
+        respond, sent = _rejecting_responder([_status_error(400, body)])
+        mock_request.side_effect = respond
+
+        with pytest.raises(EnrichedException):
+            await llm_service.chat_completions(
+                messages=[{"role": "user", "content": "Hello"}],
+                model=BYO_MODEL,
+                temperature=5,
+            )
+
+        assert len(sent) == 1
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_a_rejection_is_remembered_per_agenthub_config(
+        self, mock_request, config, execution_context
+    ):
+        respond, sent = _rejecting_responder(
+            [_status_error(400, AZURE_TEMPERATURE_REJECTION)]
+        )
+        mock_request.side_effect = respond
+        tenant_a, tenant_b = (
+            UiPathLlmChatService(
+                config=config,
+                execution_context=execution_context,
+                agenthub_config=name,
+            )
+            for name in ("tenant-a", "tenant-b")
+        )
+
+        await tenant_a.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+        await tenant_b.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in body for body in sent] == [True, False, True]
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_resends_at_most_once_and_remembers_nothing_if_it_fails(
+        self, mock_request, llm_service
+    ):
+        # Reads like a refusal, but is about a tool schema: dropping temperature
+        # doesn't help, so the model must not be remembered.
+        rejection = _status_error(
+            400, '{"message": "Invalid schema: property temperature is not supported"}'
+        )
+        respond, sent = _rejecting_responder([rejection, rejection])
+        mock_request.side_effect = respond
+
+        with pytest.raises(EnrichedException):
+            await llm_service.chat_completions(
+                messages=[{"role": "user", "content": "Hello"}], model=BYO_MODEL
+            )
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Again"}], model=BYO_MODEL
+        )
+
+        assert ["temperature" in body for body in sent] == [True, False, True]

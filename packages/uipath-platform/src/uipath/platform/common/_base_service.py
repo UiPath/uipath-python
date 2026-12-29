@@ -1,5 +1,7 @@
+import os
 import sys
 import types
+from collections.abc import Mapping, MutableMapping
 from logging import getLogger
 from typing import Any, Literal, Union
 
@@ -21,16 +23,22 @@ from tenacity import (
     stop_after_attempt,
 )
 
-from uipath.platform.constants import HEADER_USER_AGENT
+from uipath.platform.constants import (
+    ENV_JOB_KEY,
+    HEADER_TRACEPARENT_ID,
+    HEADER_USER_AGENT,
+)
 
 from ..errors import EnrichedException
 from ._config import UiPathApiConfig
 from ._execution_context import UiPathExecutionContext
 from ._http_config import get_httpx_client_kwargs
+from ._job_access_token import follow_job_access_token, follow_job_access_token_async
 from ._service_url_overrides import inject_routing_headers, resolve_service_url
 from ._url import UiPathUrl
 from ._user_agent import user_agent_value
 from .retry import (
+    _MAX_RETRY_AFTER_DELAY,
     MAX_RETRY_ATTEMPTS,
     is_retryable_platform_exception,
     is_retryable_response,
@@ -39,6 +47,10 @@ from .retry import (
 
 _THIS_FILE = __file__
 _MAX_CALLER_FRAMES = 5
+
+
+def _has_authorization_header(headers: Mapping[str, Any]) -> bool:
+    return any(str(name).lower() == "authorization" for name in headers)
 
 
 def _get_caller_component() -> str:
@@ -65,13 +77,10 @@ def _get_caller_component() -> str:
     return ""
 
 
-_TRACE_PARENT_HEADER = "x-uipath-traceparent-id"
-
-
 def resolve_trace_id(fallback: str | None = None) -> str | None:
     """Resolve the current UiPath trace id as a 32-char hex string.
 
-    Same lookup chain :func:`_inject_trace_context` uses to compose the
+    Same lookup chain `_inject_trace_context()` uses to compose the
     ``x-uipath-traceparent-id`` header, exposed as a public helper so
     callers can capture the value when they need it in a request body
     (e.g. governance compensation) or before hopping to a background
@@ -79,11 +88,11 @@ def resolve_trace_id(fallback: str | None = None) -> str | None:
 
     Resolution order (first hit wins):
 
-    1. :attr:`UiPathConfig.trace_id` (``UIPATH_TRACE_ID`` env var),
-       normalized via :meth:`_SpanUtils.normalize_trace_id`. This is the
+    1. `UiPathConfig.trace_id` (``UIPATH_TRACE_ID`` env var),
+       normalized via `_SpanUtils.normalize_trace_id()`. This is the
        canonical agent trace id the LLMOps exporter binds spans to.
     2. The LLMOps external span trace id, when a provider is registered
-       via :meth:`UiPathSpanUtils.register_current_span_provider`.
+       via `UiPathSpanUtils.register_current_span_provider()`.
     3. The current OpenTelemetry span trace id.
     4. The caller-supplied ``fallback``.
 
@@ -129,15 +138,16 @@ def _inject_trace_context(headers: dict[str, str]) -> None:
     remapping the LLMOps exporter applies), falling back to the OTEL trace ID.
     Span ID: uses the LLMOps tool span (via external span provider) so the
     span ID matches what's visible in the LLMOps trace UI.
+
+    A trace header already in ``headers`` is left as is: the caller chose it.
     """
-    from uipath.core.tracing.span_utils import UiPathSpanUtils
+    if HEADER_TRACEPARENT_ID in headers:
+        return
 
     from ._config import UiPathConfig
     from ._span_utils import _SpanUtils
 
-    llmops_span = UiPathSpanUtils.get_external_current_span()
-    span = llmops_span or trace.get_current_span()
-    ctx = span.get_span_context()
+    ctx = _SpanUtils.current_span().get_span_context()
     if not (ctx.trace_id and ctx.span_id):
         return
 
@@ -148,10 +158,12 @@ def _inject_trace_context(headers: dict[str, str]) -> None:
         else format_trace_id(ctx.trace_id)
     )
     span_id = format_span_id(ctx.span_id)
-    headers[_TRACE_PARENT_HEADER] = f"00-{trace_id}-{span_id}-01"
+    headers[HEADER_TRACEPARENT_ID] = f"00-{trace_id}-{span_id}-01"
 
 
 class BaseService:
+    _max_retry_after_delay: float = _MAX_RETRY_AFTER_DELAY
+
     def __init__(
         self, config: UiPathApiConfig, execution_context: UiPathExecutionContext
     ) -> None:
@@ -161,14 +173,20 @@ class BaseService:
 
         self._url = UiPathUrl(self._config.base_url)
 
-        client_kwargs = get_httpx_client_kwargs(headers=self.default_headers)
+        # Requests set a current token themselves; building a client asks no host.
+        default_headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._config.secret}",
+            **self.custom_headers,
+        }
+        client_kwargs = get_httpx_client_kwargs(headers=default_headers)
         client_kwargs["base_url"] = self._url.base_url
         client_kwargs["headers"] = Headers(client_kwargs.get("headers", {}))
 
         self._client = Client(**client_kwargs)
         self._client_async = AsyncClient(**client_kwargs)
 
-        self._logger.debug(f"HEADERS: {self.default_headers}")
+        self._logger.debug(f"HEADERS: {default_headers}")
 
         super().__init__()
 
@@ -206,9 +224,11 @@ class BaseService:
 
         specific_component = _get_caller_component()
 
-        kwargs.setdefault("headers", {})
+        # Copy: never write into the caller's dict.
+        kwargs["headers"] = dict(kwargs.get("headers") or {})
         kwargs["headers"][HEADER_USER_AGENT] = user_agent_value(specific_component)
         _inject_trace_context(kwargs["headers"])
+        self._add_authorization(kwargs["headers"])
 
         override = resolve_service_url(str(url))
         if override:
@@ -249,11 +269,13 @@ class BaseService:
             f"HEADERS: {kwargs.get('headers', self._client_async.headers)}"
         )
 
-        kwargs.setdefault("headers", {})
+        # Copy: never write into the caller's dict.
+        kwargs["headers"] = dict(kwargs.get("headers") or {})
         kwargs["headers"][HEADER_USER_AGENT] = user_agent_value(
             self._specific_component
         )
         _inject_trace_context(kwargs["headers"])
+        await self._add_authorization_async(kwargs["headers"])
 
         override = resolve_service_url(str(url))
         if override:
@@ -281,8 +303,58 @@ class BaseService:
 
     @property
     def auth_headers(self) -> dict[str, str]:
-        header = f"Bearer {self._config.secret}"
+        header = f"Bearer {self._current_secret()}"
         return {"Authorization": header}
+
+    async def _auth_headers_async(self) -> dict[str, str]:
+        """``auth_headers`` for async callers."""
+        return {"Authorization": f"Bearer {await self._current_secret_async()}"}
+
+    def _current_secret(self) -> str:
+        """The bearer token to send now; one from the environment follows the job's token.
+
+        It is kept as the config's secret: code outside this package reads
+        ``_config.secret`` right after a request.
+        """
+        if self._follows_job_token():
+            self._config.secret = (
+                follow_job_access_token(self._config.secret, from_job_environment=True)
+                or self._config.secret
+            )
+        return self._config.secret
+
+    async def _current_secret_async(self) -> str:
+        """The bearer token to send now; one from the environment follows the job's token."""
+        if self._follows_job_token():
+            self._config.secret = (
+                await follow_job_access_token_async(
+                    self._config.secret, from_job_environment=True
+                )
+                or self._config.secret
+            )
+        return self._config.secret
+
+    def _follows_job_token(self) -> bool:
+        """Whether this config took its token from the environment of the job it runs in."""
+        config = self._config
+        same_job = os.environ.get(ENV_JOB_KEY) == config.environment_job_key
+        return config.secret_from_environment and same_job
+
+    def _add_authorization(self, headers: MutableMapping[str, Any]) -> None:
+        """Send the current token, unless the caller set a header."""
+        from_environment = self._config.secret_from_environment
+        if not from_environment or _has_authorization_header(headers):
+            return
+
+        headers["Authorization"] = f"Bearer {self._current_secret()}"
+
+    async def _add_authorization_async(self, headers: MutableMapping[str, Any]) -> None:
+        """Send the current token, unless the caller set a header."""
+        from_environment = self._config.secret_from_environment
+        if not from_environment or _has_authorization_header(headers):
+            return
+
+        headers["Authorization"] = f"Bearer {await self._current_secret_async()}"
 
     @property
     def custom_headers(self) -> dict[str, str]:
