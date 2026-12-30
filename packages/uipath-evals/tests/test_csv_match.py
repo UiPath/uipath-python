@@ -4,6 +4,7 @@ from uipath_evals.scoring.csv_match import (
     extract_csv_content,
     extract_single_record,
     parse_target_columns,
+    split_records,
     values_match,
 )
 
@@ -23,6 +24,9 @@ def test_columns_match_in_any_order_and_case() -> None:
         ("name\nAda\n", "Missing columns: id"),
         ("id\n", "one data row"),
         ("", "must contain headers"),
+        ("id,name,ID\n1,Ada,2\n", "duplicate headers"),
+        ("name,id\nAda\n", "no cell for column: id"),
+        ('id\n"1\n', "Invalid CSV format"),
     ],
 )
 def test_invalid_csv(content: str, message: str) -> None:
@@ -30,8 +34,26 @@ def test_invalid_csv(content: str, message: str) -> None:
         extract_single_record(content, ["id"])
 
 
-def test_a_short_row_reads_as_empty() -> None:
-    assert extract_single_record("id,name\n1\n", ["name"]) == {"name": ""}
+def test_rows_after_the_first_are_not_read() -> None:
+    assert extract_single_record('id\n1\n"2', ["id"]) == {"id": "1"}
+
+
+def test_only_a_compared_cell_has_to_be_there() -> None:
+    assert extract_single_record("id,name\n1\n", ["id"]) == {"id": "1"}
+    assert extract_single_record("id,name\n1,\n", ["name"]) == {"name": ""}
+
+
+@pytest.mark.parametrize("delimiter", ["\n", "\r\n", "\r", "|", ";\n", "\n\n"])
+def test_a_delimiter_in_a_quoted_cell_does_not_end_the_record(delimiter: str) -> None:
+    records = ["id,name", f'1,"Ada {delimiter}""L"""', '2,5" pipe', "3,Bob"]
+    text = delimiter.join([*records, "", " "])
+    assert split_records(text, delimiter) == records
+
+
+@pytest.mark.parametrize("row", ['"Ada', '"Ada"x'])
+def test_records_need_closed_quotes(row: str) -> None:
+    with pytest.raises(ValueError, match="Invalid CSV format"):
+        split_records(f"name\n{row}\nBob", "\n")
 
 
 def test_csv_content_of_each_output_shape() -> None:
