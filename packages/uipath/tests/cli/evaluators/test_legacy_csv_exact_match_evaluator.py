@@ -19,6 +19,7 @@ from uipath.eval.evaluators.legacy_csv_exact_match_evaluator import (
 )
 from uipath.eval.evaluators.output_evaluator import LineByLineEvaluationDetails
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
     WorkloadExecution,
@@ -643,6 +644,44 @@ async def test_line_by_line_with_job_attachment():
         assert result.details.total_lines_expected == 2
 
 
-# Note: Custom delimiters work but CSV must still use commas for column separation
-# Line-by-line evaluation with custom delimiter would split "Name,Age|John,25|Jane,30"
-# into ["Name,Age", "John,25", "Jane,30"] which creates valid CSV rows.
+@pytest.mark.parametrize(
+    ("delimiter", "actual", "expected", "scores"),
+    [
+        ("\n", 'Name\n"first\nlast"\nB', 'Name\n"first\nother"\nB', [0.0, 1.0]),
+        ("|", "Name,Age|Ada,1|Bob,2", "Name,Age|Ada,1|Bob,3", [1.0, 1.0]),
+        ("|", 'Name|"a|b"|Bob', 'Name|"a|b"|Eve', [1.0, 0.0]),
+        ("\n", "Name,Age\nAda,1\nBob,2", "Age,Name\n1,Ada\n2", [1.0, 0.0]),
+    ],
+)
+async def test_line_by_line_scores_each_record(
+    delimiter: str, actual: str, expected: str, scores: list[float]
+) -> None:
+    evaluator = LegacyCSVExactMatchEvaluator(
+        **_make_base_params(), lineByLineEvaluation=True, lineDelimiter=delimiter
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        WorkloadExecution(agent_input={}, workload_output=actual, workload_trace=[]),
+        LegacyEvaluationCriteria(
+            expected_output={"content": expected}, expected_agent_behavior=""
+        ),
+    )
+    assert isinstance(result.details, LineByLineEvaluationDetails)
+    assert [line.score for line in result.details.line_by_line_results] == scores
+    assert result.score == sum(scores) / len(scores)
+
+
+@pytest.mark.parametrize("line_by_line", [False, True])
+async def test_a_quote_that_is_not_closed_is_an_error(line_by_line: bool) -> None:
+    evaluator = LegacyCSVExactMatchEvaluator(
+        **_make_base_params(), lineByLineEvaluation=line_by_line
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        WorkloadExecution(
+            agent_input={}, workload_output='Name\n"Ada\nBob', workload_trace=[]
+        ),
+        LegacyEvaluationCriteria(
+            expected_output={"content": "Name\nAda\nBob"}, expected_agent_behavior=""
+        ),
+    )
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Invalid CSV format" in str(result.details)
