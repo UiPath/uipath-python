@@ -44,7 +44,7 @@ The Tool Call Output Evaluator validates that tools return the expected outputs.
 ```python
 {
     "name": "tool_name",        # Tool name
-    "output": {...}             # Expected output value
+    "output": "..."             # Expected output as text
 }
 ```
 
