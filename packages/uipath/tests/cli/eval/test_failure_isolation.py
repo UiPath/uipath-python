@@ -342,8 +342,13 @@ async def test_failed_rows_lower_the_recall(
     assert "missedClass" not in output.model_dump_json(by_alias=True)
 
 
+class _RaisingExactMatchEvaluator(ExactMatchEvaluator):
+    async def evaluate(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("cannot score")
+
+
 async def test_only_an_evaluator_that_raises_counts_as_an_evaluator_error() -> None:
-    lines = ExactMatchEvaluator.model_validate(
+    lines = _RaisingExactMatchEvaluator.model_validate(
         {
             "id": "lines",
             "evaluatorConfig": {
