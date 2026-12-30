@@ -18,12 +18,15 @@ from uipath.platform.common._span_utils import SpanSource, SpanStatus
 from uipath.platform.common.retry import NON_RETRYABLE_STATUS_CODES
 from uipath.platform.constants import (
     ENV_BASE_URL,
+    ENV_JOB_KEY,
     ENV_ORGANIZATION_ID,
     ENV_TENANT_ID,
     ENV_UIPATH_ACCESS_TOKEN,
+    ENV_UIPATH_TRACE_ID,
     HEADER_INTERNAL_ACCOUNT_ID,
     HEADER_INTERNAL_TENANT_ID,
 )
+from uipath.tracing._span_counter import SPAN_COUNT_ATTRIBUTE, span_counter
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +165,7 @@ class LlmOpsHttpExporter(SpanExporter):
                     span_data["ProcessKey"]
                 )
             self._process_span_attributes(span_data)
+            self._add_span_count(span_data)
 
         # Serialize attributes once at the very end
         for span_data in span_list:
@@ -208,6 +212,7 @@ class LlmOpsHttpExporter(SpanExporter):
         if "ProcessKey" in span_data:
             span_data["ProcessKey"] = _normalize_process_key(span_data["ProcessKey"])
         self._process_span_attributes(span_data)
+        self._add_span_count(span_data)
 
         # Apply status override after processing (which may set status from error)
         if status_override is not None:
@@ -220,6 +225,29 @@ class LlmOpsHttpExporter(SpanExporter):
             logger.debug("Upsert payload: %s", json.dumps([span_data]))
 
         return self._send_with_retries(url, [span_data])
+
+    def count_span(self, span: ReadableSpan) -> None:
+        """Count a span as soon as it is queued, before any later write states the count."""
+        job_key = os.environ.get(ENV_JOB_KEY)
+        context = span.get_span_context()
+        if not job_key or context is None:
+            return
+        trace_id = (
+            self.trace_id
+            or os.environ.get(ENV_UIPATH_TRACE_ID)
+            or format(context.trace_id, "032x")
+        )
+        span_counter.add(
+            trace_id.replace("-", "").lower(), job_key, format(context.span_id, "016x")
+        )
+
+    def _add_span_count(self, span_data: Dict[str, Any]) -> None:
+        job_key, attributes = span_data.get("JobKey"), span_data.get("Attributes")
+        if job_key and isinstance(attributes, dict):
+            # On every write, not only the main span's, so any span that arrives shows a gap.
+            attributes[SPAN_COUNT_ATTRIBUTE] = span_counter.add(
+                span_data["TraceId"], job_key, span_data["Id"]
+            )
 
     def _map_llm_call_attributes(self, attributes: Dict[str, Any]) -> Dict[str, Any]:
         """Maps attributes for LLM calls, handling flattened keys."""
