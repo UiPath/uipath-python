@@ -83,8 +83,8 @@ workload_execution = WorkloadExecution(
 
 # Create evaluator
 evaluator = ExactMatchEvaluator(
-    id="exact-match-1",
-    config={
+    id="6053da77-914e-4412-982e-ff3019165bc1",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "case_sensitive": False,
         "target_output_key": "result",
