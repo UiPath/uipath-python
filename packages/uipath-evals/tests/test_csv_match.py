@@ -34,6 +34,10 @@ def test_invalid_csv(content: str, message: str) -> None:
         extract_single_record(content, ["id"])
 
 
+def test_rows_after_the_first_are_not_read() -> None:
+    assert extract_single_record('id\n1\n"2', ["id"]) == {"id": "1"}
+
+
 def test_only_a_compared_cell_has_to_be_there() -> None:
     assert extract_single_record("id,name\n1\n", ["id"]) == {"id": "1"}
     assert extract_single_record("id,name\n1,\n", ["name"]) == {"name": ""}

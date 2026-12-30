@@ -97,6 +97,8 @@ def extract_single_record(
 ) -> dict[str, str]:
     """Extract values for target columns from the first data row of CSV.
 
+    Rows after the first one are not read, so an error in them does not matter.
+
     Args:
         csv_content: The CSV content as string
         target_columns: List of column names to extract
