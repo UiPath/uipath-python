@@ -1,7 +1,9 @@
 """How the output evaluators match numbers and repeated tool calls."""
 
 import uuid
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,6 +15,10 @@ from uipath.eval._helpers.evaluators_helpers import (
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
 from uipath.eval.evaluators.json_similarity_evaluator import JsonSimilarityEvaluator
+from uipath.eval.evaluators.llm_judge_output_evaluator import (
+    LLMJudgeOutputEvaluator,
+    LLMJudgeStrictJSONSimilarityOutputEvaluator,
+)
 from uipath.eval.evaluators.multiclass_classification_evaluator import (
     MulticlassClassificationEvaluator,
 )
@@ -119,6 +125,66 @@ async def test_line_by_line_reads_the_lines_at_any_key(
         criteria = {"expectedOutput": {"a": wrap(criteria["expectedOutput"]["a"])}}
     config = {"targetOutputKey": key, "lineByLineEvaluator": True}
     assert await _score(evaluator, wrap("x\ny"), criteria, **config) == score
+
+
+@pytest.mark.parametrize(
+    "judge", [LLMJudgeOutputEvaluator, LLMJudgeStrictJSONSimilarityOutputEvaluator]
+)
+@pytest.mark.parametrize(
+    ("key", "wrap"),
+    [
+        ("a.p", lambda value: {"p": value}),
+        ("a[1].p", lambda value: [{"p": "other"}, {"p": value}]),
+    ],
+)
+async def test_line_by_line_asks_the_judge_once_per_line(
+    judge: Any, key: str, wrap: Any
+) -> None:
+    replies = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        tool_calls=[
+                            SimpleNamespace(
+                                arguments={"score": score, "justification": "ok"}
+                            )
+                        ]
+                    )
+                )
+            ]
+        )
+        for score in (100, 50)
+    ]
+    service = AsyncMock(side_effect=replies)
+    evaluator = judge.model_validate(
+        {
+            "evaluatorConfig": {
+                "name": "test",
+                "targetOutputKey": key,
+                "lineByLineEvaluator": True,
+                "prompt": "{{ActualOutput}} vs {{ExpectedOutput}}",
+                "model": "some-model",
+            },
+            "id": str(uuid.uuid4()),
+            "llm_service": service,
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"a": wrap("x\ny")}, workload_trace=[]
+    )
+
+    result = await evaluator.validate_and_evaluate_criteria(
+        execution, {"expectedOutput": {"a": wrap("x\nz")}}
+    )
+
+    requests = [call.kwargs for call in service.await_args_list]
+    assert [request["messages"][-1]["content"] for request in requests] == [
+        "x vs x",
+        "y vs z",
+    ]
+    assert {request["model"] for request in requests} == {"some-model"}
+    assert result.score == 0.75
 
 
 async def test_line_by_line_splits_a_nested_object_with_a_line_key_as_text() -> None:
