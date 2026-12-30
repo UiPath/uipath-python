@@ -1,10 +1,36 @@
 """Similarity of two JSON values, leaf by leaf."""
 
+from collections.abc import Iterator
 from typing import Any
 
-from .edit_distance import levenshtein_distance
+from .edit_distance import character_pairs, levenshtein_distance
 from .number_similarity import compare_numbers
 from .number_text import is_number
+
+# About 20 seconds for long texts. Many short ones take longer for the same pairs.
+MAX_CHARACTER_PAIRS = 100_000_000_000
+
+
+def check_text_size(expected: Any, actual: Any) -> None:
+    """Raise when the texts of a row are too long to compare."""
+    pairs = sum(character_pairs(*texts) for texts in _compared_texts(expected, actual))
+    if pairs > MAX_CHARACTER_PAIRS:
+        raise ValueError(
+            "The texts are too long to compare: "
+            f"{pairs:,} character pairs, and the limit is {MAX_CHARACTER_PAIRS:,}. "
+            "Compare a smaller field with the target output key, or use another evaluator."
+        )
+
+
+def _compared_texts(expected: Any, actual: Any) -> Iterator[tuple[str, str]]:
+    if isinstance(expected, str) and isinstance(actual, str):
+        yield expected, actual
+    elif isinstance(expected, dict) and isinstance(actual, dict):
+        for key in expected.keys() & actual.keys():
+            yield from _compared_texts(expected[key], actual[key])
+    elif isinstance(expected, list) and isinstance(actual, list):
+        for pair in zip(expected, actual, strict=False):
+            yield from _compared_texts(*pair)
 
 
 def compare_tokens(expected_token: Any, actual_token: Any) -> tuple[float, float]:
