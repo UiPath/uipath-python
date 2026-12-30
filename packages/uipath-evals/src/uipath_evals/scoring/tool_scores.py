@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .call_assignment import arguments_match, assign_calls
 from .tool_match import (
     CallWithArgs,
     CallWithOutput,
@@ -77,7 +78,7 @@ def tool_calls_count_score(
         justifications[justification_key][tool_name] = (
             f"Actual: {actual_count}, Expected: {expected_count}, Score: {to_add}"
         )
-        if strict and to_add == 0.0:
+        if strict and not to_add:
             # When strict is True, if the actual count does not match the expected count, return 0
             # The justification should only include the breaching tool name
             return 0.0, {
@@ -137,22 +138,20 @@ def tool_calls_args_score(
         justification_key: {},
     }
     tool_counters: dict[str, int] = {}
+    assigned = assign_calls(actual_tool_calls, expected_tool_calls, subset)
 
-    for expected_tool_call in expected_tool_calls:
+    for expected_idx, expected_tool_call in enumerate(expected_tool_calls):
         for idx, call in enumerate(actual_tool_calls):
             if calls_match(call, expected_tool_call) and idx not in visited:
+                args_match = assigned.get(expected_idx) == idx
+                if not args_match and arguments_match(call, expected_tool_call, subset):
+                    # It matches, but another expected call needs it.
+                    continue
+
                 # Get or initialize counter for this tool name
                 tool_counters[call.name] = tool_counters.get(call.name, 0)
                 tool_key = f"{call.name}_{tool_counters[call.name]}"
                 tool_counters[call.name] += 1
-
-                if subset:
-                    args_match = all(
-                        key in call.args and call.args[key] == value
-                        for key, value in expected_tool_call.args.items()
-                    )
-                else:
-                    args_match = call.args == expected_tool_call.args
 
                 justifications[justification_key][tool_key] = (
                     f"Actual: {call.args}, Expected: {expected_tool_call.args}, Score: {float(args_match)}"
