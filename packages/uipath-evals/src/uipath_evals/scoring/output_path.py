@@ -36,6 +36,7 @@ def resolve_output_path(output: Any, path: str) -> Any:
         KeyError: If a dict key in the path is not found.
         IndexError: If an array index is out of range.
         TypeError: If the path tries to index into a non-dict/non-list value.
+        ValueError: If the path is malformed, such as "a..b" or "items[0]junk".
     """
     if path == "*":
         return output
@@ -64,6 +65,8 @@ def resolve_output_path(output: Any, path: str) -> Any:
 #   - a bare key segment (no dots or brackets)
 #   - a bracket index like [0], [12]
 _TOKEN_PATTERN = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
+# A key or an index, then any number of ".key" and "[index]".
+_PATH_PATTERN = re.compile(r"(?:[^.\[\]]+|\[\d+\])(?:\.[^.\[\]]+|\[\d+\])*")
 
 
 def _tokenize_path(path: str) -> list[str | int]:
@@ -75,6 +78,11 @@ def _tokenize_path(path: str) -> list[str | int]:
         "items[0].name" → ["items", 0, "name"]
         "data[2].nested.list[0]" → ["data", 2, "nested", "list", 0]
     """
+    if not _PATH_PATTERN.fullmatch(path):
+        raise ValueError(
+            f"Invalid path: '{path}'. Use a path like 'result.value' or 'items[0].name'."
+        )
+
     tokens: list[str | int] = []
     for match in _TOKEN_PATTERN.finditer(path):
         key_part, index_part = match.groups()
@@ -82,8 +90,5 @@ def _tokenize_path(path: str) -> list[str | int]:
             tokens.append(int(index_part))
         else:
             tokens.append(key_part)
-
-    if not tokens:
-        raise ValueError(f"Invalid path: '{path}'")
 
     return tokens

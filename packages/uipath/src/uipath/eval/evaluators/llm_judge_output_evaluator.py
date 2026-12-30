@@ -1,15 +1,17 @@
 """LLM judge output evaluators for evaluating workload outputs."""
 
-from typing import TypeVar
+import logging
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
 
-from ..models import EvaluationResult, EvaluatorType, WorkloadExecution
+from ..models import EvaluationResult, EvaluatorType, LLMResponse, WorkloadExecution
 from ..models.llm_judge_types import (
     LLMJudgeOutputSchema,
     LLMJudgePromptTemplates,
     LLMJudgeStrictJSONSimilarityOutputSchema,
 )
+from ._judge_retry import score_unless_penalty
 from .llm_as_judge_evaluator import (
     BaseLLMJudgeEvaluatorConfig,
     LLMJudgeJustification,
@@ -20,6 +22,8 @@ from .output_evaluator import (
     OutputEvaluator,
     OutputEvaluatorConfig,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class BaseLLMJudgeOutputCriteriaEvaluatorConfig(
@@ -114,3 +118,14 @@ class LLMJudgeStrictJSONSimilarityOutputEvaluator(
     def get_evaluator_id(cls) -> str:
         """Get the evaluator id."""
         return EvaluatorType.LLM_JUDGE_OUTPUT_STRICT_JSON_SIMILARITY.value
+
+    def _extract_tool_call_response(self, response: Any, model: str) -> LLMResponse:
+        """Extract the answer, with the final score when the judge sent the penalty."""
+        answer = super()._extract_tool_call_response(response, model)
+        score = score_unless_penalty(answer.score, answer.justification)
+        if score != answer.score:
+            logger.warning(
+                f"Judge {model} sent its penalty {answer.score} as the score, "
+                f"using its final score {score}"
+            )
+        return LLMResponse(score=score, justification=answer.justification)

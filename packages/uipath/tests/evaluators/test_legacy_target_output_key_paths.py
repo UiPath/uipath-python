@@ -4,18 +4,24 @@ Tests nested dot notation and array indexing in LegacyExactMatchEvaluator
 and LegacyJsonSimilarityEvaluator.
 """
 
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import pytest
 
 from uipath.eval.evaluators import (
+    ExactMatchEvaluator,
     LegacyExactMatchEvaluator,
     LegacyJsonSimilarityEvaluator,
 )
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
+    UiPathEvaluationError,
+    UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
 
@@ -254,3 +260,57 @@ class TestJsonSimilarityWithNestedPaths:
         # total: 45.0 vs 44.97 -> very close but not exact
         assert result.score > 99.0
         assert result.score < 100.0
+
+
+@pytest.mark.parametrize("key", ["customer..name", "items[0]name", "summary."])
+@pytest.mark.parametrize(
+    "evaluator",
+    [
+        lambda key: LegacyExactMatchEvaluator(**_make_exact_match_params(key)),
+        lambda key: LegacyJsonSimilarityEvaluator(**_make_json_sim_params(key)),
+        lambda key: ExactMatchEvaluator.model_validate(
+            {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": key}}
+        ),
+        lambda key: ExactMatchEvaluator.model_validate(
+            {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": [key]}}
+        ),
+    ],
+    ids=["legacy-exact", "legacy-json", "exact", "exact-list"],
+)
+async def test_a_malformed_key_is_an_error_that_names_it(
+    evaluator: Callable[[str], Any], key: str
+) -> None:
+    judge = evaluator(key)
+    criteria = {"expectedOutput": NESTED_OUTPUT, "expectedAgentBehavior": ""}
+    result = await judge.validate_and_evaluate_criteria(
+        WorkloadExecution(
+            agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
+        ),
+        criteria,
+    )
+    assert isinstance(result, ErrorEvaluationResult)
+    assert f"Invalid path: '{key}'" in str(result.details)
+
+
+@pytest.mark.parametrize("key", ["customer..name", ["customer..name"]])
+@pytest.mark.parametrize("malformed_side", ["actual", "expected"])
+def test_a_malformed_key_is_a_user_error(
+    key: str | list[str], malformed_side: str
+) -> None:
+    judge = ExactMatchEvaluator.model_validate(
+        {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": key}}
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
+    )
+    criteria = judge.validate_evaluation_criteria({"expectedOutput": NESTED_OUTPUT})
+    resolve = {
+        "actual": partial(judge._get_actual_output, execution),
+        "expected": partial(judge._get_expected_output, criteria),
+    }[malformed_side]
+    with pytest.raises(UiPathEvaluationError) as raised:
+        resolve()
+    info = raised.value.error_info
+    assert info.code == "Python.TARGET_OUTPUT_KEY_NOT_FOUND"
+    assert info.category == UiPathEvaluationErrorCategory.USER
+    assert "Invalid path: 'customer..name'" in info.detail
