@@ -29,25 +29,34 @@ class BaseLegacyDeterministicEvaluator(BaseLegacyEvaluator[T], Generic[T], ABC):
     to ensure consistent evaluation results across runs.
     """
 
-    def _resolve_target_outputs(self, actual: Any, expected: Any) -> tuple[Any, Any]:
+    def _resolve_target_outputs(
+        self, actual: Any, expected: Any, *, is_line: bool | None = None
+    ) -> tuple[Any, Any]:
         """Return the value at the target output key of both outputs.
+
+        Args:
+            actual: The agent's output.
+            expected: The expected output.
+            is_line: Whether the outputs are lines, which are wrapped under the whole
+                key, dots included. By default, the evaluator's line-by-line setting.
 
         Raises:
             UiPathEvaluationError: If an output lacks the key. It names the key and
                 the outputs that lack it.
         """
         key = self.target_output_key
+        if is_line is None:
+            is_line = self.line_by_line_evaluation
         values: list[Any] = []
         missing_in: list[str] = []
         for side, output in (("expected", expected), ("actual", actual)):
-            if isinstance(output, dict) and key in output:
-                # Line by line wraps each line under the whole key, dots included.
-                values.append(output[key])
-                continue
             try:
                 values.append(resolve_output_path(output, key))
             except (KeyError, IndexError, TypeError):
-                missing_in.append(side)
+                if is_line and isinstance(output, dict) and key in output:
+                    values.append(output[key])
+                else:
+                    missing_in.append(side)
         if missing_in:
             where = f"{' and '.join(missing_in)} output"
             raise UiPathEvaluationError(
@@ -75,7 +84,9 @@ class BaseLegacyDeterministicEvaluator(BaseLegacyEvaluator[T], Generic[T], ABC):
             and isinstance(actual, dict)
             and isinstance(expected, dict)
         ):
-            actual, expected = self._resolve_target_outputs(actual, expected)
+            actual, expected = self._resolve_target_outputs(
+                actual, expected, is_line=False
+            )
             workload_execution = workload_execution.model_copy(
                 update={"workload_output": {key: actual}}
             )

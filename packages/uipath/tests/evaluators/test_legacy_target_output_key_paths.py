@@ -330,6 +330,7 @@ async def _score(evaluator: Any, actual: Any, expected: Any) -> Any:
         ({"result": 1}, {"checks": {"policy": "ok"}}, "actual"),
         ({"checks": {"policy": "ok"}}, {"result": 1}, "expected"),
         ({"checks": []}, {"checks": {"policy": "ok"}}, "actual"),
+        ({"checks.policy": "ok"}, {"checks.policy": "ok"}, "expected and actual"),
     ],
 )
 async def test_a_missing_key_is_an_error_that_names_the_side(
@@ -383,3 +384,32 @@ async def test_line_by_line_still_compares_plain_texts() -> None:
     )
     assert (await _score(evaluator, "a\nb", "a\nc")).score == 0.5
     assert (await _score(evaluator, {"result": "a\nb"}, "a\nb")).score == 1.0
+
+
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize(
+    "make_params", [_make_exact_match_params, _make_json_sim_params]
+)
+async def test_a_malformed_key_is_an_error_when_the_output_has_that_key(
+    make_params: Callable[[str], dict[str, Any]], line_by_line: bool
+) -> None:
+    evaluator_class: Any = (
+        LegacyExactMatchEvaluator
+        if make_params is _make_exact_match_params
+        else LegacyJsonSimilarityEvaluator
+    )
+    evaluator = evaluator_class(
+        **make_params("customer..name"), lineByLineEvaluation=line_by_line
+    )
+    output = {"customer..name": "x"}
+    result = await _score(evaluator, output, output)
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Invalid path: 'customer..name'" in str(result.details)
+
+
+@LEGACY_EVALUATORS
+async def test_line_by_line_compares_plain_texts_with_a_nested_key(
+    make_evaluator: Callable[..., Any],
+) -> None:
+    result = await _score(make_evaluator(lineByLineEvaluation=True), "a\nb", "a\nc")
+    assert result.score in (0.5, 50.0)
