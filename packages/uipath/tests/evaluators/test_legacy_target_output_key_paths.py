@@ -4,16 +4,19 @@ Tests nested dot notation and array indexing in LegacyExactMatchEvaluator
 and LegacyJsonSimilarityEvaluator.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from uipath.eval.evaluators import (
+    ExactMatchEvaluator,
     LegacyExactMatchEvaluator,
     LegacyJsonSimilarityEvaluator,
 )
 from uipath.eval.evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from uipath.eval.models.models import (
+    ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
     WorkloadExecution,
@@ -254,3 +257,33 @@ class TestJsonSimilarityWithNestedPaths:
         # total: 45.0 vs 44.97 -> very close but not exact
         assert result.score > 99.0
         assert result.score < 100.0
+
+
+@pytest.mark.parametrize("key", ["customer..name", "items[0]name", "summary."])
+@pytest.mark.parametrize(
+    "evaluator",
+    [
+        lambda key: LegacyExactMatchEvaluator(**_make_exact_match_params(key)),
+        lambda key: LegacyJsonSimilarityEvaluator(**_make_json_sim_params(key)),
+        lambda key: ExactMatchEvaluator.model_validate(
+            {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": key}}
+        ),
+        lambda key: ExactMatchEvaluator.model_validate(
+            {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": [key]}}
+        ),
+    ],
+    ids=["legacy-exact", "legacy-json", "exact", "exact-list"],
+)
+async def test_a_malformed_key_is_an_error_that_names_it(
+    evaluator: Callable[[str], Any], key: str
+) -> None:
+    judge = evaluator(key)
+    criteria = {"expectedOutput": NESTED_OUTPUT, "expectedAgentBehavior": ""}
+    result = await judge.validate_and_evaluate_criteria(
+        WorkloadExecution(
+            agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
+        ),
+        criteria,
+    )
+    assert isinstance(result, ErrorEvaluationResult)
+    assert f"Invalid path: '{key}'" in str(result.details)

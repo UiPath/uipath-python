@@ -1,4 +1,6 @@
 import math
+import re
+from typing import Any
 
 import pytest
 
@@ -111,6 +113,29 @@ def test_output_path() -> None:
         resolve_output_path({"a": 1}, "a[0]")
     with pytest.raises(ValueError):
         resolve_output_path(output, "")
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["a..b", ".a", "a.", "items[0]junk", "items.[0]", "items[", "items[]", "a[b]"],
+)
+def test_a_malformed_output_path_fails_and_is_named(path: str) -> None:
+    output = {"a": {"b": 1}, "items": [{"junk": 2}]}
+    with pytest.raises(ValueError, match=re.escape(f"Invalid path: '{path}'")):
+        resolve_output_path(output, path)
+
+
+@pytest.mark.parametrize(
+    ("output", "path"),
+    [
+        ([{"b": 1}], "[0].b"),
+        ({"m": [[0, 1]]}, "m[0][1]"),
+        ({"agent-1": {"Line Item": 1}}, "agent-1.Line Item"),
+        ({"$a": {"*": 1}}, "$a.*"),
+    ],
+)
+def test_unusual_but_valid_output_paths(output: Any, path: str) -> None:
+    assert resolve_output_path(output, path) == 1
 
 
 def test_lines() -> None:
