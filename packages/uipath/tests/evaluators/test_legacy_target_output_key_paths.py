@@ -19,6 +19,8 @@ from uipath.eval.models.models import (
     ErrorEvaluationResult,
     LegacyEvaluatorCategory,
     LegacyEvaluatorType,
+    UiPathEvaluationError,
+    UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
 
@@ -287,3 +289,28 @@ async def test_a_malformed_key_is_an_error_that_names_it(
     )
     assert isinstance(result, ErrorEvaluationResult)
     assert f"Invalid path: '{key}'" in str(result.details)
+
+
+@pytest.mark.parametrize("key", ["customer..name", ["customer..name"]])
+@pytest.mark.parametrize("malformed_side", ["actual", "expected"])
+def test_a_malformed_key_is_a_user_error(
+    key: str | list[str], malformed_side: str
+) -> None:
+    judge = ExactMatchEvaluator.model_validate(
+        {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": key}}
+    )
+    with pytest.raises(UiPathEvaluationError) as raised:
+        if malformed_side == "actual":
+            judge._get_actual_output(
+                WorkloadExecution(
+                    agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
+                )
+            )
+        else:
+            judge._get_expected_output(
+                judge.validate_evaluation_criteria({"expectedOutput": NESTED_OUTPUT})
+            )
+    info = raised.value.error_info
+    assert info.code == "Python.TARGET_OUTPUT_KEY_NOT_FOUND"
+    assert info.category == UiPathEvaluationErrorCategory.USER
+    assert "Invalid path: 'customer..name'" in info.detail
