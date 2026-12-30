@@ -1,4 +1,4 @@
-"""Recovering from LLM judge answers that leave out a required argument."""
+"""Recovering from LLM judge answers that miss an argument or contradict themselves."""
 
 import re
 from typing import Any
@@ -16,6 +16,24 @@ _SCORE_IN_JUSTIFICATION = re.compile(
     r"</justification>\s*<parameter name=\"score\">\s*(\d+(?:\.\d+)?)\s*"
     r"(?:</parameter>\s*)?$"
 )
+# The strict JSON prompt asks for "Final score: 100 - [penalty] = [score]".
+_FINAL_SCORE = re.compile(
+    r"final score[\s*_:=]*100\s*[-\u2212\u2013]\s*(\d+(?:\.\d+)?)"
+    r"[\s*_]*=[\s*_]*(\d+(?:\.\d+)?)(?!.*final score)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def score_unless_penalty(score: float, justification: str) -> float:
+    """The final score the judge worked out, when it sent the penalty instead."""
+    match = _FINAL_SCORE.search(justification)
+    if match is None:
+        return score
+    penalty, final = map(float, match.groups())
+    # Half a point, because the judge may round what it sends.
+    sent_the_penalty = abs(score - penalty) <= 0.5 < abs(score - final)
+    adds_up = abs(100 - penalty - final) <= 0.5
+    return final if sent_the_penalty and adds_up else score
 
 
 def recover_score(arguments: dict[str, Any]) -> dict[str, Any]:

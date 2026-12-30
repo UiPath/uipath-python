@@ -150,7 +150,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     k: resolve_output_path(workload_execution.workload_output, k)
                     for k in key
                 }
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
                     title="One or more target output keys not found in actual output",
@@ -165,7 +165,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         elif key != "*":
             try:
                 result = resolve_output_path(workload_execution.workload_output, key)
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
                     title="Target output key not found in actual output",
@@ -213,7 +213,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             )
         try:
             return {k: resolve_output_path(expected_output, k) for k in keys}
-        except (KeyError, IndexError, TypeError) as e:
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
                 title="One or more target output keys not found in expected output",
@@ -235,7 +235,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                 ) from e
         try:
             return resolve_output_path(expected_output, key)
-        except (KeyError, IndexError, TypeError) as e:
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
                 title="Target output key not found in expected output",
