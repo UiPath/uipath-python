@@ -20,6 +20,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from uipath._cli._evals._progress_reporter import StudioWebProgressReporter
 from uipath.eval.evaluators import (
     ExactMatchEvaluator,
+    LegacyContainsEvaluator,
     LegacyExactMatchEvaluator,
     LegacyJsonSimilarityEvaluator,
 )
@@ -1573,6 +1574,11 @@ class TestCodedAgentWithLegacyEvaluators:
             # Line-by-line average of booleans, already from 0 to 1
             (
                 LegacyExactMatchEvaluator,
+                NumericEvaluationResult(score=0.5),
+                (ScoreType.NUMERICAL, 0.5),
+            ),
+            (
+                LegacyContainsEvaluator,
                 NumericEvaluationResult(score=0.5),
                 (ScoreType.NUMERICAL, 0.5),
             ),
