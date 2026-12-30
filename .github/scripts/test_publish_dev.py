@@ -24,6 +24,10 @@ def test_only_the_publish_job_can_ask_for_an_id_token() -> None:
     ] == ["publish-uipath-evals"]
 
 
+def test_the_publish_job_waits_for_a_reviewer_of_the_environment() -> None:
+    assert JOBS["publish-uipath-evals"]["environment"] == "testpypi"
+
+
 def test_the_publish_job_runs_no_code_from_the_pull_request() -> None:
     job = JOBS["publish-uipath-evals"]
     assert job["permissions"] == {"contents": "read", "id-token": "write"}

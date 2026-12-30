@@ -287,6 +287,8 @@ jobs:
       needs.detect-changed-packages.result == 'success' &&
       contains(fromJson(needs.detect-changed-packages.outputs.packages), 'uipath-evals')
     runs-on: uipath-ubuntu-latest
+    # Has required reviewers. TestPyPI only accepts an id-token from this environment.
+    environment: testpypi
     permissions:
       contents: read
       id-token: write
