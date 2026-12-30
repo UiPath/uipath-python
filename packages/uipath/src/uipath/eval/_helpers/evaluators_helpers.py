@@ -12,6 +12,7 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .paused_tool_calls import join_paused_calls
 from .renamed_keyword import accepts_old_keyword
 
 TOOL_NAME_ATTR = "tool.name"
@@ -105,7 +106,9 @@ def _tool_call_attributes(
     A call that UiPath answers without the framework has only the UiPath span.
     Criteria can name either call by id or by name, so both are marked for that.
     """
-    tool_spans = [s for s in spans if _unsynthesized_tool_attrs(s) is not None]
+    tool_spans = [
+        s for s in join_paused_calls(spans) if _unsynthesized_tool_attrs(s) is not None
+    ]
     pairs = _pair_with_framework_spans(tool_spans)
     reported_by_framework = {id(span) for span, _ in pairs}
     uipath_span_of = {id(other): span for span, other in pairs}
@@ -799,7 +802,8 @@ def trace_to_str(
     platform_history = []
     seen_tool_calls = set()
 
-    pairs = _pair_with_framework_spans(workload_trace)
+    spans = join_paused_calls(workload_trace)
+    pairs = _pair_with_framework_spans(spans)
     reported_by_framework = {id(span) for span, _ in pairs}
     # The UiPath span names every argument, the framework's may hold only a value.
     arguments_by_span = {
@@ -808,7 +812,7 @@ def trace_to_str(
         if span.attributes and span.attributes.get("input")
     }
 
-    for span in workload_trace:
+    for span in spans:
         if span.attributes and (tool_name := span.attributes.get(TOOL_NAME_ATTR)):
             if id(span) in reported_by_framework:
                 continue
