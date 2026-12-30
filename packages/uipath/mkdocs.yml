@@ -80,10 +80,12 @@ nav:
             - Processes: core/processes.md
             - Resource Catalog: core/resource_catalog.md
             - Skills: core/skills.md
+            - Summarization: core/summarization.md
             - Tasks: core/tasks.md
         - Models:
             - Business Rules: core/business_rules_models.md
             - Documents: core/documents_models.md
+            - Summarization: core/summarization_models.md
         - Evaluations:
             - Overview: eval/index.md
             - Output Evaluators:
