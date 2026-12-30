@@ -502,8 +502,8 @@ class UiPathLlmChatService(BaseService):
         max_tokens: int = 4096,
         temperature: float = 0,
         n: int = 1,
-        frequency_penalty: float = 0,
-        presence_penalty: float = 0,
+        frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
         top_p: float | None = 1,
         top_k: int | None = None,
         tools: list[ToolDefinition | dict[str, Any]] | None = None,
@@ -534,9 +534,9 @@ class UiPathLlmChatService(BaseService):
             n (int, optional): Number of chat completion choices to generate for each input.
                 Defaults to 1. Higher values generate multiple alternative responses.
             frequency_penalty (float, optional): Penalty for token frequency between -2.0 and 2.0.
-                Positive values reduce repetition of frequent tokens. Defaults to 0.
+                Positive values reduce repetition of frequent tokens. Left out unless set.
             presence_penalty (float, optional): Penalty for token presence between -2.0 and 2.0.
-                Positive values encourage discussion of new topics. Defaults to 0.
+                Positive values encourage discussion of new topics. Left out unless set.
             top_p (float, optional): Nucleus sampling parameter between 0 and 1.
                 Controls diversity by considering only the top p probability mass. Defaults to 1.
             top_k (int, optional): Nucleus sampling parameter.
@@ -674,11 +674,12 @@ class UiPathLlmChatService(BaseService):
         # Only add OpenAI-specific parameters for non-Claude and non-reasoning models
         if not is_claude_model and not is_reasoning_model:
             request_body["n"] = n
-            # Some customer gateways reject these two even at 0, which is what
-            # the model uses when they are left out.
-            if frequency_penalty:
+            # Some customer gateways reject these two even at 0, so they are sent
+            # only when the caller sets them. An explicit 0 is kept, because a few
+            # models have another default.
+            if frequency_penalty is not None:
                 request_body["frequency_penalty"] = frequency_penalty
-            if presence_penalty:
+            if presence_penalty is not None:
                 request_body["presence_penalty"] = presence_penalty
             if top_p is not None:
                 request_body["top_p"] = top_p
