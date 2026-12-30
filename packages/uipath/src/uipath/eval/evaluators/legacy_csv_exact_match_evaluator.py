@@ -7,6 +7,7 @@ from uipath_evals.scoring.csv_match import (
     extract_csv_content,
     extract_single_record,
     parse_target_columns,
+    split_records,
     values_match,
 )
 
@@ -16,7 +17,11 @@ from uipath.eval.models import (
 )
 
 from ..models.models import WorkloadExecution
-from .base_legacy_evaluator import LegacyEvaluationCriteria, LegacyEvaluatorConfig
+from .base_legacy_evaluator import (
+    LegacyEvaluationCriteria,
+    LegacyEvaluatorConfig,
+    track_evaluation_metrics,
+)
 from .legacy_deterministic_evaluator_base import BaseLegacyDeterministicEvaluator
 from .line_by_line_utils import wrap_line_in_structure
 
@@ -40,9 +45,9 @@ class LegacyCSVExactMatchEvaluator(
     - Line-by-line evaluation (CSV-aware: preserves headers for each row)
 
     Line-by-line mode:
-    When line_by_line_evaluation=True, the evaluator splits CSVs by line_delimiter
-    and evaluates each data row separately. Headers from the first line are
-    automatically prepended to each data row to create valid mini-CSVs.
+    When line_by_line_evaluation=True, the evaluator splits CSVs by line_delimiter,
+    except inside quoted cells, and evaluates each data row separately.
+    Headers from the first line are automatically prepended to each data row to create valid mini-CSVs.
     Results are aggregated using the average of all row scores.
     """
 
@@ -110,6 +115,7 @@ class LegacyCSVExactMatchEvaluator(
 
         return BooleanEvaluationResult(score=match)
 
+    @track_evaluation_metrics
     async def _evaluate_line_by_line(
         self,
         workload_execution: WorkloadExecution,
@@ -120,7 +126,7 @@ class LegacyCSVExactMatchEvaluator(
         For CSV files, we need to preserve headers when splitting into lines.
         This method:
         1. Extracts the CSV content (handles job attachments via _get_actual_output)
-        2. Splits into header + data lines
+        2. Splits into header + data records
         3. For each data line, creates a mini-CSV with header + that line
         4. Evaluates each mini-CSV
         5. Aggregates results
@@ -159,13 +165,9 @@ class LegacyCSVExactMatchEvaluator(
         actual_csv = extract_csv_content(actual_output)
         expected_csv = extract_csv_content(expected_output)
 
-        # Split into lines
-        actual_lines = actual_csv.split(self.line_delimiter)
-        expected_lines = expected_csv.split(self.line_delimiter)
-
-        # Filter out empty lines
-        actual_lines = [line for line in actual_lines if line.strip()]
-        expected_lines = [line for line in expected_lines if line.strip()]
+        # Split into records; a quoted cell can hold the delimiter
+        actual_lines = split_records(actual_csv, self.line_delimiter)
+        expected_lines = split_records(expected_csv, self.line_delimiter)
 
         # Validate we have at least headers
         if not actual_lines or not expected_lines:
@@ -190,14 +192,12 @@ class LegacyCSVExactMatchEvaluator(
 
             # Create mini-CSVs with header + data line
             if actual_line:
-                actual_mini_csv = f"{actual_header}{self.line_delimiter}{actual_line}"
+                actual_mini_csv = f"{actual_header}\n{actual_line}"
             else:
                 actual_mini_csv = actual_header  # Just header, will fail validation
 
             if expected_line:
-                expected_mini_csv = (
-                    f"{expected_header}{self.line_delimiter}{expected_line}"
-                )
+                expected_mini_csv = f"{expected_header}\n{expected_line}"
             else:
                 expected_mini_csv = expected_header  # Just header, will fail validation
 
