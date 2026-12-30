@@ -493,6 +493,35 @@ class TestPayloadConstruction:
         else:
             assert list(sent["properties"]) == ["reply"]
 
+    @pytest.mark.parametrize(
+        ("saved", "is_used"),
+        [
+            ({"type": "object", "properties": {"price": {"type": "number"}}}, False),
+            ({"type": "array", "items": {"type": "integer"}}, True),
+            ({"type": "string"}, True),
+        ],
+    )
+    async def test_a_declared_list_wins_over_a_saved_object_schema(
+        self, saved: dict[str, Any], is_used: bool
+    ):
+        ctx = _make_context()
+        assert ctx.components
+        ctx.components[0].output_schema = saved
+        set_execution_context(ctx, _mock_span_collector, "exec-1")
+        service = _make_service_mock({"status": 1, "simulatedOutput": []})
+        declared = {"type": "array", "items": {"type": "string"}}
+
+        @mockable(name="my_tool", output_schema=declared)
+        async def my_tool() -> Any:
+            return "real"
+
+        with patch(_SIMULATE_PATH, return_value=service):
+            await my_tool()
+        clear_execution_context()
+
+        sent = service.simulate.call_args.args[0]["outputSchema"]
+        assert sent == (saved if is_used else declared)
+
     @pytest.mark.asyncio
     async def test_sync_mockable_also_works(self):
         ctx = _make_context("sync_tool")
