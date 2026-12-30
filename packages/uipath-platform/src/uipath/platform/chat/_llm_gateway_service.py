@@ -40,8 +40,11 @@ from ..errors import EnrichedException
 from ._forced_tool_choice import with_tool_choice_fallback
 from ._model_capabilities import (
     drop_rejected_temperature,
+    rejects_reasoning_with_tools,
+    remember_rejected_reasoning_with_tools,
     remember_rejected_temperature,
     should_skip_temperature,
+    turn_off_rejected_reasoning,
 )
 from .llm_gateway import (
     ChatCompletion,
@@ -671,8 +674,12 @@ class UiPathLlmChatService(BaseService):
         # Only add OpenAI-specific parameters for non-Claude and non-reasoning models
         if not is_claude_model and not is_reasoning_model:
             request_body["n"] = n
-            request_body["frequency_penalty"] = frequency_penalty
-            request_body["presence_penalty"] = presence_penalty
+            # Some customer gateways reject these two even at 0, which is what
+            # the model uses when they are left out.
+            if frequency_penalty:
+                request_body["frequency_penalty"] = frequency_penalty
+            if presence_penalty:
+                request_body["presence_penalty"] = presence_penalty
             if top_p is not None:
                 request_body["top_p"] = top_p
 
@@ -731,6 +738,10 @@ class UiPathLlmChatService(BaseService):
             request_body["reasoning_effort"] = TOOL_CALL_MODEL_REASONING_EFFORT[
                 model_lower
             ]
+        elif request_body.get("tools") and rejects_reasoning_with_tools(
+            self, model, self._agenthub_config
+        ):
+            request_body["reasoning_effort"] = "none"
 
         headers = {
             **self._llm_headers,
@@ -780,9 +791,10 @@ class UiPathLlmChatService(BaseService):
         # Sent from here rather than a helper: the user agent names the method
         # that calls request_async.
         dropped_temperature = False
+        turned_off_reasoning = False
         async with get_llm_semaphore():
-            # Loops at most twice: a model that rejects temperature gets the
-            # request again without it.
+            # Loops at most three times: a model that rejects temperature, or tools
+            # with reasoning on, gets the request again without it.
             while True:
                 try:
                     if self._timeout is None:
@@ -828,12 +840,17 @@ class UiPathLlmChatService(BaseService):
                             ) from e
                     break
                 except EnrichedException as e:
-                    if not drop_rejected_temperature(e, model, request_body):
+                    if drop_rejected_temperature(e, model, request_body):
+                        dropped_temperature = True
+                    elif turn_off_rejected_reasoning(e, model, request_body):
+                        turned_off_reasoning = True
+                    else:
                         raise
-                    dropped_temperature = True
 
         if dropped_temperature:
             remember_rejected_temperature(self, model, self._agenthub_config)
+        if turned_off_reasoning:
+            remember_rejected_reasoning_with_tools(self, model, self._agenthub_config)
 
         logger.info(f"✅ Response received with status: {response.status_code}")
         return ChatCompletion.model_validate(response.json())
