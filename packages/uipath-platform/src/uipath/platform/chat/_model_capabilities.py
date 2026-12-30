@@ -8,7 +8,8 @@ the parameter instead of guessing from the model name.
 Discovery doesn't flag every model (BYO deployments, Automation Suite gateways,
 models newer than the gateway's catalogue), so a 400 saying `temperature` is
 unsupported or deprecated is also learnt from: the request is sent again without
-it, and the model is remembered for that gateway and AgentHub config.
+it, and the model is remembered for that gateway and AgentHub config. The same goes
+for a 400 saying function tools need `reasoning_effort` "none".
 """
 
 import logging
@@ -37,6 +38,9 @@ _rejects_forced_tool_choice: dict[CacheKey, set[str]] = {}
 # a rejection seen through one tenant's gateway must not change another's requests.
 _rejects_temperature: dict[CacheKey, set[str]] = {}
 
+# Models that rejected function tools unless reasoning is off, keyed the same way.
+_rejects_reasoning_with_tools: dict[CacheKey, set[str]] = {}
+
 # What providers say when a model refuses the parameter itself, e.g. Azure's
 # "Unsupported value: 'temperature' does not support 0" or Anthropic's
 # "`temperature` is deprecated for this model". Deliberately narrow: an
@@ -46,6 +50,11 @@ _UNSUPPORTED_TEMPERATURE = re.compile(
     r"temperature\W{0,3}\s+(?:is\s+)?(?:deprecated|not supported|unsupported)"
     r"|unsupported (?:value|parameter)\W{1,4}temperature",
     re.IGNORECASE,
+)
+
+# OpenAI and Azure on /v1/chat/completions, also when no reasoning_effort was sent.
+_REASONING_WITH_TOOLS = re.compile(
+    r"function tools with reasoning_effort are not supported", re.IGNORECASE
 )
 
 _UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
@@ -216,9 +225,51 @@ def remember_rejected_temperature(
     )
 
 
+def rejects_reasoning_with_tools(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> bool:
+    """Whether `model` already refused function tools with reasoning on."""
+    return model in _rejects_reasoning_with_tools.get(
+        _cache_key(service, agenthub_config), ()
+    )
+
+
+def turn_off_rejected_reasoning(
+    error: Exception, model: str, request_body: dict[str, Any]
+) -> bool:
+    """Set `reasoning_effort` to "none" if `error` says tools need that.
+
+    Like `drop_rejected_temperature`, it changes `request_body` in place, returns
+    whether to send it again, and qualifies at most once per request.
+    """
+    if (
+        request_body.get("reasoning_effort") == "none"
+        or not isinstance(error, EnrichedException)
+        or error.status_code != 400
+        or not _REASONING_WITH_TOOLS.search(error._response_body or "")
+    ):
+        return False
+
+    logger.warning(
+        "Model %s rejected function tools with reasoning on; sending again with it off",
+        model,
+    )
+    request_body["reasoning_effort"] = "none"
+    return True
+
+
+def remember_rejected_reasoning_with_tools(
+    service: BaseService, model: str, agenthub_config: str | None
+) -> None:
+    """Turn reasoning off for `model` when it gets tools, for this gateway and config."""
+    _rejects_reasoning_with_tools.setdefault(
+        _cache_key(service, agenthub_config), set()
+    ).add(model)
+
+
 def _reset_cache() -> None:
     """Clear the discovery cache and the learnt rejections. For tests."""
     _model_details.clear()
     _rejects_forced_tool_choice.clear()
-
     _rejects_temperature.clear()
+    _rejects_reasoning_with_tools.clear()

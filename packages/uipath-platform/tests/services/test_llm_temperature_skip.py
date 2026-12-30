@@ -478,3 +478,87 @@ class TestLearnTemperatureRejection:
         )
 
         assert ["temperature" in body for body in sent] == [True, False, True]
+
+
+REASONING_WITH_TOOLS_REJECTION = (
+    '{"error": {"message": "Function tools with reasoning_effort are not supported '
+    "for gpt-5.6-luna in /v1/chat/completions. To use function tools, use "
+    "/v1/responses or set reasoning_effort to 'none'.\", "
+    '"type": "invalid_request_error", "param": "reasoning_effort"}}'
+)
+
+TOOL = {"name": "submit_evaluation", "parameters": {"type": "object"}}
+
+
+class TestLearnReasoningWithToolsRejection:
+    """Reasoning is turned off on a 400 saying function tools need that (AE-2003)."""
+
+    @pytest.fixture(autouse=True)
+    def clear_cache(self):
+        _reset_cache()
+        yield
+        _reset_cache()
+
+    @pytest.fixture
+    def llm_service(self):
+        return UiPathLlmChatService(
+            config=UiPathApiConfig(base_url="https://example.com", secret="secret"),
+            execution_context=UiPathExecutionContext(),
+        )
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_resends_with_reasoning_off_and_remembers_the_model(
+        self, mock_request, llm_service
+    ):
+        respond, sent = _rejecting_responder(
+            [
+                _status_error(400, AZURE_TEMPERATURE_REJECTION),
+                _status_error(400, REASONING_WITH_TOOLS_REJECTION),
+            ]
+        )
+        mock_request.side_effect = respond
+
+        for tools in ([TOOL], [TOOL], None):
+            await llm_service.chat_completions(
+                messages=[{"role": "user", "content": "Hello"}],
+                model=BYO_MODEL,
+                tools=tools,
+            )
+
+        assert [
+            ("temperature" in body, body.get("reasoning_effort")) for body in sent
+        ] == [
+            (True, None),
+            (False, None),
+            (False, "none"),
+            (False, "none"),
+            (False, None),  # no tools, so the model keeps its reasoning
+        ]
+
+    @patch(
+        "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
+    )
+    @pytest.mark.asyncio
+    async def test_resends_at_most_once_and_remembers_nothing_if_it_fails(
+        self, mock_request, llm_service
+    ):
+        rejection = _status_error(400, REASONING_WITH_TOOLS_REJECTION)
+        respond, sent = _rejecting_responder([rejection, rejection])
+        mock_request.side_effect = respond
+
+        with pytest.raises(EnrichedException):
+            await llm_service.chat_completions(
+                messages=[{"role": "user", "content": "Hello"}],
+                model=BYO_MODEL,
+                tools=[TOOL],
+            )
+        await llm_service.chat_completions(
+            messages=[{"role": "user", "content": "Hello"}],
+            model=BYO_MODEL,
+            tools=[TOOL],
+        )
+
+        assert [body.get("reasoning_effort") for body in sent] == [None, "none", None]
