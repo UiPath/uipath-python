@@ -172,7 +172,7 @@ class TestEvalSetRunCreated:
         call_args = mock_track_event.call_args
         assert call_args[0][0] == EVAL_SET_RUN_STARTED
         properties = call_args[0][1]
-        assert properties["EvalSetId"] == "eval-set-1"
+        assert properties["EvalSetId"] == "custom"
         assert properties["Entrypoint"] == "agent.py"
         assert properties["EvalCount"] == 5
         assert properties["EvaluatorCount"] == 0
@@ -240,8 +240,7 @@ class TestEvalRunCreated:
         call_args = mock_track_event.call_args
         assert call_args[0][0] == EVAL_RUN_STARTED
         properties = call_args[0][1]
-        assert properties["EvalId"] == "item-1"
-        assert properties["EvalName"] == "Test Eval"
+        assert properties["EvalId"] == "custom"
 
     @pytest.mark.asyncio
     @patch("uipath._cli._evals._telemetry.track_event")
@@ -297,10 +296,7 @@ class TestEvalRunUpdated:
         """Test that successful eval run completion is tracked."""
         subscriber = EvalTelemetrySubscriber()
         subscriber._eval_run_start_times["exec-123"] = 1000.0
-        subscriber._eval_run_info["exec-123"] = {
-            "eval_item_id": "item-1",
-            "eval_item_name": "Test Eval",
-        }
+        subscriber._eval_run_info["exec-123"] = {"eval_item_id": "item-1"}
         event = self._create_eval_run_updated_event(success=True)
 
         with patch("time.time", return_value=1002.0):
@@ -334,7 +330,6 @@ class TestEvalRunUpdated:
         properties = call_args[0][1]
         assert properties["Success"] is False
         assert properties["ErrorType"] == "ValueError"
-        assert "Test error" in properties["ErrorMessage"]
         assert properties["IsRuntimeException"] is True
 
     @pytest.mark.asyncio
@@ -475,25 +470,6 @@ class TestEvalSetRunUpdated:
         assert call_args[0][0] == EVAL_SET_RUN_FAILED
         properties = call_args[0][1]
         assert properties["Success"] is False
-
-    @pytest.mark.asyncio
-    @patch("uipath._cli._evals._telemetry.track_event")
-    async def test_on_eval_set_run_updated_includes_evaluator_scores(
-        self, mock_track_event
-    ):
-        """Test that individual evaluator scores are included."""
-        subscriber = EvalTelemetrySubscriber()
-        event = self._create_eval_set_run_updated_event(
-            evaluator_scores={"accuracy": 0.95, "relevance-check": 0.85},
-        )
-
-        await subscriber._on_eval_set_run_updated(event)
-
-        properties = mock_track_event.call_args[0][1]
-        assert properties["Score_accuracy"] == 0.95
-        assert (
-            properties["Score_relevance_check"] == 0.85
-        )  # dash replaced with underscore
 
 
 class TestEnrichProperties:

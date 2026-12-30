@@ -9,6 +9,7 @@ import os
 import time
 from typing import Any
 
+from uipath._cli._evals._telemetry_ids import generated_id
 from uipath._cli._utils._common import get_claim_from_token
 from uipath.core.events import EventBus
 from uipath.eval.runtime.events import (
@@ -109,7 +110,7 @@ class EvalTelemetrySubscriber:
             eval_set_run_id = event.eval_set_run_id or event.execution_id
 
             self._eval_set_info[event.execution_id] = {
-                "eval_set_id": event.eval_set_id,
+                "eval_set_id": generated_id(event.eval_set_id),
                 "eval_set_run_id": eval_set_run_id,
                 "entrypoint": event.entrypoint,
                 "agent_type": event.agent_type,
@@ -123,7 +124,7 @@ class EvalTelemetrySubscriber:
             self._current_agent_type = event.agent_type
 
             properties: dict[str, Any] = {
-                "EvalSetId": event.eval_set_id,
+                "EvalSetId": generated_id(event.eval_set_id),
                 "EvalSetRunId": eval_set_run_id,
                 "Entrypoint": event.entrypoint,
                 "EvalCount": event.no_of_evals,
@@ -150,13 +151,11 @@ class EvalTelemetrySubscriber:
         try:
             self._eval_run_start_times[event.execution_id] = time.time()
             self._eval_run_info[event.execution_id] = {
-                "eval_item_id": event.eval_item.id,
-                "eval_item_name": event.eval_item.name,
+                "eval_item_id": generated_id(event.eval_item.id),
             }
 
             properties: dict[str, Any] = {
-                "EvalId": event.eval_item.id,
-                "EvalName": event.eval_item.name,
+                "EvalId": generated_id(event.eval_item.id),
                 "Runtime": "URT",
             }
 
@@ -208,8 +207,9 @@ class EvalTelemetrySubscriber:
                         break
 
             properties: dict[str, Any] = {
-                "EvalId": run_info.get("eval_item_id", event.eval_item.id),
-                "EvalName": run_info.get("eval_item_name", event.eval_item.name),
+                "EvalId": run_info.get(
+                    "eval_item_id", generated_id(event.eval_item.id)
+                ),
                 "Success": event.success,
                 "EvaluatorCount": len(event.eval_results),
                 "Runtime": "URT",
@@ -240,8 +240,8 @@ class EvalTelemetrySubscriber:
 
             if event.exception_details:
                 exception = event.exception_details.exception
+                # The exception text can hold inputs or outputs, so it is not sent.
                 properties["ErrorType"] = type(exception).__name__
-                properties["ErrorMessage"] = str(exception)[:500]
                 properties["IsRuntimeException"] = (
                     event.exception_details.runtime_exception
                 )
@@ -300,12 +300,6 @@ class EvalTelemetrySubscriber:
 
             if avg_score is not None:
                 properties["AverageScore"] = avg_score
-
-            # Add individual evaluator scores
-            for evaluator_id, score in event.evaluator_scores.items():
-                # Sanitize evaluator ID for use as property key
-                safe_key = f"Score_{evaluator_id.replace('-', '_')[:50]}"
-                properties[safe_key] = score
 
             self._enrich_properties(properties)
 
