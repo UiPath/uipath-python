@@ -16,6 +16,8 @@ The Tool Call Count Evaluator validates that an agent calls tools the expected n
 
 **Returns**: Continuous score from 0.0 to 1.0 based on count accuracy
 
+A LangGraph tool call that pauses the run and finishes after the resume counts once.
+
 ## Configuration
 
 ### ToolCallCountEvaluatorConfig
