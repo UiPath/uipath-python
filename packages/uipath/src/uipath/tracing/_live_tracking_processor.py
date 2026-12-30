@@ -7,6 +7,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from uipath.core.tracing import UiPathTraceSettings
 from uipath.platform.common._span_utils import SpanStatus
 from uipath.tracing._otel_exporters import LlmOpsHttpExporter
+from uipath.tracing._span_counter import span_counter
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,8 @@ class LiveTrackingSpanProcessor(SpanProcessor):
             except Exception as e:
                 logger.debug(f"Failed to upsert span: {e}")
 
+        self.exporter.count_span(span)
+
         # Submit to thread pool and return immediately (non-blocking)
         # The timeout parameter is reserved for shutdown operations
         self.executor.submit(_upsert)
@@ -93,6 +96,7 @@ class LiveTrackingSpanProcessor(SpanProcessor):
             self.exporter.shutdown()
         except Exception as e:
             logger.debug(f"Exporter shutdown failed: {e}")
+        span_counter.clear()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         """Force flush - no-op for live tracking."""
