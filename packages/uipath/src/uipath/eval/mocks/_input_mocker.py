@@ -12,6 +12,7 @@ from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
+from ._file_inputs import FileInputs
 from ._mock_context import cache_manager_context
 from ._mocker import UiPathInputMockingError, format_exception_message
 from ._simulation_model import (
@@ -102,6 +103,15 @@ async def generate_llm_input(
         current_span.set_attribute("span_type", "simulatedInput")
         current_span.set_attribute("type", "simulatedInput")
         current_span.set_attribute("uipath.custom_instrumentation", True)
+
+    files = FileInputs(input_schema)
+    if needed := files.required(input_schema):
+        names = ", ".join(f"'{name}'" for name in needed)
+        raise UiPathInputMockingError(
+            f"The input cannot be generated because it needs a file: {names}. "
+            "Set the evaluation's input by hand and add the file."
+        )
+    input_schema = files.left_out()
 
     try:
         uipath = UiPath()
