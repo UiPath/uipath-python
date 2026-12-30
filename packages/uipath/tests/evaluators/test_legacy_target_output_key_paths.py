@@ -152,22 +152,6 @@ class TestExactMatchWithNestedPaths:
         assert result.score is False
 
     @pytest.mark.asyncio
-    async def test_missing_path_in_both_passes(self) -> None:
-        """When path doesn't exist in either output, both resolve to {} -> pass."""
-        evaluator = LegacyExactMatchEvaluator(
-            **_make_exact_match_params("nonexistent.path")
-        )
-        result = await evaluator.evaluate(
-            WorkloadExecution(
-                agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
-            ),
-            LegacyEvaluationCriteria(
-                expected_output=NESTED_OUTPUT, expected_agent_behavior=""
-            ),
-        )
-        assert result.score is True
-
-    @pytest.mark.asyncio
     async def test_flat_key_backward_compatible(self) -> None:
         """Flat key like 'order_id' still works as before."""
         evaluator = LegacyExactMatchEvaluator(**_make_exact_match_params("order_id"))
@@ -314,3 +298,118 @@ def test_a_malformed_key_is_a_user_error(
     assert info.code == "Python.TARGET_OUTPUT_KEY_NOT_FOUND"
     assert info.category == UiPathEvaluationErrorCategory.USER
     assert "Invalid path: 'customer..name'" in info.detail
+
+
+LEGACY_EVALUATORS = pytest.mark.parametrize(
+    "make_evaluator",
+    [
+        lambda **extra: LegacyExactMatchEvaluator(
+            **_make_exact_match_params("checks.policy"), **extra
+        ),
+        lambda **extra: LegacyJsonSimilarityEvaluator(
+            **_make_json_sim_params("checks.policy"), **extra
+        ),
+    ],
+    ids=["exact", "json"],
+)
+
+
+async def _score(evaluator: Any, actual: Any, expected: Any) -> Any:
+    return await evaluator.validate_and_evaluate_criteria(
+        WorkloadExecution(agent_input={}, workload_trace=[], workload_output=actual),
+        {"expectedOutput": expected, "expectedAgentBehavior": ""},
+    )
+
+
+@LEGACY_EVALUATORS
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize(
+    ("actual", "expected", "missing_in"),
+    [
+        ({"result": 1}, {"result": 1}, "expected and actual"),
+        ({"result": 1}, {"checks": {"policy": "ok"}}, "actual"),
+        ({"checks": {"policy": "ok"}}, {"result": 1}, "expected"),
+        ({"checks": []}, {"checks": {"policy": "ok"}}, "actual"),
+        ({"checks.policy": "ok"}, {"checks.policy": "ok"}, "expected and actual"),
+    ],
+)
+async def test_a_missing_key_is_an_error_that_names_the_side(
+    make_evaluator: Callable[..., Any],
+    line_by_line: bool,
+    actual: Any,
+    expected: Any,
+    missing_in: str,
+) -> None:
+    evaluator = make_evaluator(lineByLineEvaluation=line_by_line)
+    result = await _score(evaluator, actual, expected)
+    assert isinstance(result, ErrorEvaluationResult)
+    assert result.error_info is not None
+    assert result.error_info.code == "Python.TARGET_OUTPUT_KEY_NOT_FOUND"
+    assert result.error_info.category == UiPathEvaluationErrorCategory.USER
+    assert (
+        result.error_info.detail
+        == f"Target output key 'checks.policy' not found in {missing_in} output"
+    )
+
+
+@LEGACY_EVALUATORS
+@pytest.mark.parametrize("value", [None, "", {}, [], 0, False])
+async def test_an_empty_value_at_the_key_is_not_a_missing_key(
+    make_evaluator: Callable[..., Any], value: Any
+) -> None:
+    output = {"checks": {"policy": value}}
+    result = await _score(make_evaluator(), output, output)
+    assert not isinstance(result, ErrorEvaluationResult)
+    assert result.score in (True, 100.0)
+
+
+@LEGACY_EVALUATORS
+async def test_line_by_line_compares_the_lines_at_a_nested_key(
+    make_evaluator: Callable[..., Any],
+) -> None:
+    result = await _score(
+        make_evaluator(lineByLineEvaluation=True),
+        {"checks": {"policy": "a\nb"}},
+        {"checks": {"policy": "a\nc"}},
+    )
+    assert [line.score for line in result.details.line_by_line_results] in (
+        [True, False],
+        [100.0, 0.0],
+    )
+
+
+async def test_line_by_line_still_compares_plain_texts() -> None:
+    evaluator = LegacyExactMatchEvaluator(
+        **_make_exact_match_params("result"), lineByLineEvaluation=True
+    )
+    assert (await _score(evaluator, "a\nb", "a\nc")).score == 0.5
+    assert (await _score(evaluator, {"result": "a\nb"}, "a\nb")).score == 1.0
+
+
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize(
+    "make_params", [_make_exact_match_params, _make_json_sim_params]
+)
+async def test_a_malformed_key_is_an_error_when_the_output_has_that_key(
+    make_params: Callable[[str], dict[str, Any]], line_by_line: bool
+) -> None:
+    evaluator_class: Any = (
+        LegacyExactMatchEvaluator
+        if make_params is _make_exact_match_params
+        else LegacyJsonSimilarityEvaluator
+    )
+    evaluator = evaluator_class(
+        **make_params("customer..name"), lineByLineEvaluation=line_by_line
+    )
+    output = {"customer..name": "x"}
+    result = await _score(evaluator, output, output)
+    assert isinstance(result, ErrorEvaluationResult)
+    assert "Invalid path: 'customer..name'" in str(result.details)
+
+
+@LEGACY_EVALUATORS
+async def test_line_by_line_compares_plain_texts_with_a_nested_key(
+    make_evaluator: Callable[..., Any],
+) -> None:
+    result = await _score(make_evaluator(lineByLineEvaluation=True), "a\nb", "a\nc")
+    assert result.score in (0.5, 50.0)
