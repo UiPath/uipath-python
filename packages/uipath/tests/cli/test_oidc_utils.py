@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from uipath._cli._auth import _oidc_utils
 from uipath._cli._auth._oidc_utils import (
     OidcUtils,
     _is_cloud_domain,
@@ -106,26 +105,39 @@ class TestOidcUtils:
         )
 
     @pytest.mark.parametrize(
-        "config_file,requested",
+        "domain,server_info,requested",
         [
-            ("auth_config_cloud.json", True),
-            ("auth_config_25_10.json", False),
-            ("auth_config_25_10_2.json", False),
+            (None, None, True),
+            ("https://alpha.uipath.com", None, True),
+            ("https://staging.uipath.com", None, True),
+            ("https://cloud.uipath.com", None, True),
+            # Same config file as the public clouds, but not known to have the scope.
+            ("https://gov.example.com", {"deployment": "Other"}, False),
+            ("https://unreachable.example.com", None, False),
+            (
+                "https://onprem.example.com",
+                {"deployment": "ServiceFabric", "version": "25.10.0"},
+                False,
+            ),
+            (
+                "https://onprem.example.com",
+                {"deployment": "ServiceFabric", "version": "26.3.0"},
+                False,
+            ),
         ],
     )
-    def test_documents_run_scope_is_requested_on_cloud_only(
-        self, config_file, requested
+    async def test_documents_run_scope_is_requested_on_public_clouds_only(
+        self, domain, server_info, requested
     ):
-        """The Documents API refuses a user token without Documents.Run.
+        """Asking an identity server for a scope it doesn't know fails the sign-in."""
+        with patch(
+            "uipath._cli._auth._oidc_utils.get_server_info_async",
+            new_callable=AsyncMock,
+            return_value=server_info,
+        ):
+            config = await OidcUtils.get_auth_config(domain)
 
-        On-prem Identity may not know the scope, and asking for an unknown one
-        fails the whole sign-in, so only the cloud config requests it.
-        """
-        config_path = os.path.join(os.path.dirname(_oidc_utils.__file__), config_file)
-        with open(config_path, "r") as f:
-            scopes = json.load(f)["scope"].split()
-
-        assert ("Documents.Run" in scopes) == requested
+        assert ("Documents.Run" in config["scope"].split()) == requested
 
     @pytest.mark.parametrize(
         "domain,expected",
