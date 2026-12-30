@@ -240,8 +240,10 @@ def extract_tool_calls(
 def _framework_tool_output(output: Any) -> Any:
     """Return the result of a tool from the `output.value` of a framework span.
 
-    An object holds the result in `content`, at the top level or, in a serialized
-    LangChain message, under `data`. Any other value is the result itself.
+    A framework can wrap the result in a message: in `content`, at the top level
+    or, in a serialized LangChain message, under `data`, in the tool message of
+    a LangGraph `Command`, or in the text `blocks` of LlamaIndex. Any other
+    value is the result itself.
     """
     parsed = output
     if isinstance(output, str):
@@ -249,13 +251,29 @@ def _framework_tool_output(output: Any) -> Any:
             parsed = json.loads(output)
         except ValueError:  # JSONDecodeError is a ValueError
             return output
-    # An empty object is a result too, a message always has fields.
-    if not isinstance(parsed, dict) or not parsed:
+    if not isinstance(parsed, dict):
         return str(output)
     if "content" in parsed:
         return parsed["content"]
-    message = parsed.get("data")
-    return message.get("content", "") if isinstance(message, dict) else ""
+    for message in (parsed, *_command_tool_messages(parsed)):
+        data = message.get("data")
+        if isinstance(data, dict) and "content" in data:
+            return data["content"]
+    if parsed.keys() >= {"blocks", "tool_name", "raw_output"}:
+        blocks = parsed["blocks"]
+        if isinstance(blocks, list) and all(isinstance(b, dict) for b in blocks):
+            return "\n".join(str(block.get("text", "")) for block in blocks)
+    # A stored trace has the object, a live one its JSON. Both read the same.
+    return json.dumps(parsed, ensure_ascii=False, default=str)
+
+
+def _command_tool_messages(output: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the serialized tool messages in the update of a LangGraph `Command`."""
+    update = output.get("update")
+    messages = update.get("messages") if isinstance(update, dict) else None
+    if not isinstance(messages, list):
+        return []
+    return [m for m in messages if isinstance(m, dict) and m.get("type") == "tool"]
 
 
 def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput]:

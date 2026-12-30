@@ -871,8 +871,7 @@ class TestExtractionFunctions:
         result = extract_tool_calls_outputs([span])
         assert len(result) == 1
         assert result[0].name == "no_content_tool"
-        # Should default to empty string when content field is missing
-        assert result[0].output == ""
+        assert result[0].output == '{"status": "success", "data": "some data"}'
 
     def test_extract_tool_calls_outputs_with_dict_output(self) -> None:
         """Test tool call output extraction when output.value is already a dict."""
@@ -912,8 +911,7 @@ class TestExtractionFunctions:
         result = extract_tool_calls_outputs([span])
         assert len(result) == 1
         assert result[0].name == "dict_no_content_tool"
-        # Should default to empty string when content field is missing from dict
-        assert result[0].output == ""
+        assert result[0].output == '{"result": "some result", "status": "ok"}'
 
     def test_extract_tool_calls_outputs_with_non_string_non_dict(self) -> None:
         """Test tool call output extraction with non-string, non-dict output.value."""
