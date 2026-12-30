@@ -3,7 +3,6 @@
 from typing import Any, TypeVar
 
 from uipath_evals.scoring.json_similarity import compare_tokens
-from uipath_evals.scoring.output_path import resolve_output_path
 
 from ..models import EvaluationResult, NumericEvaluationResult
 from ..models.models import WorkloadExecution
@@ -52,19 +51,9 @@ class LegacyJsonSimilarityEvaluator(
         expected_output = evaluation_criteria.expected_output
 
         if self.target_output_key and self.target_output_key != "*":
-            try:
-                actual_output = resolve_output_path(
-                    actual_output, self.target_output_key
-                )
-            except (KeyError, IndexError, TypeError):
-                actual_output = {}
-
-            try:
-                expected_output = resolve_output_path(
-                    expected_output, self.target_output_key
-                )
-            except (KeyError, IndexError, TypeError):
-                expected_output = {}
+            actual_output, expected_output = self._resolve_target_outputs(
+                actual_output, expected_output
+            )
 
         return NumericEvaluationResult(
             score=self._compare_json(expected_output, actual_output)
