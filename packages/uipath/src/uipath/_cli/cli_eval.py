@@ -302,6 +302,12 @@ def _discover_eval_sets() -> list[Path]:
     default=False,
     help="Include workload execution output (trace, result) in the output file",
 )
+@click.option(
+    "--fail-on-evaluator-error",
+    is_flag=True,
+    default=False,
+    help="Exit with code 1 when an evaluator fails with an error instead of scoring",
+)
 def eval(
     entrypoint: str | None,
     eval_set: str | None,
@@ -319,6 +325,7 @@ def eval(
     input_overrides: dict[str, Any],
     resume: bool,
     verbose: bool,
+    fail_on_evaluator_error: bool,
 ) -> None:
     """Run an evaluation set against the agent.
 
@@ -337,6 +344,7 @@ def eval(
         max_llm_concurrency: Maximum concurrent LLM requests
         input_overrides: Input field overrides mapping (direct field override with deep merge)
         resume: Resume execution from a previous suspended state
+        fail_on_evaluator_error: Exit with code 1 when an evaluator fails with an error
     """
     set_llm_concurrency(max_llm_concurrency)
 
@@ -534,10 +542,11 @@ def eval(
                                 eval_context,
                                 event_bus,
                             )
+                            return ctx.result.output
                     finally:
                         await runtime_factory.dispose()
 
-            run_execution_loop(execute_eval())
+            output = run_execution_loop(execute_eval())
 
         except _EvalDiscoveryError as e:
             click.echo("\n".join(e.get_usage_help()))
@@ -556,6 +565,19 @@ def eval(
             )
         finally:
             flush_events()
+
+        if error_count := output["evaluatorErrorCount"]:
+            score_count = sum(
+                not score["isLineResult"]
+                for row in output["evaluationSetResults"]
+                for score in row["evaluationRunResults"]
+            )
+            message = (
+                f"{error_count} of {score_count} evaluator scores failed with an error"
+            )
+            if fail_on_evaluator_error:
+                console.error(message)
+            console.warning(message)
 
 
 if __name__ == "__main__":
