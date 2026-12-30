@@ -15,6 +15,7 @@ from . import (
     ContainsEvaluator,
     ExactMatchEvaluator,
     JsonSimilarityEvaluator,
+    LegacyContainsEvaluator,
     LegacyContextPrecisionEvaluator,
     LegacyCSVExactMatchEvaluator,
     LegacyExactMatchEvaluator,
@@ -73,6 +74,8 @@ def legacy_evaluator_discriminator(data: Any) -> str:
                 match evaluator_type:
                     case LegacyEvaluatorType.Equals:
                         return "LegacyEqualsEvaluator"
+                    case LegacyEvaluatorType.Contains:
+                        return "LegacyContainsEvaluator"
                     case LegacyEvaluatorType.JsonSimilarity:
                         return "LegacyJsonSimilarityEvaluator"
                     case LegacyEvaluatorType.CSVColumnExactMatch:
@@ -106,6 +109,10 @@ LegacyEvaluator = Annotated[
         Annotated[
             LegacyExactMatchEvaluator,
             Tag("LegacyEqualsEvaluator"),
+        ],
+        Annotated[
+            LegacyContainsEvaluator,
+            Tag("LegacyContainsEvaluator"),
         ],
         Annotated[
             LegacyJsonSimilarityEvaluator,
