@@ -117,7 +117,7 @@ def _parse_tool_args(input_value: Any) -> dict[str, Any]:
             parsed = json.loads(input_value)
         except ValueError:  # JSONDecodeError is a ValueError
             parsed = ast.literal_eval(input_value)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
