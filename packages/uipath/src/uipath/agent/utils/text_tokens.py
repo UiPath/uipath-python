@@ -75,7 +75,7 @@ def _process_variable_token(
 
     if prefix == "input":
         value = safe_get_nested(input_arguments, path)
-        if value is None and not _is_empty_input(input_arguments, path):
+        if value is None and not is_empty_input(input_arguments, path):
             return raw_string
         return serialize_argument(value)
     elif prefix == "output":
@@ -134,7 +134,7 @@ def safe_get_nested(data: dict[str, Any], path: str) -> Any:
     return current
 
 
-def _is_empty_input(input_arguments: dict[str, Any], path: str) -> bool:
+def is_empty_input(input_arguments: dict[str, Any], path: str) -> bool:
     """Whether the path leads to an input without a value.
 
     An optional input that the run leaves out is in the arguments as None. A name that

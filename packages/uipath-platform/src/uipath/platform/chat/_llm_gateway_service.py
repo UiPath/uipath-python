@@ -37,6 +37,7 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._models import Endpoint
 from ..common.retry import is_retryable_response, is_retryable_unless_read_timeout
 from ..errors import EnrichedException
+from ._forced_tool_choice import with_tool_choice_fallback
 from ._model_capabilities import (
     drop_rejected_temperature,
     remember_rejected_temperature,
@@ -490,6 +491,7 @@ class UiPathLlmChatService(BaseService):
         )
 
     @traced(name="LLM call", run_type="uipath")
+    @with_tool_choice_fallback
     async def chat_completions(
         self,
         messages: list[dict[str, str]] | list[tuple[str, str]],
@@ -543,7 +545,8 @@ class UiPathLlmChatService(BaseService):
                 JSON schemas in its parameters. Defaults to None.
             tool_choice (Optional[ToolChoice], optional): Controls which tools the model can call.
                 Can be "auto" (model decides), "none" (no tools), or a specific tool choice.
-                Defaults to None.
+                A model that rejects a forced choice is told to call the tool instead, and
+                ToolCallMissingError is raised when it still does not. Defaults to None.
             response_format (Optional[Union[Dict[str, Any], type[BaseModel]]], optional):
                 An object specifying the format that the model must output. Can be either:
                 - A dictionary with response format configuration (traditional format)
@@ -668,8 +671,12 @@ class UiPathLlmChatService(BaseService):
         # Only add OpenAI-specific parameters for non-Claude and non-reasoning models
         if not is_claude_model and not is_reasoning_model:
             request_body["n"] = n
-            request_body["frequency_penalty"] = frequency_penalty
-            request_body["presence_penalty"] = presence_penalty
+            # Some customer gateways reject these two even at 0, which is what
+            # the model uses when they are left out.
+            if frequency_penalty:
+                request_body["frequency_penalty"] = frequency_penalty
+            if presence_penalty:
+                request_body["presence_penalty"] = presence_penalty
             if top_p is not None:
                 request_body["top_p"] = top_p
 

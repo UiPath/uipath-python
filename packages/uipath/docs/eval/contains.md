@@ -18,7 +18,7 @@ The Contains Evaluator checks whether the agent's output contains a specific sea
 ## Configuration
 
 !!! note "Agent Output Structure"
-    `workload_output` must always be a dictionary. When comparing, the value (or specific field via `target_output_key`) is converted to a string before checking if it contains the search text.
+    `workload_output` must always be a dictionary. When comparing, the value (or specific field via `target_output_key`) is converted to a string before checking if it contains the search text. An object or a list matches when the search text is in its JSON or Python form, or in one of the texts inside it, so a text with a line break, a backslash or quotes is found too.
 
 ### ContainsEvaluatorConfig
 

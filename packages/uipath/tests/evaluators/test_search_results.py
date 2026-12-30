@@ -144,6 +144,14 @@ def test_all_searches_of_a_run_share_the_limit() -> None:
     assert "Cut here" not in history.split("INV-42 has a total of 120 USD.")[1]
 
 
+def test_long_documents_get_the_room_that_short_ones_leave() -> None:
+    texts = ["x" * MAX_RESULT_CHARS, *["x" * 10_000] * 9]
+    history = trace_to_str(_search(output=_found(*texts)))
+
+    assert MAX_RESULT_CHARS * 0.99 < history.count("x") <= MAX_RESULT_CHARS
+    assert history.count("Cut here") == 1
+
+
 def test_escaped_text_counts_for_the_limit() -> None:
     documents = [{"metadata": {}, "page_content": "{" * MAX_RESULT_CHARS}]
     history = trace_to_str(_search(output={"documents": documents}))
