@@ -50,6 +50,21 @@ def _describes_output(schema: dict[str, Any] | None) -> bool:
     return any(value for key, value in schema.items() if key not in labels)
 
 
+def _output_schema(
+    saved: dict[str, Any] | None, declared: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the saved schema, or the tool's own when the saved one can't be right.
+
+    An MCP tool is saved with its server's object schema, but a call returns a list
+    of content blocks. The simulator rejects a list for an object schema.
+    """
+    if not saved or not _describes_output(saved):
+        return _cleanup_schema(declared)
+    if declared.get("type") == "array" and saved.get("type", "object") == "object":
+        return _cleanup_schema(declared)
+    return saved
+
+
 def _named_arguments(
     func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
@@ -141,11 +156,7 @@ class SimulateComponentMocker(Mocker):
         raw_output_schema = (
             params.get("output_schema") or TypeAdapter(return_type).json_schema()
         )
-        output_schema = (
-            component.output_schema
-            if _describes_output(component.output_schema)
-            else _cleanup_schema(raw_output_schema)
-        )
+        output_schema = _output_schema(component.output_schema, raw_output_schema)
         input_payload = _named_arguments(func, args, kwargs)
         input_schema = component.input_schema or params.get("input_schema")
 
