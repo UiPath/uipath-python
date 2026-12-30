@@ -203,8 +203,10 @@ class AgentGuardrailActionType(str, CaseInsensitiveEnum):
 
     BLOCK = "block"
     ESCALATE = "escalate"
+    FAIL_AND_RETRY = "failAndRetry"
     FILTER = "filter"
     LOG = "log"
+    USER_CONFIRMATION = "userConfirmation"
     UNKNOWN = "unknown"  # fallback branch discriminator
 
 
@@ -1513,6 +1515,22 @@ class AgentGuardrailBlockAction(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
 
+class AgentGuardrailFailAndRetryAction(BaseModel):
+    """Agent guardrail fail and retry action model.
+
+    A blocked tool input goes back to the model as a failed tool call. The run ends
+    at ``max_failed_attempts`` failed attempts.
+    """
+
+    action_type: Literal[AgentGuardrailActionType.FAIL_AND_RETRY] = Field(
+        alias="$actionType",
+        default=AgentGuardrailActionType.FAIL_AND_RETRY,
+        frozen=True,
+    )
+    max_failed_attempts: int = Field(3, alias="maxFailedAttempts", ge=2, le=10)
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+
 class AgentGuardrailFilterAction(BaseModel):
     """Agent guardrail filter action model."""
 
@@ -1566,6 +1584,20 @@ class AgentGuardrailEscalateAction(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
 
+class AgentGuardrailUserConfirmationAction(BaseModel):
+    """Agent guardrail user confirmation action model.
+
+    A blocked tool input waits for the user to confirm or reject the call in the chat.
+    """
+
+    action_type: Literal[AgentGuardrailActionType.USER_CONFIRMATION] = Field(
+        alias="$actionType",
+        default=AgentGuardrailActionType.USER_CONFIRMATION,
+        frozen=True,
+    )
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+
 class AgentGuardrailUnknownAction(BaseModel):
     """Fallback for unknown guardrail actions."""
 
@@ -1580,9 +1612,11 @@ class AgentGuardrailUnknownAction(BaseModel):
 GuardrailAction = Annotated[
     Union[
         AgentGuardrailBlockAction,
+        AgentGuardrailFailAndRetryAction,
         AgentGuardrailFilterAction,
         AgentGuardrailLogAction,
         AgentGuardrailEscalateAction,
+        AgentGuardrailUserConfirmationAction,
         AgentGuardrailUnknownAction,  # when parent sets $actionType="unknown"
     ],
     Field(discriminator="action_type"),
@@ -1965,10 +1999,9 @@ class AgentDefinition(BaseModel):
             if isinstance(action, dict):
                 at = action.get("$actionType")
                 if isinstance(at, str):
-                    at_lower = at.lower()
-                    if at_lower in {"block", "filter", "log", "escalate"}:
-                        # Valid action type, keep as-is or normalize case if needed
-                        g["action"]["$actionType"] = at_lower
+                    known = _match_enum_case_insensitive(AgentGuardrailActionType, at)
+                    if known and known != AgentGuardrailActionType.UNKNOWN:
+                        g["action"]["$actionType"] = known.value
                     else:
                         # Unknown action type
                         g["action"] = {"$actionType": "unknown", "details": action}
