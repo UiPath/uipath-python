@@ -86,8 +86,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOutputEvaluator(
-    id="output-check-1",
-    config={
+    id="2a6b4b69-ce6b-47bf-bb38-0b61f37a0855",
+    evaluatorConfig={
         "name": "ToolCallOutputEvaluator",
         "strict": False
     }
@@ -133,8 +133,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOutputEvaluator(
-    id="output-strict",
-    config={
+    id="6354552e-6384-4d76-b2d5-4730fc9bc414",
+    evaluatorConfig={
         "name": "ToolCallOutputEvaluator",
         "strict": True
     }
@@ -147,7 +147,7 @@ result = await evaluator.validate_and_evaluate_criteria(
         "tool_outputs": [
             {
                 "name": "calculate_total",
-                "output": {"total": 99.99, "currency": "USD"}
+                "output": '{"total": 99.99, "currency": "USD"}'
             }
         ]
     }
@@ -202,8 +202,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOutputEvaluator(
-    id="output-proportional",
-    config={
+    id="bc69a403-2e60-4827-aba1-5bab9a1ff9b9",
+    evaluatorConfig={
         "name": "ToolCallOutputEvaluator",
         "strict": False  # Proportional scoring
     }
@@ -276,8 +276,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOutputEvaluator(
-    id="output-multiple",
-    config={
+    id="fdbb349c-41e8-40bc-93e2-0e56e8786e4f",
+    evaluatorConfig={
         "name": "ToolCallOutputEvaluator",
         "strict": False
     }
@@ -289,15 +289,15 @@ result = await evaluator.validate_and_evaluate_criteria(
         "tool_outputs": [
             {
                 "name": "fetch_data",
-                "output": {"records": 150, "status": "success"}
+                "output": '{"records": 150, "status": "success"}'
             },
             {
                 "name": "process_data",
-                "output": {"processed": 150, "errors": 0}
+                "output": '{"processed": 150, "errors": 0}'
             },
             {
                 "name": "save_results",
-                "output": {"saved": 150, "location": "/data/results.csv"}
+                "output": '{"saved": 150, "location": "/data/results.csv"}'
             }
         ]
     }
@@ -309,6 +309,8 @@ print(f"Score: {result.score}")  # 1.0 (all outputs match)
 ### Complex Nested Outputs
 
 ```python
+import json
+
 from opentelemetry.sdk.trace import ReadableSpan
 
 mock_spans = [
@@ -330,8 +332,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOutputEvaluator(
-    id="nested-output",
-    config={
+    id="dc3b4120-423c-48b4-8903-a8cc628228c6",
+    evaluatorConfig={
         "name": "ToolCallOutputEvaluator",
         "strict": False
     }
@@ -343,7 +345,7 @@ result = await evaluator.validate_and_evaluate_criteria(
         "tool_outputs": [
             {
                 "name": "generate_report",
-                "output": {
+                "output": json.dumps({
                     "report_id": "RPT-001",
                     "summary": {
                         "total_records": 1000,
@@ -359,7 +361,7 @@ result = await evaluator.validate_and_evaluate_criteria(
                         "generated_at": "2024-01-01T12:00:00Z",
                         "version": "1.0"
                     }
-                }
+                })
             }
         ]
     }

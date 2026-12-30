@@ -585,8 +585,8 @@ async def test_custom_evaluator() -> None:
 
     # Create evaluator with config
     evaluator = MyCustomEvaluator(
-        id="test-evaluator",
-        config={
+        id="59ab48e0-9c1c-4579-aad8-dd77d4f2bde1",
+        evaluatorConfig={
             "name": "MyCustomEvaluator",
             "threshold": 0.8,
             "case_sensitive": False,

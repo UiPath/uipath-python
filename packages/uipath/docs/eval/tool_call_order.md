@@ -99,8 +99,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOrderEvaluator(
-    id="order-check-1",
-    config={
+    id="934d1d42-fefa-4498-a419-d90b26ff719a",
+    evaluatorConfig={
         "name": "ToolCallOrderEvaluator",
         "strict": False
     }
@@ -156,8 +156,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOrderEvaluator(
-    id="order-strict",
-    config={
+    id="fb918749-0140-45e1-b917-2509e33e0a51",
+    evaluatorConfig={
         "name": "ToolCallOrderEvaluator",
         "strict": True
     }
@@ -212,8 +212,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOrderEvaluator(
-    id="order-lcs",
-    config={
+    id="7143c79b-b3a9-4040-9b49-e95fc7b78ee8",
+    evaluatorConfig={
         "name": "ToolCallOrderEvaluator",
         "strict": False  # Use LCS for partial credit
     }
@@ -273,8 +273,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOrderEvaluator(
-    id="db-transaction",
-    config={
+    id="08cc60ba-85ae-493a-8cb9-d2a2e9129edb",
+    evaluatorConfig={
         "name": "ToolCallOrderEvaluator",
         "strict": True  # Transactions must be exact
     }
@@ -341,8 +341,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOrderEvaluator(
-    id="api-workflow",
-    config={
+    id="d76e9d42-3b43-4dc3-8047-6ca3cc74bfb9",
+    evaluatorConfig={
         "name": "ToolCallOrderEvaluator",
         "strict": False
     }
@@ -397,8 +397,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallOrderEvaluator(
-    id="order-default",
-    config={
+    id="d0ae7a53-727a-4ff8-b527-d853e104df92",
+    evaluatorConfig={
         "name": "ToolCallOrderEvaluator",
         "strict": False,
         "default_evaluation_criteria": {

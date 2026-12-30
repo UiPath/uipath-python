@@ -59,9 +59,11 @@ The LLM service must:
 When configuring the evaluator, specify the model name according to your LLM service's conventions:
 
 ```python
+from uipath.eval.evaluators import LLMJudgeOutputEvaluator
+
 evaluator = LLMJudgeOutputEvaluator(
-    id="llm-judge-1",
-    config={
+    id="a60f0fe7-eb90-49f7-bdb6-7bb577c68fe3",
+    evaluatorConfig={
         "name": "LLMJudgeOutputEvaluator",
         "model": "gpt-4o-2024-11-20",  # Use your service's model naming
         "temperature": 0.0
@@ -118,8 +120,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = LLMJudgeOutputEvaluator(
-    id="llm-judge-1",
-    config={
+    id="a60f0fe7-eb90-49f7-bdb6-7bb577c68fe3",
+    evaluatorConfig={
         "name": "LLMJudgeOutputEvaluator",
         # Use the UiPathLlmChatService convention for model names; should be changed according to selected service
         "model": "gpt-4o-2024-11-20",
@@ -159,8 +161,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = LLMJudgeOutputEvaluator(
-    id="llm-judge-custom",
-    config={
+    id="9621bb90-65a9-413d-8b24-103f92c5abb8",
+    evaluatorConfig={
         "name": "LLMJudgeOutputEvaluator",
         "model": "gpt-4o-2024-11-20",
         "prompt": custom_prompt,
@@ -197,8 +199,8 @@ Support Team"""},
 )
 
 evaluator = LLMJudgeOutputEvaluator(
-    id="llm-judge-quality",
-    config={
+    id="48cd9880-af9b-455e-b096-64cf11c8b152",
+    evaluatorConfig={
         "name": "LLMJudgeOutputEvaluator",
         "model": "gpt-4o-2024-11-20",
         "temperature": 0.0,
@@ -263,8 +265,8 @@ Same as `LLMJudgeOutputEvaluatorConfig` but with:
 from uipath.eval.evaluators import LLMJudgeStrictJSONSimilarityOutputEvaluator
 
 evaluator = LLMJudgeStrictJSONSimilarityOutputEvaluator(
-    id="llm-json-strict",
-    config={
+    id="f0a32f15-ea00-40af-a04d-841da9eae0f9",
+    evaluatorConfig={
         "name": "LLMJudgeStrictJSONSimilarityOutputEvaluator",
         "model": "gpt-4o-2024-11-20",
         "temperature": 0.0
@@ -282,7 +284,7 @@ workload_execution = WorkloadExecution(
     workload_trace=[]
 )
 
-result = await evaluator.evaluate(
+result = await evaluator.validate_and_evaluate_criteria(
     workload_execution=workload_execution,
     evaluation_criteria={
         "expected_output": {

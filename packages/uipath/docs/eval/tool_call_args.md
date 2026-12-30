@@ -91,8 +91,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallArgsEvaluator(
-    id="args-check-1",
-    config={
+    id="94ff821e-9179-4b10-abbb-63c11f53f476",
+    evaluatorConfig={
         "name": "ToolCallArgsEvaluator",
         "strict": False,
         "subset": False
@@ -143,8 +143,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallArgsEvaluator(
-    id="args-strict",
-    config={
+    id="7eebfbf2-7d08-44dd-944a-8fc7b6236336",
+    evaluatorConfig={
         "name": "ToolCallArgsEvaluator",
         "strict": True,
         "subset": False
@@ -217,8 +217,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallArgsEvaluator(
-    id="args-proportional",
-    config={
+    id="cb98b0ac-08bc-4bb3-ad65-0420411b8752",
+    evaluatorConfig={
         "name": "ToolCallArgsEvaluator",
         "strict": False,  # Proportional scoring
         "subset": False
@@ -277,8 +277,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallArgsEvaluator(
-    id="args-subset",
-    config={
+    id="fe35e2c2-16d0-4586-87f4-287d002eb89a",
+    evaluatorConfig={
         "name": "ToolCallArgsEvaluator",
         "strict": False,
         "subset": True
@@ -348,8 +348,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallArgsEvaluator(
-    id="args-multiple",
-    config={
+    id="76532da2-87db-4cab-99c5-a98021231473",
+    evaluatorConfig={
         "name": "ToolCallArgsEvaluator",
         "strict": False,
         "subset": False
@@ -406,8 +406,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallArgsEvaluator(
-    id="args-nested",
-    config={
+    id="6c13a4df-85ea-4ead-b594-138ca265e655",
+    evaluatorConfig={
         "name": "ToolCallArgsEvaluator",
         "strict": False,
         "subset": False
