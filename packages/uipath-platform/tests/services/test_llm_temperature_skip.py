@@ -316,13 +316,18 @@ class TestLearnTemperatureRejection:
             '{"error": {"message": "Unsupported value: \\u0027temperature\\u0027'
             ' does not support 0 with this model.", "code": "unsupported_value"}}',
             '{"message": "\\u0060temperature\\u0060 is deprecated for this model."}',
+            # LiteLLM, for a parameter of the provider and for a value of the model.
+            '{"error": {"message": "litellm.UnsupportedParamsError: azure does not'
+            " support parameters: ['temperature'], for model=gpt-5\"}}",
+            '{"error": {"message": "litellm.UnsupportedParamsError: gpt-5 models'
+            " don't support temperature=0.0. Only temperature=1 is supported.\"}}",
         ],
     )
     @patch(
         "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
     )
     @pytest.mark.asyncio
-    async def test_resends_when_the_gateway_escapes_the_quotes(
+    async def test_resends_for_every_wording_of_the_rejection(
         self, mock_request, llm_service, body
     ):
         respond, sent = _rejecting_responder([_status_error(400, body)])
@@ -404,6 +409,8 @@ class TestLearnTemperatureRejection:
             ' "param": "temperature", "code": "decimal_above_max_value"}}',
             '{"message": "Your prompt about the temperature was flagged by the'
             ' content filter."}',
+            '{"message": "azure does not support parameters: [\'top_k\'], for a'
+            ' request with temperature=5"}',
         ],
     )
     @patch(
