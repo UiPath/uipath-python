@@ -31,9 +31,8 @@ class FileInputs:
             if ref not in self._definitions:
                 # For a definition that refers to itself.
                 self._definitions[ref] = False
-                self._definitions[ref] = self.needs_file(
-                    self._definition(ref), depth + 1
-                )
+                found = self.needs_file(self._definition(ref), depth + 1)
+                self._definitions[ref] = found
             return self._definitions[ref]
         for key in _UNIONS:
             named = [b for b in _listed(schema, key) if b.get("type") != "null"]
