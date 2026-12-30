@@ -35,6 +35,12 @@ def _call_key(span: ReadableSpan) -> Hashable | None:
     return step, call_id, attrs.get("tool.name"), str(attrs.get("input.value"))
 
 
+def _same_attempt(span: ReadableSpan, other: ReadableSpan) -> bool:
+    """Whether both ran before the same pause: each attempt has its own parent."""
+    parents = [s.parent.span_id if s.parent else None for s in (span, other)]
+    return parents[0] == parents[1]
+
+
 def _joined(paused: ReadableSpan, resumed: ReadableSpan) -> ReadableSpan:
     """The resumed span, starting when the call was first made."""
     return ReadableSpan(
@@ -63,13 +69,16 @@ def join_paused_calls(spans: Sequence[ReadableSpan]) -> list[ReadableSpan]:
     waiting: dict[Hashable, list[int]] = {}
     for span in spans:
         key = _call_key(span)
-        paused_at = waiting.get(key) if key is not None else None
-        if paused_at:
-            position = paused_at.pop(0)
+        paused_at = waiting.setdefault(key, []) if key is not None else []
+        position = next(
+            (i for i in paused_at if not _same_attempt(joined[i], span)), None
+        )
+        if position is not None:
+            paused_at.remove(position)
             joined[position] = _joined(joined[position], span)
         else:
             position = len(joined)
             joined.append(span)
-        if key is not None and _paused(span):
-            waiting.setdefault(key, []).append(position)
+        if _paused(span):
+            paused_at.append(position)
     return joined

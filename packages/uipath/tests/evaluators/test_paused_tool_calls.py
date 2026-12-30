@@ -5,11 +5,12 @@ The attributes are those openinference records for a LangGraph tool node.
 
 import json
 from collections.abc import Sequence
+from itertools import count
 from typing import Any
 
 import pytest
 from opentelemetry.sdk.trace import Event, ReadableSpan
-from opentelemetry.trace import Status, StatusCode
+from opentelemetry.trace import SpanContext, Status, StatusCode
 
 from uipath.eval._helpers.evaluators_helpers import (
     extract_tool_calls,
@@ -20,6 +21,7 @@ from uipath.eval._helpers.evaluators_helpers import (
 from uipath.eval.runtime._spans import deserialize_span, serialize_span
 
 PRICE = '{"price": 3}'
+_span_ids = count(1000)
 
 
 def _span(
@@ -30,6 +32,7 @@ def _span(
     call_id: str | None = None,
     item: str = "apple",
     name: str = "GetPrice",
+    attempt: int | None = None,
 ) -> ReadableSpan:
     attributes: dict[str, Any] = {
         "openinference.span.kind": "TOOL",
@@ -47,6 +50,9 @@ def _span(
     paused = error is not None and error.endswith("GraphInterrupt")
     return ReadableSpan(
         name=name,
+        context=SpanContext(1, next(_span_ids), False),
+        # Each attempt of a step has its own parent, shared by the calls it makes.
+        parent=SpanContext(1, start + 1 if attempt is None else attempt, False),
         start_time=start * 10**9,
         end_time=(start + 1) * 10**9,
         attributes=attributes,
@@ -95,13 +101,26 @@ def test_two_real_calls_with_the_same_arguments_stay_two() -> None:
 
 
 @pytest.mark.parametrize("ids", [("c0", "c1"), (None, None)], ids=["ids", "no ids"])
-def test_two_paused_calls_of_one_step_stay_two(ids: tuple[Any, Any]) -> None:
-    paused = [_paused(i, call_id=call_id) for i, call_id in enumerate(ids)]
-    resumed = [
-        _span(60 + i, output, call_id=call_id)
-        for i, (call_id, output) in enumerate(zip(ids, (PRICE, "4"), strict=True))
-    ]
-    assert _outputs([*paused, *resumed]) == [PRICE, "4"]
+class TestTwoCallsOfOneStepWithTheSameArguments:
+    def _paused_pair(self, ids: tuple[Any, Any], attempt: int) -> list[ReadableSpan]:
+        return [_paused(attempt, call_id=i, attempt=attempt) for i in ids]
+
+    def test_both_resumed(self, ids: tuple[Any, Any]) -> None:
+        resumed = [
+            _span(60, output, call_id=call_id, attempt=60)
+            for call_id, output in zip(ids, (PRICE, "4"), strict=True)
+        ]
+        assert _outputs([*self._paused_pair(ids, 1), *resumed]) == [PRICE, "4"]
+
+    def test_only_one_resumed(self, ids: tuple[Any, Any]) -> None:
+        paused = self._paused_pair(ids, 1)
+        resumed = _span(60, PRICE, call_id=ids[0], attempt=60)
+        assert _outputs([*paused, resumed]) == [PRICE, ""]
+        paused_again = _paused(60, call_id=ids[1], attempt=60)
+        assert _outputs([*paused, resumed, paused_again]) == [PRICE, ""]
+
+    def test_none_resumed(self, ids: tuple[Any, Any]) -> None:
+        assert _outputs(self._paused_pair(ids, 1)) == ["", ""]
 
 
 def test_a_call_that_never_came_back_stays_visible() -> None:
