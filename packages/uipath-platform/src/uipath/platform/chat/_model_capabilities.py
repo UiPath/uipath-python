@@ -42,13 +42,17 @@ _rejects_temperature: dict[CacheKey, set[str]] = {}
 _rejects_reasoning_with_tools: dict[CacheKey, set[str]] = {}
 
 # What providers say when a model refuses the parameter itself, e.g. Azure's
-# "Unsupported value: 'temperature' does not support 0" or Anthropic's
-# "`temperature` is deprecated for this model". Deliberately narrow: an
+# "Unsupported value: 'temperature' does not support 0", Anthropic's
+# "`temperature` is deprecated for this model", or LiteLLM's "azure does not
+# support parameters: ['temperature']" and "gpt-5 models don't support
+# temperature=0.0". Deliberately narrow: an
 # out-of-range value ("Invalid 'temperature': decimal above maximum value") or a
 # body that merely quotes the word must still raise.
 _UNSUPPORTED_TEMPERATURE = re.compile(
     r"temperature\W{0,3}\s+(?:is\s+)?(?:deprecated|not supported|unsupported)"
-    r"|unsupported (?:value|parameter)\W{1,4}temperature",
+    r"|unsupported (?:value|parameter)\W{1,4}temperature"
+    r"|does not support parameters:\s*\[[^\]]*\btemperature\b"
+    r"|don.?t support temperature\s*=",
     re.IGNORECASE,
 )
 
