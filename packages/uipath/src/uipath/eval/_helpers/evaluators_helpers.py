@@ -1,6 +1,7 @@
 import ast
 import json
 import re
+from collections import deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -248,8 +249,9 @@ def _framework_tool_output(output: Any) -> Any:
             parsed = json.loads(output)
         except ValueError:  # JSONDecodeError is a ValueError
             return output
-    if not isinstance(parsed, dict):
-        return output
+    # An empty object is a result too, a message always has fields.
+    if not isinstance(parsed, dict) or not parsed:
+        return str(output)
     if "content" in parsed:
         return parsed["content"]
     message = parsed.get("data")
@@ -277,7 +279,7 @@ def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput
 
         tool_output = ToolOutput(
             name=tool_name,
-            output=str(final_output) if final_output else "",
+            output="" if final_output is None else str(final_output),
             id=tool_id,
         )
         tool_output._id_or_name = _NAMED_BY_ID_OR_NAME in attrs
@@ -534,6 +536,64 @@ def tool_calls_count_score(
     return score / len(expected_tool_calls_count), justifications
 
 
+def _arguments_match(actual: ToolCall, expected: ToolCall, subset: bool) -> bool:
+    """Whether the call has the expected arguments, and no others unless subset."""
+    if not subset:
+        return actual.args == expected.args
+    return all(
+        key in actual.args and actual.args[key] == value
+        for key, value in expected.args.items()
+    )
+
+
+def _assign_calls(
+    actual_tool_calls: list[ToolCall],
+    expected_tool_calls: list[ToolCall],
+    subset: bool,
+) -> dict[int, int]:
+    """Give as many expected calls as possible an actual call of their own.
+
+    With subset, one actual call can match several expected calls, so taking the
+    first match would make the score depend on the order of the expected calls.
+    """
+    candidates = [
+        [
+            index
+            for index, call in enumerate(actual_tool_calls)
+            if _calls_match(call, expected) and _arguments_match(call, expected, subset)
+        ]
+        for expected in expected_tool_calls
+    ]
+    actual_by_expected: dict[int, int] = {}
+    expected_by_actual: dict[int, int] = {}
+
+    for start in range(len(expected_tool_calls)):
+        if len(expected_by_actual) == len(actual_tool_calls):
+            break
+        # Look for a free call, asking the holders of taken calls to move to another.
+        asked_by: dict[int, int] = {}
+        free: int | None = None
+        queue = deque([start])
+        while queue and free is None:
+            asker = queue.popleft()
+            for index in candidates[asker]:
+                if index in asked_by:
+                    continue
+                asked_by[index] = asker
+                if index not in expected_by_actual:
+                    free = index
+                    break
+                queue.append(expected_by_actual[index])
+        while free is not None:
+            asker = asked_by[free]
+            left = actual_by_expected.get(asker)
+            expected_by_actual[free] = asker
+            actual_by_expected[asker] = free
+            free = left
+
+    return actual_by_expected
+
+
 def tool_calls_args_score(
     actual_tool_calls: list[ToolCall],
     expected_tool_calls: list[ToolCall],
@@ -580,22 +640,22 @@ def tool_calls_args_score(
         justification_key: {},
     }
     tool_counters: dict[str, int] = {}
+    assigned = _assign_calls(actual_tool_calls, expected_tool_calls, subset)
 
-    for expected_tool_call in expected_tool_calls:
+    for expected_idx, expected_tool_call in enumerate(expected_tool_calls):
         for idx, call in enumerate(actual_tool_calls):
             if _calls_match(call, expected_tool_call) and idx not in visited:
+                args_match = assigned.get(expected_idx) == idx
+                if not args_match and _arguments_match(
+                    call, expected_tool_call, subset
+                ):
+                    # It matches, but another expected call needs it.
+                    continue
+
                 # Get or initialize counter for this tool name
                 tool_counters[call.name] = tool_counters.get(call.name, 0)
                 tool_key = f"{call.name}_{tool_counters[call.name]}"
                 tool_counters[call.name] += 1
-
-                if subset:
-                    args_match = all(
-                        key in call.args and call.args[key] == value
-                        for key, value in expected_tool_call.args.items()
-                    )
-                else:
-                    args_match = call.args == expected_tool_call.args
 
                 justifications[justification_key][tool_key] = (
                     f"Actual: {call.args}, Expected: {expected_tool_call.args}, Score: {float(args_match)}"

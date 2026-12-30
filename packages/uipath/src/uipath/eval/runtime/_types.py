@@ -60,8 +60,14 @@ class UiPathEvalRunResult(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
     evaluation_name: str
+    evaluation_id: str | None = None
     evaluation_run_results: list[UiPathEvalRunResultDto]
     agent_execution_output: UiPathSerializableEvalRunExecutionOutput | None = None
+
+    @property
+    def datapoint_key(self) -> str:
+        """What tells the evaluations of a set apart. Two can share a name, or an id."""
+        return f"{self.evaluation_id}:{self.evaluation_name}"
 
     @property
     def score(self) -> float:

@@ -1,9 +1,9 @@
 """JSON similarity evaluator for flexible structural comparison of outputs."""
 
-from typing import Any, Tuple
+from typing import Any
 
-from .._helpers._edit_distance import levenshtein_distance
-from .._helpers._number_similarity import compare_numbers
+from uipath_evals.scoring.json_similarity import compare_tokens
+
 from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
@@ -83,7 +83,7 @@ class JsonSimilarityEvaluator(
         )
 
     def _compare_json(self, expected: Any, actual: Any) -> tuple[float, dict[str, Any]]:
-        matched_leaves, total_leaves = self._compare_tokens(expected, actual)
+        matched_leaves, total_leaves = compare_tokens(expected, actual)
         if total_leaves == 0:
             sim = 1.0
         else:
@@ -97,71 +97,3 @@ class JsonSimilarityEvaluator(
                 "total_leaves": total_leaves,
             },
         )
-
-    def _compare_tokens(
-        self, expected_token: Any, actual_token: Any
-    ) -> Tuple[float, float]:
-        if self._is_number(expected_token) and self._is_number(actual_token):
-            return compare_numbers(expected_token, actual_token), 1.0
-
-        if type(expected_token) is not type(actual_token):
-            return 0.0, self._count_leaves(expected_token)
-
-        if isinstance(expected_token, dict):
-            matched_leaves = total_leaves = 0.0
-            # Only expected keys count
-            for expected_key, expected_value in expected_token.items():
-                if isinstance(actual_token, dict) and expected_key in actual_token:
-                    matched, total = self._compare_tokens(
-                        expected_value, actual_token[expected_key]
-                    )
-                else:
-                    matched, total = (0.0, self._count_leaves(expected_value))
-                matched_leaves += matched
-                total_leaves += total
-            return matched_leaves, total_leaves
-
-        if isinstance(expected_token, list):
-            matched_leaves = total_leaves = 0.0
-            common_length = min(len(expected_token), len(actual_token))
-            for index in range(common_length):
-                matched, total = self._compare_tokens(
-                    expected_token[index], actual_token[index]
-                )
-                matched_leaves += matched
-                total_leaves += total
-            for index in range(common_length, len(expected_token)):
-                total_leaves += self._count_leaves(expected_token[index])
-            return (matched_leaves, total_leaves)
-
-        if isinstance(expected_token, bool):
-            return (1.0, 1.0) if expected_token == actual_token else (0.0, 1.0)
-
-        if isinstance(expected_token, str):
-            return self._compare_strings(expected_token, actual_token)
-
-        return (1.0, 1.0) if str(expected_token) == str(actual_token) else (0.0, 1.0)
-
-    def _compare_strings(
-        self, expected_string: str, actual_string: str
-    ) -> Tuple[float, float]:
-        total = 1.0
-        if not expected_string and not actual_string:
-            return 1.0, total
-        distance = levenshtein_distance(expected_string, actual_string)
-        max_length = max(len(expected_string), len(actual_string))
-        similarity = 1.0 - (distance / max_length) if max_length else 1.0
-        similarity = max(0.0, min(1.0, similarity))
-        return similarity, total
-
-    def _count_leaves(self, token_node: Any) -> float:
-        if isinstance(token_node, dict):
-            return sum(
-                self._count_leaves(child_value) for child_value in token_node.values()
-            )
-        if isinstance(token_node, list):
-            return sum(self._count_leaves(child_value) for child_value in token_node)
-        return 1.0
-
-    def _is_number(self, value: Any) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)

@@ -7,6 +7,7 @@ including functions for tool call extraction (`extract_tool_calls`, `extract_too
 These tests ensure consistent behavior and proper justification structures for each helper.
 """
 
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -295,6 +296,36 @@ class TestToolCallsArgsScore:
 
         assert score == 1.0
         assert "Score: 1.0" in justification["explained_tool_calls_args"]["tool1_0"]
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("order", list(permutations(range(3))))
+    def test_subset_score_does_not_depend_on_the_order_of_the_expected_calls(
+        self, order: tuple[int, ...], strict: bool
+    ) -> None:
+        """A loose expectation leaves a call for the stricter one that needs it."""
+        actual = [
+            ToolCall(name="tool", args=args)
+            for args in ({"x": 1, "y": 2, "z": 3}, {"x": 1, "y": 2}, {"x": 1})
+        ]
+        score, justification = tool_calls_args_score(
+            actual, [actual[i] for i in order], strict=strict, subset=True
+        )
+
+        assert score == 1.0
+        assert len(justification["explained_tool_calls_args"]) == 3
+
+    @pytest.mark.parametrize(
+        "expected_count, score", [(1100, 1.0), (1200, 1100 / 1200)]
+    )
+    def test_many_identical_calls_are_matched(
+        self, expected_count: int, score: float
+    ) -> None:
+        """The match does not recurse once per call."""
+        call = ToolCall(name="tool", args={"x": 1})
+
+        assert tool_calls_args_score([call] * 1100, [call] * expected_count)[
+            0
+        ] == pytest.approx(score)
 
     def test_mismatch_exact_mode(self) -> None:
         """Test mismatch in exact mode."""

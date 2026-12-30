@@ -5,12 +5,16 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 from pydantic import BaseModel, Field
+from uipath_evals.scoring.number_text import (
+    is_number,
+    text_to_number,
+    with_plain_numbers,
+)
+from uipath_evals.scoring.output_path import resolve_output_path
 
-from .._helpers.output_path import resolve_output_path
 from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import WorkloadExecution
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
-from ._number_text import is_number, text_to_number, with_plain_numbers
 from .attachment_utils import (
     download_attachment_as_string,
     extract_attachment_id,
