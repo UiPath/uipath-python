@@ -228,12 +228,65 @@ class SkillBundleResourceOverwrite(ResourceOverwrite):
         return self.folder_path
 
 
+class VersionResourceOverwrite(ResourceOverwrite):
+    """The version a ``Version`` sub-binding selects for its parent binding.
+
+    Its key is ``version.<parent key>.Version``. Its value carries only
+    ``version``: ``latest`` (any case), a version number, a tag or a
+    ``sha256:`` digest. The resource and folder are the parent's. Skill
+    bundles read it in
+    ``uipath.platform.skills._overwrites.apply_skill_bundle_overwrite``, where
+    it wins over the parent entry's ``version``.
+
+    ``ResourceOverwriteParser.parse`` keeps an entry that is not valid as
+    ``invalid(problem)``, as it does for ``skillBundle`` entries.
+    """
+
+    resource_type: Literal["version"]
+    version: Optional[str] = Field(default=None, alias="version")
+    problem: Optional[str] = Field(default=None, exclude=True)
+    """Why the entry is not valid; ``None`` when it is."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: Any) -> Any:
+        # A cleared selection arrives as "", which is no version.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @classmethod
+    def invalid(cls, problem: str) -> "VersionResourceOverwrite":
+        """An entry that is not valid, kept so its parent's resource can fail.
+
+        Args:
+            problem: Why the entry is invalid.
+
+        Returns:
+            An entry with ``problem`` set and no version.
+        """
+        return cls.model_construct(
+            resource_type="version", version=None, problem=problem
+        )
+
+    @property
+    def resource_identifier(self) -> str:
+        return self.version or ""
+
+    @property
+    def folder_identifier(self) -> str:
+        return ""
+
+
 ResourceOverwriteUnion = Annotated[
     Union[
         GenericResourceOverwrite,
         EntityResourceOverwrite,
         ConnectionResourceOverwrite,
         SkillBundleResourceOverwrite,
+        VersionResourceOverwrite,
     ],
     Field(discriminator="resource_type"),
 ]
@@ -247,6 +300,14 @@ _KNOWN_RESOURCE_TYPES: frozenset[str] = frozenset(
 _KNOWN_RESOURCE_TYPES_IN_LOWER_CASE: dict[str, str] = {
     resource_type.lower(): resource_type for resource_type in _KNOWN_RESOURCE_TYPES
 }
+
+_KEPT_WHEN_INVALID: dict[
+    str, type[SkillBundleResourceOverwrite] | type[VersionResourceOverwrite]
+] = {
+    "skillBundle": SkillBundleResourceOverwrite,
+    "version": VersionResourceOverwrite,
+}
+"""Resource types whose invalid entries are kept as ``invalid(problem)``."""
 
 
 class ResourceOverwriteParser:
@@ -302,8 +363,8 @@ class ResourceOverwriteParser:
 
         Returns:
             The appropriate ResourceOverwrite subclass instance. An invalid
-            ``skillBundle`` entry comes back as
-            ``SkillBundleResourceOverwrite.invalid(problem)`` instead of raising.
+            ``skillBundle`` or ``version`` entry comes back as the model's
+            ``invalid(problem)`` instead of raising.
         """
         resource_type = key.split(".")[0]
         normalized_value = cls._normalize_value(resource_type, value)
@@ -311,11 +372,10 @@ class ResourceOverwriteParser:
         try:
             return cls._adapter.validate_python(value_with_type)
         except ValidationError as e:
-            if resource_type != "skillBundle":
+            kept_when_invalid = _KEPT_WHEN_INVALID.get(resource_type)
+            if kept_when_invalid is None:
                 raise
-            return SkillBundleResourceOverwrite.invalid(
-                _first_problem(e, resource_type)
-            )
+            return kept_when_invalid.invalid(_first_problem(e, resource_type))
 
     @staticmethod
     def _normalize_value(resource_type: str, value: dict[str, Any]) -> dict[str, Any]:

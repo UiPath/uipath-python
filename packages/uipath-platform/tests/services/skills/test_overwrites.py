@@ -226,3 +226,102 @@ def test_an_invalid_overwrite_raises_instead_of_falling_back(
     with pytest.raises(InvalidSkillBundleOverwrite) as info:
         apply_skill_bundle_overwrite(_pinned(), _ctx(entries))
     assert str(info.value) == message
+
+
+DIGEST = f"sha256:{'c' * 64}"
+
+
+@pytest.mark.parametrize(
+    ("entries", "mode", "version"),
+    [
+        (
+            {
+                "skillBundle.finance": _entry(version="1"),
+                "version.finance.Version": {"version": DIGEST},
+            },
+            VersionMode.PINNED,
+            DIGEST,
+        ),
+        (
+            {
+                "skillBundle.finance": _entry(version="1"),
+                "version.finance.Version": {"version": "Latest"},
+            },
+            VersionMode.LATEST,
+            None,
+        ),
+        ({"version.finance.Version": {"version": DIGEST}}, VersionMode.PINNED, DIGEST),
+        ({"version.FINANCE.version": {"version": "7"}}, VersionMode.PINNED, "7"),
+        (
+            {
+                "version.finance.Version": {"version": "1"},
+                "version.finance.Shared/Skills.Version": {"version": "2"},
+            },
+            VersionMode.PINNED,
+            "2",
+        ),
+        (
+            {
+                "version.FINANCE.Version": {"version": "1"},
+                "version.finance.Version": {"version": "2"},
+            },
+            VersionMode.PINNED,
+            "2",
+        ),
+        (
+            {
+                "skillBundle.finance": _entry(version="1"),
+                "version.finance.Version": {"version": ""},
+            },
+            VersionMode.PINNED,
+            "1",
+        ),
+        ({"version.ops.Version": {"version": "9"}}, VersionMode.PINNED, "3"),
+    ],
+    ids=[
+        "child-wins-over-parent",
+        "child-latest",
+        "child-without-parent",
+        "child-key-in-another-case",
+        "folder-child-wins",
+        "exact-case-wins",
+        "blank-child-keeps-parent",
+        "other-bundles-child",
+    ],
+)
+def test_a_version_sub_binding_sets_the_version(
+    entries: dict[str, dict[str, Any]], mode: VersionMode, version: str | None
+) -> None:
+    out = apply_skill_bundle_overwrite(_pinned(), _ctx(entries))
+    assert (out.name, out.folder_path, out.version_mode, out.version) == (
+        "finance",
+        "Shared/Skills",
+        mode,
+        version,
+    )
+
+
+def test_a_version_sub_binding_keeps_the_parents_target() -> None:
+    entries = {
+        "skillBundle.finance": _entry(name="finance-eu", folderPath="Prod/Skills"),
+        "version.finance.Version": {"version": "8"},
+    }
+    out = apply_skill_bundle_overwrite(_pinned(), _ctx(entries))
+    assert (out.source_name, out.folder_path, out.version) == (
+        "finance-eu",
+        "Prod/Skills",
+        "8",
+    )
+
+
+def test_an_invalid_version_sub_binding_raises() -> None:
+    entries = {
+        "skillBundle.finance": _entry(version="1"),
+        "version.finance.Version": {"version": ["2"]},
+    }
+    with pytest.raises(InvalidSkillBundleOverwrite) as info:
+        apply_skill_bundle_overwrite(_pinned(), _ctx(entries))
+    assert str(info.value) == (
+        "invalid overwrite 'version.finance.Version': "
+        "version: Input should be a valid string"
+    )

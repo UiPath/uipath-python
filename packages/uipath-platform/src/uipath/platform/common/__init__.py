@@ -16,6 +16,7 @@ from ._bindings import (
     ResourceOverwritesContext,
     SkillBundleResourceOverwrite,
     VersionMode,
+    VersionResourceOverwrite,
     resource_override,
 )
 from ._config import (
@@ -151,6 +152,7 @@ __all__ = [
     "ResourceOverwriteParser",
     "ResourceOverwritesContext",
     "SkillBundleResourceOverwrite",
+    "VersionResourceOverwrite",
     "VersionMode",
     "ReferenceEntry",
     "ReferenceContext",
