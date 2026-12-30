@@ -105,6 +105,41 @@ class TestOidcUtils:
         )
 
     @pytest.mark.parametrize(
+        "domain,server_info,requested",
+        [
+            (None, None, True),
+            ("https://alpha.uipath.com", None, True),
+            ("https://staging.uipath.com", None, True),
+            ("https://cloud.uipath.com", None, True),
+            # Same config file as the public clouds, but not known to have the scope.
+            ("https://gov.example.com", {"deployment": "Other"}, False),
+            ("https://unreachable.example.com", None, False),
+            (
+                "https://onprem.example.com",
+                {"deployment": "ServiceFabric", "version": "25.10.0"},
+                False,
+            ),
+            (
+                "https://onprem.example.com",
+                {"deployment": "ServiceFabric", "version": "26.3.0"},
+                False,
+            ),
+        ],
+    )
+    async def test_documents_run_scope_is_requested_on_public_clouds_only(
+        self, domain, server_info, requested
+    ):
+        """Asking an identity server for a scope it doesn't know fails the sign-in."""
+        with patch(
+            "uipath._cli._auth._oidc_utils.get_server_info_async",
+            new_callable=AsyncMock,
+            return_value=server_info,
+        ):
+            config = await OidcUtils.get_auth_config(domain)
+
+        assert ("Documents.Run" in config["scope"].split()) == requested
+
+    @pytest.mark.parametrize(
         "domain,expected",
         [
             ("https://alpha.uipath.com", True),

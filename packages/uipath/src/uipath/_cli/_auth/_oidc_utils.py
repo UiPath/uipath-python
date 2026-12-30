@@ -10,6 +10,11 @@ from .._utils._console import ConsoleLogger
 from ._models import AuthConfig
 from ._url_utils import build_service_url
 
+# Needed to call the Documents API. Requested only on the public clouds: an identity
+# server that doesn't know a scope refuses the whole sign-in, and auth_config_cloud.json
+# also serves government, dedicated, and unrecognized deployments.
+_DOCUMENTS_SCOPE = "Documents.Run"
+
 
 def generate_code_verifier_and_challenge():
     """Generate PKCE code verifier and challenge."""
@@ -139,10 +144,14 @@ class OidcUtils:
             "__PY_REPLACE_PORT__", str(port)
         )
 
+        scope = auth_config["scope"]
+        if domain is None or _is_cloud_domain(domain):
+            scope = f"{scope} {_DOCUMENTS_SCOPE}"
+
         return AuthConfig(
             client_id=auth_config["client_id"],
             redirect_uri=redirect_uri,
-            scope=auth_config["scope"],
+            scope=scope,
             port=port,
         )
 
