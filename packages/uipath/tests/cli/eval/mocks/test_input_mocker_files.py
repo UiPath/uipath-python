@@ -60,8 +60,10 @@ def _schema(file: dict[str, Any], required: list[str]) -> dict[str, Any]:
 async def test_an_input_that_needs_a_file_is_refused_with_the_field_name(
     sent: list[dict[str, Any]], file: dict[str, Any]
 ) -> None:
+    schema = _schema(file, ["id", "document"])
+
     with pytest.raises(UiPathInputMockingError, match="needs a file: 'document'"):
-        await _generate(_schema(file, ["id", "document"]))
+        await _generate(schema)
     assert sent == []
 
 
