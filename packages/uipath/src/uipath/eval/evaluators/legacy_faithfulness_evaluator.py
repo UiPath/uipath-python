@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import Counter
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
@@ -52,6 +53,8 @@ from .legacy_evaluator_utils import (
 
 # "toolCall" is what uipath-langchain sets on A2A and conversational agent tools.
 _TOOL_KINDS = ("TOOL", "TOOL_CALL", "toolCall")
+# The toolType of a search, by name or by the number the C# runtime gives it.
+_SEARCH_TYPES = ("context", "contextgrounding", "3")
 # Judge calls at the same time for one row.
 _PARALLEL_CALLS = 8
 _STANCES = ("SUPPORTS", "CONTRADICTS", "IRRELEVANT")
@@ -213,12 +216,6 @@ class LegacyFaithfulnessEvaluator(
                 }
             )
 
-        if not context_sources:
-            return NumericEvaluationResult(
-                score=0.0,
-                details="No context sources found in the workload execution trace.",
-            )
-
         # Stage 1: Extract verifiable claims from workload output
         claims = await self._extract_claims(
             self._serialize_content(actual),
@@ -229,6 +226,12 @@ class LegacyFaithfulnessEvaluator(
             return NumericEvaluationResult(
                 score=100.0,
                 details="No verifiable claims found in workload output.",
+            )
+
+        if not context_sources:
+            return NumericEvaluationResult(
+                score=0.0,
+                details="No context sources found in the workload execution trace.",
             )
 
         # Stage 2: Evaluate each claim against context sources
@@ -264,14 +267,23 @@ class LegacyFaithfulnessEvaluator(
             for chunk in chunks
         ]
         chunks_read = {source["content"] for source in context_sources}
+        calls: Counter[str] = Counter()
         for attrs in spans:
             source, output = _evidence_output(attrs)
+            name = attrs.get("toolName") or attrs.get("tool.name")
+            if name and attrs.get("type") == "toolCall":
+                calls[name] += 1
+                name = f"{name} [{calls[name]}]"
+            if name and source != "Context Grounding":
+                source = name
             if self._repeats(output, chunks_read):
                 continue
-            if output not in (None, ""):
-                context_sources.append(
-                    {"content": self._serialize_content(output), "source": source}
-                )
+            is_search = str(attrs.get("toolType")).lower() in _SEARCH_TYPES
+            for item in output if is_search and isinstance(output, list) else [output]:
+                if item not in (None, ""):
+                    context_sources.append(
+                        {"content": self._serialize_content(item), "source": source}
+                    )
         # A search and the tool call around it can hold the same answer.
         return list({source["content"]: source for source in context_sources}.values())
 
