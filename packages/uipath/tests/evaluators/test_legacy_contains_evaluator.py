@@ -82,6 +82,7 @@ async def test_a_row_without_expected_output_uses_the_evaluators_value(
         ({"result": 42}, {"result": "42"}),
         ({"result": "42"}, {"result": 42}),
         ({"result": None}, {"result": "42"}),
+        ({"result": [None]}, {"result": None}),
     ],
 )
 async def test_what_cannot_be_checked_is_an_error_even_when_negated(
@@ -98,3 +99,36 @@ async def test_line_by_line() -> None:
         lineByLineEvaluation=True,
     )
     assert result.score == 0.5
+
+
+@pytest.mark.parametrize("expected", [None, {}])
+@pytest.mark.parametrize(
+    ("key", "output"),
+    [
+        ("*", "Invoice 1\nReceipt 2"),
+        ("result", {"result": "Invoice 1\nReceipt 2"}),
+        ("a.b", {"a": {"b": "Invoice 1\nReceipt 2"}}),
+    ],
+)
+async def test_line_by_line_uses_the_evaluators_value(
+    key: str, output: Any, expected: Any
+) -> None:
+    config = {"targetOutputKey": key, "lineByLineEvaluation": True}
+    result = await evaluate(output, expected, value="Invoice\nInvoice", **config)
+    assert result.score == 0.5
+    result = await evaluate(output, expected, **config)
+    assert isinstance(result, ErrorEvaluationResult)
+
+
+@pytest.mark.parametrize(("expected", "contained"), [("a", False), ("ab", True)])
+async def test_line_by_line_checks_the_elements_of_a_list(
+    expected: str, contained: bool
+) -> None:
+    for negated in (False, True):
+        result = await evaluate(
+            {"result": ["ab"]},
+            {"result": expected},
+            lineByLineEvaluation=True,
+            isNegated=negated,
+        )
+        assert result.score is (contained != negated)
