@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .._helpers.search_results import SEARCH_SPAN_TYPE, recorded_result
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 
 # LlamaIndex writes each document's text to its own attribute.
@@ -34,13 +35,11 @@ def _listed_documents(attributes: Mapping[str, Any]) -> list[Any] | None:
 
 
 def _is_native(attributes: Mapping[str, Any]) -> bool:
-    return attributes.get("type") == "contextGroundingTool"
+    return attributes.get("type") == SEARCH_SPAN_TYPE
 
 
 def _native_output(attributes: Mapping[str, Any]) -> Any:
-    # A search that suspended the run stores its answer in result.
-    output = attributes.get("output")
-    return _parsed(attributes.get("result") if output in (None, "") else output)
+    return _parsed(recorded_result(attributes))
 
 
 def _search(attributes: Mapping[str, Any]) -> tuple[str, list[Any] | None] | None:

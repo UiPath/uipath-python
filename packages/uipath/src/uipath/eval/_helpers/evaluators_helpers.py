@@ -13,6 +13,14 @@ from ..models import (
     ToolOutput,
 )
 from .renamed_keyword import accepts_old_keyword
+from .search_results import (
+    describe_search,
+    limit_per_document,
+    recorded_result,
+    result_as_json,
+    search_of,
+    searches_by_tool_span,
+)
 
 TOOL_NAME_ATTR = "tool.name"
 # Set on the attributes of a call that a UiPath span reports with an id, never on a span.
@@ -109,6 +117,7 @@ def _tool_call_attributes(
     pairs = _pair_with_framework_spans(tool_spans)
     reported_by_framework = {id(span) for span, _ in pairs}
     uipath_span_of = {id(other): span for span, other in pairs}
+    searches = searches_by_tool_span(spans)
 
     calls: list[Mapping[str, Any]] = []
     for span in tool_spans:
@@ -125,6 +134,12 @@ def _tool_call_attributes(
                 attrs[_NAMED_BY_ID_OR_NAME] = True
         elif attrs.get("uipath.custom_instrumentation") and _tool_id_from(attrs):
             attrs[_NAMED_BY_ID_OR_NAME] = True
+        if not attrs.get("output.value") and not attrs.get("output"):
+            search = search_of(uipath_span or span, searches)
+            result = recorded_result(search or {})
+            if result is not None:
+                attrs.pop("output.value", None)
+                attrs["output"] = result_as_json(result)
         calls.append(attrs)
     return calls
 
@@ -799,7 +814,10 @@ def trace_to_str(
     platform_history = []
     seen_tool_calls = set()
 
+    searches = searches_by_tool_span(workload_trace)
+    document_limit = limit_per_document(searches.values())
     pairs = _pair_with_framework_spans(workload_trace)
+    uipath_span_of = {id(other): span for span, other in pairs}
     reported_by_framework = {id(span) for span, _ in pairs}
     # The UiPath span names every argument, the framework's may hold only a value.
     arguments_by_span = {
@@ -838,9 +856,14 @@ def trace_to_str(
                 id(span),
                 span.attributes.get("input.value", span.attributes.get("input", {})),
             )
-            tool_result = str(
-                span.attributes.get("output.value", span.attributes.get("output", {}))
-            ).strip()
+            own_result = span.attributes.get(
+                "output.value", span.attributes.get("output", {})
+            )
+            search = search_of(uipath_span_of.get(id(span), span), searches)
+            if search and (not own_result or recorded_result(search) is not None):
+                tool_result = describe_search(search, document_limit)
+            else:
+                tool_result = str(own_result).strip()
 
             span_id = (
                 span.context.span_id
