@@ -5,6 +5,7 @@ and LegacyJsonSimilarityEvaluator.
 """
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import pytest
@@ -299,17 +300,16 @@ def test_a_malformed_key_is_a_user_error(
     judge = ExactMatchEvaluator.model_validate(
         {"id": "exact", "evaluatorConfig": {"name": "e", "targetOutputKey": key}}
     )
+    execution = WorkloadExecution(
+        agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
+    )
+    criteria = judge.validate_evaluation_criteria({"expectedOutput": NESTED_OUTPUT})
+    resolve = {
+        "actual": partial(judge._get_actual_output, execution),
+        "expected": partial(judge._get_expected_output, criteria),
+    }[malformed_side]
     with pytest.raises(UiPathEvaluationError) as raised:
-        if malformed_side == "actual":
-            judge._get_actual_output(
-                WorkloadExecution(
-                    agent_input={}, workload_trace=[], workload_output=NESTED_OUTPUT
-                )
-            )
-        else:
-            judge._get_expected_output(
-                judge.validate_evaluation_criteria({"expectedOutput": NESTED_OUTPUT})
-            )
+        resolve()
     info = raised.value.error_info
     assert info.code == "Python.TARGET_OUTPUT_KEY_NOT_FOUND"
     assert info.category == UiPathEvaluationErrorCategory.USER
