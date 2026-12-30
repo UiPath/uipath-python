@@ -133,3 +133,21 @@ def test_count_by_the_written_name_wins_over_the_cleaned_name() -> None:
 def test_order_reports_the_common_calls() -> None:
     calls = [Call("a"), Call("x"), Call("b")]
     assert tool_calls_order_score_with_ids(calls, ["a", "b"])[1]["lcs"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_the_order_of_expected_calls_does_not_change_a_subset_score(
+    reverse: bool,
+) -> None:
+    actual = [
+        Call("Search", args={"q": "a", "top": 1}),
+        Call("Search", args={"q": "a"}),
+    ]
+    expected = [
+        Expected("Search", args={"q": "a"}),
+        Expected("Search", args={"top": 1}),
+    ]
+    if reverse:
+        expected.reverse()
+
+    assert tool_calls_args_score(actual, expected, subset=True)[0] == 1.0

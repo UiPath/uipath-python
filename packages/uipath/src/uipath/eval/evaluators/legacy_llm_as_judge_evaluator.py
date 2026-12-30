@@ -21,6 +21,7 @@ from ..models.models import (
     UiPathEvaluationErrorCategory,
     WorkloadExecution,
 )
+from ._prompt_placeholders import fill_placeholders
 from .base_legacy_evaluator import (
     BaseLegacyEvaluator,
     LegacyEvaluationCriteria,
@@ -173,16 +174,15 @@ class LegacyLlmAsAJudgeEvaluator(BaseLegacyEvaluator[LegacyLlmAsAJudgeEvaluatorC
                 category=UiPathEvaluationErrorCategory.USER,
             )
 
-        formatted_prompt = self.prompt.replace(
-            self.actual_output_placeholder,
-            str(with_plain_numbers(actual_output)),
+        return fill_placeholders(
+            self.prompt,
+            {
+                self.actual_output_placeholder: str(with_plain_numbers(actual_output)),
+                self.expected_output_placeholder: str(
+                    with_plain_numbers(expected_output)
+                ),
+            },
         )
-        formatted_prompt = formatted_prompt.replace(
-            self.expected_output_placeholder,
-            str(with_plain_numbers(expected_output)),
-        )
-
-        return formatted_prompt
 
     async def _get_llm_response(self, evaluation_prompt: str) -> LLMResponse:
         """Get response from the LLM using universal function calling.
