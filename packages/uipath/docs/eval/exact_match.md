@@ -55,8 +55,8 @@ workload_execution = WorkloadExecution(
 
 # Create evaluator - extracts "result" field for comparison
 evaluator = ExactMatchEvaluator(
-    id="exact-match-1",
-    config={
+    id="6053da77-914e-4412-982e-ff3019165bc1",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "case_sensitive": False,
         "target_output_key": "result"  # Extract the "result" field
@@ -82,8 +82,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ExactMatchEvaluator(
-    id="exact-match-case",
-    config={
+    id="e04b61cb-5c2d-4a3f-b4df-fced035c6fee",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "case_sensitive": True,
         "target_output_key": "status"  # Extract the "status" field
@@ -119,8 +119,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ExactMatchEvaluator(
-    id="exact-match-dict",
-    config={
+    id="feb61abc-326a-4cf3-bcf9-d7923c738c56",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "target_output_key": "*"  # Compare entire output (default)
     }
@@ -150,8 +150,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ExactMatchEvaluator(
-    id="exact-match-field",
-    config={
+    id="6dd08e73-33fc-40c9-922b-50b02d2ff429",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "target_output_key": "result"
     }
@@ -177,8 +177,8 @@ To compare only the sources, name them in the target key:
 
 ```python
 evaluator = ExactMatchEvaluator(
-    id="exact-match-citations",
-    config={
+    id="956ddb15-aa4c-482f-b24d-8b103c889aee",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "target_output_key": "uipath__agent_response_messages[0].contentParts[0].citations"
     }
@@ -195,8 +195,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ExactMatchEvaluator(
-    id="exact-match-negated",
-    config={
+    id="7840c79a-ebd9-4295-8880-a13ec943f020",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "negated": True,
         "target_output_key": "result"  # Extract the "result" field
@@ -222,8 +222,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ExactMatchEvaluator(
-    id="exact-match-default",
-    config={
+    id="d5a06a2c-3f2f-4f93-8c01-90616c3d9014",
+    evaluatorConfig={
         "name": "ExactMatchEvaluator",
         "target_output_key": "status",  # Extract the "status" field
         "default_evaluation_criteria": {"expected_output": {"status": "OK"}}

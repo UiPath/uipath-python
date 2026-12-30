@@ -560,7 +560,11 @@ Runs an evaluation set against your project. Entry point and eval set are auto-d
 | `--enable-mocker-cache` | Cache LLM mocker responses across runs. |
 | `--input-overrides` | Per-eval input overrides, merged into the eval's input. |
 | `--trace-file` | Write OpenTelemetry traces to a JSONL file for offline inspection. |
+| `--output-file` | Write the results to a JSON file. |
+| `--fail-on-evaluator-error` | Exit with code 1 when an evaluator fails with an error instead of scoring. |
 | `--resume` | Resume evaluation from a previous suspended state. |
+
+An evaluator that fails with an error scores 0, and the command still exits with 0. The end of the run shows how many scores failed this way, for example `2 of 6 evaluator scores failed with an error`, and the output file has the number in `evaluatorErrorCount`. A row whose agent failed is not counted. In an automated build, pass `--fail-on-evaluator-error` to fail the build. The results are still written and reported.
 
 <!-- termynal -->
 

@@ -18,6 +18,7 @@ from click.testing import CliRunner
 from uipath._cli import cli
 from uipath._cli.middlewares import MiddlewareResult
 from uipath.platform.common._bindings import _resource_overwrites
+from uipath.runtime import UiPathRuntimeResult
 
 
 def _middleware_continue() -> MiddlewareResult:
@@ -85,7 +86,12 @@ def _enter_base_patches(stack: ExitStack, mock_factory: Mock) -> None:
         )
     )
     stack.enter_context(
-        patch("uipath._cli.cli_eval.evaluate", new=AsyncMock(return_value=None))
+        patch(
+            "uipath._cli.cli_eval.evaluate",
+            new=AsyncMock(
+                return_value=UiPathRuntimeResult(output={"evaluatorErrorCount": 0})
+            ),
+        )
     )
 
 

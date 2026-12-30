@@ -60,9 +60,11 @@ The LLM service must:
 When configuring the evaluator, specify the model name according to your LLM service's conventions:
 
 ```python
+from uipath.eval.evaluators import LLMJudgeTrajectoryEvaluator
+
 evaluator = LLMJudgeTrajectoryEvaluator(
-    id="trajectory-judge-1",
-    config={
+    id="d1b3c958-c070-4dba-9375-ec29e3f619e3",
+    evaluatorConfig={
         "name": "LLMJudgeTrajectoryEvaluator",
         "model": "gpt-4o-2024-11-20",  # Use your service's model naming
         "temperature": 0.0
@@ -123,8 +125,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = LLMJudgeTrajectoryEvaluator(
-    id="trajectory-judge-1",
-    config={
+    id="d1b3c958-c070-4dba-9375-ec29e3f619e3",
+    evaluatorConfig={
         "name": "LLMJudgeTrajectoryEvaluator",
         # Use the UiPathLlmChatService convention for model names; this should be changed according to selected service
         "model": "gpt-4o-2024-11-20",
@@ -161,8 +163,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = LLMJudgeTrajectoryEvaluator(
-    id="trajectory-tools",
-    config={
+    id="57ad6486-db12-4d21-b17b-b37a122e4d35",
+    evaluatorConfig={
         "name": "LLMJudgeTrajectoryEvaluator",
         "model": "gpt-4o-2024-11-20",
         "temperature": 0.0
@@ -210,8 +212,8 @@ Provide a score from 0-100.
 """
 
 evaluator = LLMJudgeTrajectoryEvaluator(
-    id="trajectory-custom",
-    config={
+    id="de115cf2-7049-4935-8046-9be31d45cd00",
+    evaluatorConfig={
         "name": "LLMJudgeTrajectoryEvaluator",
         "model": "gpt-4o-2024-11-20",
         "prompt": custom_prompt,
@@ -275,8 +277,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = LLMJudgeTrajectorySimulationEvaluator(
-    id="sim-trajectory-1",
-    config={
+    id="6660c8b1-b3a8-4ca3-b6ed-41772bae22dc",
+    evaluatorConfig={
         "name": "LLMJudgeTrajectorySimulationEvaluator",
         "model": "gpt-4o-2024-11-20",
         "temperature": 0.0
