@@ -54,6 +54,8 @@ class UiPathEvalRunResultDto(BaseModel):
     evaluator_id: str
     result: EvaluationResultDto
     is_line_result: bool = False  # True if this is a line-by-line sub-result
+    # The evaluator raised, on the output or on one of its lines.
+    evaluator_failed: bool = Field(default=False, exclude=True)
 
 
 class UiPathEvalRunResult(BaseModel):
@@ -84,6 +86,7 @@ class UiPathEvalOutput(BaseModel):
 
     evaluation_set_name: str
     evaluation_set_results: list[UiPathEvalRunResult]
+    evaluator_error_count: int = 0
     dataset_evaluator_results: dict[str, EvaluationResultDto] = Field(
         default_factory=dict
     )
