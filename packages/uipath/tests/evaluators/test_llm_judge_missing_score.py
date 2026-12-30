@@ -37,7 +37,14 @@ def _judge(*answers: dict[str, Any]) -> tuple[LLMJudgeOutputEvaluator, AsyncMock
     return evaluator, service
 
 
-@pytest.mark.parametrize("bad", [NO_SCORE, {"score": 80}, {**GOOD, "score": "high"}])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        NO_SCORE,
+        {"score": 80},
+        *({**GOOD, "score": score} for score in ("high", 950, 989898, -1, "nan")),
+    ],
+)
 async def test_asks_again_after_an_unusable_answer(bad: dict[str, Any]) -> None:
     evaluator, service = _judge(bad, GOOD)
 
@@ -58,6 +65,15 @@ async def test_gives_up_after_three_calls() -> None:
 
     assert exc_info.value.error_info.code == "Python.MISSING_SCORE"
     assert service.await_count == 3
+
+
+async def test_a_score_above_100_does_not_become_a_full_score() -> None:
+    evaluator, _ = _judge(*[{**GOOD, "score": 950}] * 3)
+
+    with pytest.raises(UiPathEvaluationError) as exc_info:
+        await evaluator._get_llm_response("prompt")
+
+    assert exc_info.value.error_info.code == "Python.INVALID_SCORE"
 
 
 async def test_does_not_repeat_a_failed_request() -> None:

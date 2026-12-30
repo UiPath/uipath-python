@@ -563,8 +563,22 @@ class TestNormalizedLlmServiceClaudeFiltering:
         "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
     )
     @pytest.mark.asyncio
-    async def test_openai_model_includes_all_params(self, mock_request, llm_service):
-        """Test that OpenAI models DO include n, frequency_penalty, presence_penalty."""
+    @pytest.mark.parametrize(
+        ("penalties", "sent"),
+        [
+            ({}, {}),
+            ({"frequency_penalty": 0, "presence_penalty": 0.0}, {}),
+            ({"frequency_penalty": 0.3}, {"frequency_penalty": 0.3}),
+            (
+                {"frequency_penalty": -0.5, "presence_penalty": 0.2},
+                {"frequency_penalty": -0.5, "presence_penalty": 0.2},
+            ),
+        ],
+    )
+    async def test_openai_model_sends_only_penalties_that_are_set(
+        self, mock_request, llm_service, penalties, sent
+    ):
+        """Customer gateways can reject the penalties even at 0 (AE-3887)."""
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
@@ -588,19 +602,14 @@ class TestNormalizedLlmServiceClaudeFiltering:
             model="gpt-4o-mini-2024-07-18",
             max_tokens=1000,
             temperature=0,
+            **penalties,
         )
 
         call_kwargs = mock_request.call_args[1]
         request_body = call_kwargs["json"]
 
-        # OpenAI models should have all params
-        assert "n" in request_body, "OpenAI request must include 'n'"
-        assert "frequency_penalty" in request_body, (
-            "OpenAI request must include 'frequency_penalty'"
-        )
-        assert "presence_penalty" in request_body, (
-            "OpenAI request must include 'presence_penalty'"
-        )
+        assert request_body["n"] == 1
+        assert {k: v for k, v in request_body.items() if "penalty" in k} == sent
 
     @patch(
         "uipath.platform.chat._llm_gateway_service.UiPathLlmChatService.request_async"
@@ -764,5 +773,3 @@ class TestNormalizedLlmServiceReasoningModelFiltering:
 
         assert request_body["temperature"] == 0.5
         assert "n" in request_body
-        assert "frequency_penalty" in request_body
-        assert "presence_penalty" in request_body

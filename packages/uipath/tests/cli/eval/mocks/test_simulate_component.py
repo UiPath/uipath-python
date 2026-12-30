@@ -7,7 +7,11 @@ import pytest
 from _pytest.monkeypatch import MonkeyPatch
 from pytest_httpx import HTTPXMock
 
-from uipath.eval.mocks._mock_context import get_child_simulation, is_tool_simulated
+from uipath.eval.mocks._mock_context import (
+    get_child_simulation,
+    is_tool_simulated,
+    mocking_context,
+)
 from uipath.eval.mocks._mock_runtime import (
     clear_execution_context,
     set_execution_context,
@@ -709,7 +713,7 @@ class TestIsToolSimulatedUnknownStrategy:
             inputs={},
             components=None,
         )
-        set_execution_context(ctx, _mock_span_collector, "x")
+        mocking_context.set(ctx)
         assert is_tool_simulated("any_tool") is False
 
 

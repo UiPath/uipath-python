@@ -19,6 +19,7 @@ from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
+from uipath.eval._helpers.helpers import to_json_value
 from uipath.eval.evaluators import (
     BaseEvaluator,
     BaseLegacyEvaluator,
@@ -50,6 +51,14 @@ logger = logging.getLogger(__name__)
 
 # ``agent_type`` that the runtime factories of coded agents declare.
 _CODED_AGENT_TYPE = "uipath_coded"
+
+
+def _never_started(eval_run: dict[str, Any]) -> bool:
+    """Whether the backend listed the evaluation because its job seemed to never start.
+
+    Such a row holds only the evaluation's id. Creating the eval run replaces it.
+    """
+    return bool((eval_run.get("evalSnapshot") or {}).get("neverStarted"))
 
 
 class EvaluationStatus(IntEnum):
@@ -166,6 +175,8 @@ class StudioWebProgressReporter:
         self.evaluators: dict[str, Any] = {}
         self.evaluator_scores: dict[str, list[float]] = {}
         self.eval_run_ids: dict[str, str] = {}
+        # Rows to report to when no run is created in their place, by evaluation id
+        self.never_started_run_ids: dict[str, str] = {}
         self.is_coded_eval: dict[str, bool] = {}  # Track coded vs legacy per execution
         self.is_resume_mode: dict[str, bool] = {}  # Track resume mode per execution
         self.eval_spans: dict[
@@ -253,7 +264,7 @@ class StudioWebProgressReporter:
                 f"snapshot_eval_id={snapshot_eval_id}, target_evaluation_id={evaluation_id}"
             )
 
-            if snapshot_eval_id == evaluation_id:
+            if snapshot_eval_id == evaluation_id and not _never_started(eval_run):
                 eval_run_id = eval_run.get("id")
                 if eval_run_id:
                     logger.info(
@@ -335,7 +346,9 @@ class StudioWebProgressReporter:
             evaluation_id = str(eval_snapshot.get("id", ""))
             eval_run_id = eval_run.get("id")
 
-            if evaluation_id and eval_run_id:
+            if evaluation_id and eval_run_id and _never_started(eval_run):
+                self.never_started_run_ids[evaluation_id] = eval_run_id
+            elif evaluation_id and eval_run_id:
                 # Cache using evaluation_id as the key
                 # Since we don't have execution_id yet, we'll need to map by evaluation_id
                 # Store in a temporary mapping that will be used when CREATE_EVAL_RUN would have fired
@@ -815,7 +828,9 @@ class StudioWebProgressReporter:
                 f"success={payload.success}"
             )
 
-            eval_run_id = self.eval_run_ids.get(payload.execution_id)
+            eval_run_id = self.eval_run_ids.get(
+                payload.execution_id
+            ) or self.never_started_run_ids.get(str(payload.eval_item.id))
 
             if not eval_run_id:
                 logger.warning(
@@ -1300,7 +1315,7 @@ class StudioWebProgressReporter:
             # Backend expects integer status
             "status": status.value,
             "result": {
-                "output": dict(actual_output),
+                "output": to_json_value(dict(actual_output)),
                 "evaluatorScores": evaluator_scores,
             },
             "completionMetrics": {"duration": int(execution_time * 1000)},
@@ -1352,7 +1367,7 @@ class StudioWebProgressReporter:
             # For coded evaluations, use integer status; for legacy, use string
             "status": status.value,
             "result": {
-                "output": dict(actual_output),
+                "output": to_json_value(dict(actual_output)),
                 "scores": evaluator_scores,
             },
             "completionMetrics": {"duration": int(execution_time * 1000)},
