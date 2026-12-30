@@ -413,7 +413,11 @@ class TestLegacyFaithfulnessEvaluator:
             workload_output="The sky is blue.",
         )
 
-        with patch.object(evaluator, "_extract_context_sources", return_value=[]):
+        claim = {"text": "The sky is blue.", "original_sentence": "1"}
+        with (
+            patch.object(evaluator, "_extract_context_sources", return_value=[]),
+            patch.object(evaluator, "_extract_claims", AsyncMock(return_value=[claim])),
+        ):
             result = await evaluator.evaluate(
                 workload_execution,
                 evaluation_criteria=LegacyEvaluationCriteria(

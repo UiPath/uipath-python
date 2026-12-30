@@ -103,6 +103,30 @@ def test_tool_result_is_evidence(values: Any, content: str | None) -> None:
     assert found == ([] if content is None else [content])
 
 
+@pytest.mark.parametrize("tool_type", ["Context", "ContextGrounding", 3])
+def test_a_source_is_named_after_its_tool_call(tool_type: Any) -> None:
+    search = {"toolName": "KB", "tool.name": "KB", "toolType": tool_type}
+    framework = {
+        "openinference.span.kind": "TOOL",
+        "tool.name": "add",
+        "output.value": "7",
+    }
+    found = sources(
+        tool_call(**search, result=["a", "b"]),
+        tool_call(**search),
+        tool_call(**search, result=["c"]),
+        tool_call(result=["d", "e"]),
+        framework,
+    )
+    assert [(source["source"], source["content"]) for source in found] == [
+        ("KB [1]", "a"),
+        ("KB [1]", "b"),
+        ("KB [3]", "c"),
+        ("Invoices [1]", '["d","e"]'),
+        ("add", "7"),
+    ]
+
+
 def test_documents_without_a_query_are_still_evidence() -> None:
     [source] = sources({**native(), "query": None})
     assert TEXT in source["content"]

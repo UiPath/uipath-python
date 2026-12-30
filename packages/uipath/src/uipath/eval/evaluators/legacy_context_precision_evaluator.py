@@ -1,5 +1,6 @@
 """Legacy Context Precision evaluator for assessing the relevance of context chunks to queries."""
 
+import math
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -106,7 +107,8 @@ _TAGS = ("chunk", "context_chunks", "query")
 
 def _is_score(item: Any) -> bool:
     try:
-        return 0 <= float(item["relevancy_score"]) <= 100
+        # Above 100 is fine, the average is limited to 100.
+        return 0 <= float(item["relevancy_score"]) < math.inf
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -210,11 +212,11 @@ class LegacyContextPrecisionEvaluator(
         for idx, grounding in enumerate(context_groundings, 1):
             query = grounding["query"]
             scores = await self._evaluate_context_grounding(query, grounding["chunks"])
-            mean_score = sum(scores) / len(scores)
+            mean_score = min(100.0, sum(scores) / len(scores))
             all_scores.append(mean_score)
 
             # Format score summaries for this grounding
-            score_summaries = [f"Relevancy: {s:d}/100" for s in scores]
+            score_summaries = [f"Relevancy: {s:g}/100" for s in scores]
             evaluation_details.append(
                 f'{idx}. Query: "{query}"\n'
                 f"\tAvg. Score: {mean_score:.1f}/100 ({len(scores)} chunks). "
@@ -265,7 +267,7 @@ class LegacyContextPrecisionEvaluator(
 
     async def _evaluate_context_grounding(
         self, query: str, chunks: list[str]
-    ) -> list[int]:
+    ) -> list[float]:
         """Evaluate the relevance of chunks to a query using the LLM.
 
         Args:
@@ -273,7 +275,7 @@ class LegacyContextPrecisionEvaluator(
             chunks: List of context chunks to evaluate
 
         Returns:
-            List of relevancy scores (0-100) for each chunk
+            List of relevancy scores for each chunk
         """
         # Create evaluation prompt
         # Tagged, so a chunk with several lines still counts as one.
@@ -293,7 +295,7 @@ class LegacyContextPrecisionEvaluator(
             )
 
         reply = await self._get_structured_llm_response(prompt, one_score_per_chunk)
-        return [int(float(item["relevancy_score"])) for item in reply["relevancies"]]
+        return [float(item["relevancy_score"]) for item in reply["relevancies"]]
 
     async def _get_structured_llm_response(
         self, evaluation_prompt: str, valid: Callable[[Reply], bool]

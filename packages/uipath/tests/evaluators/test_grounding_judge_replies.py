@@ -136,7 +136,13 @@ BAD_REPLIES = [
             "submit_context_precision_evaluation",
             {"relevancies": [{"relevancy_score": value} for value in values]},
         )
-        for values in ([100], [90, 60, 0, 0], [90, 60, 950], [90, 60, "high"])
+        for values in (
+            [100],
+            [90, 60, 0, 0],
+            [90, 60, -5],
+            [90, 60, float("inf")],
+            [90, 60, "high"],
+        )
     ),
     (
         PRECISION,
@@ -231,6 +237,21 @@ async def test_a_short_answer_that_states_nothing_scores_100() -> None:
         FAITHFULNESS, Judge(answer_statements=[{"statements": []}]), "Hello!"
     )
     assert not isinstance(result, ErrorEvaluationResult) and result.score == 100
+
+
+@pytest.mark.parametrize(
+    ("relevancies", "expected"),
+    [((10.5, 10.5, 10.5), 10.5), ((120, 100, 110), 100), ((120, 30, 0), 50)],
+)
+async def test_precision_keeps_fractions_and_limits_only_the_average(
+    relevancies: tuple[float, ...], expected: float
+) -> None:
+    reply = {"relevancies": [{"relevancy_score": value} for value in relevancies]}
+    judge = Judge(submit_context_precision_evaluation=[reply])
+    result = await score(PRECISION, judge)
+    assert not isinstance(result, ErrorEvaluationResult) and result.score == expected
+    assert f"Relevancy: {relevancies[0]}/100" in str(result.details)
+    assert len(judge.requests) == 1
 
 
 async def test_each_chunk_is_marked_for_the_judge() -> None:
