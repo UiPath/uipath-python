@@ -3,6 +3,7 @@
 import copy
 import json
 import logging
+import math
 from abc import abstractmethod
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -28,6 +29,7 @@ from ..models.llm_judge_types import (
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
+from ._prompt_placeholders import fill_placeholders
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,
@@ -180,7 +182,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         )
 
         return NumericEvaluationResult(
-            score=max(0.0, min(1.0, round(llm_response.score / 100.0, 2))),
+            score=round(llm_response.score / 100.0, 2),
             details=validated_justification,
         )
 
@@ -193,16 +195,17 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         """Create the evaluation prompt for the LLM."""
         expected_output = self._get_expected_output(evaluation_criteria)
 
-        formatted_prompt = self.evaluator_config.prompt.replace(
-            self.actual_output_placeholder,
-            str(with_plain_numbers(self._get_actual_output(workload_execution))),
+        return fill_placeholders(
+            self.evaluator_config.prompt,
+            {
+                self.actual_output_placeholder: str(
+                    with_plain_numbers(self._get_actual_output(workload_execution))
+                ),
+                self.expected_output_placeholder: str(
+                    with_plain_numbers(expected_output)
+                ),
+            },
         )
-        formatted_prompt = formatted_prompt.replace(
-            self.expected_output_placeholder,
-            str(with_plain_numbers(expected_output)),
-        )
-
-        return formatted_prompt
 
     async def _get_llm_response(self, evaluation_prompt: str) -> LLMResponse:
         """Get response from the LLM using function calling for structured output.
@@ -464,6 +467,15 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
                     detail=f"Error: {e}, Arguments: {arguments}",
                     category=UiPathEvaluationErrorCategory.SYSTEM,
                 ) from e
+
+            # Models sometimes return a corrupted number, such as 950 or 989898.
+            if not math.isfinite(score) or not 0.0 <= score <= 100.0:
+                raise UiPathEvaluationError(
+                    code="INVALID_SCORE",
+                    title="LLM returned a score outside 0 to 100",
+                    detail=f"Expected a number between 0 and 100, got {score}",
+                    category=UiPathEvaluationErrorCategory.SYSTEM,
+                )
 
             logger.info(f"📊 Parsed evaluation score: {score}")
             return LLMResponse(score=score, justification=justification)

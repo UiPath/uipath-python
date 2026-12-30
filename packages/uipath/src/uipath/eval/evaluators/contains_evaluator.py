@@ -1,5 +1,8 @@
 """Contains evaluator for workload outputs."""
 
+import json
+from typing import Any
+
 from .._helpers.helpers import to_json_value
 from ..models import (
     EvaluationResult,
@@ -12,6 +15,36 @@ from .output_evaluator import (
     BaseOutputEvaluator,
     OutputEvaluatorConfig,
 )
+
+
+def _searchable_texts(output: Any) -> list[str]:
+    """The texts that stand for an output: its Python and JSON forms, and each text in it.
+
+    Both forms escape a line break, a backslash or a quote, so a text inside an
+    object or a list is also searched as it is.
+    """
+    if isinstance(output, str):
+        return [output]
+    json_value = to_json_value(output)
+    return [
+        str(output),
+        json.dumps(json_value, ensure_ascii=False),
+        json.dumps(json_value, ensure_ascii=False, separators=(",", ":")),
+        *_texts_inside(json_value),
+    ]
+
+
+def _texts_inside(value: Any) -> list[str]:
+    """Every text in a JSON value, keys included."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [
+            text for item in (*value, *value.values()) for text in _texts_inside(item)
+        ]
+    if isinstance(value, list):
+        return [text for item in value for text in _texts_inside(item)]
+    return []
 
 
 class ContainsEvaluationCriteria(BaseEvaluationCriteria):
@@ -63,14 +96,14 @@ class ContainsEvaluator(
         """
         raw_actual_output = self._get_actual_output(workload_execution)
         raw_expected_output = self._get_expected_output(evaluation_criteria)
-        actual_output = str(raw_actual_output)
+        actual_texts = _searchable_texts(raw_actual_output)
         expected_output = str(raw_expected_output)
 
         if not self.evaluator_config.case_sensitive:
-            actual_output = actual_output.lower()
+            actual_texts = [text.lower() for text in actual_texts]
             expected_output = expected_output.lower()
 
-        is_contains = expected_output in actual_output
+        is_contains = any(expected_output in text for text in actual_texts)
 
         if self.evaluator_config.negated:
             is_contains = not is_contains

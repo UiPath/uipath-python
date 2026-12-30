@@ -56,6 +56,15 @@ async def _score(
         (10, "010", 0.0),
         (-10, "-10.0", 1.0),
         ({"b": 10}, {"b": "10"}, 0.0),
+        (True, 1, 0.0),
+        (0, False, 0.0),
+        ({"b": [True]}, {"b": [1]}, 0.0),
+        ({"b": [True]}, {"b": [True]}, 1.0),
+        ({"b": 1}, {"b": 1, "c": 2}, 0.0),
+        ([1, 2], [1], 0.0),
+        (True, "true", 1.0),
+        (None, "None", 0.0),
+        (None, None, 1.0),
     ],
 )
 async def test_exact_match(output: Any, expected: Any, score: float) -> None:
@@ -96,6 +105,36 @@ async def test_line_by_line_compares_a_number_by_value(
 )
 async def test_contains(output: Any, text: str, score: float) -> None:
     assert await _score(ContainsEvaluator, output, {"searchText": text}) == score
+
+
+@pytest.mark.parametrize(
+    ("text", "score"),
+    [
+        ("C:\\temp\\report.csv", 1.0),
+        ("first line\nsecond", 1.0),
+        ('It\'s "done"', 1.0),
+        ('"n": "Ada"', 1.0),
+        ('"n":"Ada"', 1.0),
+        ("'n': 'Ada'", 1.0),
+        ('"ok": true', 1.0),
+        ("café", 1.0),
+        ("Bob", 0.0),
+    ],
+)
+async def test_contains_in_the_whole_output(text: str, score: float) -> None:
+    output = {
+        "path": "C:\\temp\\report.csv",
+        "lines": ["first line\nsecond line"],
+        "said": 'It\'s "done"',
+        "who": {"n": "Ada", "ok": True, "at": "café"},
+    }
+
+    criteria = {"searchText": text}
+
+    whole = {"targetOutputKey": "*"}
+    assert await _score(ContainsEvaluator, output, criteria, **whole) == score
+    negated = {**whole, "negated": True}
+    assert await _score(ContainsEvaluator, output, criteria, **negated) == 1.0 - score
 
 
 async def test_classification_label_of_a_whole_number() -> None:
