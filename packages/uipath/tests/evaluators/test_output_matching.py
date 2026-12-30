@@ -96,6 +96,39 @@ async def test_line_by_line_compares_a_number_by_value(
 
 
 @pytest.mark.parametrize(
+    ("evaluator", "criteria", "score"),
+    [
+        (ExactMatchEvaluator, {"expectedOutput": {"a": "x\nz"}}, 0.5),
+        (JsonSimilarityEvaluator, {"expectedOutput": {"a": "x\nz"}}, 0.5),
+        (ContainsEvaluator, {"searchText": "x"}, 0.5),
+    ],
+)
+@pytest.mark.parametrize(
+    ("key", "wrap"),
+    [
+        ("a", lambda value: value),
+        ("a.p", lambda value: {"p": value}),
+        ("a[1].p", lambda value: [{"p": "other"}, {"p": value}]),
+        ("a[0]", lambda value: [value]),
+    ],
+)
+async def test_line_by_line_reads_the_lines_at_any_key(
+    evaluator: Any, criteria: dict[str, Any], score: float, key: str, wrap: Any
+) -> None:
+    if "expectedOutput" in criteria:
+        criteria = {"expectedOutput": {"a": wrap(criteria["expectedOutput"]["a"])}}
+    config = {"targetOutputKey": key, "lineByLineEvaluator": True}
+    assert await _score(evaluator, wrap("x\ny"), criteria, **config) == score
+
+
+async def test_line_by_line_splits_a_nested_object_with_a_line_key_as_text() -> None:
+    config = {"targetOutputKey": "a.p", "lineByLineEvaluator": True}
+    criteria = {"expectedOutput": {"a": {"p": {"line": "x", "n": 2}}}}
+    output = {"p": {"line": "x", "n": 1}}
+    assert await _score(ExactMatchEvaluator, output, criteria, **config) == 0.0
+
+
+@pytest.mark.parametrize(
     ("output", "text", "score"),
     [
         (12345678901234567890, "12345678901234567890", 1.0),
