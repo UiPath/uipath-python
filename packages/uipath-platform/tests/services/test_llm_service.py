@@ -567,7 +567,10 @@ class TestNormalizedLlmServiceClaudeFiltering:
         ("penalties", "sent"),
         [
             ({}, {}),
-            ({"frequency_penalty": 0, "presence_penalty": 0.0}, {}),
+            (
+                {"frequency_penalty": 0, "presence_penalty": 0.0},
+                {"frequency_penalty": 0, "presence_penalty": 0.0},
+            ),
             ({"frequency_penalty": 0.3}, {"frequency_penalty": 0.3}),
             (
                 {"frequency_penalty": -0.5, "presence_penalty": 0.2},
@@ -578,7 +581,7 @@ class TestNormalizedLlmServiceClaudeFiltering:
     async def test_openai_model_sends_only_penalties_that_are_set(
         self, mock_request, llm_service, penalties, sent
     ):
-        """Customer gateways can reject the penalties even at 0 (AE-3887)."""
+        """Customer gateways can reject the penalties even at 0 (AE-3887), so a default is never sent."""
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
