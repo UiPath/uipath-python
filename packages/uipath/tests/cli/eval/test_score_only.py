@@ -366,6 +366,15 @@ async def test_a_boolean_is_1_or_0_with_its_own_type(project: Path, custom: Path
     assert (result.score, result.score_type) == (1.0, "boolean")
 
 
+async def test_empty_evaluator_fields_count_as_missing(project: Path, custom: Path):
+    config = _check(custom, "check", "return NumericEvaluationResult(score=1)")
+    config.update(name=None, description=None, evaluatorTypeId=None)
+
+    result = (await _score(project, config))[("row", "check")]
+
+    assert (result.error, result.evaluator_name) == (None, "check")
+
+
 async def test_an_evaluator_that_raises_reports_the_exception_and_its_type(
     project: Path, custom: Path
 ):

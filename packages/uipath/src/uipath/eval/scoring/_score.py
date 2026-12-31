@@ -148,8 +148,10 @@ def _to_result(
 def _load(
     evaluator: dict[str, Any], evaluators_dir: Path
 ) -> GenericBaseEvaluator[Any, Any, Any]:
+    # A name sent as null would overwrite the one in evaluatorConfig.
+    config = {k: v for k, v in evaluator.items() if v is not None}
     return EvaluatorFactory.create_evaluator(
-        _pin_schema_inside(evaluator, evaluators_dir), evaluators_dir
+        _pin_schema_inside(config, evaluators_dir), evaluators_dir
     )
 
 
