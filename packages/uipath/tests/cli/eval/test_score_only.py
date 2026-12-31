@@ -329,7 +329,9 @@ class Check(BaseEvaluator[Criteria, Config, str]):
 def _check(folder: Path, name: str, body: str) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
     lines = "\n".join(f"        {line}" for line in body.splitlines())
-    (folder / f"{name}.py").write_text(HELPER_IMPORTS + lines + "\n")
+    (folder / f"{name}.py").write_text(
+        HELPER_IMPORTS + lines + "\n", encoding="utf-8"
+    )
     return {
         "version": "1.0",
         "id": name,
