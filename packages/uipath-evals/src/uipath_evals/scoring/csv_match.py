@@ -5,6 +5,11 @@ import io
 import json
 from typing import Any
 
+# Python refuses cells over 131,072 characters, and extracted document text can be
+# longer. The limit belongs to the whole process, so it is only ever raised. A higher
+# value does not fit the C long of Windows.
+csv.field_size_limit(max(csv.field_size_limit(), 2**31 - 1))
+
 
 def extract_csv_content(output: Any) -> str:
     """Extract CSV content from various output formats.

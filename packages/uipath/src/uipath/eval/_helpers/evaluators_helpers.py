@@ -12,6 +12,7 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .helpers import json_equal
 from .renamed_keyword import accepts_old_keyword
 
 TOOL_NAME_ATTR = "tool.name"
@@ -510,11 +511,15 @@ def tool_calls_count_score(
         expected_comparator,
         expected_count,
     ) in expected_tool_calls_count.items():
-        # Raw key first (id-keyed / exact-match), then sanitised (legacy display-name). `is None` not `or`: count of 0 is a hit.
+        # Raw key first (id-keyed / exact-match), then every name that is the same once sanitised. `is None` not `or`: count of 0 is a hit.
         actual_count = actual_tool_calls_count.get(tool_name)
         if actual_count is None:
-            actual_count = actual_tool_calls_count.get(
-                _sanitize_tool_name(tool_name), 0
+            # A name without allowed characters is empty once sanitised, and matches nothing.
+            sanitized = _sanitize_tool_name(tool_name)
+            actual_count = sum(
+                count
+                for name, count in actual_tool_calls_count.items()
+                if sanitized and _sanitize_tool_name(name) == sanitized
             )
         comparator = f"__{COMPARATOR_MAPPINGS[expected_comparator]}__"
         to_add = float(getattr(actual_count, comparator)(expected_count))
@@ -539,9 +544,9 @@ def tool_calls_count_score(
 def _arguments_match(actual: ToolCall, expected: ToolCall, subset: bool) -> bool:
     """Whether the call has the expected arguments, and no others unless subset."""
     if not subset:
-        return actual.args == expected.args
+        return json_equal(actual.args, expected.args)
     return all(
-        key in actual.args and actual.args[key] == value
+        key in actual.args and json_equal(actual.args[key], value)
         for key, value in expected.args.items()
     )
 

@@ -47,7 +47,8 @@ The evaluator uses a **tree-based matching algorithm**:
    - **Booleans**: Exact match required (binary comparison)
 3. **Structural Recursion**:
    - **Objects**: Recursively traverses and compares all expected keys
-   - **Arrays**: Compares elements by position (index-based matching)
+   - **Arrays**: Compares elements by position (index-based matching). Extra elements after the expected ones are ignored
+   - **Empty objects and arrays**: An expected `{}` or `[]` counts as one leaf, which matches only an empty one
 
 **Score Calculation**: `matched_leaves / total_leaves`
 

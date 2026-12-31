@@ -2684,7 +2684,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.17.73"
+version = "2.17.74"
 source = { editable = "." }
 dependencies = [
     { name = "applicationinsights" },
@@ -2844,7 +2844,7 @@ dev = [
 
 [[package]]
 name = "uipath-evals"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "../uipath-evals" }
 
 [package.metadata]

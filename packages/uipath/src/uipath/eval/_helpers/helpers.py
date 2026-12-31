@@ -75,3 +75,16 @@ def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
         return result
 
     return wrapper
+
+
+def json_equal(actual: Any, expected: Any) -> bool:
+    """Whether two JSON values are equal at every level. In Python, True == 1."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            json_equal(value, expected[key]) for key, value in actual.items()
+        )
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(map(json_equal, actual, expected))
+    return actual == expected
