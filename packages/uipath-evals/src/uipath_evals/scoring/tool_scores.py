@@ -88,7 +88,7 @@ def tool_calls_count_score(
         justifications[justification_key][tool_name] = (
             f"Actual: {actual_count}, Expected: {expected_count}, Score: {to_add}"
         )
-        if strict and to_add == 0.0:
+        if strict and not to_add:
             # When strict is True, if the actual count does not match the expected count, return 0
             # The justification should only include the breaching tool name
             return 0.0, {
