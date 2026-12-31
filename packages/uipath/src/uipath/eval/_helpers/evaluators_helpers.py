@@ -1,7 +1,7 @@
 import ast
 import json
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -203,6 +203,11 @@ def count_tool_calls_by_name_and_id(tool_calls: Sequence[ToolCall]) -> dict[str,
         for key in keys:
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def count_tool_calls_by_name(tool_calls: Sequence[ToolCall]) -> dict[str, int]:
+    """Count the calls that criteria can name by their tool name, by that name."""
+    return dict(Counter(c.name for c in tool_calls if c.id is None or c._id_or_name))
 
 
 def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
@@ -472,6 +477,7 @@ def tool_calls_count_score(
     expected_tool_calls_count: Mapping[str, tuple[str, int]],
     strict: bool = False,
     justification_key: str = "explained_tool_calls_count",
+    counts_by_name: Mapping[str, int] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Check if the expected tool call counts match the actual tool call counts.
 
@@ -480,6 +486,8 @@ def tool_calls_count_score(
         expected_tool_calls_count: Mapping of tool names to expected (comparator, count) tuples.
         strict: If True, the function will return 0 if not all expected tool calls are matched.
         justification_key: Key to use for the justification in the returned dict.
+        counts_by_name: The counts in which another spelling of a name is looked up. Pass it when
+            actual_tool_calls_count also has ids as keys, since an id has only one spelling.
 
     Returns:
         tuple[float, dict]: Score based on the number of matches, and the justification dict.
@@ -501,6 +509,7 @@ def tool_calls_count_score(
             },
         }
 
+    names = actual_tool_calls_count if counts_by_name is None else counts_by_name
     score = 0.0
     justifications: dict[str, Any] = {
         "expected": str(dict(expected_tool_calls_count)),
@@ -518,7 +527,7 @@ def tool_calls_count_score(
             sanitized = _sanitize_tool_name(tool_name)
             actual_count = sum(
                 count
-                for name, count in actual_tool_calls_count.items()
+                for name, count in names.items()
                 if sanitized and _sanitize_tool_name(name) == sanitized
             )
         comparator = f"__{COMPARATOR_MAPPINGS[expected_comparator]}__"
