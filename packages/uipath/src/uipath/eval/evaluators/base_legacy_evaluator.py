@@ -27,7 +27,7 @@ from .base_evaluator import (
     BaseEvaluatorConfig,
     GenericBaseEvaluator,
 )
-from .line_by_line_utils import split_into_lines
+from .line_by_line_utils import split_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -146,18 +146,20 @@ class BaseLegacyEvaluator(
 
         # Extract actual and expected outputs
         actual_output = self._get_actual_output(workload_execution)
-        expected_output = evaluation_criteria.expected_output
+        expected_output: Any = evaluation_criteria.expected_output
+        if (
+            self.target_output_key != "*"
+            and isinstance(expected_output, dict)
+            and self.target_output_key in expected_output
+        ):
+            expected_output = expected_output[self.target_output_key]
 
-        # Split into lines using utility function
-        actual_lines = split_into_lines(
-            actual_output, self.line_delimiter, self.target_output_key
-        )
-        expected_lines = split_into_lines(
-            expected_output, self.line_delimiter, self.target_output_key
+        actual_lines, expected_lines = split_outputs(
+            actual_output, expected_output, self.line_delimiter
         )
 
         # Create function to build line criteria
-        def create_line_criteria(expected_line: str) -> LegacyEvaluationCriteria:
+        def create_line_criteria(expected_line: Any) -> LegacyEvaluationCriteria:
             from .line_by_line_utils import wrap_line_in_structure
 
             line_expected_output = wrap_line_in_structure(
