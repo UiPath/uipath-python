@@ -1,5 +1,7 @@
 """Score pre-computed workload outputs with a project's evaluators, without running the workload."""
 
+import copy
+import json
 import logging
 import time
 from pathlib import Path
@@ -7,14 +9,17 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .._helpers.helpers import to_json_value
 from ..constants import CUSTOM_EVALUATOR_PREFIX
 from ..evaluators.base_evaluator import GenericBaseEvaluator
 from ..evaluators.evaluator_factory import EvaluatorFactory
 from ..models.models import (
+    EVALUATOR_FAILED_CODE,
     BooleanEvaluationResult,
     ErrorEvaluationResult,
     EvaluationResult,
     UiPathEvaluationError,
+    UiPathEvaluationErrorContract,
     WorkloadExecution,
 )
 from ._models import (
@@ -82,12 +87,31 @@ def _with_expected_values(
     return criteria
 
 
-def _details_text(details: Any) -> str | None:
-    if details is None:
-        return None
-    if isinstance(details, BaseModel):
-        return details.model_dump_json()
-    return str(details)
+def _error_text(error: UiPathEvaluationErrorContract) -> str:
+    if error.code == EVALUATOR_FAILED_CODE:
+        return error.detail
+    return f"{error.title}. {error.detail}"
+
+
+def _to_scoring_error(result: ErrorEvaluationResult) -> ScoringError:
+    if result.error_info is None:
+        message = str(result.details or "Evaluator failed")
+        return ScoringError(code=EVALUATOR_FAILED_CODE, message=message)
+    return ScoringError(
+        code=result.error_info.code, message=_error_text(result.error_info)
+    )
+
+
+def _error_result(
+    item: ScoringItem, evaluator_id: str, error: ScoringError
+) -> ScoringResult:
+    return ScoringResult(
+        eval_item_id=item.eval_item_id,
+        evaluator_id=evaluator_id,
+        score_type="error",
+        details=error.message,
+        error=error,
+    )
 
 
 def _to_result(
@@ -96,45 +120,28 @@ def _to_result(
     result: EvaluationResult,
     elapsed: float,
 ) -> ScoringResult:
-    name = getattr(evaluator, "name", None)
-    detail_dump: dict[str, Any] = {}
-    if isinstance(result.details, BaseModel):
-        detail_dump = result.details.model_dump()
     if isinstance(result, ErrorEvaluationResult):
-        message = _details_text(result.details) or "Evaluator failed"
-        return ScoringResult(
-            eval_item_id=item.eval_item_id,
-            evaluator_id=evaluator.id,
-            evaluator_name=name,
-            score_type="error",
-            details=message,
-            evaluation_time_seconds=elapsed,
-            error=ScoringError(code="EvaluatorFailed", message=message),
-        )
+        failed = _error_result(item, evaluator.id, _to_scoring_error(result))
+        return failed.model_copy(update={"evaluation_time_seconds": elapsed})
+
+    # Details can hold anything, and one value JSON can't write would lose every score.
+    details = result.details
+    fields: dict[str, Any] = {}
+    if isinstance(details, BaseModel):
+        fields = {k: to_json_value(v) for k, v in details.model_dump().items()}
+        details = json.dumps(fields, ensure_ascii=False)
     is_boolean = isinstance(result, BooleanEvaluationResult)
     return ScoringResult(
         eval_item_id=item.eval_item_id,
         evaluator_id=evaluator.id,
-        evaluator_name=name,
-        score=(1.0 if result.score else 0.0) if is_boolean else float(result.score),
+        evaluator_name=getattr(evaluator, "name", None),
+        score=float(result.score),
         score_type="boolean" if is_boolean else "numerical",
-        details=_details_text(result.details),
-        justification=detail_dump.get("justification"),
-        expected_output=detail_dump.get("expected", item.expected_output),
-        actual_output=detail_dump.get("actual", item.output),
+        details=details,
+        justification=fields.get("justification"),
+        expected_output=fields.get("expected", item.expected_output),
+        actual_output=fields.get("actual", item.output),
         evaluation_time_seconds=elapsed,
-    )
-
-
-def _error_result(
-    item_id: str, evaluator_id: str, code: str, message: str
-) -> ScoringResult:
-    return ScoringResult(
-        eval_item_id=item_id,
-        evaluator_id=evaluator_id,
-        score_type="error",
-        details=message,
-        error=ScoringError(code=code, message=message),
     )
 
 
@@ -146,77 +153,78 @@ def _load(
     )
 
 
+def _load_or_error(
+    evaluator: dict[str, Any], evaluators_dir: Path
+) -> GenericBaseEvaluator[Any, Any, Any] | ScoringError:
+    try:
+        return _load(evaluator, evaluators_dir)
+    except UiPathEvaluationError as e:
+        return ScoringError(code=e.error_info.code, message=_error_text(e.error_info))
+    except SystemExit as e:
+        message = f"The evaluator's file ended the process (SystemExit: {e.code})."
+    except Exception as e:
+        message = str(e)
+    logger.warning("Could not load evaluator %s: %s", evaluator.get("id"), message)
+    return ScoringError(code="EvaluatorLoadFailed", message=message)
+
+
+def _execution(item: ScoringItem) -> WorkloadExecution:
+    # A copy for each evaluator, because its code can change what it reads.
+    return WorkloadExecution(
+        agent_input=copy.deepcopy(item.inputs),
+        workload_output=copy.deepcopy(item.output) if item.output is not None else {},
+        workload_trace=[span.to_readable_span() for span in item.spans],
+        expected_agent_behavior=item.expected_behavior,
+    )
+
+
+async def _score_item(
+    item: ScoringItem, evaluator: GenericBaseEvaluator[Any, Any, Any]
+) -> ScoringResult:
+    start = time.perf_counter()
+    try:
+        result = await evaluator.validate_and_evaluate_criteria(
+            _execution(item), _with_expected_values(evaluator, item)
+        )
+        return _to_result(item, evaluator, result, time.perf_counter() - start)
+    except SystemExit as e:
+        failure: Exception = RuntimeError(
+            f"The evaluator ended the process (SystemExit: {e.code})."
+        )
+    except Exception as e:
+        failure = e
+    elapsed = time.perf_counter() - start
+    return _to_result(
+        item, evaluator, ErrorEvaluationResult.from_exception(failure), elapsed
+    )
+
+
 async def score_request(
     request: ScoringRequest, evaluators_dir: Path
 ) -> ScoringResponse:
     """Score every item of the request with every evaluator in it.
 
     A failure is reported on the (item, evaluator) results it affects and never stops the other evaluators.
+    One evaluator instance scores all items, as in `uipath eval`.
 
     Args:
         request: Evaluators and pre-computed workload results.
-        evaluators_dir: The project's evaluations/evaluators directory, where custom evaluator source lives.
+        evaluators_dir: The project's evaluators directory, where custom evaluator source lives.
     """
+    loaded = [
+        (str(config.get("id") or ""), _load_or_error(config, evaluators_dir))
+        for config in request.evaluators
+    ]
     results: list[ScoringResult] = []
-    loaded: list[tuple[str, GenericBaseEvaluator[Any, Any, Any] | ScoringError]] = []
-    for config in request.evaluators:
-        evaluator_id = str(config.get("id") or "")
-        try:
-            loaded.append((evaluator_id, _load(config, evaluators_dir)))
-        except UiPathEvaluationError as e:
-            loaded.append(
-                (
-                    evaluator_id,
-                    ScoringError(code=e.error_info.code, message=e.error_info.title),
-                )
-            )
-        except Exception as e:
-            logger.warning("Could not load evaluator %s: %s", evaluator_id, e)
-            loaded.append(
-                (evaluator_id, ScoringError(code="EvaluatorLoadFailed", message=str(e)))
-            )
-
     for item in request.items:
-        execution = WorkloadExecution(
-            agent_input=item.inputs,
-            workload_output=item.output if item.output is not None else {},
-            workload_trace=[span.to_readable_span() for span in item.spans],
-            expected_agent_behavior=item.expected_behavior,
-        )
         for evaluator_id, evaluator in loaded:
-            if isinstance(evaluator, ScoringError):
-                results.append(
-                    _error_result(
-                        item.eval_item_id,
-                        evaluator_id,
-                        evaluator.code,
-                        evaluator.message,
-                    )
-                )
-                continue
-            start = time.perf_counter()
-            try:
-                result = await evaluator.validate_and_evaluate_criteria(
-                    execution, _with_expected_values(evaluator, item)
-                )
-            except UiPathEvaluationError as e:
-                results.append(
-                    _error_result(
-                        item.eval_item_id,
-                        evaluator_id,
-                        e.error_info.code,
-                        e.error_info.title,
-                    )
-                )
-                continue
-            except Exception as e:
-                results.append(
-                    _error_result(
-                        item.eval_item_id, evaluator_id, "EvaluatorFailed", str(e)
-                    )
-                )
+            if request.skip_left_out_evaluators and evaluator_id not in (
+                item.evaluation_criterias or {}
+            ):
                 continue
             results.append(
-                _to_result(item, evaluator, result, time.perf_counter() - start)
+                _error_result(item, evaluator_id, evaluator)
+                if isinstance(evaluator, ScoringError)
+                else await _score_item(item, evaluator)
             )
     return ScoringResponse(results=results)

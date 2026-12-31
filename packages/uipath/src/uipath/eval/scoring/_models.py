@@ -1,5 +1,6 @@
 """Wire format for scoring pre-computed workload outputs (`uipath eval --score-request-*`)."""
 
+import json
 from typing import Any, Literal
 
 from opentelemetry.sdk.trace import ReadableSpan
@@ -9,6 +10,32 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
 
 SCORING_SCHEMA_VERSION = 1
+
+
+_JSON_TEXT_KEYS = {"input.value", "output.value"}
+# Objects that the trace exporter adds itself, so they never were text.
+_EXPORTER_KEYS = {
+    "input",
+    "output",
+    "arguments",
+    "result",
+    "usage",
+    "settings",
+    "toolCalls",
+}
+
+
+def _as_recorded(key: str, value: Any) -> Any:
+    """Turn an attribute that the trace exporter parsed back into its JSON text."""
+    if not isinstance(value, (dict, list)) or key in _EXPORTER_KEYS:
+        return value
+    # A span can hold a list of plain values, but no objects.
+    is_plain_list = isinstance(value, list) and not any(
+        isinstance(v, (dict, list)) for v in value
+    )
+    if is_plain_list and key not in _JSON_TEXT_KEYS:
+        return value
+    return json.dumps(value, ensure_ascii=False)
 
 
 class _CamelModel(BaseModel):
@@ -65,7 +92,7 @@ class ScoringSpan(_CamelModel):
                 trace_flags=TraceFlags(0),
             ),
             parent=parent,
-            attributes=self.attributes,
+            attributes={k: _as_recorded(k, v) for k, v in self.attributes.items()},
             events=[],
             kind=SpanKind(self.kind) if self.kind in range(5) else SpanKind.INTERNAL,
             status=Status(StatusCode(status)),
@@ -94,6 +121,18 @@ class ScoringRequest(_CamelModel):
     # Evaluator definitions as stored in evaluations/evaluators/*.json.
     evaluators: list[dict[str, Any]]
     items: list[ScoringItem]
+    # Don't run an evaluator on an item without an entry for it, as `uipath eval` does.
+    skip_left_out_evaluators: bool = False
+
+    @field_validator("schema_version")
+    @classmethod
+    def _known_version(cls, value: int) -> int:
+        if value != SCORING_SCHEMA_VERSION:
+            raise ValueError(
+                f"The scoring request has version {value}, and this uipath reads only "
+                f"version {SCORING_SCHEMA_VERSION}. Please update the uipath package."
+            )
+        return value
 
 
 class ScoringError(_CamelModel):

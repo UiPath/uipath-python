@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from pathlib import Path
@@ -299,6 +300,316 @@ def test_cli_refuses_both_request_sources(project: Path):
 
     assert result.exit_code != 0
     assert "not both" in result.output
+
+
+HELPER_IMPORTS = """
+import sys
+from uipath.eval.evaluators import BaseEvaluationCriteria, BaseEvaluator, BaseEvaluatorConfig
+from uipath.eval.models import BooleanEvaluationResult, EvaluationResult, NumericEvaluationResult
+
+
+class Criteria(BaseEvaluationCriteria):
+    expected: str = ""
+
+
+class Config(BaseEvaluatorConfig[Criteria]):
+    name: str = "Check"
+    default_evaluation_criteria: Criteria | None = Criteria()
+
+
+class Check(BaseEvaluator[Criteria, Config, str]):
+    @classmethod
+    def get_evaluator_id(cls) -> str:
+        return "Check"
+
+    async def evaluate(self, workload_execution, evaluation_criteria) -> EvaluationResult:
+"""
+
+
+def _check(folder: Path, name: str, body: str) -> dict[str, Any]:
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = "\n".join(f"        {line}" for line in body.splitlines())
+    (folder / f"{name}.py").write_text(HELPER_IMPORTS + lines + "\n")
+    return {
+        "version": "1.0",
+        "id": name,
+        "evaluatorSchema": f"file://{name}.py:Check",
+        "evaluatorConfig": {"name": name},
+    }
+
+
+async def _score(
+    project: Path, *evaluators: dict[str, Any], **request: Any
+) -> dict[tuple[str, str], ScoringResult]:
+    payload = {
+        "evaluators": list(evaluators),
+        "items": [{"evalItemId": "row", "inputs": {}, "output": {"total": 3}}],
+        **request,
+    }
+    response = await score_request(
+        ScoringRequest.model_validate(payload), project / "evaluations" / "evaluators"
+    )
+    # The caller reads the file, so every result has to survive being written.
+    return _by_key(ScoringResponse.model_validate_json(response.model_dump_json()))
+
+
+@pytest.fixture
+def custom(project: Path) -> Path:
+    return project / "evaluations" / "evaluators" / "custom"
+
+
+async def test_a_boolean_is_1_or_0_with_its_own_type(project: Path, custom: Path):
+    config = _check(custom, "yes", "return BooleanEvaluationResult(score=True)")
+
+    result = (await _score(project, config))[("row", "yes")]
+
+    assert (result.score, result.score_type) == (1.0, "boolean")
+
+
+async def test_an_evaluator_that_raises_reports_the_exception_and_its_type(
+    project: Path, custom: Path
+):
+    config = _check(custom, "raises", "raise KeyError('price')")
+
+    result = (await _score(project, config))[("row", "raises")]
+
+    assert result.score_type == "error"
+    assert result.error is not None
+    assert result.error.code == "Python.EVALUATOR_FAILED"
+    assert result.error.message == "KeyError: 'price'"
+
+
+async def test_criteria_that_do_not_fit_say_which_field_is_wrong(project: Path):
+    request = _request(CUSTOM_CONFIG)
+    request.items[0].evaluation_criterias = {"correct-operator": {"operator": 5}}
+
+    response = await score_request(request, project / "evaluations" / "evaluators")
+
+    error = _by_key(response)[("item-1", "correct-operator")].error
+    assert error is not None
+    assert error.code == "Python.CANNOT_VALIDATE_EVALUATION_CRITERIA"
+    assert "operator" in error.message
+    assert "valid string" in error.message
+
+
+@pytest.mark.parametrize("body", ["sys.exit(0)", "return True"])
+async def test_an_evaluator_that_breaks_the_contract_only_fails_its_own_result(
+    project: Path, custom: Path, body: str
+):
+    bad = _check(custom, "bad", body)
+    good = _check(custom, "good", "return NumericEvaluationResult(score=0.5)")
+
+    results = await _score(project, bad, good)
+
+    assert results[("row", "bad")].error is not None
+    assert results[("row", "good")].score == 0.5
+
+
+async def test_a_file_that_exits_on_import_only_fails_its_own_result(
+    project: Path, custom: Path
+):
+    bad = _check(custom, "bad", "pass")
+    (custom / "bad.py").write_text("import sys\n\nsys.exit(0)\n")
+    good = _check(custom, "good", "return NumericEvaluationResult(score=0.5)")
+
+    results = await _score(project, bad, good)
+
+    error = results[("row", "bad")].error
+    assert error is not None
+    assert error.code == "EvaluatorLoadFailed"
+    assert "SystemExit" in error.message
+    assert results[("row", "good")].score == 0.5
+
+
+async def test_a_justification_json_cannot_hold_does_not_lose_the_scores(
+    project: Path, custom: Path
+):
+    config = _check(
+        custom,
+        "odd",
+        "from pydantic import BaseModel, ConfigDict\n"
+        "class Details(BaseModel):\n"
+        "    model_config = ConfigDict(arbitrary_types_allowed=True)\n"
+        "    justification: object\n"
+        "return NumericEvaluationResult(score=1, details=Details(justification=object()))",
+    )
+
+    result = (await _score(project, config))[("row", "odd")]
+
+    assert result.error is None
+    assert result.score == 1.0
+    assert "object object" in result.justification
+
+
+async def test_a_row_is_not_changed_by_the_evaluator_before_it(
+    project: Path, custom: Path
+):
+    first = _check(
+        custom,
+        "first",
+        "workload_execution.workload_output['items'].clear()\n"
+        "workload_execution.workload_trace.clear()\n"
+        "return NumericEvaluationResult(score=1)",
+    )
+    second = _check(
+        custom,
+        "second",
+        "seen = workload_execution.workload_output['items'] + workload_execution.workload_trace\n"
+        "return NumericEvaluationResult(score=len(seen))",
+    )
+    row = {
+        "evalItemId": "row",
+        "inputs": {},
+        "output": {"items": [1]},
+        "spans": [{"name": "tool", "spanId": "01", "traceId": "02"}],
+    }
+
+    results = await _score(project, first, second, items=[row])
+
+    assert results[("row", "second")].score == 2.0
+
+
+async def test_left_out_evaluators_do_not_run_when_the_request_says_so(
+    project: Path, custom: Path
+):
+    config = _check(
+        custom,
+        "marks",
+        "open('ran.txt', 'a').write(str(workload_execution.workload_output['id']))\n"
+        "return NumericEvaluationResult(score=1)",
+    )
+    rows = [
+        {"evalItemId": "a", "output": {"id": 1}, "evaluationCriterias": {"other": {}}},
+        {
+            "evalItemId": "b",
+            "output": {"id": 2},
+            "evaluationCriterias": {"marks": None},
+        },
+        {"evalItemId": "c", "output": {"id": 3}},
+    ]
+
+    results = await _score(project, config, items=rows, skipLeftOutEvaluators=True)
+
+    assert list(results) == [("b", "marks")]
+    assert Path("ran.txt").read_text() == "2"
+    assert len(await _score(project, config, items=rows)) == 3
+
+
+async def test_a_span_read_back_from_the_trace_service_has_its_original_text(
+    project: Path, custom: Path
+):
+    config = _check(
+        custom,
+        "args",
+        "import json\n"
+        "from uipath.eval._helpers.evaluators_helpers import extract_tool_calls\n"
+        "span = workload_execution.workload_trace[0]\n"
+        "raw = json.loads(span.attributes['input.value'])\n"
+        "own = json.loads(span.attributes['order'])\n"
+        "call = extract_tool_calls(workload_execution.workload_trace)[0]\n"
+        "return NumericEvaluationResult(\n"
+        "    score=raw == call.args == {'item': 'pen'} and own == {'id': 7},\n"
+        "    details=span.attributes['output.value'],\n"
+        ")",
+    )
+    # The trace exporter parses JSON text, so the service returns objects.
+    span = {
+        "name": "get_price",
+        "spanId": "01",
+        "traceId": "02",
+        "attributes": {
+            "tool.name": "get_price",
+            "input.value": {"item": "pen"},
+            "output.value": [2.5],
+            "order": {"id": 7},
+            "arguments": {"item": "pen"},
+        },
+    }
+
+    results = await _score(
+        project, config, items=[{"evalItemId": "row", "output": {}, "spans": [span]}]
+    )
+
+    result = results[("row", "args")]
+    assert (result.error, result.score, result.details) == (None, 1.0, "[2.5]")
+
+
+def _run_file_mode(project: Path, request: dict[str, Any]) -> tuple[Any, Any]:
+    (project / "request.json").write_text(json.dumps(request), encoding="utf-8")
+    result = CliRunner().invoke(
+        eval_command,
+        ["--score-request-file", "request.json", "--output-file", "results.json"],
+    )
+    output = project / "results.json"
+    return result, json.loads(output.read_text("utf-8")) if output.exists() else None
+
+
+def test_cli_finds_evaluators_in_the_folder_used_before_2_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = _check(
+        tmp_path / "evals" / "evaluators" / "custom",
+        "old",
+        "return NumericEvaluationResult(score=1, details='żółw')",
+    )
+
+    result, payload = _run_file_mode(
+        tmp_path, {"evaluators": [config], "items": [{"evalItemId": "row"}]}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert payload["results"][0]["error"] is None
+    assert payload["results"][0]["details"] == "żółw"
+
+
+def test_cli_exits_0_when_only_an_evaluator_failed(project: Path, custom: Path):
+    config = _check(custom, "raises", "raise ValueError('no')")
+
+    result, payload = _run_file_mode(
+        project, {"evaluators": [config], "items": [{"evalItemId": "row"}]}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert payload["results"][0]["error"]["message"] == "ValueError: no"
+
+
+def test_cli_refuses_a_newer_request_version(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("UIPATH_JOB_KEY", "3f0c3d1e-0000-4000-8000-000000000003")
+
+    result, payload = _run_file_mode(
+        project, {"schemaVersion": 2, "evaluators": [], "items": []}
+    )
+
+    assert result.exit_code != 0
+    assert payload is None
+    envelope = json.loads((project / "__uipath" / "output.json").read_text())
+    assert envelope["status"] == "faulted"
+    assert "version 2" in envelope["error"]["detail"]
+    assert "update the uipath package" in envelope["error"]["detail"]
+
+
+async def test_model_calls_of_an_evaluator_count_as_evaluation(
+    project: Path, custom: Path
+):
+    config = _check(
+        custom,
+        "source",
+        "from uipath.platform.common import UiPathExecutionContext\n"
+        "return NumericEvaluationResult(\n"
+        "    score=1, details=str(UiPathExecutionContext().execution_source)\n"
+        ")",
+    )
+
+    _, payload = await asyncio.to_thread(
+        _run_file_mode,
+        project,
+        {"evaluators": [config], "items": [{"evalItemId": "row"}]},
+    )
+
+    assert payload["results"][0]["details"] == "eval"
 
 
 def test_span_ids_may_be_hex_strings():
