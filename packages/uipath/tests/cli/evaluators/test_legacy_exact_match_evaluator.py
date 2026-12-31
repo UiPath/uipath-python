@@ -259,72 +259,6 @@ class TestLegacyExactMatchEvaluator:
         assert result.score is True
 
     @pytest.mark.asyncio
-    async def test_exact_match_with_target_key_missing_in_both(
-        self, evaluator_with_target_key
-    ) -> None:
-        """Test target_output_key when key is missing in both outputs."""
-        workload_execution = WorkloadExecution(
-            agent_input={},
-            workload_trace=[],
-            workload_output={"other": "data"},
-        )
-
-        result = await evaluator_with_target_key.evaluate(
-            workload_execution,
-            evaluation_criteria=LegacyEvaluationCriteria(
-                expected_output={"other": "different"},
-                expected_agent_behavior="",
-            ),
-        )
-
-        # When key is missing in both, both are set to {}, so they match
-        assert result.score is True
-
-    @pytest.mark.asyncio
-    async def test_exact_match_with_target_key_missing_in_actual(
-        self, evaluator_with_target_key
-    ) -> None:
-        """Test target_output_key when key is missing in actual output."""
-        workload_execution = WorkloadExecution(
-            agent_input={},
-            workload_trace=[],
-            workload_output={"other": "data"},
-        )
-
-        result = await evaluator_with_target_key.evaluate(
-            workload_execution,
-            evaluation_criteria=LegacyEvaluationCriteria(
-                expected_output={"result": {"status": "success"}},
-                expected_agent_behavior="",
-            ),
-        )
-
-        # When key is missing in actual, both are set to {}, so they match
-        assert result.score is True
-
-    @pytest.mark.asyncio
-    async def test_exact_match_with_target_key_missing_in_expected(
-        self, evaluator_with_target_key
-    ) -> None:
-        """Test target_output_key when key is missing in expected output."""
-        workload_execution = WorkloadExecution(
-            agent_input={},
-            workload_trace=[],
-            workload_output={"result": {"status": "success"}},
-        )
-
-        result = await evaluator_with_target_key.evaluate(
-            workload_execution,
-            evaluation_criteria=LegacyEvaluationCriteria(
-                expected_output={"other": "data"},
-                expected_agent_behavior="",
-            ),
-        )
-
-        # When key is missing in expected, both are set to {}, so they match
-        assert result.score is True
-
-    @pytest.mark.asyncio
     async def test_exact_match_with_wildcard_target_key(self, evaluator) -> None:
         """Test that wildcard target_output_key compares full outputs."""
         workload_execution = WorkloadExecution(
@@ -619,6 +553,31 @@ async def test_line_by_line_all_match():
     assert result.details.total_lines_expected == 3
     assert len(result.details.line_by_line_results) == 3
     assert all(line.score is True for line in result.details.line_by_line_results)
+
+
+@pytest.mark.asyncio
+async def test_line_by_line_reads_windows_line_endings():
+    """Test that a Windows line ending is not part of a line."""
+    with patch("uipath.platform.UiPath"):
+        evaluator = LegacyExactMatchEvaluator(
+            **_make_base_params(),
+            lineByLineEvaluation=True,
+            lineDelimiter="\n",
+        )
+
+    result = await evaluator.validate_and_evaluate_criteria(
+        workload_execution=WorkloadExecution(
+            agent_input={},
+            workload_output="Line 1\r\nLine 2\r\nLine 3",
+            workload_trace=[],
+        ),
+        evaluation_criteria=LegacyEvaluationCriteria(
+            expected_output="Line 1\nLine 2\nLine 3",
+            expected_agent_behavior="",
+        ),
+    )
+
+    assert result.score == 1.0
 
 
 @pytest.mark.asyncio

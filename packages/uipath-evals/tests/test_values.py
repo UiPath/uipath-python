@@ -1,4 +1,6 @@
 import math
+import re
+from typing import Any
 
 import pytest
 
@@ -84,6 +86,14 @@ def test_numbers_written_as_text() -> None:
         (True, True, (1.0, 1.0)),
         (None, None, (1.0, 1.0)),
         ("abcd", "abcx", (0.75, 1.0)),
+        ([], [], (1.0, 1.0)),
+        ([], [0], (0.0, 1.0)),
+        ({}, {}, (1.0, 1.0)),
+        ({}, {"a": 1}, (0.0, 1.0)),
+        ([], {}, (0.0, 1.0)),
+        ({"a": "x", "b": []}, {"a": "x", "b": [0, 1, 2]}, (1.0, 2.0)),
+        ({"a": "x", "b": []}, {"a": "x"}, (1.0, 2.0)),
+        ([[], 1], [[], 1], (2.0, 2.0)),
     ],
 )
 def test_json_similarity(
@@ -92,9 +102,9 @@ def test_json_similarity(
     assert compare_tokens(expected, actual) == leaves
 
 
-def test_empty_strings_match_and_empty_containers_have_no_leaves() -> None:
+def test_empty_strings_match_and_an_empty_container_is_one_leaf() -> None:
     assert compare_strings("", "") == (1.0, 1.0)
-    assert count_leaves({"a": [], "b": 1}) == 1.0
+    assert count_leaves({"a": [], "b": 1, "c": {}}) == 3.0
 
 
 def test_output_path() -> None:
@@ -113,8 +123,33 @@ def test_output_path() -> None:
         resolve_output_path(output, "")
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["a..b", ".a", "a.", "items[0]junk", "items.[0]", "items[", "items[]", "a[b]"],
+)
+def test_a_malformed_output_path_fails_and_is_named(path: str) -> None:
+    output = {"a": {"b": 1}, "items": [{"junk": 2}]}
+    with pytest.raises(ValueError, match=re.escape(f"Invalid path: '{path}'")):
+        resolve_output_path(output, path)
+
+
+@pytest.mark.parametrize(
+    ("output", "path"),
+    [
+        ([{"b": 1}], "[0].b"),
+        ({"m": [[0, 1]]}, "m[0][1]"),
+        ({"agent-1": {"Line Item": 1}}, "agent-1.Line Item"),
+        ({"$a": {"*": 1}}, "$a.*"),
+    ],
+)
+def test_unusual_but_valid_output_paths(output: Any, path: str) -> None:
+    assert resolve_output_path(output, path) == 1
+
+
 def test_lines() -> None:
     assert split_into_lines({"out": "a\n\nb"}, "\n", "out") == ["a", "b"]
     assert split_into_lines(12, "\n") == ["12"]
+    assert split_into_lines("a\r\nb\r\nc", "\n") == ["a", "b", "c"]
+    assert split_into_lines("a\r\nb|c", "|") == ["a\r\nb", "c"]
     assert wrap_line_in_structure("a", "*") == "a"
     assert wrap_line_in_structure("a", "out") == {"out": "a"}

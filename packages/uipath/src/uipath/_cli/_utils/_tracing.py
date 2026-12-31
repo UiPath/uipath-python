@@ -1,6 +1,13 @@
+from __future__ import annotations
+
 import datetime
 import logging
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from uipath.core.tracing import UiPathTraceManager
+    from uipath.eval._execution_context import ExecutionSpanCollector
 
 
 class IgnoreSpecificUrl(logging.Filter):
@@ -31,6 +38,18 @@ def create_trace_manager():
     tm = UiPathTraceManager()
     tm.add_span_processor(ReferenceHierarchySpanProcessor())
     return tm
+
+
+def collect_spans(trace_manager: UiPathTraceManager) -> ExecutionSpanCollector:
+    """Collect the run's spans, so simulated tools are told what was called before."""
+    from uipath.eval._execution_context import (
+        ExecutionSpanCollector,
+        SpanCollectorProcessor,
+    )
+
+    collector = ExecutionSpanCollector()
+    trace_manager.add_span_processor(SpanCollectorProcessor(collector))
+    return collector
 
 
 def setup_tracer_httpx_logging(url: str):

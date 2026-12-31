@@ -70,7 +70,9 @@ class MulticlassClassificationEvaluator(
         evaluation_criteria: MulticlassClassificationEvaluationCriteria,
     ) -> EvaluationResult:
         """Evaluate multiclass classification by comparing predicted vs expected class."""
-        predicted_class = str(self._get_actual_output(workload_execution)).lower()
+        output = self._get_actual_output(workload_execution)
+        # As text, null would read "None" and count as a class of that name.
+        predicted_class = None if output is None else str(output).lower()
         expected_class = evaluation_criteria.expected_class.lower()
         classes = [c.lower() for c in self.evaluator_config.classes]
 
@@ -79,6 +81,14 @@ class MulticlassClassificationEvaluator(
                 code="INVALID_EXPECTED_CLASS",
                 title="Expected class not in configured classes",
                 detail=f"Expected class '{expected_class}' is not in the configured classes: {classes}",
+                category=UiPathEvaluationErrorCategory.USER,
+            )
+
+        if predicted_class is None:
+            raise UiPathEvaluationError(
+                code="INVALID_PREDICTED_CLASS",
+                title="Predicted class not in configured classes",
+                detail=f"The output is null, not one of the configured classes: {classes}",
                 category=UiPathEvaluationErrorCategory.USER,
             )
 

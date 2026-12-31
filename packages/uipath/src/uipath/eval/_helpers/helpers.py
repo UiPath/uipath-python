@@ -9,6 +9,7 @@ from typing import Any, cast
 
 from pydantic import JsonValue
 from pydantic_core import to_json
+from uipath_evals.scoring.json_equal import json_equal as json_equal
 
 from ..models import ErrorEvaluationResult, EvaluationResult
 from .renamed_keyword import with_new_keyword
@@ -52,6 +53,11 @@ def to_json_value(value: Any) -> JsonValue:
     return cast(
         JsonValue, json.loads(to_json(value, fallback=str, inf_nan_mode="null"))
     )
+
+
+def boolean_to_text(value: Any) -> Any:
+    """Write a boolean as JSON does. In Python, str(True) is "True"."""
+    return json.dumps(value) if isinstance(value, bool) else value
 
 
 def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:

@@ -8,6 +8,11 @@ from opentelemetry.sdk.trace import ReadableSpan
 from uipath.eval.models import WorkloadExecution
 
 MOVED = {
+    "uipath.eval._helpers.evaluators_helpers": [
+        "uipath_evals.scoring.tool_match",
+        "uipath_evals.scoring.tool_order",
+        "uipath_evals.scoring.tool_scores",
+    ],
     "uipath.eval.models.models": [
         "uipath_evals.errors",
         "uipath_evals.execution",

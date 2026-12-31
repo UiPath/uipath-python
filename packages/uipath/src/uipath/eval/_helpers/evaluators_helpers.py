@@ -6,7 +6,10 @@ from typing import Any
 
 from uipath_evals.execution import Span
 from uipath_evals.scoring.tool_match import calls_match as _calls_match
-from uipath_evals.scoring.tool_match import count_tool_calls_by_name_and_id
+from uipath_evals.scoring.tool_match import (
+    count_tool_calls_by_name,
+    count_tool_calls_by_name_and_id,
+)
 from uipath_evals.scoring.tool_match import match_key as _match_key
 from uipath_evals.scoring.tool_match import sanitize_tool_name as _sanitize_tool_name
 from uipath_evals.scoring.tool_order import tool_calls_order_score_with_ids
@@ -26,6 +29,7 @@ __all__ = [
     "_calls_match",
     "_match_key",
     "_sanitize_tool_name",
+    "count_tool_calls_by_name",
     "count_tool_calls_by_name_and_id",
     "extract_tool_calls",
     "extract_tool_calls_names",

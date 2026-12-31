@@ -23,6 +23,7 @@ from uipath.eval._helpers.helpers import to_json_value
 from uipath.eval.evaluators import (
     BaseEvaluator,
     BaseLegacyEvaluator,
+    LegacyContainsEvaluator,
     LegacyCSVExactMatchEvaluator,
     LegacyExactMatchEvaluator,
 )
@@ -51,6 +52,13 @@ logger = logging.getLogger(__name__)
 
 # ``agent_type`` that the runtime factories of coded agents declare.
 _CODED_AGENT_TYPE = "uipath_coded"
+
+# Legacy evaluators whose line-by-line average is from 0 to 1, not from 0 to 100.
+_BOOLEAN_LEGACY_EVALUATORS = (
+    LegacyContainsEvaluator,
+    LegacyCSVExactMatchEvaluator,
+    LegacyExactMatchEvaluator,
+)
 
 
 def _never_started(eval_run: dict[str, Any]) -> bool:
@@ -1059,7 +1067,7 @@ class StudioWebProgressReporter:
         """Get the score type and value that the coded endpoint expects.
 
         Coded evaluators score from 0 to 1. Legacy evaluators return a boolean or a
-        score from 0 to 100, except the exact match ones, whose line-by-line average
+        score from 0 to 100, except the boolean ones, whose line-by-line average
         is already from 0 to 1.
 
         Args:
@@ -1075,7 +1083,7 @@ class StudioWebProgressReporter:
         ):
             return result.score_type, result.score
         if result.score_type == ScoreType.BOOLEAN or isinstance(
-            evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
+            evaluator, _BOOLEAN_LEGACY_EVALUATORS
         ):
             return ScoreType.NUMERICAL, float(result.score)
         return ScoreType.NUMERICAL, result.score / 100.0
@@ -1100,7 +1108,7 @@ class StudioWebProgressReporter:
         """Convert the average scores of legacy evaluators to the coded scale.
 
         Averages count a boolean as 0 or 100, so all legacy averages go from 0 to 100,
-        except those of a line-by-line exact match, which go from 0 to 1.
+        except those of a line-by-line boolean evaluator, which go from 0 to 1.
 
         Args:
             evaluator_scores: The average score by evaluator name
@@ -1114,9 +1122,7 @@ class StudioWebProgressReporter:
             if isinstance(evaluator, BaseLegacyEvaluator)
             and not (
                 evaluator.line_by_line_evaluation
-                and isinstance(
-                    evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
-                )
+                and isinstance(evaluator, _BOOLEAN_LEGACY_EVALUATORS)
             )
         }
         return {

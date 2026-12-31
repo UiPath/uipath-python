@@ -13,6 +13,7 @@ from uipath_evals.scoring.csv_match import (
     extract_csv_content,
     extract_single_record,
     parse_target_columns,
+    split_records,
     values_match,
 )
 from uipath_evals.scoring.json_similarity import compare_tokens
@@ -87,6 +88,7 @@ RULES: dict[str, Callable[..., Any]] = {
     "json_similarity": _json_similarity,
     "long_texts": _long_texts,
     "csv_match": _csv_match,
+    "csv_records": split_records,
     "number_equals_text": number_equals_text,
     "text_to_number": text_to_number,
     "with_plain_numbers": with_plain_numbers,

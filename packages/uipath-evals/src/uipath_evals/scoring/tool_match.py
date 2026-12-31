@@ -1,6 +1,7 @@
 """Matching a tool call with the call that is expected."""
 
 import re
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -94,3 +95,8 @@ def count_tool_calls_by_name_and_id(tool_calls: Sequence[Call]) -> dict[str, int
         for key in keys:
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def count_tool_calls_by_name(tool_calls: Sequence[Call]) -> dict[str, int]:
+    """Count the calls that criteria can name by their tool name, by that name."""
+    return dict(Counter(c.name for c in tool_calls if c.id is None or c.id_or_name))

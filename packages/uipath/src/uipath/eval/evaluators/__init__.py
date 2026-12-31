@@ -16,6 +16,7 @@ from .binary_classification_evaluator import BinaryClassificationEvaluator
 from .contains_evaluator import ContainsEvaluator
 from .exact_match_evaluator import ExactMatchEvaluator
 from .json_similarity_evaluator import JsonSimilarityEvaluator
+from .legacy_contains_evaluator import LegacyContainsEvaluator
 from .legacy_context_precision_evaluator import LegacyContextPrecisionEvaluator
 from .legacy_csv_exact_match_evaluator import LegacyCSVExactMatchEvaluator
 from .legacy_exact_match_evaluator import LegacyExactMatchEvaluator
@@ -59,6 +60,7 @@ EVALUATORS: list[type[BaseEvaluator[Any, Any, Any]]] = [
 __all__ = [
     # Legacy evaluators
     "BaseLegacyEvaluator",
+    "LegacyContainsEvaluator",
     "LegacyContextPrecisionEvaluator",
     "LegacyCSVExactMatchEvaluator",
     "LegacyExactMatchEvaluator",
