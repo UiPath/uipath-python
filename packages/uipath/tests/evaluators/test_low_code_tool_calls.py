@@ -237,3 +237,22 @@ def test_extractors_return_the_call_once_with_its_id() -> None:
     assert extract_tool_calls_names(spans) == ["GetPrice"]
     (call,) = extract_tool_calls(spans)
     assert (call.id, call.args) == ("id1", {"item": "apple"})
+
+
+async def test_count_looks_up_other_spellings_only_among_names() -> None:
+    # Its id and its name are the same once sanitised, and it is still one call.
+    both = _call("Get_Price", 0, "Get_Price.")
+    criteria = {"toolCallsCount": {"Get Price": ("==", 1)}}
+    assert await _score(ToolCallCountEvaluator, criteria, both) == 1.0
+
+    # A call that criteria can name only by id.
+    by_id = ReadableSpan(
+        name="Search",
+        start_time=0,
+        end_time=1,
+        attributes={"tool.name": "Search", "tool.id": "Get_Price"},
+    )
+    criteria = {"toolCallsCount": {"Get Price": ("==", 0)}}
+    assert await _score(ToolCallCountEvaluator, criteria, [by_id]) == 1.0
+    criteria = {"toolCallsCount": {"Get_Price": ("==", 1)}}
+    assert await _score(ToolCallCountEvaluator, criteria, [by_id]) == 1.0

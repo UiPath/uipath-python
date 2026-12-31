@@ -1,7 +1,7 @@
 import ast
 import json
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -12,6 +12,7 @@ from ..models import (
     ToolCall,
     ToolOutput,
 )
+from .helpers import json_equal
 from .renamed_keyword import accepts_old_keyword
 
 TOOL_NAME_ATTR = "tool.name"
@@ -202,6 +203,11 @@ def count_tool_calls_by_name_and_id(tool_calls: Sequence[ToolCall]) -> dict[str,
         for key in keys:
             counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def count_tool_calls_by_name(tool_calls: Sequence[ToolCall]) -> dict[str, int]:
+    """Count the calls that criteria can name by their tool name, by that name."""
+    return dict(Counter(c.name for c in tool_calls if c.id is None or c._id_or_name))
 
 
 def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
@@ -471,6 +477,7 @@ def tool_calls_count_score(
     expected_tool_calls_count: Mapping[str, tuple[str, int]],
     strict: bool = False,
     justification_key: str = "explained_tool_calls_count",
+    counts_by_name: Mapping[str, int] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Check if the expected tool call counts match the actual tool call counts.
 
@@ -479,6 +486,8 @@ def tool_calls_count_score(
         expected_tool_calls_count: Mapping of tool names to expected (comparator, count) tuples.
         strict: If True, the function will return 0 if not all expected tool calls are matched.
         justification_key: Key to use for the justification in the returned dict.
+        counts_by_name: The counts in which another spelling of a name is looked up. Pass it when
+            actual_tool_calls_count also has ids as keys, since an id has only one spelling.
 
     Returns:
         tuple[float, dict]: Score based on the number of matches, and the justification dict.
@@ -500,6 +509,7 @@ def tool_calls_count_score(
             },
         }
 
+    names = actual_tool_calls_count if counts_by_name is None else counts_by_name
     score = 0.0
     justifications: dict[str, Any] = {
         "expected": str(dict(expected_tool_calls_count)),
@@ -510,11 +520,15 @@ def tool_calls_count_score(
         expected_comparator,
         expected_count,
     ) in expected_tool_calls_count.items():
-        # Raw key first (id-keyed / exact-match), then sanitised (legacy display-name). `is None` not `or`: count of 0 is a hit.
+        # Raw key first (id-keyed / exact-match), then every name that is the same once sanitised. `is None` not `or`: count of 0 is a hit.
         actual_count = actual_tool_calls_count.get(tool_name)
         if actual_count is None:
-            actual_count = actual_tool_calls_count.get(
-                _sanitize_tool_name(tool_name), 0
+            # A name without allowed characters is empty once sanitised, and matches nothing.
+            sanitized = _sanitize_tool_name(tool_name)
+            actual_count = sum(
+                count
+                for name, count in names.items()
+                if sanitized and _sanitize_tool_name(name) == sanitized
             )
         comparator = f"__{COMPARATOR_MAPPINGS[expected_comparator]}__"
         to_add = float(getattr(actual_count, comparator)(expected_count))
@@ -539,9 +553,9 @@ def tool_calls_count_score(
 def _arguments_match(actual: ToolCall, expected: ToolCall, subset: bool) -> bool:
     """Whether the call has the expected arguments, and no others unless subset."""
     if not subset:
-        return actual.args == expected.args
+        return json_equal(actual.args, expected.args)
     return all(
-        key in actual.args and actual.args[key] == value
+        key in actual.args and json_equal(actual.args[key], value)
         for key, value in expected.args.items()
     )
 

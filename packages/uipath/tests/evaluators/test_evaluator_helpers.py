@@ -1287,6 +1287,48 @@ class TestSanitizedNameMatch:
         score, _ = tool_calls_count_score(actual, expected)
         assert score == 1.0
 
+    @pytest.mark.parametrize("expected_name", ["Get_Price", "Get Price"])
+    @pytest.mark.parametrize("actual_name", ["Get_Price", "Get Price"])
+    def test_count_score_finds_either_spelling(
+        self, actual_name: str, expected_name: str
+    ) -> None:
+        actual = {actual_name: 1, "Other Tool": 3}
+        assert tool_calls_count_score(actual, {expected_name: ("==", 1)})[0] == 1.0
+        assert tool_calls_count_score(actual, {expected_name: ("==", 0)})[0] == 0.0
+
+    def test_count_score_adds_up_other_spellings(self) -> None:
+        actual = {"Get Price": 1, "Get  Price": 2}
+        score, _ = tool_calls_count_score(actual, {"Get_Price": ("==", 3)})
+        assert score == 1.0
+
+    def test_count_score_keeps_names_without_allowed_characters_apart(self) -> None:
+        actual = {"計算": 2}
+        score, _ = tool_calls_count_score(actual, {"検索": ("==", 0)})
+        assert score == 1.0
+
+    @pytest.mark.parametrize("subset", [True, False])
+    @pytest.mark.parametrize(
+        "actual,expected,score",
+        [
+            (True, 1, 0.0),
+            (0, False, 0.0),
+            ([True], [1], 0.0),
+            ({"a": [False]}, {"a": [0]}, 0.0),
+            (True, True, 1.0),
+            (1, 1.0, 1.0),
+            ({"a": [False, 1]}, {"a": [False, 1]}, 1.0),
+        ],
+    )
+    def test_args_score_tells_booleans_from_numbers(
+        self, actual: Any, expected: Any, score: float, subset: bool
+    ) -> None:
+        result, _ = tool_calls_args_score(
+            [ToolCall(name="print", args={"value": actual})],
+            [ToolCall(name="print", args={"value": expected})],
+            subset=subset,
+        )
+        assert result == score
+
     def test_count_score_id_keyed_expected_still_wins(self) -> None:
         actual = {"Web_Search": 1, "webSearch1": 1}
         expected = {"webSearch1": (">=", 1)}

@@ -15,6 +15,9 @@ def compare_tokens(expected_token: Any, actual_token: Any) -> tuple[float, float
     if type(expected_token) is not type(actual_token):
         return 0.0, count_leaves(expected_token)
 
+    if isinstance(expected_token, (dict, list)) and not expected_token:
+        return (0.0 if actual_token else 1.0), 1.0
+
     if isinstance(expected_token, dict):
         matched_leaves = total_leaves = 0.0
         # Only expected keys count
@@ -62,7 +65,9 @@ def compare_strings(expected_string: str, actual_string: str) -> tuple[float, fl
 
 
 def count_leaves(token_node: Any) -> float:
-    """Count the leaves of a JSON value."""
+    """Count the leaves of a JSON value. An empty object or list is one leaf."""
+    if isinstance(token_node, (dict, list)) and not token_node:
+        return 1.0
     if isinstance(token_node, dict):
         return sum(count_leaves(child_value) for child_value in token_node.values())
     if isinstance(token_node, list):

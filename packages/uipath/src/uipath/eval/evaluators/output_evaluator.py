@@ -150,7 +150,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     k: resolve_output_path(workload_execution.workload_output, k)
                     for k in key
                 }
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
                     title="One or more target output keys not found in actual output",
@@ -165,7 +165,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         elif key != "*":
             try:
                 result = resolve_output_path(workload_execution.workload_output, key)
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
                     title="Target output key not found in actual output",
@@ -213,7 +213,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             )
         try:
             return {k: resolve_output_path(expected_output, k) for k in keys}
-        except (KeyError, IndexError, TypeError) as e:
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
                 title="One or more target output keys not found in expected output",
@@ -235,7 +235,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                 ) from e
         try:
             return resolve_output_path(expected_output, key)
-        except (KeyError, IndexError, TypeError) as e:
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
                 title="Target output key not found in expected output",
@@ -339,10 +339,23 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
 
         original_agent_output = workload_execution.workload_output
 
+        line_evaluator = self
+        line_key = key_str
+        if "." in key_str or "[" in key_str:
+            # A line has no "a.b" path to follow, so it is read from one plain key.
+            line_key = "line"
+            line_evaluator = self.model_copy(
+                update={
+                    "evaluator_config": self.evaluator_config.model_copy(
+                        update={"target_output_key": line_key}
+                    )
+                }
+            )
+
         def create_line_criteria(expected_line: Any) -> Any:
             from .line_by_line_utils import wrap_line_in_structure
 
-            line_expected_output = wrap_line_in_structure(expected_line, key_str)
+            line_expected_output = wrap_line_in_structure(expected_line, line_key)
             line_criteria_dict = evaluation_criteria.model_dump()
             if "expected_output" in line_criteria_dict:
                 line_criteria_dict["expected_output"] = line_expected_output
@@ -351,9 +364,9 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         line_details, line_results = await evaluate_lines(
             actual_lines=actual_lines,
             expected_lines=expected_lines,
-            target_output_key=key_str,
+            target_output_key=line_key,
             workload_execution=workload_execution,
-            evaluate_fn=self.evaluate,
+            evaluate_fn=line_evaluator.evaluate,
             create_line_criteria_fn=create_line_criteria,
         )
 

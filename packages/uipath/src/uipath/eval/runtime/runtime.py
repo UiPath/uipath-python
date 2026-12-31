@@ -528,6 +528,11 @@ class UiPathEvalRuntime:
                     results = UiPathEvalOutput(
                         evaluation_set_name=evaluation_set.name,
                         evaluation_set_results=eval_run_result_list,
+                        evaluator_error_count=sum(
+                            score.evaluator_failed
+                            for eval_run_result in eval_run_result_list
+                            for score in eval_run_result.evaluation_run_results
+                        ),
                     )
 
                     # Compute evaluator averages using each evaluator's reducer
@@ -831,6 +836,7 @@ class UiPathEvalRuntime:
                         evaluator, agent_execution_output, eval_item
                     )
 
+                    scored = [evaluation_result]
                     # Check if this is a line-by-line evaluation result
                     if hasattr(evaluation_result, "_line_by_line_results"):
                         line_by_line_container = evaluation_result._line_by_line_results
@@ -840,6 +846,7 @@ class UiPathEvalRuntime:
                             line_number,
                             line_result,
                         ) in line_by_line_container.line_results:
+                            scored.append(line_result)
                             line_dto_result = (
                                 EvaluationResultDto.from_evaluation_result(line_result)
                             )
@@ -870,6 +877,10 @@ class UiPathEvalRuntime:
                             evaluator_name=evaluator.name,
                             result=dto_result,
                             evaluator_id=evaluator.id,
+                            # A failed agent is not an evaluator error.
+                            evaluator_failed=agent_execution_output.result.status
+                            != UiPathRuntimeStatus.FAULTED
+                            and any(r.score_type == ScoreType.ERROR for r in scored),
                         )
                     )
                     evaluation_item_results.append(

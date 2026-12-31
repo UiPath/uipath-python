@@ -40,8 +40,11 @@ from ..errors import EnrichedException
 from ._forced_tool_choice import with_tool_choice_fallback
 from ._model_capabilities import (
     drop_rejected_temperature,
+    rejects_reasoning_with_tools,
+    remember_rejected_reasoning_with_tools,
     remember_rejected_temperature,
     should_skip_temperature,
+    turn_off_rejected_reasoning,
 )
 from .llm_gateway import (
     ChatCompletion,
@@ -499,8 +502,8 @@ class UiPathLlmChatService(BaseService):
         max_tokens: int = 4096,
         temperature: float = 0,
         n: int = 1,
-        frequency_penalty: float = 0,
-        presence_penalty: float = 0,
+        frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
         top_p: float | None = 1,
         top_k: int | None = None,
         tools: list[ToolDefinition | dict[str, Any]] | None = None,
@@ -531,9 +534,9 @@ class UiPathLlmChatService(BaseService):
             n (int, optional): Number of chat completion choices to generate for each input.
                 Defaults to 1. Higher values generate multiple alternative responses.
             frequency_penalty (float, optional): Penalty for token frequency between -2.0 and 2.0.
-                Positive values reduce repetition of frequent tokens. Defaults to 0.
+                Positive values reduce repetition of frequent tokens. Left out unless set.
             presence_penalty (float, optional): Penalty for token presence between -2.0 and 2.0.
-                Positive values encourage discussion of new topics. Defaults to 0.
+                Positive values encourage discussion of new topics. Left out unless set.
             top_p (float, optional): Nucleus sampling parameter between 0 and 1.
                 Controls diversity by considering only the top p probability mass. Defaults to 1.
             top_k (int, optional): Nucleus sampling parameter.
@@ -671,11 +674,12 @@ class UiPathLlmChatService(BaseService):
         # Only add OpenAI-specific parameters for non-Claude and non-reasoning models
         if not is_claude_model and not is_reasoning_model:
             request_body["n"] = n
-            # Some customer gateways reject these two even at 0, which is what
-            # the model uses when they are left out.
-            if frequency_penalty:
+            # Some customer gateways reject these two even at 0, so they are sent
+            # only when the caller sets them. An explicit 0 is kept, because a few
+            # models have another default.
+            if frequency_penalty is not None:
                 request_body["frequency_penalty"] = frequency_penalty
-            if presence_penalty:
+            if presence_penalty is not None:
                 request_body["presence_penalty"] = presence_penalty
             if top_p is not None:
                 request_body["top_p"] = top_p
@@ -735,6 +739,10 @@ class UiPathLlmChatService(BaseService):
             request_body["reasoning_effort"] = TOOL_CALL_MODEL_REASONING_EFFORT[
                 model_lower
             ]
+        elif request_body.get("tools") and rejects_reasoning_with_tools(
+            self, model, self._agenthub_config
+        ):
+            request_body["reasoning_effort"] = "none"
 
         headers = {
             **self._llm_headers,
@@ -784,9 +792,10 @@ class UiPathLlmChatService(BaseService):
         # Sent from here rather than a helper: the user agent names the method
         # that calls request_async.
         dropped_temperature = False
+        turned_off_reasoning = False
         async with get_llm_semaphore():
-            # Loops at most twice: a model that rejects temperature gets the
-            # request again without it.
+            # Loops at most three times: a model that rejects temperature, or tools
+            # with reasoning on, gets the request again without it.
             while True:
                 try:
                     if self._timeout is None:
@@ -832,12 +841,17 @@ class UiPathLlmChatService(BaseService):
                             ) from e
                     break
                 except EnrichedException as e:
-                    if not drop_rejected_temperature(e, model, request_body):
+                    if drop_rejected_temperature(e, model, request_body):
+                        dropped_temperature = True
+                    elif turn_off_rejected_reasoning(e, model, request_body):
+                        turned_off_reasoning = True
+                    else:
                         raise
-                    dropped_temperature = True
 
         if dropped_temperature:
             remember_rejected_temperature(self, model, self._agenthub_config)
+        if turned_off_reasoning:
+            remember_rejected_reasoning_with_tools(self, model, self._agenthub_config)
 
         logger.info(f"✅ Response received with status: {response.status_code}")
         return ChatCompletion.model_validate(response.json())

@@ -340,3 +340,49 @@ async def test_failed_rows_lower_the_recall(
 
     assert averages["classes"] == pytest.approx(recall)
     assert "missedClass" not in output.model_dump_json(by_alias=True)
+
+
+class _RaisingExactMatchEvaluator(ExactMatchEvaluator):
+    async def evaluate(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("cannot score")
+
+
+async def test_only_an_evaluator_that_raises_counts_as_an_evaluator_error() -> None:
+    lines = _RaisingExactMatchEvaluator.model_validate(
+        {
+            "id": "lines",
+            "evaluatorConfig": {
+                "name": "lines",
+                "targetOutputKey": "a.b",
+                "lineByLineEvaluator": True,
+            },
+        }
+    )
+    criteria = {"exact": {"expectedOutput": {"a": 1}}}
+    output, _, _ = await _run(
+        {"inputs": {"a": 2}, "evaluationCriterias": criteria},
+        {"inputs": {"crash": True}, "evaluationCriterias": criteria},
+        {"inputs": {"fault": True}, "evaluationCriterias": criteria},
+    )
+    assert output.evaluator_error_count == 0
+
+    output, _, _ = await _run(
+        {
+            "inputs": {"a": {"b": "x\ny"}},
+            "evaluationCriterias": {
+                "exact": {"expectedOutput": "not an object"},
+                # Each of its two lines raises.
+                "lines": {"expectedOutput": {"a": {"b": "x\ny"}}},
+            },
+        },
+        evaluators=[
+            ExactMatchEvaluator.model_validate(
+                {
+                    "id": "exact",
+                    "evaluatorConfig": {"name": "exact", "targetOutputKey": "c"},
+                }
+            ),
+            lines,
+        ],
+    )
+    assert output.evaluator_error_count == 2
