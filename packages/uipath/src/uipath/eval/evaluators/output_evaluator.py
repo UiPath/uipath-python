@@ -111,6 +111,22 @@ C = TypeVar("C", bound=OutputEvaluatorConfig[Any])
 J = TypeVar("J", bound=Union[str, BaseEvaluatorJustification])
 
 
+def _with_sorted_keys(value: Any) -> Any:
+    """Return the value with the keys of its objects in one order, at any depth."""
+    if isinstance(value, dict):
+        # Case only breaks ties, as Exact Match ignores it by default.
+        keys = sorted(value, key=lambda key: (str(key).lower(), str(key)))
+        return {key: _with_sorted_keys(value[key]) for key in keys}
+    if isinstance(value, list):
+        return [_with_sorted_keys(item) for item in value]
+    return value
+
+
+def _line_to_number(line: Any) -> Any:
+    """Return the number that a line writes, and null as it is."""
+    return None if line is None else text_to_number(line)
+
+
 # NOTE: This evaluator is only used in coded evaluators
 class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
     """Abstract base class for all output evaluators.
@@ -296,6 +312,18 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         # Line-by-line evaluation
         return await self._evaluate_line_by_line(workload_execution, validated_criteria)
 
+    def _split_output(self, output: Any, key: str) -> list[Any]:
+        """Return the lines of an output.
+
+        Null is one line and stays null. As text it would read "None" and match
+        that word.
+        """
+        if output is None:
+            return [None]
+        return split_into_lines(
+            boolean_to_text(output), self.evaluator_config.line_delimiter, key
+        )
+
     async def _evaluate_line_by_line(
         self,
         workload_execution: "WorkloadExecution",
@@ -321,26 +349,18 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         actual_output = self._get_actual_output(workload_execution)
         expected_output = self._get_expected_output(evaluation_criteria)
 
-        # An object or a list is split as text, so its numbers need one form.
+        # An object or a list is split as text, so equal ones need one form.
         if not isinstance(actual_output, str) and not isinstance(expected_output, str):
-            actual_output = with_plain_numbers(actual_output)
-            expected_output = with_plain_numbers(expected_output)
+            actual_output = _with_sorted_keys(with_plain_numbers(actual_output))
+            expected_output = _with_sorted_keys(with_plain_numbers(expected_output))
 
-        actual_lines: list[Any] = split_into_lines(
-            boolean_to_text(actual_output),
-            self.evaluator_config.line_delimiter,
-            key_str,
-        )
-        expected_lines: list[Any] = split_into_lines(
-            boolean_to_text(expected_output),
-            self.evaluator_config.line_delimiter,
-            key_str,
-        )
+        actual_lines = self._split_output(actual_output, key_str)
+        expected_lines = self._split_output(expected_output, key_str)
 
         # As text, 10 and 10.0 are different lines, so a number is compared as one.
         if is_number(actual_output) or is_number(expected_output):
-            actual_lines = [text_to_number(line) for line in actual_lines]
-            expected_lines = [text_to_number(line) for line in expected_lines]
+            actual_lines = [_line_to_number(line) for line in actual_lines]
+            expected_lines = [_line_to_number(line) for line in expected_lines]
 
         original_agent_output = workload_execution.workload_output
 
