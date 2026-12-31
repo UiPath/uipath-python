@@ -151,7 +151,11 @@ class ExactMatchEvaluator(
                 or number_equals_text(expected_output, actual_output)
             )
         else:
-            is_exact_match = json_equal(actual_output, expected_output)
+            is_exact_match = json_equal(
+                actual_output,
+                expected_output,
+                case_sensitive=self.evaluator_config.case_sensitive,
+            )
 
         if self.evaluator_config.negated:
             is_exact_match = not is_exact_match
