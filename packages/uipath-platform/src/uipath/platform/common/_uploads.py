@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import anyio
+import httpx
 
 DEFAULT_CHUNK_SIZE = 64 * 1024
 
@@ -36,6 +37,18 @@ class AsyncFileChunks:
 
 def _file_size(path: Path) -> int:
     return path.stat().st_size
+
+
+def raise_for_blob_status(response: httpx.Response) -> None:
+    """Raise for a failed blob transfer without exposing its signed URL."""
+    if response.is_success:
+        return
+    url = response.request.url.copy_with(query=None)
+    raise httpx.HTTPStatusError(
+        f"Blob storage returned {response.status_code} for {url}",
+        request=response.request,
+        response=response,
+    )
 
 
 def file_upload_content(path: str | Path) -> tuple[dict[str, str], FileChunks]:

@@ -2848,3 +2848,60 @@ class TestBucketUploads:
             source_paths.append(inputs["source_path"])
         assert source_paths.count(f"<File at {source_file}>") == 2
         assert source_paths.count("<File at None>") == 2
+
+    @pytest.mark.parametrize("source", ["content", "file"])
+    @pytest.mark.parametrize("status_code", [403, 503])
+    async def test_upload_raises_when_the_blob_rejects_it(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        base_url: str,
+        org: str,
+        tenant: str,
+        tmp_path: Path,
+        source: str,
+        status_code: int,
+    ) -> None:
+        signed_url = "https://test-storage.com/test-file.bin?sv=2024&sig=SECRETSIG"
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets/UiPath.Server.Configuration.OData.GetByKey(identifier='bucket-key')",
+            json={
+                "value": [
+                    {"Id": 123, "Name": "test-bucket", "Identifier": "bucket-key"}
+                ]
+            },
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets(123)/UiPath.Server.Configuration.OData.GetWriteUri?path=test-file.bin&contentType=application/octet-stream",
+            json={
+                "Uri": signed_url,
+                "Headers": {"Keys": [], "Values": []},
+                "RequiresAuth": False,
+            },
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            url=signed_url,
+            method="PUT",
+            status_code=status_code,
+            is_reusable=True,
+        )
+        arguments: dict[str, Any] = {"content": b"draft"}
+        if source == "file":
+            source_file = tmp_path / "test-file.bin"
+            source_file.write_bytes(b"draft")
+            arguments = {"source_path": str(source_file)}
+
+        with pytest.raises(httpx.HTTPStatusError) as sync_raised:
+            service.upload(
+                key="bucket-key", blob_file_path="test-file.bin", **arguments
+            )
+        with pytest.raises(httpx.HTTPStatusError) as async_raised:
+            await service.upload_async(
+                key="bucket-key", blob_file_path="test-file.bin", **arguments
+            )
+
+        for raised in (sync_raised, async_raised):
+            assert str(status_code) in str(raised.value)
+            assert "SECRETSIG" not in str(raised.value)

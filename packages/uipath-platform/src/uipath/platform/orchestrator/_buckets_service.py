@@ -20,7 +20,11 @@ from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
 from ..common._trace_inputs import redact_upload_inputs
-from ..common._uploads import async_file_upload_content, file_upload_content
+from ..common._uploads import (
+    async_file_upload_content,
+    file_upload_content,
+    raise_for_blob_status,
+)
 from ..common.paging import PagedResult
 from ..common.validation import validate_pagination_params
 from ..errors import EnrichedException
@@ -670,7 +674,9 @@ class BucketsService(FolderContext, BaseService):
             if result["RequiresAuth"]:
                 self.request("PUT", write_uri, headers=headers, content=content)
             else:
-                self.custom_client.put(write_uri, headers=headers, content=content)
+                raise_for_blob_status(
+                    self.custom_client.put(write_uri, headers=headers, content=content)
+                )
 
         if source_path is not None:
             content_length_headers, body = file_upload_content(source_path)
@@ -678,7 +684,11 @@ class BucketsService(FolderContext, BaseService):
             if result["RequiresAuth"]:
                 self.request("PUT", write_uri, headers=upload_headers, content=body)
             else:
-                self.custom_client.put(write_uri, headers=upload_headers, content=body)
+                raise_for_blob_status(
+                    self.custom_client.put(
+                        write_uri, headers=upload_headers, content=body
+                    )
+                )
 
     @resource_override(resource_type="bucket")
     @traced(
@@ -766,8 +776,10 @@ class BucketsService(FolderContext, BaseService):
                     "PUT", write_uri, headers=headers, content=content
                 )
             else:
-                await self.custom_client_async.put(
-                    write_uri, headers=headers, content=content
+                raise_for_blob_status(
+                    await self.custom_client_async.put(
+                        write_uri, headers=headers, content=content
+                    )
                 )
 
         if source_path is not None:
@@ -778,8 +790,10 @@ class BucketsService(FolderContext, BaseService):
                     "PUT", write_uri, headers=upload_headers, content=body
                 )
             else:
-                await self.custom_client_async.put(
-                    write_uri, headers=upload_headers, content=body
+                raise_for_blob_status(
+                    await self.custom_client_async.put(
+                        write_uri, headers=upload_headers, content=body
+                    )
                 )
 
     @resource_override(resource_type="bucket")

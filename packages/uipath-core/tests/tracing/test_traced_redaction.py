@@ -1,5 +1,6 @@
 """Regression tests for trace input redaction and non-recording spans."""
 
+import json
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -110,3 +111,44 @@ def test_non_recording_span_skips_input_and_output_serialization() -> None:
         input_processor=lambda inputs: {"item": str(inputs["item"])},
     )
     set_span_output_attributes(span, result=value, output_processor=None)
+
+
+def test_input_processor_receives_original_bytes_inside_pydantic_model(
+    span_capture: Any,
+) -> None:
+    from pydantic import BaseModel
+
+    class Document(BaseModel):
+        name: str
+        content: bytes
+
+    payload = bytes(range(256)) * 4096
+    document = Document(name="case.pdf", content=payload)
+    received: dict[str, Any] = {}
+
+    def redact(inputs: dict[str, Any]) -> dict[str, Any]:
+        received["content"] = inputs["document"]["content"]
+        return {
+            "document": {
+                "name": inputs["document"]["name"],
+                "content": "<Redacted Binary Content>",
+            }
+        }
+
+    @traced(input_processor=redact)
+    def upload(document: Document) -> None:
+        return None
+
+    upload(document)
+
+    spans = span_capture.get_spans()
+    assert len(spans) == 1
+    assert received["content"] is payload
+    raw_input = spans[0].attributes["input.value"]
+    assert json.loads(raw_input) == {
+        "document": {
+            "name": "case.pdf",
+            "content": "<Redacted Binary Content>",
+        }
+    }
+    assert len(raw_input) < 1024

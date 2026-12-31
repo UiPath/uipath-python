@@ -99,6 +99,12 @@ def _normalize_inputs_for_processor(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_normalize_inputs_for_processor(item) for item in value]
+    if hasattr(value, "model_dump") and not isinstance(value, type):
+        return _normalize_inputs_for_processor(
+            value.model_dump(exclude_none=True, mode="python")
+        )
+    if hasattr(value, "dict") and not isinstance(value, type):
+        return _normalize_inputs_for_processor(value.dict())
     return _normalize_inputs_for_processor(serialize_defaults(value))
 
 
