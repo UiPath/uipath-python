@@ -3,7 +3,11 @@ from typing import Any
 import pytest
 
 from uipath_evals.evaluators.types import EvaluatorType
-from uipath_evals.evaluators.values import is_empty_value, to_json_value
+from uipath_evals.evaluators.values import (
+    boolean_to_text,
+    is_empty_value,
+    to_json_value,
+)
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", {}, {"a": " "}, []])
@@ -23,3 +27,8 @@ def test_a_value_becomes_json() -> None:
         "nan": None,
         "type": "uipath-contains",
     }
+
+
+def test_a_boolean_is_written_as_in_json() -> None:
+    assert boolean_to_text(True) == "true"
+    assert boolean_to_text(1) == 1

@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -21,7 +22,10 @@ RETRIEVER = {"openinference.span.kind": "RETRIEVER", "input.value": "INV-42"}
 
 
 async def score(
-    kind: int, *spans: dict[str, Any], lines: bool = False
+    kind: int,
+    *spans: dict[str, Any],
+    lines: bool = False,
+    claims: Sequence[dict[str, str]] = (),
 ) -> tuple[EvaluationResult, bool]:
     """The result, and whether the judge was asked."""
     evaluator: Any = EvaluatorFactory.create_evaluator(
@@ -39,7 +43,7 @@ async def score(
         }
     )
     evaluator.llm = AsyncMock()
-    judge = AsyncMock(return_value=[90] if kind == 8 else [])
+    judge = AsyncMock(return_value=[90] if kind == 8 else list(claims))
     name = "_evaluate_context_grounding" if kind == 8 else "_extract_claims"
     object.__setattr__(evaluator, name, judge)
     result = await evaluator.validate_and_evaluate_criteria(
@@ -89,9 +93,11 @@ async def test_search_without_stored_documents_is_an_error(
 async def test_nothing_to_read_still_scores_zero(
     kind: int, spans: list[dict[str, Any]]
 ) -> None:
-    result, judged = await score(kind, *spans)
+    claim = {"text": "The total is 120 USD.", "original_sentence": "1"}
+    result, judged = await score(kind, *spans, claims=[claim])
     assert not isinstance(result, ErrorEvaluationResult)
-    assert result.score == 0 and not judged
+    # Faithfulness asks for the claims first, an answer without any scores 100.
+    assert result.score == 0 and judged == (kind == 9)
 
 
 @pytest.mark.parametrize("kind", [8, 9])

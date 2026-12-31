@@ -8,10 +8,10 @@ from pydantic import BaseModel, Field
 from uipath_evals.scoring.number_text import (
     is_number,
     text_to_number,
-    with_plain_numbers,
 )
 from uipath_evals.scoring.output_path import resolve_output_path
 
+from .._helpers.helpers import boolean_to_text
 from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import WorkloadExecution
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
@@ -25,9 +25,6 @@ from .base_evaluator import (
     BaseEvaluator,
     BaseEvaluatorConfig,
     BaseEvaluatorJustification,
-)
-from .line_by_line_utils import (
-    split_into_lines,
 )
 
 if TYPE_CHECKING:
@@ -110,6 +107,11 @@ C = TypeVar("C", bound=OutputEvaluatorConfig[Any])
 J = TypeVar("J", bound=Union[str, BaseEvaluatorJustification])
 
 
+def _line_to_number(line: Any) -> Any:
+    """Return the number that a line writes, and null as it is."""
+    return None if line is None else text_to_number(line)
+
+
 # NOTE: This evaluator is only used in coded evaluators
 class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
     """Abstract base class for all output evaluators.
@@ -150,7 +152,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                     k: resolve_output_path(workload_execution.workload_output, k)
                     for k in key
                 }
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
                     title="One or more target output keys not found in actual output",
@@ -165,7 +167,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         elif key != "*":
             try:
                 result = resolve_output_path(workload_execution.workload_output, key)
-            except (KeyError, IndexError, TypeError) as e:
+            except (KeyError, IndexError, TypeError, ValueError) as e:
                 raise UiPathEvaluationError(
                     code="TARGET_OUTPUT_KEY_NOT_FOUND",
                     title="Target output key not found in actual output",
@@ -213,7 +215,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             )
         try:
             return {k: resolve_output_path(expected_output, k) for k in keys}
-        except (KeyError, IndexError, TypeError) as e:
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
                 title="One or more target output keys not found in expected output",
@@ -235,7 +237,7 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
                 ) from e
         try:
             return resolve_output_path(expected_output, key)
-        except (KeyError, IndexError, TypeError) as e:
+        except (KeyError, IndexError, TypeError, ValueError) as e:
             raise UiPathEvaluationError(
                 code="TARGET_OUTPUT_KEY_NOT_FOUND",
                 title="Target output key not found in expected output",
@@ -309,7 +311,11 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         Returns:
             NumericEvaluationResult with aggregated score
         """
-        from .line_by_line_utils import build_line_by_line_result, evaluate_lines
+        from .line_by_line_utils import (
+            build_line_by_line_result,
+            evaluate_lines,
+            split_outputs,
+        )
 
         key_str = (
             self.evaluator_config.target_output_key
@@ -320,29 +326,36 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         actual_output = self._get_actual_output(workload_execution)
         expected_output = self._get_expected_output(evaluation_criteria)
 
-        # An object or a list is split as text, so its numbers need one form.
-        if not isinstance(actual_output, str) and not isinstance(expected_output, str):
-            actual_output = with_plain_numbers(actual_output)
-            expected_output = with_plain_numbers(expected_output)
-
-        actual_lines: list[Any] = split_into_lines(
-            actual_output, self.evaluator_config.line_delimiter, key_str
-        )
-        expected_lines: list[Any] = split_into_lines(
-            expected_output, self.evaluator_config.line_delimiter, key_str
+        actual_lines, expected_lines = split_outputs(
+            boolean_to_text(actual_output),
+            boolean_to_text(expected_output),
+            self.evaluator_config.line_delimiter,
         )
 
         # As text, 10 and 10.0 are different lines, so a number is compared as one.
         if is_number(actual_output) or is_number(expected_output):
-            actual_lines = [text_to_number(line) for line in actual_lines]
-            expected_lines = [text_to_number(line) for line in expected_lines]
+            actual_lines = [_line_to_number(line) for line in actual_lines]
+            expected_lines = [_line_to_number(line) for line in expected_lines]
 
         original_agent_output = workload_execution.workload_output
+
+        line_evaluator = self
+        line_key = key_str
+        if "." in key_str or "[" in key_str:
+            # A line has no "a.b" path to follow, so it is read from one plain key.
+            line_key = "line"
+            line_evaluator = self.model_copy(
+                update={
+                    "evaluator_config": self.evaluator_config.model_copy(
+                        update={"target_output_key": line_key}
+                    )
+                }
+            )
 
         def create_line_criteria(expected_line: Any) -> Any:
             from .line_by_line_utils import wrap_line_in_structure
 
-            line_expected_output = wrap_line_in_structure(expected_line, key_str)
+            line_expected_output = wrap_line_in_structure(expected_line, line_key)
             line_criteria_dict = evaluation_criteria.model_dump()
             if "expected_output" in line_criteria_dict:
                 line_criteria_dict["expected_output"] = line_expected_output
@@ -351,9 +364,9 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         line_details, line_results = await evaluate_lines(
             actual_lines=actual_lines,
             expected_lines=expected_lines,
-            target_output_key=key_str,
+            target_output_key=line_key,
             workload_execution=workload_execution,
-            evaluate_fn=self.evaluate,
+            evaluate_fn=line_evaluator.evaluate,
             create_line_criteria_fn=create_line_criteria,
         )
 

@@ -9,7 +9,8 @@ from typing import Any
 from ..renamed_keyword import with_new_keyword
 from ..results import ErrorEvaluationResult, EvaluationResult
 
-logger = logging.getLogger(__name__)
+# The name from before the move: applications set levels and filters on it.
+logger = logging.getLogger("uipath.eval._helpers.helpers")
 
 
 def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:

@@ -1,7 +1,5 @@
 """Exact match evaluator for binary pass/fail evaluation of workload outputs."""
 
-from uipath_evals.scoring.output_path import resolve_output_path
-
 from uipath.eval.models import BooleanEvaluationResult, EvaluationResult
 
 from ..models.models import WorkloadExecution
@@ -51,25 +49,9 @@ class LegacyExactMatchEvaluator(
 
         if self.target_output_key and self.target_output_key != "*":
             if isinstance(actual_output, dict) and isinstance(expected_output, dict):
-                actual_resolved = True
-                expected_resolved = True
-
-                try:
-                    actual_output = resolve_output_path(
-                        actual_output, self.target_output_key
-                    )
-                except (KeyError, IndexError, TypeError):
-                    actual_resolved = False
-
-                try:
-                    expected_output = resolve_output_path(
-                        expected_output, self.target_output_key
-                    )
-                except (KeyError, IndexError, TypeError):
-                    expected_resolved = False
-
-                if not actual_resolved or not expected_resolved:
-                    actual_output = expected_output = {}
+                actual_output, expected_output = self._resolve_target_outputs(
+                    actual_output, expected_output
+                )
 
         return BooleanEvaluationResult(
             score=self._canonical_json(actual_output)

@@ -1,5 +1,6 @@
 """Kept so the old import path works; the code is in uipath-evals."""
 
+from uipath_evals.errors import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from uipath_evals.evaluators.base import (
     BaseEvaluator,
     C,
@@ -12,6 +13,8 @@ from uipath_evals.evaluators.models import (
     BaseEvaluatorJustification,
     T,
 )
+from uipath_evals.execution import WorkloadExecution
+from uipath_evals.results import EvaluationResult, EvaluationResultDto
 
 __all__ = [
     "BaseEvaluationCriteria",
@@ -19,7 +22,12 @@ __all__ = [
     "BaseEvaluatorConfig",
     "BaseEvaluatorJustification",
     "C",
+    "EvaluationResult",
+    "EvaluationResultDto",
     "GenericBaseEvaluator",
     "J",
     "T",
+    "UiPathEvaluationError",
+    "UiPathEvaluationErrorCategory",
+    "WorkloadExecution",
 ]

@@ -43,3 +43,8 @@ def to_json_value(value: Any) -> JsonValue:
     return cast(
         JsonValue, json.loads(to_json(value, fallback=str, inf_nan_mode="null"))
     )
+
+
+def boolean_to_text(value: Any) -> Any:
+    """Write a boolean as JSON does. In Python, str(True) is "True"."""
+    return json.dumps(value) if isinstance(value, bool) else value

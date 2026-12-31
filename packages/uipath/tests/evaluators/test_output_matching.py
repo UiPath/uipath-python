@@ -1,7 +1,9 @@
 """How the output evaluators match numbers and repeated tool calls."""
 
 import uuid
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -10,9 +12,16 @@ from uipath.eval._helpers.evaluators_helpers import (
     tool_calls_args_score,
     tool_calls_output_score,
 )
+from uipath.eval.evaluators.binary_classification_evaluator import (
+    BinaryClassificationEvaluator,
+)
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
 from uipath.eval.evaluators.json_similarity_evaluator import JsonSimilarityEvaluator
+from uipath.eval.evaluators.llm_judge_output_evaluator import (
+    LLMJudgeOutputEvaluator,
+    LLMJudgeStrictJSONSimilarityOutputEvaluator,
+)
 from uipath.eval.evaluators.multiclass_classification_evaluator import (
     MulticlassClassificationEvaluator,
 )
@@ -72,6 +81,160 @@ async def test_exact_match(output: Any, expected: Any, score: float) -> None:
     assert await _score(ExactMatchEvaluator, output, criteria) == score
 
 
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize(
+    ("output", "expected", "ignoring_case", "with_case"),
+    [
+        (True, True, 1.0, 1.0),
+        (True, "true", 1.0, 1.0),
+        ("true", True, 1.0, 1.0),
+        (False, "false", 1.0, 1.0),
+        (True, "True", 1.0, 0.0),
+        (True, "false", 0.0, 0.0),
+        (True, "1", 0.0, 0.0),
+    ],
+)
+async def test_exact_match_reads_a_boolean_as_its_json_text(
+    line_by_line: bool,
+    output: Any,
+    expected: Any,
+    ignoring_case: float,
+    with_case: float,
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    config: dict[str, Any] = {"lineByLineEvaluator": line_by_line}
+    for case_sensitive, score in ((False, ignoring_case), (True, with_case)):
+        config["caseSensitive"] = case_sensitive
+        assert await _score(ExactMatchEvaluator, output, criteria, **config) == score
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize("key", ["a", "a.b"])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        ("", "", 1.0),
+        ("\n \n", "", 1.0),
+        ("a", "", 0.0),
+        ("", "a", 0.0),
+        ("a\n\nb", "a\n\nb", 1.0),
+    ],
+)
+async def test_line_by_line_matches_an_empty_output_that_is_expected(
+    evaluator: Any, key: str, output: str, expected: str, score: float
+) -> None:
+    def at_key(text: str) -> Any:
+        return text if key == "a" else {"b": text}
+
+    criteria = {"expectedOutput": {"a": at_key(expected)}}
+    config = {"targetOutputKey": key, "lineByLineEvaluator": True}
+    assert await _score(evaluator, at_key(output), criteria, **config) == score
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize("key", ["a", "a.b"])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (None, "None", 0.0),
+        ("None", None, 0.0),
+        (None, None, 1.0),
+        (None, "", 0.0),
+        (None, 0, 0.0),
+        (0, None, 0.0),
+        ({"p": 1, "q": 2}, {"q": 2, "p": 1}, 1.0),
+        ({"p": 1, "q": 2}, {"q": 2.0, "p": 1}, 1.0),
+        ([{"p": {"x": 1, "y": 2}, "q": 3}], [{"q": 3, "p": {"y": 2, "x": 1}}], 1.0),
+    ],
+)
+async def test_null_and_key_order_score_the_same_line_by_line(
+    evaluator: Any,
+    line_by_line: bool,
+    key: str,
+    output: Any,
+    expected: Any,
+    score: float,
+) -> None:
+    def at_key(value: Any) -> Any:
+        return value if key == "a" else {"b": value}
+
+    criteria = {"expectedOutput": {"a": at_key(expected)}}
+    config = {"targetOutputKey": key, "lineByLineEvaluator": line_by_line}
+    assert await _score(evaluator, at_key(output), criteria, **config) == score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        ({"p": 1, "q": 2}, {"p": 1, "q": 3}, 0.0),
+        ([1, 2], [2, 1], 0.0),
+        # The output key "a" is read once, not again inside the object.
+        ({"a": 1, "z": 2}, {"a": 1, "z": 3}, 0.0),
+        # Case is ignored, so it must not decide the order of the keys.
+        ({"B": 1, "a": 2}, {"b": 1, "a": 2}, 1.0),
+    ],
+)
+async def test_exact_match_line_by_line_compares_objects(
+    output: Any, expected: Any, score: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    config = {"lineByLineEvaluator": True}
+    assert await _score(ExactMatchEvaluator, output, criteria, **config) == score
+
+
+@pytest.mark.parametrize("line_by_line", [False, True])
+async def test_contains_finds_no_text_in_a_null_output(line_by_line: bool) -> None:
+    criteria = {"searchText": "None"}
+    config = {"lineByLineEvaluator": line_by_line}
+    assert await _score(ContainsEvaluator, None, criteria, **config) == 0.0
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        ("a\r\nb\r\nc", "a\nb\nc", 1.0),
+        ("a\nb\nc", "a\r\nb\r\nc", 1.0),
+        ("a\r\nb\r\nc", "a\r\nb\r\nc", 1.0),
+        ("a\r\nx", "a\nb", 0.5),
+    ],
+)
+async def test_line_by_line_reads_windows_line_endings(
+    evaluator: Any, output: str, expected: str, score: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    assert await _score(evaluator, output, criteria, lineByLineEvaluator=True) == score
+
+
+async def test_line_by_line_negated_fails_an_empty_output_that_is_expected() -> None:
+    criteria = {"expectedOutput": {"a": ""}}
+    config = {"lineByLineEvaluator": True, "negated": True}
+    assert await _score(ExactMatchEvaluator, "", criteria, **config) == 0.0
+    assert await _score(ExactMatchEvaluator, "x", criteria, **config) == 1.0
+
+
+@pytest.mark.parametrize("key", ["a", "*", ["a"]])
+@pytest.mark.parametrize(
+    ("output", "expected", "ignoring_case", "with_case"),
+    [
+        ({"city": "Paris"}, {"city": "paris"}, 1.0, 0.0),
+        (["Paris", {"b": "X"}], ["PARIS", {"b": "x"}], 1.0, 0.0),
+        ({"city": "Paris"}, {"city": "Paris"}, 1.0, 1.0),
+        ({"city": "Paris"}, {"city": "Rome"}, 0.0, 0.0),
+        ({"City": "Paris"}, {"city": "Paris"}, 0.0, 0.0),
+    ],
+)
+async def test_exact_match_reads_the_case_setting_inside_objects_and_lists(
+    key: Any, output: Any, expected: Any, ignoring_case: float, with_case: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    config: dict[str, Any] = {"targetOutputKey": key}
+    for case_sensitive, score in ((False, ignoring_case), (True, with_case)):
+        config["caseSensitive"] = case_sensitive
+        assert await _score(ExactMatchEvaluator, output, criteria, **config) == score
+
+
 @pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
 @pytest.mark.parametrize(
     ("output", "expected", "score"),
@@ -96,11 +259,107 @@ async def test_line_by_line_compares_a_number_by_value(
 
 
 @pytest.mark.parametrize(
+    ("evaluator", "criteria", "score"),
+    [
+        (ExactMatchEvaluator, {"expectedOutput": {"a": "x\nz"}}, 0.5),
+        (JsonSimilarityEvaluator, {"expectedOutput": {"a": "x\nz"}}, 0.5),
+        (ContainsEvaluator, {"searchText": "x"}, 0.5),
+    ],
+)
+@pytest.mark.parametrize(
+    ("key", "wrap"),
+    [
+        ("a", lambda value: value),
+        ("a.p", lambda value: {"p": value}),
+        ("a[1].p", lambda value: [{"p": "other"}, {"p": value}]),
+        ("a[0]", lambda value: [value]),
+    ],
+)
+async def test_line_by_line_reads_the_lines_at_any_key(
+    evaluator: Any, criteria: dict[str, Any], score: float, key: str, wrap: Any
+) -> None:
+    if "expectedOutput" in criteria:
+        criteria = {"expectedOutput": {"a": wrap(criteria["expectedOutput"]["a"])}}
+    config = {"targetOutputKey": key, "lineByLineEvaluator": True}
+    assert await _score(evaluator, wrap("x\ny"), criteria, **config) == score
+
+
+@pytest.mark.parametrize(
+    "judge", [LLMJudgeOutputEvaluator, LLMJudgeStrictJSONSimilarityOutputEvaluator]
+)
+@pytest.mark.parametrize(
+    ("key", "wrap"),
+    [
+        ("a.p", lambda value: {"p": value}),
+        ("a[1].p", lambda value: [{"p": "other"}, {"p": value}]),
+    ],
+)
+async def test_line_by_line_asks_the_judge_once_per_line(
+    judge: Any, key: str, wrap: Any
+) -> None:
+    replies = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        tool_calls=[
+                            SimpleNamespace(
+                                arguments={"score": score, "justification": "ok"}
+                            )
+                        ]
+                    )
+                )
+            ]
+        )
+        for score in (100, 50)
+    ]
+    service = AsyncMock(side_effect=replies)
+    evaluator = judge.model_validate(
+        {
+            "evaluatorConfig": {
+                "name": "test",
+                "targetOutputKey": key,
+                "lineByLineEvaluator": True,
+                "prompt": "{{ActualOutput}} vs {{ExpectedOutput}}",
+                "model": "some-model",
+            },
+            "id": str(uuid.uuid4()),
+            "llm_service": service,
+        }
+    )
+    execution = WorkloadExecution(
+        agent_input={}, workload_output={"a": wrap("x\ny")}, workload_trace=[]
+    )
+
+    result = await evaluator.validate_and_evaluate_criteria(
+        execution, {"expectedOutput": {"a": wrap("x\nz")}}
+    )
+
+    requests = [call.kwargs for call in service.await_args_list]
+    assert [request["messages"][-1]["content"] for request in requests] == [
+        "x vs x",
+        "y vs z",
+    ]
+    assert {request["model"] for request in requests} == {"some-model"}
+    assert result.score == 0.75
+
+
+async def test_line_by_line_splits_a_nested_object_with_a_line_key_as_text() -> None:
+    config = {"targetOutputKey": "a.p", "lineByLineEvaluator": True}
+    criteria = {"expectedOutput": {"a": {"p": {"line": "x", "n": 2}}}}
+    output = {"p": {"line": "x", "n": 1}}
+    assert await _score(ExactMatchEvaluator, output, criteria, **config) == 0.0
+
+
+@pytest.mark.parametrize(
     ("output", "text", "score"),
     [
         (12345678901234567890, "12345678901234567890", 1.0),
         (10, ".0", 0.0),
         (10.5, "10.5", 1.0),
+        (None, "None", 0.0),
+        (None, "on", 0.0),
+        ("None", "none", 1.0),
     ],
 )
 async def test_contains(output: Any, text: str, score: float) -> None:
@@ -155,6 +414,21 @@ async def test_classification_label_of_a_whole_number() -> None:
         execution, {"expectedClass": "1"}
     )
     assert result.score == 1.0
+
+
+@pytest.mark.parametrize(
+    ("evaluator", "config"),
+    [
+        (MulticlassClassificationEvaluator, {"classes": ["None", "Refund"]}),
+        (BinaryClassificationEvaluator, {"positiveClass": "None"}),
+    ],
+)
+async def test_null_is_not_the_class_none(
+    evaluator: Any, config: dict[str, Any]
+) -> None:
+    criteria = {"expectedClass": "None"}
+    assert await _score(evaluator, "none", criteria, **config) == 1.0
+    assert await _score(evaluator, None, criteria, **config) == 0.0
 
 
 def _outputs(*values: str) -> list[ToolOutput]:

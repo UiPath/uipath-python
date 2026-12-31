@@ -70,42 +70,5 @@
     ["a\n  \nb", "\n", ["a", "b"]],
     ["a|b", "|", ["a", "b"]],
     [{"text": "a\nb"}, "\n", "text", ["a", "b"]]
-  ],
-  "tool_count": [
-    [{"Search": 2}, {"Search": ["=", 2]}, false, 1.0],
-    [{"Search": 2}, {"Search": ["<", 2]}, false, 0.0],
-    [{"Search": 2, "Mail": 1}, {"Search": [">=", 1], "Mail": ["=", 2]}, false, 0.5],
-    [{"Search": 2, "Mail": 1}, {"Search": [">=", 1], "Mail": ["=", 2]}, true, 0.0],
-    [{"Web_Search": 1}, {"Web Search": ["=", 1]}, false, 1.0],
-    [{}, {}, false, 1.0],
-    [{"Search": 1}, {}, false, 0.0],
-    [{}, {"Search": ["=", 0]}, false, 1.0]
-  ],
-  "tool_order": [
-    [[["Search", null], ["Mail", null]], ["Search", "Mail"], false, 1.0],
-    [[["Mail", null], ["Search", null]], ["Search", "Mail"], false, 0.5],
-    [[["Mail", null], ["Search", null]], ["Search", "Mail"], true, 0.0],
-    [[["Search", "s1"]], ["s1"], false, 1.0],
-    [[["Search", "s1"]], ["Search"], false, 0.0],
-    [[["Search", "s1", true]], ["Search"], false, 1.0],
-    [[], [], false, 1.0],
-    [[], ["Search"], false, 0.0]
-  ],
-  "tool_args": [
-    [[["Search", null, {"q": "tea"}]], [["Search", null, {"q": "tea"}]], false, false, 1.0],
-    [[["Search", null, {"q": "tea", "n": 1}]], [["Search", null, {"q": "tea"}]], false, true, 1.0],
-    [[["Search", null, {"q": "tea", "n": 1}]], [["Search", null, {"q": "tea"}]], false, false, 0.0],
-    [[["Search", null, {"q": "tea"}]], [["Search", "s1", {"q": "tea"}]], false, false, 1.0],
-    [[["Search", "s2", {"q": "tea"}]], [["Search", "s1", {"q": "tea"}]], false, false, 0.0],
-    [[["Search", null, {"q": "tea"}]], [["Search", null, {"q": "tea"}], ["Mail", null, {}]], false, false, 0.5],
-    [[["Search", null, {"q": "tea"}]], [["Search", null, {"q": "tea"}], ["Mail", null, {}]], true, false, 0.0]
-  ],
-  "tool_output": [
-    [[["Search", null, "3"]], [["Search", null, "3"]], false, 1.0],
-    [[["Search", null, "3"]], [["Search", null, "3.0"]], false, 0.0],
-    [[["Search", null, "0"]], [["Search", null, ""]], false, 0.0],
-    [[["Search", null, "3"], ["Mail", null, "ok"]], [["Search", null, "3"], ["Mail", null, "no"]], false, 0.5],
-    [[["Search", null, "3"], ["Mail", null, "ok"]], [["Search", null, "3"], ["Mail", null, "no"]], true, 0.0],
-    [[["Search", null, "3"]], [["Search", "s1", "3"]], false, 1.0]
   ]
 }

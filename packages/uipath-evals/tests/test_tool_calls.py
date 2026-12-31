@@ -5,6 +5,7 @@ import pytest
 
 from uipath_evals.scoring.tool_match import (
     calls_match,
+    count_tool_calls_by_name,
     count_tool_calls_by_name_and_id,
     match_key,
     sanitize_tool_name,
@@ -64,6 +65,16 @@ def test_a_call_without_an_id_matches_by_cleaned_name() -> None:
 def test_keys_and_counts() -> None:
     calls = [Call("a"), Call("a"), Call("b", "b1")]
     assert count_tool_calls_by_name_and_id(calls) == {"a": 2, "b1": 1}
+    assert count_tool_calls_by_name(calls) == {"a": 2}
+    assert count_tool_calls_by_name([Call("b", "b1", id_or_name=True)]) == {"b": 1}
+
+
+def test_count_finds_another_spelling_only_among_names() -> None:
+    by_id = [Call("Search", "Get_Price")]
+    counts = count_tool_calls_by_name_and_id(by_id)
+    names = count_tool_calls_by_name(by_id)
+    expected = {"Get Price": ("=", 0)}
+    assert tool_calls_count_score(counts, expected, counts_by_name=names)[0] == 1.0
 
 
 @pytest.mark.parametrize(
@@ -93,6 +104,9 @@ def test_order(
         ({"a": 2}, {"a": (">=", 1), "b": ("=", 1)}, False, 0.5),
         ({"a": 2}, {"a": (">=", 1), "b": ("=", 1)}, True, 0.0),
         ({"Web_Search": 1}, {"Web Search": ("=", 1)}, True, 1.0),
+        ({"Web Search": 1}, {"Web_Search": ("=", 1)}, True, 1.0),
+        ({"Get Price": 1, "Get  Price": 2}, {"Get_Price": ("=", 3)}, True, 1.0),
+        ({"計算": 2}, {"検索": ("=", 0)}, True, 1.0),
     ],
 )
 def test_count(
@@ -112,6 +126,19 @@ def test_args() -> None:
     assert tool_calls_args_score(actual, expected)[0] == 0.5
     assert tool_calls_args_score(actual, expected, strict=True)[0] == 0.0
     assert tool_calls_args_score(actual, expected, subset=True)[0] == 1.0
+
+
+@pytest.mark.parametrize("subset", [True, False])
+@pytest.mark.parametrize(
+    "actual,expected,score",
+    [(True, 1, 0.0), ({"a": [False]}, {"a": [0]}, 0.0), (1, 1.0, 1.0)],
+)
+def test_args_tell_booleans_from_numbers(
+    actual: Any, expected: Any, subset: bool, score: float
+) -> None:
+    calls = [Call("a", args={"x": actual})]
+    criteria = [Expected("a", args={"x": expected})]
+    assert tool_calls_args_score(calls, criteria, subset=subset)[0] == score
 
 
 def test_output() -> None:

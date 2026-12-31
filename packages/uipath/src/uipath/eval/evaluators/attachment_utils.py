@@ -75,8 +75,9 @@ def download_attachment_as_string(attachment_id: str) -> str:
                 key=uuid.UUID(attachment_id), destination_path=temp_path
             )
 
-            # Read and return content as string
-            with open(temp_path, "r", encoding="utf-8") as f:
+            # Excel starts a "CSV UTF-8" file with a byte order mark, which is not
+            # part of the content. utf-8-sig drops it.
+            with open(temp_path, "r", encoding="utf-8-sig") as f:
                 return f.read()
         finally:
             # Clean up temporary file

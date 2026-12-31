@@ -5,6 +5,11 @@ import io
 import json
 from typing import Any
 
+# Python refuses cells over 131,072 characters, and extracted document text can be
+# longer. The limit belongs to the whole process, so it is only ever raised. A higher
+# value does not fit the C long of Windows.
+csv.field_size_limit(max(csv.field_size_limit(), 2**31 - 1))
+
 
 def extract_csv_content(output: Any) -> str:
     """Extract CSV content from various output formats.
@@ -61,10 +66,43 @@ def parse_target_columns(target_sub_output_key: str) -> list[str]:
     return columns
 
 
+def split_records(csv_content: str, delimiter: str) -> list[str]:
+    """Split CSV text into its records, header first. Blank ones are left out.
+
+    A delimiter inside a quoted cell does not end the record.
+
+    Args:
+        csv_content: The CSV content as string
+        delimiter: The text between two records
+
+    Returns:
+        List of records as they are written in the text
+
+    Raises:
+        ValueError: If a quoted cell is not closed or has text after its closing quote
+    """
+    pieces = csv_content.split(delimiter)
+    # The reader only counts the pieces of each record. It takes no line break outside
+    # quotes, and like a comma, a line break ends a cell.
+    lines = (piece.replace("\r", ",").replace("\n", ",") for piece in pieces)
+    reader = csv.reader(lines, strict=True)
+    records = []
+    start = 0
+    try:
+        for _ in reader:
+            records.append(delimiter.join(pieces[start : reader.line_num]))
+            start = reader.line_num
+    except csv.Error as e:
+        raise ValueError(f"Invalid CSV format: {e}") from e
+    return [record for record in records if record.strip()]
+
+
 def extract_single_record(
     csv_content: str, target_columns: list[str]
 ) -> dict[str, str]:
     """Extract values for target columns from the first data row of CSV.
+
+    Rows after the first one are not read, so an error in them does not matter.
 
     Args:
         csv_content: The CSV content as string
@@ -74,11 +112,12 @@ def extract_single_record(
         Dictionary mapping column names to values
 
     Raises:
-        ValueError: If CSV format is invalid, headers missing, or columns not found
+        ValueError: If CSV format is invalid, headers missing or duplicate, or a
+            target column or its cell not found
     """
     try:
         # Create CSV reader
-        reader = csv.DictReader(io.StringIO(csv_content))
+        reader = csv.DictReader(io.StringIO(csv_content), strict=True)
 
         # Get headers (field names)
         if reader.fieldnames is None:
@@ -88,6 +127,8 @@ def extract_single_record(
 
         # Create case-insensitive column mapping
         column_map = {h.lower(): h for h in headers}
+        if len(column_map) != len(headers):
+            raise ValueError("CSV must not contain duplicate headers")
 
         # Validate target columns exist (case-insensitive)
         missing_columns = []
@@ -107,10 +148,11 @@ def extract_single_record(
         # Extract target column values
         result = {}
         for col in target_columns:
-            actual_col_name = column_map[col.lower()]
-            value = row.get(actual_col_name, "")
+            value = row[column_map[col.lower()]]
+            if value is None:
+                raise ValueError(f"The data row has no cell for column: {col}")
             # Trim whitespace from values
-            result[col] = value.strip() if value else ""
+            result[col] = value.strip()
 
         return result
 

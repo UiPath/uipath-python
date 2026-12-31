@@ -2,7 +2,10 @@
 
 from ..execution import WorkloadExecution
 from ..results import EvaluationResult, NumericEvaluationResult
-from ..scoring.tool_match import count_tool_calls_by_name_and_id
+from ..scoring.tool_match import (
+    count_tool_calls_by_name,
+    count_tool_calls_by_name_and_id,
+)
 from ..scoring.tool_scores import tool_calls_count_score
 from ..tool_calls import extract_tool_calls
 from .base import BaseEvaluator
@@ -66,13 +69,14 @@ class ToolCallCountEvaluator(
         Returns:
             EvaluationResult: The score, from 0 to 1, with its justification
         """
-        tool_calls_count = count_tool_calls_by_name_and_id(
-            extract_tool_calls(workload_execution.workload_trace, include_args=False)
+        tool_calls = extract_tool_calls(
+            workload_execution.workload_trace, include_args=False
         )
         score, justification = tool_calls_count_score(
-            tool_calls_count,
+            count_tool_calls_by_name_and_id(tool_calls),
             evaluation_criteria.tool_calls_count,
             self.evaluator_config.strict,
+            counts_by_name=count_tool_calls_by_name(tool_calls),
         )
         validated_justification = self.validate_justification(justification)
         return NumericEvaluationResult(

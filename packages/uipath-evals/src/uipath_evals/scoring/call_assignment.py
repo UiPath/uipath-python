@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Sequence
 
+from .json_equal import json_equal
 from .tool_match import CallWithArgs, ExpectedCallWithArgs, calls_match
 
 
@@ -11,9 +12,9 @@ def arguments_match(
 ) -> bool:
     """Whether the call has the expected arguments, and no others unless subset."""
     if not subset:
-        return actual.args == expected.args
+        return json_equal(actual.args, expected.args)
     return all(
-        key in actual.args and actual.args[key] == value
+        key in actual.args and json_equal(actual.args[key], value)
         for key, value in expected.args.items()
     )
 

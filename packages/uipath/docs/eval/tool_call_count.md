@@ -99,8 +99,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="count-check-1",
-    config={
+    id="aabf20a1-ac99-491c-b5d9-0b226da86922",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": False
     }
@@ -161,8 +161,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="count-proportional",
-    config={
+    id="4025769d-0acf-40e6-a61e-d1a69899907a",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": False  # Proportional scoring
     }
@@ -223,8 +223,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="count-strict",
-    config={
+    id="bff173c0-afba-47f0-b3a4-1947d66a92b8",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": True  # All-or-nothing scoring
     }
@@ -285,8 +285,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="prevent-redundant",
-    config={
+    id="eeb0afe7-13d1-4123-9f35-55909180a704",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": False
     }
@@ -343,8 +343,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="loop-validation",
-    config={
+    id="b571d0a6-2179-499f-8698-38bfe9f475d6",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": False
     }
@@ -405,8 +405,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="retry-logic",
-    config={
+    id="d9b627f5-3cae-4959-8cf9-416496c1e72d",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": False
     }
@@ -461,8 +461,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ToolCallCountEvaluator(
-    id="minimum-calls",
-    config={
+    id="e501ef49-12f9-419a-ad09-ff71a6ae8ffb",
+    evaluatorConfig={
         "name": "ToolCallCountEvaluator",
         "strict": False
     }

@@ -1,11 +1,9 @@
 """Exact match evaluator for workload outputs."""
 
-from typing import Any
-
 from pydantic import Field, model_validator
 from uipath_evals.scoring.number_text import number_equals_text
 
-from .._helpers.helpers import to_json_value
+from .._helpers.helpers import boolean_to_text, json_equal, to_json_value
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -20,19 +18,6 @@ from .output_evaluator import (
     OutputEvaluator,
     OutputEvaluatorConfig,
 )
-
-
-def _json_equal(actual: Any, expected: Any) -> bool:
-    """Whether two JSON values are equal at every level. In Python, True == 1."""
-    if isinstance(actual, bool) or isinstance(expected, bool):
-        return actual is expected
-    if isinstance(actual, dict) and isinstance(expected, dict):
-        return actual.keys() == expected.keys() and all(
-            _json_equal(value, expected[key]) for key, value in actual.items()
-        )
-    if isinstance(actual, list) and isinstance(expected, list):
-        return len(actual) == len(expected) and all(map(_json_equal, actual, expected))
-    return actual == expected
 
 
 class ExactMatchEvaluatorConfig(OutputEvaluatorConfig[OutputEvaluationCriteria]):
@@ -155,8 +140,8 @@ class ExactMatchEvaluator(
             # As text, null would read "None" and match that word.
             is_exact_match = actual_output is expected_output
         elif isinstance(actual_output, str) or isinstance(expected_output, str):
-            actual_str = str(actual_output)
-            expected_str = str(expected_output)
+            actual_str = str(boolean_to_text(actual_output))
+            expected_str = str(boolean_to_text(expected_output))
             if not self.evaluator_config.case_sensitive:
                 actual_str = actual_str.lower()
                 expected_str = expected_str.lower()
@@ -166,7 +151,11 @@ class ExactMatchEvaluator(
                 or number_equals_text(expected_output, actual_output)
             )
         else:
-            is_exact_match = _json_equal(actual_output, expected_output)
+            is_exact_match = json_equal(
+                actual_output,
+                expected_output,
+                case_sensitive=self.evaluator_config.case_sensitive,
+            )
 
         if self.evaluator_config.negated:
             is_exact_match = not is_exact_match

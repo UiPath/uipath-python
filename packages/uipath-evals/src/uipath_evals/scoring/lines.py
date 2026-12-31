@@ -25,6 +25,10 @@ def split_into_lines(
     if not isinstance(text, str):
         text = str(text)
 
+    # A Windows line ending separates lines too. Its "\r" is not part of the line.
+    if delimiter == "\n":
+        text = text.replace("\r\n", "\n")
+
     # Split by delimiter and filter empty lines
     lines = text.split(delimiter)
     return [line for line in lines if line.strip()]
