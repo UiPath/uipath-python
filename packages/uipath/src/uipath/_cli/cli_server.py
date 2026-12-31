@@ -15,6 +15,7 @@ from ._server_contract import (
     PythonServerRunRequest,
     PythonServerStopJobRequest,
 )
+from ._server_memory import fix_mmap_threshold, freeze_startup_objects
 from ._utils._console import ConsoleLogger
 
 if TYPE_CHECKING:
@@ -206,6 +207,7 @@ def _preload_and_run(
     port: int | None,
     tcp: bool,
 ) -> None:
+    fix_mmap_threshold()
     preload_modules()
     _run_server(client_socket, server_socket, ipc_pipe, port, tcp)
 
@@ -222,6 +224,7 @@ async def _serve(
     from ._server_core import _state
 
     _state.init()
+    freeze_startup_objects()
 
     tasks: list[Any] = []
     if serve_http:
