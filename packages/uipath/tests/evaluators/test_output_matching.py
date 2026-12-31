@@ -12,6 +12,9 @@ from uipath.eval._helpers.evaluators_helpers import (
     tool_calls_args_score,
     tool_calls_output_score,
 )
+from uipath.eval.evaluators.binary_classification_evaluator import (
+    BinaryClassificationEvaluator,
+)
 from uipath.eval.evaluators.contains_evaluator import ContainsEvaluator
 from uipath.eval.evaluators.exact_match_evaluator import ExactMatchEvaluator
 from uipath.eval.evaluators.json_similarity_evaluator import JsonSimilarityEvaluator
@@ -76,6 +79,27 @@ async def _score(
 async def test_exact_match(output: Any, expected: Any, score: float) -> None:
     criteria = {"expectedOutput": {"a": expected}}
     assert await _score(ExactMatchEvaluator, output, criteria) == score
+
+
+@pytest.mark.parametrize("key", ["a", "*", ["a"]])
+@pytest.mark.parametrize(
+    ("output", "expected", "ignoring_case", "with_case"),
+    [
+        ({"city": "Paris"}, {"city": "paris"}, 1.0, 0.0),
+        (["Paris", {"b": "X"}], ["PARIS", {"b": "x"}], 1.0, 0.0),
+        ({"city": "Paris"}, {"city": "Paris"}, 1.0, 1.0),
+        ({"city": "Paris"}, {"city": "Rome"}, 0.0, 0.0),
+        ({"City": "Paris"}, {"city": "Paris"}, 0.0, 0.0),
+    ],
+)
+async def test_exact_match_reads_the_case_setting_inside_objects_and_lists(
+    key: Any, output: Any, expected: Any, ignoring_case: float, with_case: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    config: dict[str, Any] = {"targetOutputKey": key}
+    for case_sensitive, score in ((False, ignoring_case), (True, with_case)):
+        config["caseSensitive"] = case_sensitive
+        assert await _score(ExactMatchEvaluator, output, criteria, **config) == score
 
 
 @pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
@@ -200,6 +224,9 @@ async def test_line_by_line_splits_a_nested_object_with_a_line_key_as_text() -> 
         (12345678901234567890, "12345678901234567890", 1.0),
         (10, ".0", 0.0),
         (10.5, "10.5", 1.0),
+        (None, "None", 0.0),
+        (None, "on", 0.0),
+        ("None", "none", 1.0),
     ],
 )
 async def test_contains(output: Any, text: str, score: float) -> None:
@@ -254,6 +281,21 @@ async def test_classification_label_of_a_whole_number() -> None:
         execution, {"expectedClass": "1"}
     )
     assert result.score == 1.0
+
+
+@pytest.mark.parametrize(
+    ("evaluator", "config"),
+    [
+        (MulticlassClassificationEvaluator, {"classes": ["None", "Refund"]}),
+        (BinaryClassificationEvaluator, {"positiveClass": "None"}),
+    ],
+)
+async def test_null_is_not_the_class_none(
+    evaluator: Any, config: dict[str, Any]
+) -> None:
+    criteria = {"expectedClass": "None"}
+    assert await _score(evaluator, "none", criteria, **config) == 1.0
+    assert await _score(evaluator, None, criteria, **config) == 0.0
 
 
 def _outputs(*values: str) -> list[ToolOutput]:

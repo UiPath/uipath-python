@@ -25,7 +25,7 @@ The Exact Match Evaluator performs exact string matching between the agent's out
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `name` | `str` | `"ExactMatchEvaluator"` | The evaluator's name |
-| `case_sensitive` | `bool` | `False` | Whether comparison is case-sensitive |
+| `case_sensitive` | `bool` | `False` | Whether comparison is case-sensitive. Applies to every text in an object or a list. Keys always have to match exactly |
 | `negated` | `bool` | `False` | If True, passes when outputs do NOT match |
 | `target_output_key` | `str` | `"*"` | Specific key to extract from output (use "*" for entire output) |
 | `default_evaluation_criteria` | `OutputEvaluationCriteria or None` | `None` | Default criteria if not specified per test |

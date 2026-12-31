@@ -21,8 +21,10 @@ def _searchable_texts(output: Any) -> list[str]:
     """The texts that stand for an output: its Python and JSON forms, and each text in it.
 
     Both forms escape a line break, a backslash or a quote, so a text inside an
-    object or a list is also searched as it is.
+    object or a list is also searched as it is. A null output has no text.
     """
+    if output is None:
+        return []
     if isinstance(output, str):
         return [output]
     json_value = to_json_value(output)
