@@ -301,16 +301,32 @@ def _libc_that_cannot_load(events: list[Any]) -> Any:
     raise OSError("no libc")
 
 
-def test_server_sets_the_mmap_threshold_then_freezes_before_serving(monkeypatch):
+@pytest.mark.parametrize("tunables", ["", "glibc.malloc.mmap_max=0"])
+def test_server_sets_the_mmap_threshold_then_freezes_before_serving(
+    monkeypatch, tunables
+):
     monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+    monkeypatch.setenv("GLIBC_TUNABLES", tunables)
 
     events = _start_server(monkeypatch, _glibc)
 
     assert events == [("mallopt", -3, 262144), "preload", "collect", "freeze", "serve"]
 
 
-def test_server_keeps_the_operators_mmap_threshold(monkeypatch):
-    monkeypatch.setenv("MALLOC_MMAP_THRESHOLD_", "131072")
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MALLOC_MMAP_THRESHOLD_", "131072"),
+        (
+            "GLIBC_TUNABLES",
+            "glibc.malloc.mmap_max=9:glibc.malloc.mmap_threshold=131072",
+        ),
+    ],
+)
+def test_server_keeps_the_operators_mmap_threshold(monkeypatch, name, value):
+    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+    monkeypatch.delenv("GLIBC_TUNABLES", raising=False)
+    monkeypatch.setenv(name, value)
 
     events = _start_server(monkeypatch, _glibc)
 
@@ -320,6 +336,7 @@ def test_server_keeps_the_operators_mmap_threshold(monkeypatch):
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
 def test_server_leaves_the_mmap_threshold_alone_off_linux(monkeypatch, platform):
     monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+    monkeypatch.delenv("GLIBC_TUNABLES", raising=False)
 
     events = _start_server(monkeypatch, _glibc, platform)
 
@@ -329,6 +346,7 @@ def test_server_leaves_the_mmap_threshold_alone_off_linux(monkeypatch, platform)
 @pytest.mark.parametrize("libc", [_libc_without_mallopt, _libc_that_cannot_load])
 def test_server_starts_when_libc_has_no_mallopt(monkeypatch, libc):
     monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+    monkeypatch.delenv("GLIBC_TUNABLES", raising=False)
 
     events = _start_server(monkeypatch, libc)
 

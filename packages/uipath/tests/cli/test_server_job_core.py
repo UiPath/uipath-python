@@ -518,7 +518,7 @@ def _leave_cycle(left: "list[weakref.ref[_Cycle]]") -> None:
 
 
 @pytest.mark.parametrize("error", [None, ValueError("boom"), SystemExit(2)])
-async def test_a_jobs_reference_cycles_are_freed_before_its_result_returns(
+async def test_reference_cycles_left_by_a_job_are_freed_before_its_result_returns(
     restore_state: Any, no_automatic_gc: None, error: BaseException | None
 ) -> None:
     _init(restore_state)
