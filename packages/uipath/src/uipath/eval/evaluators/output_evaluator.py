@@ -12,6 +12,7 @@ from uipath_evals.scoring.number_text import (
 )
 from uipath_evals.scoring.output_path import resolve_output_path
 
+from .._helpers.helpers import boolean_to_text
 from .._helpers.renamed_keyword import accepts_old_keyword
 from ..models import WorkloadExecution
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
@@ -326,10 +327,14 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
             expected_output = with_plain_numbers(expected_output)
 
         actual_lines: list[Any] = split_into_lines(
-            actual_output, self.evaluator_config.line_delimiter, key_str
+            boolean_to_text(actual_output),
+            self.evaluator_config.line_delimiter,
+            key_str,
         )
         expected_lines: list[Any] = split_into_lines(
-            expected_output, self.evaluator_config.line_delimiter, key_str
+            boolean_to_text(expected_output),
+            self.evaluator_config.line_delimiter,
+            key_str,
         )
 
         # As text, 10 and 10.0 are different lines, so a number is compared as one.

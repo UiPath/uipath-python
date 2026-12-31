@@ -680,6 +680,9 @@ class TestComputeDatasetEvaluatorResults:
         (10, 20.0, ["10", "20"], [[0, 0], [1, 0]]),
         # Two texts are compared as texts, so this one is a miss.
         ("10", "10.0", ["10", "20"], [[0, 0], [0, 0]]),
+        # Null matches only null, so it is not the class "None" here.
+        ("None", None, ["None", "A"], [[0, 0], [0, 0]]),
+        (None, None, ["None", "A"], [[1, 0], [0, 0]]),
     ],
 )
 def test_number_labels_follow_the_exact_match_score(

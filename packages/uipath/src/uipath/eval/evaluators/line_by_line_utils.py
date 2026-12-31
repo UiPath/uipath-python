@@ -67,7 +67,8 @@ async def evaluate_lines(
 
     line_details = []
     line_results: list[tuple[int, Any]] = []
-    max_lines = max(len(actual_lines), len(expected_lines))
+    # Without a line on either side, the empty text is compared as one line.
+    max_lines = max(len(actual_lines), len(expected_lines), 1)
 
     for i in range(max_lines):
         actual_line = actual_lines[i] if i < len(actual_lines) else ""
