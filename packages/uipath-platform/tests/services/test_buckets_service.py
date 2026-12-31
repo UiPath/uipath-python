@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import traceback
 from pathlib import Path
@@ -2729,3 +2730,121 @@ class TestOpen:
         assert upload.headers["transfer-encoding"] == "chunked"  # no size to send
         assert self.CONTENT in upload.read()
         assert len(httpx_mock.get_requests(url=self.BLOB_URL)) == 2
+
+
+class TestBucketUploads:
+    @pytest.fixture
+    def upload_responses(
+        self,
+        httpx_mock: HTTPXMock,
+        base_url: str,
+        org: str,
+        tenant: str,
+    ) -> str:
+        upload_url = "https://test-storage.com/test-file.bin"
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets/UiPath.Server.Configuration.OData.GetByKey(identifier='bucket-key')",
+            json={
+                "value": [
+                    {"Id": 123, "Name": "test-bucket", "Identifier": "bucket-key"}
+                ]
+            },
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            url=f"{base_url}{org}{tenant}/orchestrator_/odata/Buckets(123)/UiPath.Server.Configuration.OData.GetWriteUri?path=test-file.bin&contentType=application/octet-stream",
+            json={
+                "Uri": upload_url,
+                "Headers": {"Keys": [], "Values": []},
+                "RequiresAuth": False,
+            },
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            url=upload_url,
+            method="PUT",
+            status_code=201,
+            is_reusable=True,
+        )
+        return upload_url
+
+    async def test_uploads_stream_source_files_with_content_length(
+        self,
+        httpx_mock: HTTPXMock,
+        service: BucketsService,
+        upload_responses: str,
+        tmp_path: Path,
+    ) -> None:
+        content = b"0123456789abcdef" * 9000
+        source_file = tmp_path / "test-file.bin"
+        source_file.write_bytes(content)
+
+        service.upload(
+            key="bucket-key",
+            blob_file_path="test-file.bin",
+            source_path=str(source_file),
+        )
+        await service.upload_async(
+            key="bucket-key",
+            blob_file_path="test-file.bin",
+            source_path=str(source_file),
+        )
+
+        puts = [
+            request
+            for request in httpx_mock.get_requests(url=upload_responses)
+            if request.method == "PUT"
+        ]
+        assert len(puts) == 2
+        for put in puts:
+            assert "transfer-encoding" not in put.headers
+            assert put.headers["content-length"] == str(len(content))
+            assert put.content == content
+
+    async def test_upload_spans_redact_content_and_source_path(
+        self,
+        httpx_mock: HTTPXMock,
+        recorded_spans: InMemorySpanExporter,
+        service: BucketsService,
+        upload_responses: str,
+        tmp_path: Path,
+    ) -> None:
+        content = b"\x00\xff" * 4096
+        source_file = tmp_path / "secret-draft.bin"
+        source_file.write_bytes(content)
+        source_file = source_file.rename(tmp_path / "test-file.bin")
+
+        service.upload(
+            key="bucket-key", blob_file_path="test-file.bin", content=content
+        )
+        await service.upload_async(
+            key="bucket-key", blob_file_path="test-file.bin", content=content
+        )
+        service.upload(
+            key="bucket-key",
+            blob_file_path="test-file.bin",
+            source_path=str(source_file),
+        )
+        await service.upload_async(
+            key="bucket-key",
+            blob_file_path="test-file.bin",
+            source_path=str(source_file),
+        )
+
+        spans = [
+            span
+            for span in recorded_spans.get_finished_spans()
+            if span.name == "buckets_upload"
+        ]
+        assert len(spans) == 4
+        source_paths = []
+        for span in spans:
+            assert span.attributes is not None
+            raw_input = str(span.attributes["input.value"])
+            assert len(raw_input) < 1024
+            assert "\\u0000" not in raw_input
+            inputs = json.loads(raw_input)
+            assert inputs["content"] == "<Redacted Binary Content>"
+            source_paths.append(inputs["source_path"])
+        assert source_paths.count(f"<File at {source_file}>") == 2
+        assert source_paths.count("<File at None>") == 2

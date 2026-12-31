@@ -2812,7 +2812,7 @@ dev = [
 
 [[package]]
 name = "uipath-core"
-version = "0.6.2"
+version = "0.6.3"
 source = { editable = "../uipath-core" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
@@ -2868,7 +2868,7 @@ wheels = [
 
 [[package]]
 name = "uipath-platform"
-version = "0.3.60"
+version = "0.3.61"
 source = { editable = "../uipath-platform" }
 dependencies = [
     { name = "anyio" },

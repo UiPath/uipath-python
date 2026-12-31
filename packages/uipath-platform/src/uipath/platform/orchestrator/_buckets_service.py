@@ -19,6 +19,8 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
+from ..common._trace_inputs import redact_upload_inputs
+from ..common._uploads import async_file_upload_content, file_upload_content
 from ..common.paging import PagedResult
 from ..common.validation import validate_pagination_params
 from ..errors import EnrichedException
@@ -587,7 +589,11 @@ class BucketsService(FolderContext, BaseService):
         return self._open_reader(bucket.id, blob_file_path, folder_key, folder_path)
 
     @resource_override(resource_type="bucket")
-    @traced(name="buckets_upload", run_type="uipath")
+    @traced(
+        name="buckets_upload",
+        run_type="uipath",
+        input_processor=redact_upload_inputs,
+    )
     def upload(
         self,
         *,
@@ -667,19 +673,19 @@ class BucketsService(FolderContext, BaseService):
                 self.custom_client.put(write_uri, headers=headers, content=content)
 
         if source_path is not None:
-            with open(source_path, "rb") as file:
-                file_content = file.read()
-                if result["RequiresAuth"]:
-                    self.request(
-                        "PUT", write_uri, headers=headers, content=file_content
-                    )
-                else:
-                    self.custom_client.put(
-                        write_uri, headers=headers, content=file_content
-                    )
+            content_length_headers, body = file_upload_content(source_path)
+            upload_headers = {**headers, **content_length_headers}
+            if result["RequiresAuth"]:
+                self.request("PUT", write_uri, headers=upload_headers, content=body)
+            else:
+                self.custom_client.put(write_uri, headers=upload_headers, content=body)
 
     @resource_override(resource_type="bucket")
-    @traced(name="buckets_upload", run_type="uipath")
+    @traced(
+        name="buckets_upload",
+        run_type="uipath",
+        input_processor=redact_upload_inputs,
+    )
     async def upload_async(
         self,
         *,
@@ -765,14 +771,15 @@ class BucketsService(FolderContext, BaseService):
                 )
 
         if source_path is not None:
-            file_content = await asyncio.to_thread(Path(source_path).read_bytes)
+            content_length_headers, body = await async_file_upload_content(source_path)
+            upload_headers = {**headers, **content_length_headers}
             if result["RequiresAuth"]:
                 await self.request_async(
-                    "PUT", write_uri, headers=headers, content=file_content
+                    "PUT", write_uri, headers=upload_headers, content=body
                 )
             else:
                 await self.custom_client_async.put(
-                    write_uri, headers=headers, content=file_content
+                    write_uri, headers=upload_headers, content=body
                 )
 
     @resource_override(resource_type="bucket")

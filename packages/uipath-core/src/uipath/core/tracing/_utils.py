@@ -7,7 +7,7 @@ from typing import Any, Mapping, Optional
 
 from opentelemetry.trace import Span
 
-from uipath.core.serialization import serialize_json
+from uipath.core.serialization import serialize_defaults, serialize_json
 
 
 def get_supported_params(
@@ -77,6 +77,31 @@ def format_args_for_trace(
         return {"args": args, "kwargs": kwargs}
 
 
+def _normalize_inputs_for_processor(value: Any) -> Any:
+    """Convert inputs to the JSON-like shape input processors receive.
+
+    Binary payloads stay as the original objects: converting them to ``str``
+    writes several times their size into memory before a processor can redact
+    them.
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _normalize_inputs_for_processor(item) for key, item in value.items()
+        }
+    if isinstance(value, tuple) and hasattr(value, "_asdict"):
+        return {
+            key: _normalize_inputs_for_processor(item)
+            for key, item in value._asdict().items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_normalize_inputs_for_processor(item) for item in value]
+    return _normalize_inputs_for_processor(serialize_defaults(value))
+
+
 def set_span_input_attributes(
     span: Span,
     trace_name: str,
@@ -102,6 +127,9 @@ def set_span_input_attributes(
         run_type: Optional run type categorization
         input_processor: Optional function to process inputs before recording
     """
+    if not span.is_recording():
+        return
+
     is_tool = span_type and span_type.upper() == "TOOL"
     if is_tool:
         span.set_attribute("openinference.span.kind", "TOOL")
@@ -113,12 +141,12 @@ def set_span_input_attributes(
     if run_type is not None:
         span.set_attribute("run_type", run_type)
 
-    inputs = format_args_for_trace_json(
-        inspect.signature(wrapped_func), *args, **kwargs
-    )
+    raw_inputs = format_args_for_trace(inspect.signature(wrapped_func), *args, **kwargs)
     if input_processor:
-        processed_inputs = input_processor(json.loads(inputs))
+        processed_inputs = input_processor(_normalize_inputs_for_processor(raw_inputs))
         inputs = json.dumps(processed_inputs, default=str)
+    else:
+        inputs = serialize_json(raw_inputs)
     span.set_attribute("input.mime_type", "application/json")
     span.set_attribute("input.value", inputs)
 
@@ -137,6 +165,9 @@ def set_span_output_attributes(
         result: The result from the function execution
         output_processor: Optional function to process outputs before recording
     """
+    if not span.is_recording():
+        return
+
     output = output_processor(result) if output_processor else result
     span.set_attribute("output.value", format_object_for_trace_json(output))
     span.set_attribute("output.mime_type", "application/json")
