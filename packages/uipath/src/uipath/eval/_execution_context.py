@@ -7,7 +7,8 @@ so it can be safely imported from anywhere without triggering circular imports.
 from collections import defaultdict
 from contextvars import ContextVar
 
-from opentelemetry.sdk.trace import ReadableSpan, Span
+from opentelemetry import context as context_api
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 
 class ExecutionSpanCollector:
@@ -42,3 +43,25 @@ execution_id_context: ContextVar[str | None] = ContextVar("execution_id", defaul
 eval_set_run_id_context: ContextVar[str | None] = ContextVar(
     "eval_set_run_id", default=None
 )
+
+
+class SpanCollectorProcessor(SpanProcessor):
+    """Adds each span started during a simulated run to a collector.
+
+    Unlike the eval runtime's processor it sets no span attribute, so the traces
+    of ``uipath run`` and ``uipath debug`` stay as they are.
+    """
+
+    def __init__(self, collector: ExecutionSpanCollector) -> None:
+        self._collector = collector
+
+    def on_start(
+        self, span: Span, parent_context: context_api.Context | None = None
+    ) -> None:
+        """Collect the span under the id the simulated tools look it up by."""
+        # The attribute is for spans started on a thread without the run's context.
+        execution_id = execution_id_context.get() or (span.attributes or {}).get(
+            "execution.id"
+        )
+        if isinstance(execution_id, str):
+            self._collector.add_span(span, execution_id)

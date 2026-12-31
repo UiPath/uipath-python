@@ -7,7 +7,7 @@ from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import ConsoleDebugBridge
 from uipath._cli._utils._common import read_resource_overwrites_from_file
 from uipath._cli._utils._debug import setup_debugging
-from uipath._cli._utils._tracing import create_trace_manager
+from uipath._cli._utils._tracing import collect_spans, create_trace_manager
 from uipath._utils._dispose import dispose_all
 from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
@@ -339,6 +339,7 @@ def run(  # NOSONAR: one parameter per click option
                                     runtime = UiPathMockRuntime(
                                         delegate=base_runtime,
                                         mocking_context=mocking_context,
+                                        span_collector=collect_spans(trace_manager),
                                         # The same after a resume, so a rule with
                                         # several answers continues in order.
                                         execution_id=ctx.job_id,
