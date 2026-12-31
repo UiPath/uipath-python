@@ -5,9 +5,11 @@ The commands below are shaped like run/debug/eval: a click command whose body en
 """
 
 import asyncio
+import gc
 import os
 import threading
 import time
+import weakref
 from typing import Any
 
 import click
@@ -182,6 +184,44 @@ async def test_stop_unwinds_a_running_execution_and_frees_the_lock(
     assert fresh_state.lock is not None
     assert not fresh_state.lock.locked()
     assert fresh_state.executions == []
+
+
+class _Cycle:
+    def __init__(self) -> None:
+        self.itself = self
+
+
+def _leave_cycle(left: "list[weakref.ref[_Cycle]]") -> None:
+    left.append(weakref.ref(_Cycle()))
+
+
+@pytest.mark.parametrize("cancel_the_task", [False, True])
+async def test_the_reference_cycles_of_an_interrupted_execution_are_freed(
+    cancel_the_task: bool,
+) -> None:
+    left: list[weakref.ref[_Cycle]] = []
+
+    @click.command()
+    def leaking_command() -> None:
+        _leave_cycle(left)
+        long_command.main([], standalone_mode=False)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        execution = start(leaking_command)
+        await wait_until(started)
+
+        if cancel_the_task:
+            execution.cancel()
+        else:
+            await stop_execution(JOB_KEY)
+        await asyncio.wait([execution])
+
+        assert [ref() for ref in left] == [None]
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 async def test_a_stop_before_the_execution_has_a_loop_is_applied_when_it_gets_one() -> (

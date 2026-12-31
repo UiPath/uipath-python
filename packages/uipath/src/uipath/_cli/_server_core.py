@@ -14,6 +14,7 @@ from typing import Any
 
 from . import _server_contract as _contract
 from ._execution_control import CURRENT_EXECUTION_CONTROL, ExecutionControl
+from ._server_memory import collect_job_garbage
 from .cli_debug import debug
 from .cli_eval import eval
 from .cli_run import run
@@ -455,3 +456,4 @@ async def _run_registered_execution(
             os.environ.update(_state.baseline_env)
     finally:
         _state.lock.release()
+        collect_job_garbage()

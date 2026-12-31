@@ -13,13 +13,16 @@ through.
 """
 
 import asyncio
+import ctypes
+import gc
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
 import uipath._cli._telemetry as _telemetry
-from uipath._cli import _server_core, cli_server
+from uipath._cli import _server_core, _server_memory, cli_server
 
 
 def _stub_channels(monkeypatch) -> dict[str, Any]:
@@ -42,6 +45,7 @@ def _stub_channels(monkeypatch) -> dict[str, Any]:
         calls["ipc"] = pipe_name
 
     monkeypatch.setattr(_server_core._state, "init", lambda: None)
+    monkeypatch.setattr(gc, "freeze", lambda: None)
     monkeypatch.setattr(cli_server, "start_unix_server", _rec_unix)
     monkeypatch.setattr(cli_server, "start_tcp_server", _rec_tcp)
     monkeypatch.setattr(cli_server, "start_ipc_server", _rec_ipc)
@@ -259,3 +263,72 @@ def test_cli_ipc_pipe_is_optional(monkeypatch):
     assert result.exit_code == 0, result.output
     assert seen["server_socket"] is None
     assert seen["ipc_pipe"] is None
+
+
+def _start_server(monkeypatch, libc: Any, platform: str = "linux") -> list[Any]:
+    """Run the command with a fake libc and record the startup steps in order."""
+    events: list[Any] = []
+
+    async def _serve_channel(*args):
+        events.append("serve")
+
+    _stub_channels(monkeypatch)
+    monkeypatch.setattr(cli_server, "start_unix_server", _serve_channel)
+    monkeypatch.setattr(cli_server, "start_tcp_server", _serve_channel)
+    monkeypatch.setattr(_telemetry, "is_telemetry_enabled", lambda: False)
+    monkeypatch.setattr(cli_server, "preload_modules", lambda: events.append("preload"))
+    monkeypatch.setattr(_server_memory, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: libc(events))
+    monkeypatch.setattr(gc, "collect", lambda: events.append("collect"))
+    monkeypatch.setattr(gc, "freeze", lambda: events.append("freeze"))
+
+    result = CliRunner().invoke(cli_server.server, [])
+
+    assert result.exit_code == 0, result.output
+    return events
+
+
+def _glibc(events: list[Any]) -> Any:
+    return SimpleNamespace(mallopt=lambda *args: events.append(("mallopt", *args)))
+
+
+def _libc_without_mallopt(events: list[Any]) -> Any:
+    return SimpleNamespace()
+
+
+def _libc_that_cannot_load(events: list[Any]) -> Any:
+    raise OSError("no libc")
+
+
+def test_server_sets_the_mmap_threshold_then_freezes_before_serving(monkeypatch):
+    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+
+    events = _start_server(monkeypatch, _glibc)
+
+    assert events == [("mallopt", -3, 262144), "preload", "collect", "freeze", "serve"]
+
+
+def test_server_keeps_the_operators_mmap_threshold(monkeypatch):
+    monkeypatch.setenv("MALLOC_MMAP_THRESHOLD_", "131072")
+
+    events = _start_server(monkeypatch, _glibc)
+
+    assert events == ["preload", "collect", "freeze", "serve"]
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_server_leaves_the_mmap_threshold_alone_off_linux(monkeypatch, platform):
+    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+
+    events = _start_server(monkeypatch, _glibc, platform)
+
+    assert events == ["preload", "collect", "freeze", "serve"]
+
+
+@pytest.mark.parametrize("libc", [_libc_without_mallopt, _libc_that_cannot_load])
+def test_server_starts_when_libc_has_no_mallopt(monkeypatch, libc):
+    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+
+    events = _start_server(monkeypatch, libc)
+
+    assert events == ["preload", "collect", "freeze", "serve"]
