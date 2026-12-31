@@ -95,6 +95,7 @@ from ._exporters import (
     ExecutionSpanExporter,
     ExecutionSpanProcessor,
 )
+from ._input_files import check_file_inputs
 from ._parallelization import execute_parallel
 from ._spans import (
     configure_eval_set_run_span,
@@ -715,6 +716,18 @@ class UiPathEvalRuntime:
                                     )
                                 }
                             )
+
+                    if not self.context.resume:
+                        entrypoint = self.context.entrypoint or ""
+                        check_file_inputs(
+                            apply_input_overrides(
+                                eval_item.inputs,
+                                self.context.input_overrides or {},
+                                eval_id=eval_item.id,
+                            ),
+                            (await self.get_schema()).input,
+                            low_code=entrypoint.endswith(".json"),
+                        )
 
                     agent_execution_output = await self.execute_runtime(
                         eval_item,
