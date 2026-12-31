@@ -169,6 +169,8 @@ async def test_null_and_key_order_score_the_same_line_by_line(
     [
         ({"p": 1, "q": 2}, {"p": 1, "q": 3}, 0.0),
         ([1, 2], [2, 1], 0.0),
+        # The output key "a" is read once, not again inside the object.
+        ({"a": 1, "z": 2}, {"a": 1, "z": 3}, 0.0),
         # Case is ignored, so it must not decide the order of the keys.
         ({"B": 1, "a": 2}, {"b": 1, "a": 2}, 1.0),
     ],

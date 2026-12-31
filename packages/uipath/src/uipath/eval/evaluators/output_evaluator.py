@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from uipath_evals.scoring.number_text import (
     is_number,
     text_to_number,
-    with_plain_numbers,
 )
 from uipath_evals.scoring.output_path import resolve_output_path
 
@@ -26,9 +25,6 @@ from .base_evaluator import (
     BaseEvaluator,
     BaseEvaluatorConfig,
     BaseEvaluatorJustification,
-)
-from .line_by_line_utils import (
-    split_into_lines,
 )
 
 if TYPE_CHECKING:
@@ -109,17 +105,6 @@ class OutputEvaluatorConfig(BaseEvaluatorConfig[T]):
 
 C = TypeVar("C", bound=OutputEvaluatorConfig[Any])
 J = TypeVar("J", bound=Union[str, BaseEvaluatorJustification])
-
-
-def _with_sorted_keys(value: Any) -> Any:
-    """Return the value with the keys of its objects in one order, at any depth."""
-    if isinstance(value, dict):
-        # Case only breaks ties, as Exact Match ignores it by default.
-        keys = sorted(value, key=lambda key: (str(key).lower(), str(key)))
-        return {key: _with_sorted_keys(value[key]) for key in keys}
-    if isinstance(value, list):
-        return [_with_sorted_keys(item) for item in value]
-    return value
 
 
 def _line_to_number(line: Any) -> Any:
@@ -312,18 +297,6 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         # Line-by-line evaluation
         return await self._evaluate_line_by_line(workload_execution, validated_criteria)
 
-    def _split_output(self, output: Any, key: str) -> list[Any]:
-        """Return the lines of an output.
-
-        Null is one line and stays null. As text it would read "None" and match
-        that word.
-        """
-        if output is None:
-            return [None]
-        return split_into_lines(
-            boolean_to_text(output), self.evaluator_config.line_delimiter, key
-        )
-
     async def _evaluate_line_by_line(
         self,
         workload_execution: "WorkloadExecution",
@@ -338,7 +311,11 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         Returns:
             NumericEvaluationResult with aggregated score
         """
-        from .line_by_line_utils import build_line_by_line_result, evaluate_lines
+        from .line_by_line_utils import (
+            build_line_by_line_result,
+            evaluate_lines,
+            split_outputs,
+        )
 
         key_str = (
             self.evaluator_config.target_output_key
@@ -349,13 +326,11 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         actual_output = self._get_actual_output(workload_execution)
         expected_output = self._get_expected_output(evaluation_criteria)
 
-        # An object or a list is split as text, so equal ones need one form.
-        if not isinstance(actual_output, str) and not isinstance(expected_output, str):
-            actual_output = _with_sorted_keys(with_plain_numbers(actual_output))
-            expected_output = _with_sorted_keys(with_plain_numbers(expected_output))
-
-        actual_lines = self._split_output(actual_output, key_str)
-        expected_lines = self._split_output(expected_output, key_str)
+        actual_lines, expected_lines = split_outputs(
+            boolean_to_text(actual_output),
+            boolean_to_text(expected_output),
+            self.evaluator_config.line_delimiter,
+        )
 
         # As text, 10 and 10.0 are different lines, so a number is compared as one.
         if is_number(actual_output) or is_number(expected_output):

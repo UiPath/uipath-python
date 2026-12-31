@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any, Callable
 
 from uipath_evals.scoring.lines import split_into_lines, wrap_line_in_structure
+from uipath_evals.scoring.number_text import with_plain_numbers
 
 if TYPE_CHECKING:
     from ..models import EvaluationResult, WorkloadExecution
@@ -12,8 +13,48 @@ __all__ = [
     "build_line_by_line_result",
     "evaluate_lines",
     "split_into_lines",
+    "split_outputs",
     "wrap_line_in_structure",
 ]
+
+
+def _with_sorted_keys(value: Any) -> Any:
+    """Return the value with the keys of its objects in one order, at any depth."""
+    if isinstance(value, dict):
+        # Case only breaks ties, as Exact Match ignores it by default.
+        keys = sorted(value, key=lambda key: (str(key).lower(), str(key)))
+        return {key: _with_sorted_keys(value[key]) for key in keys}
+    if isinstance(value, list):
+        return [_with_sorted_keys(item) for item in value]
+    return value
+
+
+def split_outputs(
+    actual: Any, expected: Any, delimiter: str
+) -> tuple[list[Any], list[Any]]:
+    """Return the lines of the actual and the expected output.
+
+    Null is one line and stays null. As text it would read "None" and match that
+    word. Two outputs that are no text get one form first, so equal ones have
+    equal lines.
+
+    Args:
+        actual: The actual output, already read at the target output key
+        expected: The expected output, already read at the target output key
+        delimiter: The delimiter to split on
+
+    Returns:
+        Tuple of (actual_lines, expected_lines)
+    """
+    if not isinstance(actual, str) and not isinstance(expected, str):
+        actual = _with_sorted_keys(with_plain_numbers(actual))
+        expected = _with_sorted_keys(with_plain_numbers(expected))
+
+    actual_lines, expected_lines = (
+        [None] if output is None else split_into_lines(output, delimiter)
+        for output in (actual, expected)
+    )
+    return actual_lines, expected_lines
 
 
 def aggregate_line_scores(line_results: list[tuple[int, Any]]) -> float:

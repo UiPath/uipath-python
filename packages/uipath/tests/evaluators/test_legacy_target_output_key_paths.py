@@ -166,6 +166,54 @@ class TestExactMatchWithNestedPaths:
         assert result.score is True
 
 
+class TestLineByLineWithoutText:
+    """Test that an output that is no text scores as it does without line by line."""
+
+    @pytest.mark.parametrize("line_by_line", [False, True])
+    @pytest.mark.parametrize("key", ["a", "a.b"])
+    @pytest.mark.parametrize(
+        ("output", "expected", "matches"),
+        [
+            (None, "None", False),
+            ("None", None, False),
+            (None, None, True),
+            (None, "", False),
+            ({"p": 1, "q": 2}, {"q": 2, "p": 1}, True),
+            ([{"p": {"x": 1, "y": 2}}], [{"p": {"y": 2.0, "x": 1}}], True),
+            ([1, 2], [2, 1], False),
+            (10, 10.0, True),
+            (10, 11, False),
+            (True, "true", False),
+            (True, True, True),
+            ({"a": 1, "z": 2}, {"a": 1, "z": 2}, True),
+            ({"a": 1, "z": 2}, {"a": 1, "z": 3}, False),
+        ],
+    )
+    async def test_same_score_as_without_line_by_line(
+        self, line_by_line: bool, key: str, output: Any, expected: Any, matches: bool
+    ) -> None:
+        def at_key(value: Any) -> dict[str, Any]:
+            return {"a": value if key == "a" else {"b": value}}
+
+        execution = WorkloadExecution(
+            agent_input={}, workload_trace=[], workload_output=at_key(output)
+        )
+        criteria = LegacyEvaluationCriteria(
+            expected_output=at_key(expected), expected_agent_behavior=""
+        )
+        exact = LegacyExactMatchEvaluator(
+            **_make_exact_match_params(key), lineByLineEvaluation=line_by_line
+        )
+        result = await exact.validate_and_evaluate_criteria(execution, criteria)
+        assert result.score == float(matches)
+
+        similar = LegacyJsonSimilarityEvaluator(
+            **_make_json_sim_params(key), lineByLineEvaluation=line_by_line
+        )
+        result = await similar.validate_and_evaluate_criteria(execution, criteria)
+        assert (result.score == 100.0) is matches
+
+
 class TestJsonSimilarityWithNestedPaths:
     """Test LegacyJsonSimilarityEvaluator with nested targetOutputKey paths."""
 
