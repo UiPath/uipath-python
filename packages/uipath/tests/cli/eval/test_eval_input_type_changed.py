@@ -59,6 +59,17 @@ def _check(value: Any, field: Any, low_code: bool = True) -> None:
         ({"item": "chair"}, FILE_FIELD, "a value of type object"),
         ("order.pdf", FILE_FIELD, "a value of type string"),
         (True, {"anyOf": [FILE_FIELD, {"type": "null"}]}, "a value of type boolean"),
+        ("order.pdf", {"allOf": [FILE_FIELD]}, "a value of type string"),
+        (
+            {"item": "chair"},
+            {"allOf": [FILE_FIELD, {"type": "object"}]},
+            "a value of type object",
+        ),
+        (
+            FILE,
+            {"allOf": [{"$ref": "#/definitions/Order"}], "description": "The order"},
+            "the agent now expects type object",
+        ),
     ],
 )
 def test_refuses_an_input_saved_for_the_other_type(value, field, expected):
@@ -90,6 +101,21 @@ def test_refuses_an_input_saved_for_the_other_type(value, field, expected):
         pytest.param(5, {"type": "string"}, id="other-mismatches-are-not-checked"),
         pytest.param(FILE, {}, id="accepts-anything"),
         pytest.param(FILE, {"$ref": "#/definitions/Missing"}, id="unknown-reference"),
+        pytest.param(FILE, {"allOf": [FILE_FIELD], "title": "Order"}, id="all-of-file"),
+        pytest.param(
+            FILE,
+            {
+                "type": "object",
+                "properties": {"ID": {"type": "string"}},
+                "allOf": [{"$ref": "#/definitions/Order"}],
+            },
+            id="all-of-with-an-id-in-one-branch",
+        ),
+        pytest.param(
+            FILE,
+            {"allOf": [{"type": "object"}, {"minProperties": 1}]},
+            id="all-of-that-can-not-be-read",
+        ),
         pytest.param([FILE], {"type": "array", "items": FILE_FIELD}, id="file-list"),
     ],
 )

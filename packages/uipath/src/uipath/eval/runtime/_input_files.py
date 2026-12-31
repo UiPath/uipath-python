@@ -94,6 +94,9 @@ def _options(field: Any, root: dict[str, Any], depth: int = 0) -> list[dict[str,
         for part in ref.removeprefix("#/").split("/"):
             target = target.get(part) if isinstance(target, dict) else None
         return _options(target, root, depth + 1)
+    if isinstance(field.get("allOf"), list):
+        rest = {key: value for key, value in field.items() if key != "allOf"}
+        return _all_of([*field["allOf"], rest], root, depth)
     for key in ("anyOf", "oneOf"):
         if isinstance(field.get(key), list):
             found = [
@@ -106,6 +109,40 @@ def _options(field: Any, root: dict[str, Any], depth: int = 0) -> list[dict[str,
     if isinstance(declared, list):
         return [{**field, "type": t} for t in declared if t != "null"]
     return [field] if isinstance(declared, str) else []
+
+
+def _all_of(
+    branches: list[Any], root: dict[str, Any], depth: int
+) -> list[dict[str, Any]]:
+    """The type that a value has when it follows every branch, or none when that isn't known."""
+    merged: dict[str, Any] = {}
+    unclear = False
+    for branch in branches:
+        options = _options(branch, root, depth + 1)
+        if options and all(is_file_schema(option) for option in options):
+            return options
+        if len(options) != 1:
+            # A branch with only a title or description says nothing about the type.
+            unclear |= bool(options) or not _is_annotation(branch)
+            continue
+        [option] = options
+        unclear |= merged.get("type", option["type"]) != option["type"]
+        merged["type"] = option["type"]
+        if isinstance(option.get("properties"), dict):
+            merged["properties"] = {
+                **merged.get("properties", {}),
+                **option["properties"],
+            }
+    return [merged] if "type" in merged and not unclear else []
+
+
+def _is_annotation(branch: Any) -> bool:
+    return isinstance(branch, dict) and branch.keys() <= {
+        "title",
+        "description",
+        "default",
+        "examples",
+    }
 
 
 def _accepts_file(option: dict[str, Any], low_code: bool) -> bool:
