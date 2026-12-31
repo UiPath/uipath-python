@@ -56,6 +56,15 @@ def test_records_need_closed_quotes(row: str) -> None:
         split_records(f"name\n{row}\nBob", "\n")
 
 
+def test_a_cell_can_be_longer_than_the_default_limit_of_python() -> None:
+    text = "x" * 140_000
+    row = f"Ada,{text}"
+    content = f"name,text\n{row}\n"
+    assert extract_single_record(content, ["name"]) == {"name": "Ada"}
+    assert extract_single_record(content, ["text"]) == {"text": text}
+    assert split_records(content, "\n") == ["name,text", row]
+
+
 def test_csv_content_of_each_output_shape() -> None:
     assert extract_csv_content({"content": "a\n1"}) == "a\n1"
     assert extract_csv_content({"a": 1}) == '{"a": 1}'

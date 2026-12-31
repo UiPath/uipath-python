@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "uipath-evals"
-version = "0.3.0"
+version = "0.4.0"
 description = "Evaluation of UiPath agents and workflows, without the SDK"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"

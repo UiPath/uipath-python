@@ -86,6 +86,14 @@ def test_numbers_written_as_text() -> None:
         (True, True, (1.0, 1.0)),
         (None, None, (1.0, 1.0)),
         ("abcd", "abcx", (0.75, 1.0)),
+        ([], [], (1.0, 1.0)),
+        ([], [0], (0.0, 1.0)),
+        ({}, {}, (1.0, 1.0)),
+        ({}, {"a": 1}, (0.0, 1.0)),
+        ([], {}, (0.0, 1.0)),
+        ({"a": "x", "b": []}, {"a": "x", "b": [0, 1, 2]}, (1.0, 2.0)),
+        ({"a": "x", "b": []}, {"a": "x"}, (1.0, 2.0)),
+        ([[], 1], [[], 1], (2.0, 2.0)),
     ],
 )
 def test_json_similarity(
@@ -94,9 +102,9 @@ def test_json_similarity(
     assert compare_tokens(expected, actual) == leaves
 
 
-def test_empty_strings_match_and_empty_containers_have_no_leaves() -> None:
+def test_empty_strings_match_and_an_empty_container_is_one_leaf() -> None:
     assert compare_strings("", "") == (1.0, 1.0)
-    assert count_leaves({"a": [], "b": 1}) == 1.0
+    assert count_leaves({"a": [], "b": 1, "c": {}}) == 3.0
 
 
 def test_output_path() -> None:
