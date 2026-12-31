@@ -81,6 +81,63 @@ async def test_exact_match(output: Any, expected: Any, score: float) -> None:
     assert await _score(ExactMatchEvaluator, output, criteria) == score
 
 
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize(
+    ("output", "expected", "ignoring_case", "with_case"),
+    [
+        (True, True, 1.0, 1.0),
+        (True, "true", 1.0, 1.0),
+        ("true", True, 1.0, 1.0),
+        (False, "false", 1.0, 1.0),
+        (True, "True", 1.0, 0.0),
+        (True, "false", 0.0, 0.0),
+        (True, "1", 0.0, 0.0),
+    ],
+)
+async def test_exact_match_reads_a_boolean_as_its_json_text(
+    line_by_line: bool,
+    output: Any,
+    expected: Any,
+    ignoring_case: float,
+    with_case: float,
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    config: dict[str, Any] = {"lineByLineEvaluator": line_by_line}
+    for case_sensitive, score in ((False, ignoring_case), (True, with_case)):
+        config["caseSensitive"] = case_sensitive
+        assert await _score(ExactMatchEvaluator, output, criteria, **config) == score
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize("key", ["a", "a.b"])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        ("", "", 1.0),
+        ("\n \n", "", 1.0),
+        ("a", "", 0.0),
+        ("", "a", 0.0),
+        ("a\n\nb", "a\n\nb", 1.0),
+    ],
+)
+async def test_line_by_line_matches_an_empty_output_that_is_expected(
+    evaluator: Any, key: str, output: str, expected: str, score: float
+) -> None:
+    def at_key(text: str) -> Any:
+        return text if key == "a" else {"b": text}
+
+    criteria = {"expectedOutput": {"a": at_key(expected)}}
+    config = {"targetOutputKey": key, "lineByLineEvaluator": True}
+    assert await _score(evaluator, at_key(output), criteria, **config) == score
+
+
+async def test_line_by_line_negated_fails_an_empty_output_that_is_expected() -> None:
+    criteria = {"expectedOutput": {"a": ""}}
+    config = {"lineByLineEvaluator": True, "negated": True}
+    assert await _score(ExactMatchEvaluator, "", criteria, **config) == 0.0
+    assert await _score(ExactMatchEvaluator, "x", criteria, **config) == 1.0
+
+
 @pytest.mark.parametrize("key", ["a", "*", ["a"]])
 @pytest.mark.parametrize(
     ("output", "expected", "ignoring_case", "with_case"),
