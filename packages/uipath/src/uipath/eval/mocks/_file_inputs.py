@@ -8,6 +8,16 @@ _DEFINITIONS = ("$defs", "definitions")
 _UNIONS = ("anyOf", "oneOf")
 
 
+def is_file_schema(schema: dict[str, Any]) -> bool:
+    """Whether this schema is itself a file, not something with a file in it."""
+    ref = schema.get("$ref")
+    return (
+        schema.get("type") == "file"
+        or schema.get("x-uipath-resource-kind") == "JobAttachment"
+        or (isinstance(ref, str) and "job-attachment" in ref.lower())
+    )
+
+
 class FileInputs:
     """The fields of an input schema that only a file can fill, at any depth."""
 
@@ -20,13 +30,9 @@ class FileInputs:
         """Whether every value of this schema has a file in it: a file, or an object or list that cannot do without one."""
         if not isinstance(schema, dict) or depth > _MAX_DEPTH:
             return False
-        ref = schema.get("$ref")
-        if (
-            schema.get("type") == "file"
-            or schema.get("x-uipath-resource-kind") == "JobAttachment"
-            or (isinstance(ref, str) and "job-attachment" in ref.lower())
-        ):
+        if is_file_schema(schema):
             return True
+        ref = schema.get("$ref")
         if isinstance(ref, str):
             if ref not in self._definitions:
                 # For a definition that refers to itself.
