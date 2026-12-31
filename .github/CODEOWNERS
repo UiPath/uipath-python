@@ -1,0 +1,16 @@
+# Data Fabric areas, from the DF Component Ownership sheet:
+# https://uipath.atlassian.net/wiki/spaces/CC/pages/91339063560/DF+Component+Ownership
+
+# Agents: Data Fabric entities in the platform SDK
+/packages/uipath-platform/src/uipath/platform/entities/ @milind-jain-uipath @UIPath-Harshit
+/packages/uipath-platform/src/uipath/platform/errors/*datafabric* @milind-jain-uipath @UIPath-Harshit
+/packages/uipath-platform/src/uipath/platform/errors/_extractors/_datafabric.py @milind-jain-uipath @UIPath-Harshit
+/packages/uipath-platform/tests/services/test_entities_service* @milind-jain-uipath @UIPath-Harshit
+/packages/uipath-platform/tests/errors/test_datafabric_errors.py @milind-jain-uipath @UIPath-Harshit
+/packages/uipath/docs/core/entities.md @milind-jain-uipath @UIPath-Harshit
+
+# Ontology agent integration
+/packages/uipath-platform/src/uipath/platform/entities/_entity_ontology_service.py @milind-jain-uipath @Mani337
+/packages/uipath-platform/src/uipath/platform/ontology/ @milind-jain-uipath @Mani337
+/packages/uipath-platform/tests/services/test_ontology_service.py @milind-jain-uipath @Mani337
+/packages/uipath/docs/core/ontology.md @milind-jain-uipath @Mani337
