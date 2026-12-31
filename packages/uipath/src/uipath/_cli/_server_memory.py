@@ -13,6 +13,8 @@ def fix_mmap_threshold() -> None:
     """Stop glibc from raising its mmap threshold, unless the operator set one."""
     if sys.platform != "linux" or "MALLOC_MMAP_THRESHOLD_" in os.environ:
         return
+    if "glibc.malloc.mmap_threshold=" in os.environ.get("GLIBC_TUNABLES", ""):
+        return
     with contextlib.suppress(Exception):
         import ctypes
 
