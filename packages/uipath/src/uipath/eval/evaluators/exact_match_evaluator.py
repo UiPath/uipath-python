@@ -3,7 +3,7 @@
 from pydantic import Field, model_validator
 from uipath_evals.scoring.number_text import number_equals_text
 
-from .._helpers.helpers import json_equal, to_json_value
+from .._helpers.helpers import boolean_to_text, json_equal, to_json_value
 from ..models import (
     EvaluationResult,
     EvaluatorType,
@@ -140,8 +140,8 @@ class ExactMatchEvaluator(
             # As text, null would read "None" and match that word.
             is_exact_match = actual_output is expected_output
         elif isinstance(actual_output, str) or isinstance(expected_output, str):
-            actual_str = str(actual_output)
-            expected_str = str(expected_output)
+            actual_str = str(boolean_to_text(actual_output))
+            expected_str = str(boolean_to_text(expected_output))
             if not self.evaluator_config.case_sensitive:
                 actual_str = actual_str.lower()
                 expected_str = expected_str.lower()

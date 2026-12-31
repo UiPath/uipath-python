@@ -54,6 +54,11 @@ def to_json_value(value: Any) -> JsonValue:
     )
 
 
+def boolean_to_text(value: Any) -> Any:
+    """Write a boolean as JSON does. In Python, str(True) is "True"."""
+    return json.dumps(value) if isinstance(value, bool) else value
+
+
 def track_evaluation_metrics(func: Callable[..., Any]) -> Callable[..., Any]:
     """Decorator to track evaluation metrics and handle errors gracefully."""
 

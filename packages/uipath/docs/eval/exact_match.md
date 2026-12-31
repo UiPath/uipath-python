@@ -135,7 +135,7 @@ result = await evaluator.validate_and_evaluate_criteria(
 print(f"Score: {result.score}")  # Output: 1.0
 ```
 
-A boolean matches only a boolean or its text (`true` matches `"true"`, not `1`), and `null` matches only `null`.
+A boolean matches only a boolean or its text (`true` matches `"true"`, not `1`; with `case_sensitive` on, not `"True"` either), and `null` matches only `null`.
 
 ### Target Specific Field
 
