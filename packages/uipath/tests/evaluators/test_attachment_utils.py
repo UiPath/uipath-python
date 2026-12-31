@@ -160,6 +160,24 @@ class TestDownloadAttachmentAsString:
         assert "\n" in result
         assert result.count("\n") == 2
 
+    def test_byte_order_mark_is_not_content(self):
+        """Excel starts a "CSV UTF-8" file with a mark that is not part of the text."""
+
+        def mock_download(key, destination_path):
+            Path(destination_path).write_bytes(
+                b"\xef\xbb\xbfName,City\nZo\xc3\xab,Bonn"
+            )
+
+        mock_client = MagicMock()
+        mock_client.attachments.download.side_effect = mock_download
+
+        with patch("uipath.platform.UiPath", return_value=mock_client):
+            result = download_attachment_as_string(
+                "123e4567-e89b-12d3-a456-426614174000"
+            )
+
+        assert result == "Name,City\nZoë,Bonn"
+
     def test_download_failure_raises_evaluation_error(self):
         """Test that download failure raises UiPathEvaluationError."""
         attachment_id = "123e4567-e89b-12d3-a456-426614174000"

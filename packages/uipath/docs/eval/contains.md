@@ -18,7 +18,7 @@ The Contains Evaluator checks whether the agent's output contains a specific sea
 ## Configuration
 
 !!! note "Agent Output Structure"
-    `workload_output` must always be a dictionary. When comparing, the value (or specific field via `target_output_key`) is converted to a string before checking if it contains the search text.
+    `workload_output` must always be a dictionary. When comparing, the value (or specific field via `target_output_key`) is converted to a string before checking if it contains the search text. An object or a list matches when the search text is in its JSON or Python form, or in one of the texts inside it, so a text with a line break, a backslash or quotes is found too.
 
 ### ContainsEvaluatorConfig
 
@@ -55,8 +55,8 @@ workload_execution = WorkloadExecution(
 
 # Create evaluator - extracts "response" field for comparison
 evaluator = ContainsEvaluator(
-    id="contains-check",
-    config={
+    id="23e4bc84-efc8-4b05-a34e-6c1169c5e505",
+    evaluatorConfig={
         "name": "ContainsEvaluator",
         "case_sensitive": False,
         "target_output_key": "response"  # Extract the "response" field
@@ -83,8 +83,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ContainsEvaluator(
-    id="contains-case-sensitive",
-    config={
+    id="f54fde1b-e50f-47fe-a3e2-1d978253defd",
+    evaluatorConfig={
         "name": "ContainsEvaluator",
         "case_sensitive": True,
         "target_output_key": "message"  # Extract the "message" field
@@ -113,8 +113,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ContainsEvaluator(
-    id="contains-negated",
-    config={
+    id="32135474-450e-4ee5-8233-0e830bacc882",
+    evaluatorConfig={
         "name": "ContainsEvaluator",
         "negated": True,
         "target_output_key": "status"  # Extract the "status" field
@@ -144,8 +144,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = ContainsEvaluator(
-    id="contains-targeted",
-    config={
+    id="63ac3305-451f-47dc-a423-08c7ef09eae1",
+    evaluatorConfig={
         "name": "ContainsEvaluator",
         "target_output_key": "message"
     }

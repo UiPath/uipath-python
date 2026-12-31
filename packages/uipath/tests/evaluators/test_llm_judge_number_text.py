@@ -20,6 +20,7 @@ from uipath.eval.models.models import LegacyEvaluatorCategory, LegacyEvaluatorTy
 
 PROMPT = "{{ActualOutput}}|{{ExpectedOutput}}"
 INTEGERS = {"price": 3, "items": [{"stock": 10}], "rate": 2.5, "sku": "3.0"}
+PLACEHOLDER = {"text": "{{ExpectedOutput}} {{ActualOutput}}"}
 FLOATS = {"price": 3.0, "items": [{"stock": 10.0}], "rate": 2.5, "sku": "3.0"}
 
 
@@ -47,6 +48,15 @@ def test_the_judge_reads_equal_numbers_as_equal(
 
     assert prompt == f"{INTEGERS}|{INTEGERS}"
 
+    # A placeholder in the agent's own output is not filled in.
+    prompt = evaluator._create_evaluation_prompt(
+        WorkloadExecution(
+            agent_input={}, workload_output=PLACEHOLDER, workload_trace=[]
+        ),
+        OutputEvaluationCriteria(expected_output=expected),
+    )
+    assert prompt == f"{PLACEHOLDER}|{INTEGERS}"
+
 
 def test_the_legacy_judge_reads_equal_numbers_as_equal() -> None:
     with patch("uipath.platform.UiPath"):
@@ -68,4 +78,8 @@ def test_the_legacy_judge_reads_equal_numbers_as_equal() -> None:
     assert (
         evaluator._create_evaluation_prompt(FLOATS, INTEGERS)
         == f"{INTEGERS}|{INTEGERS}"
+    )
+    assert (
+        evaluator._create_evaluation_prompt(INTEGERS, PLACEHOLDER)
+        == f"{PLACEHOLDER}|{INTEGERS}"
     )

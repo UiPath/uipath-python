@@ -7,6 +7,7 @@ including functions for tool call extraction (`extract_tool_calls`, `extract_too
 These tests ensure consistent behavior and proper justification structures for each helper.
 """
 
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -295,6 +296,36 @@ class TestToolCallsArgsScore:
 
         assert score == 1.0
         assert "Score: 1.0" in justification["explained_tool_calls_args"]["tool1_0"]
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("order", list(permutations(range(3))))
+    def test_subset_score_does_not_depend_on_the_order_of_the_expected_calls(
+        self, order: tuple[int, ...], strict: bool
+    ) -> None:
+        """A loose expectation leaves a call for the stricter one that needs it."""
+        actual = [
+            ToolCall(name="tool", args=args)
+            for args in ({"x": 1, "y": 2, "z": 3}, {"x": 1, "y": 2}, {"x": 1})
+        ]
+        score, justification = tool_calls_args_score(
+            actual, [actual[i] for i in order], strict=strict, subset=True
+        )
+
+        assert score == 1.0
+        assert len(justification["explained_tool_calls_args"]) == 3
+
+    @pytest.mark.parametrize(
+        "expected_count, score", [(1100, 1.0), (1200, 1100 / 1200)]
+    )
+    def test_many_identical_calls_are_matched(
+        self, expected_count: int, score: float
+    ) -> None:
+        """The match does not recurse once per call."""
+        call = ToolCall(name="tool", args={"x": 1})
+
+        assert tool_calls_args_score([call] * 1100, [call] * expected_count)[
+            0
+        ] == pytest.approx(score)
 
     def test_mismatch_exact_mode(self) -> None:
         """Test mismatch in exact mode."""
@@ -1236,13 +1267,14 @@ class TestSanitizedNameMatch:
         expected = ToolCall(name="totally different", id="webSearch1", args={})
         assert _calls_match(actual, expected) is True
 
-    def test_calls_match_expected_id_rejects_call_without_id(self) -> None:
+    def test_calls_match_by_name_when_the_call_has_no_id(self) -> None:
         call = ToolCall(name="GetPrice", args={})
         output = ToolOutput(name="GetPrice", output="x")
-        assert not _calls_match(call, ToolCall(name="GetPrice", id="other", args={}))
-        assert not _calls_match(
-            output, ToolOutput(name="GetPrice", id="other", output="x")
-        )
+        for name, matches in (("GetPrice", True), ("GetStock", False)):
+            expected_call = ToolCall(name=name, id="id1", args={})
+            assert _calls_match(call, expected_call) is matches
+            expected_output = ToolOutput(name=name, id="id1", output="x")
+            assert _calls_match(output, expected_output) is matches
 
     def test_calls_match_output_display_vs_sanitised(self) -> None:
         actual = ToolOutput(name="Web_Search", output="x")
@@ -1254,6 +1286,48 @@ class TestSanitizedNameMatch:
         expected = {"Web Search": ("==", 2)}
         score, _ = tool_calls_count_score(actual, expected)
         assert score == 1.0
+
+    @pytest.mark.parametrize("expected_name", ["Get_Price", "Get Price"])
+    @pytest.mark.parametrize("actual_name", ["Get_Price", "Get Price"])
+    def test_count_score_finds_either_spelling(
+        self, actual_name: str, expected_name: str
+    ) -> None:
+        actual = {actual_name: 1, "Other Tool": 3}
+        assert tool_calls_count_score(actual, {expected_name: ("==", 1)})[0] == 1.0
+        assert tool_calls_count_score(actual, {expected_name: ("==", 0)})[0] == 0.0
+
+    def test_count_score_adds_up_other_spellings(self) -> None:
+        actual = {"Get Price": 1, "Get  Price": 2}
+        score, _ = tool_calls_count_score(actual, {"Get_Price": ("==", 3)})
+        assert score == 1.0
+
+    def test_count_score_keeps_names_without_allowed_characters_apart(self) -> None:
+        actual = {"計算": 2}
+        score, _ = tool_calls_count_score(actual, {"検索": ("==", 0)})
+        assert score == 1.0
+
+    @pytest.mark.parametrize("subset", [True, False])
+    @pytest.mark.parametrize(
+        "actual,expected,score",
+        [
+            (True, 1, 0.0),
+            (0, False, 0.0),
+            ([True], [1], 0.0),
+            ({"a": [False]}, {"a": [0]}, 0.0),
+            (True, True, 1.0),
+            (1, 1.0, 1.0),
+            ({"a": [False, 1]}, {"a": [False, 1]}, 1.0),
+        ],
+    )
+    def test_args_score_tells_booleans_from_numbers(
+        self, actual: Any, expected: Any, score: float, subset: bool
+    ) -> None:
+        result, _ = tool_calls_args_score(
+            [ToolCall(name="print", args={"value": actual})],
+            [ToolCall(name="print", args={"value": expected})],
+            subset=subset,
+        )
+        assert result == score
 
     def test_count_score_id_keyed_expected_still_wins(self) -> None:
         actual = {"Web_Search": 1, "webSearch1": 1}

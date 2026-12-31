@@ -3,17 +3,20 @@
 import copy
 import json
 import logging
+import math
 from abc import abstractmethod
 from collections.abc import Callable
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field, model_validator
+from uipath_evals.scoring.number_text import with_plain_numbers
 
 from uipath.platform import UiPath
 from uipath.platform.chat import UiPathLlmChatService
 
 from .._execution_context import eval_set_run_id_context
 from .._helpers.helpers import to_json_value
+from .._helpers.renamed_keyword import accepts_old_keyword, execution_keyword
 from ..models import (
     EvaluationResult,
     LLMResponse,
@@ -26,7 +29,7 @@ from ..models.llm_judge_types import (
 )
 from ..models.models import UiPathEvaluationError, UiPathEvaluationErrorCategory
 from ._judge_retry import MAX_JUDGE_ATTEMPTS, RETRY_INSTRUCTION, recover_score
-from ._number_text import with_plain_numbers
+from ._prompt_placeholders import fill_placeholders
 from .base_evaluator import (
     BaseEvaluationCriteria,
     BaseEvaluator,
@@ -143,6 +146,7 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
                 category=UiPathEvaluationErrorCategory.SYSTEM,
             ) from e
 
+    @accepts_old_keyword
     @abstractmethod
     def _get_actual_output(self, workload_execution: WorkloadExecution) -> Any:
         """Get the actual output from the workload execution. Must be implemented by concrete evaluator classes."""
@@ -159,10 +163,12 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         evaluation_criteria: T,
     ) -> EvaluationResult:
         """Evaluate using an LLM as a judge."""
-        evaluation_prompt = self._create_evaluation_prompt(
-            workload_execution=workload_execution,
-            evaluation_criteria=evaluation_criteria,
-        )
+        # By name, because an override may take **kwargs or another order.
+        prompt_arguments: dict[str, Any] = {
+            execution_keyword(self._create_evaluation_prompt): workload_execution,
+            "evaluation_criteria": evaluation_criteria,
+        }
+        evaluation_prompt = self._create_evaluation_prompt(**prompt_arguments)
 
         llm_response = await self._get_llm_response(evaluation_prompt)
         validated_justification = self.validate_justification(
@@ -176,10 +182,11 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         )
 
         return NumericEvaluationResult(
-            score=max(0.0, min(1.0, round(llm_response.score / 100.0, 2))),
+            score=round(llm_response.score / 100.0, 2),
             details=validated_justification,
         )
 
+    @accepts_old_keyword
     def _create_evaluation_prompt(
         self,
         workload_execution: WorkloadExecution,
@@ -188,16 +195,17 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
         """Create the evaluation prompt for the LLM."""
         expected_output = self._get_expected_output(evaluation_criteria)
 
-        formatted_prompt = self.evaluator_config.prompt.replace(
-            self.actual_output_placeholder,
-            str(with_plain_numbers(self._get_actual_output(workload_execution))),
+        return fill_placeholders(
+            self.evaluator_config.prompt,
+            {
+                self.actual_output_placeholder: str(
+                    with_plain_numbers(self._get_actual_output(workload_execution))
+                ),
+                self.expected_output_placeholder: str(
+                    with_plain_numbers(expected_output)
+                ),
+            },
         )
-        formatted_prompt = formatted_prompt.replace(
-            self.expected_output_placeholder,
-            str(with_plain_numbers(expected_output)),
-        )
-
-        return formatted_prompt
 
     async def _get_llm_response(self, evaluation_prompt: str) -> LLMResponse:
         """Get response from the LLM using function calling for structured output.
@@ -459,6 +467,15 @@ class LLMJudgeMixin(BaseEvaluator[T, C, LLMJudgeJustification]):
                     detail=f"Error: {e}, Arguments: {arguments}",
                     category=UiPathEvaluationErrorCategory.SYSTEM,
                 ) from e
+
+            # Models sometimes return a corrupted number, such as 950 or 989898.
+            if not math.isfinite(score) or not 0.0 <= score <= 100.0:
+                raise UiPathEvaluationError(
+                    code="INVALID_SCORE",
+                    title="LLM returned a score outside 0 to 100",
+                    detail=f"Expected a number between 0 and 100, got {score}",
+                    category=UiPathEvaluationErrorCategory.SYSTEM,
+                )
 
             logger.info(f"📊 Parsed evaluation score: {score}")
             return LLMResponse(score=score, justification=justification)

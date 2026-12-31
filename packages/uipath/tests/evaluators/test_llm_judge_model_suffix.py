@@ -42,9 +42,8 @@ COMMUNITY_MODEL = "gpt-5.4-2026-03-05-community-agents"
 
 
 def _fake_tool_call_response(score: float = 90, justification: str = "ok"):
-    tool_call = SimpleNamespace(
-        arguments={"score": score, "justification": justification}
-    )
+    arguments = {"score": score, "justification": justification, "relevancies": []}
+    tool_call = SimpleNamespace(arguments=arguments)
     message = SimpleNamespace(tool_calls=[tool_call])
     choice = SimpleNamespace(message=message)
     return SimpleNamespace(choices=[choice])
@@ -74,7 +73,7 @@ class TestLegacyContextPrecisionEvaluatorSendsConfiguredModel:
         mock_chat_completions = AsyncMock(return_value=_fake_tool_call_response())
         evaluator.llm = AsyncMock(chat_completions=mock_chat_completions)
 
-        await evaluator._get_structured_llm_response("some evaluation prompt")
+        await evaluator._get_structured_llm_response("prompt", lambda reply: True)
 
         sent_model = mock_chat_completions.call_args.kwargs["model"]
         assert sent_model == COMMUNITY_MODEL
@@ -105,7 +104,7 @@ class TestLegacyFaithfulnessEvaluatorSendsConfiguredModel:
         evaluator.llm = AsyncMock(chat_completions=mock_chat_completions)
 
         await evaluator._get_structured_llm_response(
-            "some evaluation prompt", "submit_result", {"type": "object"}
+            "prompt", "submit_result", {"type": "object"}, lambda reply: True
         )
 
         sent_model = mock_chat_completions.call_args.kwargs["model"]

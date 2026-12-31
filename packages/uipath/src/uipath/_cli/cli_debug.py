@@ -10,7 +10,7 @@ from uipath._cli._chat._bridge import get_chat_bridge
 from uipath._cli._debug._bridge import DebugAttachMode, get_debug_bridge
 from uipath._cli._utils._debug import setup_debugging
 from uipath._cli._utils._studio_project import StudioClient
-from uipath._cli._utils._tracing import create_trace_manager
+from uipath._cli._utils._tracing import collect_spans, create_trace_manager
 from uipath._utils._dispose import dispose_all
 from uipath._utils._managed_workspace import wrap_with_managed_workspace
 from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
@@ -367,6 +367,7 @@ def debug(
                                         delegate_runtime = UiPathMockRuntime(
                                             delegate=debug_runtime,
                                             mocking_context=mocking_context,
+                                            span_collector=collect_spans(trace_manager),
                                             execution_id=ctx.job_id,
                                         )
                                 else:
@@ -377,6 +378,9 @@ def debug(
                                     delegate_runtime = UiPathMockRuntime(
                                         delegate=debug_runtime,
                                         mocking_context=mocking_context,
+                                        span_collector=collect_spans(trace_manager)
+                                        if mocking_context
+                                        else None,
                                         execution_id=ctx.job_id,
                                     )
 

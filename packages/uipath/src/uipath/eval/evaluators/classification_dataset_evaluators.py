@@ -22,6 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
+from uipath_evals.scoring.number_text import is_number, number_value
 
 from ..models.models import (
     EvaluationResult,
@@ -32,7 +33,6 @@ from ._aggregator_specs import (
     ConfusionMatrixAggregatorSpec,
     FScoreAggregatorSpec,
 )
-from ._number_text import is_number, number_value
 from .base_dataset_evaluator import BaseDatasetEvaluator
 from .base_evaluator import BaseEvaluatorJustification
 
@@ -124,7 +124,8 @@ def _build_confusion(
     "Book" vs configured "book" still matches, but the user-supplied casing is
     preserved in the returned ``_ConfusionData.classes``. When one side is a
     number, both labels also match a class that writes the same number, because
-    the evaluator scored them by value ("10" and 10.0 are one label).
+    the evaluator scored them by value ("10" and 10.0 are one label). When only
+    one side is null it is no label, because null never matches the text "None".
     """
     index_of = {c.lower(): i for i, c in enumerate(classes)}
     index_of_number = {
@@ -158,6 +159,9 @@ def _build_confusion(
         by_value = is_number(j.expected) or is_number(j.actual)
         exp = find_class(j.expected, by_value)
         act = find_class(j.actual, by_value)
+        if (j.expected is None) != (j.actual is None):
+            exp = None if j.expected is None else exp
+            act = None if j.actual is None else act
         if exp is None:
             n_skipped += 1
             continue

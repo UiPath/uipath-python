@@ -1,12 +1,14 @@
 """Tests for text_tokens.py utils."""
 
 from enum import Enum
+from typing import Any
 
 import pytest
 
 from uipath.agent.models.agent import TextToken, TextTokenType
 from uipath.agent.utils.text_tokens import (
     build_string_from_tokens,
+    is_empty_input,
     safe_get_nested,
     serialize_argument,
 )
@@ -146,6 +148,39 @@ class TestBuildStringFromTokens:
         ]
         result = build_string_from_tokens(tokens, {"other": "value"})
         assert result == "Value: input.missing"
+
+    @pytest.mark.parametrize(
+        ("raw_string", "input_arguments"),
+        [
+            ("input.tags", {"tags": None}),
+            ("input.person.age", {"person": {"age": None}}),
+            ("input.person.age", {"person": None}),
+        ],
+    )
+    def test_input_without_a_value_is_empty(
+        self, raw_string: str, input_arguments: dict[str, Any]
+    ) -> None:
+        """Test an optional input that the run leaves out adds nothing."""
+        tokens = [
+            TextToken(type=TextTokenType.SIMPLE_TEXT, raw_string="Value: "),
+            TextToken(type=TextTokenType.VARIABLE, raw_string=raw_string),
+        ]
+        assert build_string_from_tokens(tokens, input_arguments) == "Value: "
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(0, "0"), (False, "false"), ("", ""), ([], "[]")]
+    )
+    def test_falsy_input_is_shown(self, value: Any, expected: str) -> None:
+        """Test only a missing value is left out."""
+        tokens = [TextToken(type=TextTokenType.VARIABLE, raw_string="input.value")]
+        assert build_string_from_tokens(tokens, {"value": value}) == expected
+
+    @pytest.mark.parametrize("raw_string", ["input.person.agee", "input.tags.first"])
+    def test_misspelled_nested_input_returns_raw_string(self, raw_string: str) -> None:
+        """Test a path that is not in the input stays visible."""
+        tokens = [TextToken(type=TextTokenType.VARIABLE, raw_string=raw_string)]
+        input_arguments = {"person": {"age": 42}, "tags": ["a"]}
+        assert build_string_from_tokens(tokens, input_arguments) == raw_string
 
     def test_tool_reference_resolves_to_tool_name(self):
         """Test tools.* variable resolves to tool name."""
@@ -310,3 +345,20 @@ class TestSubagentTokens:
             == "subagents.ghost"
         )
         assert build_string_from_tokens(tokens, {}) == "subagents.ghost"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("left_out", True),
+        ("left_out.name", True),
+        ("user.name", True),
+        ("zero", False),
+        ("misspelled", False),
+        ("user.misspelled", False),
+    ],
+)
+def test_is_empty_input(path: str, expected: bool) -> None:
+    """Only a known input without a value is empty; an unknown name is not."""
+    inputs = {"left_out": None, "user": {"name": None}, "zero": 0}
+    assert is_empty_input(inputs, path) is expected

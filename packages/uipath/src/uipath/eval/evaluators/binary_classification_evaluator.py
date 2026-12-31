@@ -67,7 +67,9 @@ class BinaryClassificationEvaluator(
         evaluation_criteria: BinaryClassificationEvaluationCriteria,
     ) -> EvaluationResult:
         """Evaluate binary classification by comparing predicted vs expected class."""
-        predicted_class = str(self._get_actual_output(workload_execution)).lower()
+        output = self._get_actual_output(workload_execution)
+        # As text, null would read "None" and count as a class of that name.
+        predicted_class = None if output is None else str(output).lower()
         expected_class = evaluation_criteria.expected_class.lower()
         positive_class = self.evaluator_config.positive_class.lower()
 
@@ -105,6 +107,10 @@ class BinaryClassificationEvaluator(
                     details = BaseEvaluatorJustification.model_validate(r.details)
                 except Exception:
                     continue
+            elif r.missed_class is not None:
+                # No prediction, so a miss when it should have been the positive class.
+                fn += r.missed_class.lower() == positive_class
+                continue
             else:
                 continue
             pred = details.actual

@@ -1,11 +1,15 @@
 """CSV exact match evaluator for comparing specific columns in CSV outputs."""
 
-import csv
-import io
-import json
 from typing import Any
 
 from pydantic import Field, field_validator
+from uipath_evals.scoring.csv_match import (
+    extract_csv_content,
+    extract_single_record,
+    parse_target_columns,
+    split_records,
+    values_match,
+)
 
 from uipath.eval.models import (
     BooleanEvaluationResult,
@@ -13,7 +17,11 @@ from uipath.eval.models import (
 )
 
 from ..models.models import WorkloadExecution
-from .base_legacy_evaluator import LegacyEvaluationCriteria, LegacyEvaluatorConfig
+from .base_legacy_evaluator import (
+    LegacyEvaluationCriteria,
+    LegacyEvaluatorConfig,
+    track_evaluation_metrics,
+)
 from .legacy_deterministic_evaluator_base import BaseLegacyDeterministicEvaluator
 from .line_by_line_utils import wrap_line_in_structure
 
@@ -37,9 +45,9 @@ class LegacyCSVExactMatchEvaluator(
     - Line-by-line evaluation (CSV-aware: preserves headers for each row)
 
     Line-by-line mode:
-    When line_by_line_evaluation=True, the evaluator splits CSVs by line_delimiter
-    and evaluates each data row separately. Headers from the first line are
-    automatically prepended to each data row to create valid mini-CSVs.
+    When line_by_line_evaluation=True, the evaluator splits CSVs by line_delimiter,
+    except inside quoted cells, and evaluates each data row separately.
+    Headers from the first line are automatically prepended to each data row to create valid mini-CSVs.
     Results are aggregated using the average of all row scores.
     """
 
@@ -92,153 +100,22 @@ class LegacyCSVExactMatchEvaluator(
                 expected_output = expected_output[self.target_output_key]
 
         # Extract CSV content from the outputs
-        actual_csv = self._extract_csv_content(actual_output)
-        expected_csv = self._extract_csv_content(expected_output)
+        actual_csv = extract_csv_content(actual_output)
+        expected_csv = extract_csv_content(expected_output)
 
         # Parse target columns
-        target_columns = self._parse_target_columns(self.target_sub_output_key)
+        target_columns = parse_target_columns(self.target_sub_output_key)
 
         # Extract column values from both CSVs
-        actual_values = self._extract_single_record_from_csv(actual_csv, target_columns)
-        expected_values = self._extract_single_record_from_csv(
-            expected_csv, target_columns
-        )
+        actual_values = extract_single_record(actual_csv, target_columns)
+        expected_values = extract_single_record(expected_csv, target_columns)
 
         # Compare values
-        match = self._do_values_match(actual_values, expected_values)
+        match = values_match(actual_values, expected_values)
 
         return BooleanEvaluationResult(score=match)
 
-    def _extract_csv_content(self, output: Any) -> str:
-        """Extract CSV content from various output formats.
-
-        Args:
-            output: The output value (can be string, dict with 'content' key, or other)
-
-        Returns:
-            CSV content as string
-
-        Raises:
-            ValueError: If output format is invalid or empty
-        """
-        csv_content = None
-
-        # Handle dict with 'content' property
-        if isinstance(output, dict):
-            if "content" in output:
-                csv_content = output["content"]
-            else:
-                # Try to serialize as JSON
-                csv_content = json.dumps(output)
-        # Handle string
-        elif isinstance(output, str):
-            csv_content = output
-        else:
-            # Try to convert to string
-            csv_content = str(output)
-
-        # Validate content is not empty
-        if not csv_content or not csv_content.strip():
-            raise ValueError("CSV output is null or empty")
-
-        return csv_content
-
-    def _parse_target_columns(self, target_sub_output_key: str) -> list[str]:
-        """Parse comma-separated target columns.
-
-        Args:
-            target_sub_output_key: Comma-separated column names
-
-        Returns:
-            List of column names (trimmed and filtered)
-
-        Raises:
-            ValueError: If no valid columns are found
-        """
-        columns = [
-            col.strip() for col in target_sub_output_key.split(",") if col.strip()
-        ]
-
-        if not columns:
-            raise ValueError("At least one target column must be specified")
-
-        return columns
-
-    def _extract_single_record_from_csv(
-        self, csv_content: str, target_columns: list[str]
-    ) -> dict[str, str]:
-        """Extract values for target columns from the first data row of CSV.
-
-        Args:
-            csv_content: The CSV content as string
-            target_columns: List of column names to extract
-
-        Returns:
-            Dictionary mapping column names to values
-
-        Raises:
-            ValueError: If CSV format is invalid, headers missing, or columns not found
-        """
-        try:
-            # Create CSV reader
-            reader = csv.DictReader(io.StringIO(csv_content))
-
-            # Get headers (field names)
-            if reader.fieldnames is None:
-                raise ValueError("CSV must contain headers")
-
-            headers = reader.fieldnames
-
-            # Create case-insensitive column mapping
-            column_map = {h.lower(): h for h in headers}
-
-            # Validate target columns exist (case-insensitive)
-            missing_columns = []
-            for col in target_columns:
-                if col.lower() not in column_map:
-                    missing_columns.append(col)
-
-            if missing_columns:
-                raise ValueError(f"Missing columns: {', '.join(missing_columns)}")
-
-            # Read first data row
-            try:
-                row = next(reader)
-            except StopIteration as e:
-                raise ValueError("CSV must contain one data row") from e
-
-            # Extract target column values
-            result = {}
-            for col in target_columns:
-                actual_col_name = column_map[col.lower()]
-                value = row.get(actual_col_name, "")
-                # Trim whitespace from values
-                result[col] = value.strip() if value else ""
-
-            return result
-
-        except csv.Error as e:
-            raise ValueError(f"Invalid CSV format: {e}") from e
-
-    def _do_values_match(
-        self, actual_values: dict[str, str], expected_values: dict[str, str]
-    ) -> bool:
-        """Compare actual and expected values.
-
-        Args:
-            actual_values: Dictionary of actual column values
-            expected_values: Dictionary of expected column values
-
-        Returns:
-            True if all values match exactly, False otherwise
-        """
-        for column, expected_value in expected_values.items():
-            actual_value = actual_values.get(column)
-            # Use exact string comparison (case-sensitive for values)
-            if actual_value != expected_value:
-                return False
-        return True
-
+    @track_evaluation_metrics
     async def _evaluate_line_by_line(
         self,
         workload_execution: WorkloadExecution,
@@ -249,7 +126,7 @@ class LegacyCSVExactMatchEvaluator(
         For CSV files, we need to preserve headers when splitting into lines.
         This method:
         1. Extracts the CSV content (handles job attachments via _get_actual_output)
-        2. Splits into header + data lines
+        2. Splits into header + data records
         3. For each data line, creates a mini-CSV with header + that line
         4. Evaluates each mini-CSV
         5. Aggregates results
@@ -285,16 +162,12 @@ class LegacyCSVExactMatchEvaluator(
                 expected_output = expected_output[self.target_output_key]
 
         # Extract CSV content
-        actual_csv = self._extract_csv_content(actual_output)
-        expected_csv = self._extract_csv_content(expected_output)
+        actual_csv = extract_csv_content(actual_output)
+        expected_csv = extract_csv_content(expected_output)
 
-        # Split into lines
-        actual_lines = actual_csv.split(self.line_delimiter)
-        expected_lines = expected_csv.split(self.line_delimiter)
-
-        # Filter out empty lines
-        actual_lines = [line for line in actual_lines if line.strip()]
-        expected_lines = [line for line in expected_lines if line.strip()]
+        # Split into records; a quoted cell can hold the delimiter
+        actual_lines = split_records(actual_csv, self.line_delimiter)
+        expected_lines = split_records(expected_csv, self.line_delimiter)
 
         # Validate we have at least headers
         if not actual_lines or not expected_lines:
@@ -319,14 +192,12 @@ class LegacyCSVExactMatchEvaluator(
 
             # Create mini-CSVs with header + data line
             if actual_line:
-                actual_mini_csv = f"{actual_header}{self.line_delimiter}{actual_line}"
+                actual_mini_csv = f"{actual_header}\n{actual_line}"
             else:
                 actual_mini_csv = actual_header  # Just header, will fail validation
 
             if expected_line:
-                expected_mini_csv = (
-                    f"{expected_header}{self.line_delimiter}{expected_line}"
-                )
+                expected_mini_csv = f"{expected_header}\n{expected_line}"
             else:
                 expected_mini_csv = expected_header  # Just header, will fail validation
 

@@ -2,50 +2,59 @@
 
 from typing import TYPE_CHECKING, Any, Callable
 
+from uipath_evals.scoring.lines import split_into_lines, wrap_line_in_structure
+from uipath_evals.scoring.number_text import with_plain_numbers
+
 if TYPE_CHECKING:
     from ..models import EvaluationResult, WorkloadExecution
 
+__all__ = [
+    "aggregate_line_scores",
+    "build_line_by_line_result",
+    "evaluate_lines",
+    "split_into_lines",
+    "split_outputs",
+    "wrap_line_in_structure",
+]
 
-def split_into_lines(
-    text: Any, delimiter: str, target_output_key: str | None = None
-) -> list[str]:
-    """Split text into lines using the configured delimiter.
+
+def _with_sorted_keys(value: Any) -> Any:
+    """Return the value with the keys of its objects in one order, at any depth."""
+    if isinstance(value, dict):
+        # Case only breaks ties, as Exact Match ignores it by default.
+        keys = sorted(value, key=lambda key: (str(key).lower(), str(key)))
+        return {key: _with_sorted_keys(value[key]) for key in keys}
+    if isinstance(value, list):
+        return [_with_sorted_keys(item) for item in value]
+    return value
+
+
+def split_outputs(
+    actual: Any, expected: Any, delimiter: str
+) -> tuple[list[Any], list[Any]]:
+    """Return the lines of the actual and the expected output.
+
+    Null is one line and stays null. As text it would read "None" and match that
+    word. Two outputs that are no text get one form first, so equal ones have
+    equal lines.
 
     Args:
-        text: The text to split (can be str or dict)
+        actual: The actual output, already read at the target output key
+        expected: The expected output, already read at the target output key
         delimiter: The delimiter to split on
-        target_output_key: Optional key to extract from dict before splitting
 
     Returns:
-        List of lines (empty lines filtered out)
+        Tuple of (actual_lines, expected_lines)
     """
-    # Handle dict case (when target_output_key is provided and != "*")
-    if target_output_key and target_output_key != "*":
-        if isinstance(text, dict) and target_output_key in text:
-            text = text[target_output_key]
+    if not isinstance(actual, str) and not isinstance(expected, str):
+        actual = _with_sorted_keys(with_plain_numbers(actual))
+        expected = _with_sorted_keys(with_plain_numbers(expected))
 
-    # Convert to string if needed
-    if not isinstance(text, str):
-        text = str(text)
-
-    # Split by delimiter and filter empty lines
-    lines = text.split(delimiter)
-    return [line for line in lines if line.strip()]
-
-
-def wrap_line_in_structure(line: Any, target_output_key: str | None = None) -> Any:
-    """Wrap a line in the appropriate structure based on target_output_key.
-
-    Args:
-        line: The line to wrap
-        target_output_key: The target output key (use "*" or None for no wrapping)
-
-    Returns:
-        Either the line directly (if "*") or wrapped in a dict
-    """
-    if not target_output_key or target_output_key == "*":
-        return line
-    return {target_output_key: line}
+    actual_lines, expected_lines = (
+        [None] if output is None else split_into_lines(output, delimiter)
+        for output in (actual, expected)
+    )
+    return actual_lines, expected_lines
 
 
 def aggregate_line_scores(line_results: list[tuple[int, Any]]) -> float:
@@ -99,7 +108,8 @@ async def evaluate_lines(
 
     line_details = []
     line_results: list[tuple[int, Any]] = []
-    max_lines = max(len(actual_lines), len(expected_lines))
+    # Without a line on either side, the empty text is compared as one line.
+    max_lines = max(len(actual_lines), len(expected_lines), 1)
 
     for i in range(max_lines):
         actual_line = actual_lines[i] if i < len(actual_lines) else ""

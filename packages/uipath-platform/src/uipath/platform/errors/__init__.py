@@ -17,6 +17,9 @@ Available exceptions:
 - OperationNotCompleteException: Raised when attempting to get results from an incomplete operation
 - OperationFailedException: Raised when an operation has failed
 - GuardrailValidationTimeoutError: Raised when the guardrails service does not answer a validation in time
+- SummarizationNotEnabledError: Raised when Summarize is not turned on for the tenant
+- SummarizationTimeoutError: Raised when a Summarize run is still running after the wait ran out
+- DocumentsProblem: The problem (code, retry hint, pointer) of a failed Documents API call or run
 - EnrichedException: Enriched HTTP error with detailed request/response information
 """
 
@@ -30,6 +33,7 @@ from ._context_grounding_index_not_found_exception import (
     ContextGroundingIndexNotFoundError,
 )
 from ._datafabric_error import DataFabricError
+from ._documents_problem import DocumentsProblem
 from ._enriched_exception import EnrichedException, ExtractedErrorInfo
 from ._folder_not_found_exception import FolderNotFoundException
 from ._guardrail_validation_timeout_error import GuardrailValidationTimeoutError
@@ -37,6 +41,8 @@ from ._ingestion_in_progress_exception import IngestionInProgressException
 from ._operation_failed_exception import OperationFailedException
 from ._operation_not_complete_exception import OperationNotCompleteException
 from ._secret_missing_error import SecretMissingError
+from ._summarization_not_enabled_error import SummarizationNotEnabledError
+from ._summarization_timeout_error import SummarizationTimeoutError
 from ._unsupported_data_source_exception import UnsupportedDataSourceException
 from .datafabric_error_codes import DataFabricErrorCategory
 
@@ -50,6 +56,7 @@ __all__ = [
     "BucketFileChangedError",
     "BucketFileReadError",
     "ContextGroundingIndexNotFoundError",
+    "DocumentsProblem",
     "EnrichedException",
     "ExtractedErrorInfo",
     "FolderNotFoundException",
@@ -58,5 +65,7 @@ __all__ = [
     "OperationFailedException",
     "OperationNotCompleteException",
     "SecretMissingError",
+    "SummarizationNotEnabledError",
+    "SummarizationTimeoutError",
     "UnsupportedDataSourceException",
 ]

@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 import uuid
 from enum import IntEnum
 from typing import Any
@@ -14,12 +15,15 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from rich.console import Console
 
+from uipath._cli._evals._redaction import remove_secrets
 from uipath._cli._utils._console import ConsoleLogger
 from uipath._utils import Endpoint, RequestSpec
 from uipath.core.events import EventBus
+from uipath.eval._helpers.helpers import to_json_value
 from uipath.eval.evaluators import (
     BaseEvaluator,
     BaseLegacyEvaluator,
+    LegacyContainsEvaluator,
     LegacyCSVExactMatchEvaluator,
     LegacyExactMatchEvaluator,
 )
@@ -49,6 +53,21 @@ logger = logging.getLogger(__name__)
 # ``agent_type`` that the runtime factories of coded agents declare.
 _CODED_AGENT_TYPE = "uipath_coded"
 
+# Legacy evaluators whose line-by-line average is from 0 to 1, not from 0 to 100.
+_BOOLEAN_LEGACY_EVALUATORS = (
+    LegacyContainsEvaluator,
+    LegacyCSVExactMatchEvaluator,
+    LegacyExactMatchEvaluator,
+)
+
+
+def _never_started(eval_run: dict[str, Any]) -> bool:
+    """Whether the backend listed the evaluation because its job seemed to never start.
+
+    Such a row holds only the evaluation's id. Creating the eval run replaces it.
+    """
+    return bool((eval_run.get("evalSnapshot") or {}).get("neverStarted"))
+
 
 class EvaluationStatus(IntEnum):
     PENDING = 0
@@ -63,6 +82,7 @@ class StudioWebProgressItem(BaseModel):
     success: bool
     agent_output: dict[str, Any]
     agent_execution_time: float
+    error_message: str | None = None
 
 
 class StudioWebAgentSnapshot(BaseModel):
@@ -70,6 +90,42 @@ class StudioWebAgentSnapshot(BaseModel):
 
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
+
+
+_MAX_FAILURE_MESSAGE_LENGTH = 4000
+_TRACEBACK = re.compile(
+    r"\n\n(?:  \+ Exception Group )?Traceback \(most recent call last\):"
+)
+
+
+def _clean_failure_text(text: str) -> str:
+    """Return an error's text without its traceback, secrets and half emojis."""
+    # UiPathRuntimeError appends the traceback to its text.
+    text = _TRACEBACK.split(text, maxsplit=1)[0]
+    # Longer than what is sent, so that a secret at the cut is still recognized.
+    text = text.strip()[: 3 * _MAX_FAILURE_MESSAGE_LENGTH]
+    text = remove_secrets(text)[:_MAX_FAILURE_MESSAGE_LENGTH]
+    # Half an emoji can't be sent as JSON.
+    return text.encode("utf-8", "replace").decode()
+
+
+def _failure_message(payload: EvalRunUpdatedEvent) -> str | None:
+    """Return why the row failed, or None when it didn't."""
+    if payload.success or payload.exception_details is None:
+        return None
+    exception = payload.exception_details.exception
+    # Timeouts often have no text.
+    return _clean_failure_text(str(exception)) or type(exception).__name__
+
+
+def _reported_output(payload: EvalRunUpdatedEvent) -> dict[str, Any]:
+    """Return the row's output. The output of a failed row is its error, which needs the same cleanup."""
+    if payload.success or payload.exception_details is None:
+        return payload.agent_output
+    return {
+        key: _clean_failure_text(value) if isinstance(value, str) else value
+        for key, value in payload.agent_output.items()
+    }
 
 
 def gracefully_handle_errors(func):
@@ -127,6 +183,8 @@ class StudioWebProgressReporter:
         self.evaluators: dict[str, Any] = {}
         self.evaluator_scores: dict[str, list[float]] = {}
         self.eval_run_ids: dict[str, str] = {}
+        # Rows to report to when no run is created in their place, by evaluation id
+        self.never_started_run_ids: dict[str, str] = {}
         self.is_coded_eval: dict[str, bool] = {}  # Track coded vs legacy per execution
         self.is_resume_mode: dict[str, bool] = {}  # Track resume mode per execution
         self.eval_spans: dict[
@@ -214,7 +272,7 @@ class StudioWebProgressReporter:
                 f"snapshot_eval_id={snapshot_eval_id}, target_evaluation_id={evaluation_id}"
             )
 
-            if snapshot_eval_id == evaluation_id:
+            if snapshot_eval_id == evaluation_id and not _never_started(eval_run):
                 eval_run_id = eval_run.get("id")
                 if eval_run_id:
                     logger.info(
@@ -296,7 +354,9 @@ class StudioWebProgressReporter:
             evaluation_id = str(eval_snapshot.get("id", ""))
             eval_run_id = eval_run.get("id")
 
-            if evaluation_id and eval_run_id:
+            if evaluation_id and eval_run_id and _never_started(eval_run):
+                self.never_started_run_ids[evaluation_id] = eval_run_id
+            elif evaluation_id and eval_run_id:
                 # Cache using evaluation_id as the key
                 # Since we don't have execution_id yet, we'll need to map by evaluation_id
                 # Store in a temporary mapping that will be used when CREATE_EVAL_RUN would have fired
@@ -562,12 +622,17 @@ class StudioWebProgressReporter:
                 success=sw_progress_item.success,
                 is_coded=is_coded,
             )
+        failure = (
+            {"errorMessage": sw_progress_item.error_message}
+            if sw_progress_item.error_message
+            else {}
+        )
 
         await self._client.request_async(
             method=spec.method,
             url=spec.endpoint,
             params=spec.params,
-            json=spec.json,
+            json={**(spec.json or {}), **failure},
             headers=spec.headers,
             scoped="org" if self._is_localhost() else "tenant",
         )
@@ -771,7 +836,9 @@ class StudioWebProgressReporter:
                 f"success={payload.success}"
             )
 
-            eval_run_id = self.eval_run_ids.get(payload.execution_id)
+            eval_run_id = self.eval_run_ids.get(
+                payload.execution_id
+            ) or self.never_started_run_ids.get(str(payload.eval_item.id))
 
             if not eval_run_id:
                 logger.warning(
@@ -815,8 +882,9 @@ class StudioWebProgressReporter:
                         eval_run_id=eval_run_id,
                         eval_results=payload.eval_results,
                         success=payload.success,
-                        agent_output=payload.agent_output,
+                        agent_output=_reported_output(payload),
                         agent_execution_time=payload.agent_execution_time,
+                        error_message=_failure_message(payload),
                     ),
                     self.evaluators,
                     is_coded=is_coded,
@@ -878,18 +946,19 @@ class StudioWebProgressReporter:
 
         logger.debug("StudioWeb progress reporter subscribed to evaluation events")
 
-    def _serialize_justification(
-        self, justification: BaseModel | str | None
-    ) -> str | None:
-        """Serialize justification to JSON string for API compatibility.
+    def _serialize_justification(self, result: EvaluationResult) -> str | None:
+        """Serialize a result's justification to JSON string for API compatibility.
 
         Args:
-            justification: The justification object which could be None, a BaseModel,
-                          a string, or any other JSON-serializable object
+            result: The result. Its details could be None, a BaseModel, a string,
+                or any other JSON-serializable object
 
         Returns:
-            JSON string representation or None if justification is None
+            JSON string representation or None if there is no justification
         """
+        justification = result.details
+        if result.score_type == ScoreType.ERROR and isinstance(justification, str):
+            return _clean_failure_text(justification)
         if isinstance(justification, BaseModel):
             justification = json.dumps(justification.model_dump())
 
@@ -998,7 +1067,7 @@ class StudioWebProgressReporter:
         """Get the score type and value that the coded endpoint expects.
 
         Coded evaluators score from 0 to 1. Legacy evaluators return a boolean or a
-        score from 0 to 100, except the exact match ones, whose line-by-line average
+        score from 0 to 100, except the boolean ones, whose line-by-line average
         is already from 0 to 1.
 
         Args:
@@ -1014,7 +1083,7 @@ class StudioWebProgressReporter:
         ):
             return result.score_type, result.score
         if result.score_type == ScoreType.BOOLEAN or isinstance(
-            evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
+            evaluator, _BOOLEAN_LEGACY_EVALUATORS
         ):
             return ScoreType.NUMERICAL, float(result.score)
         return ScoreType.NUMERICAL, result.score / 100.0
@@ -1039,7 +1108,7 @@ class StudioWebProgressReporter:
         """Convert the average scores of legacy evaluators to the coded scale.
 
         Averages count a boolean as 0 or 100, so all legacy averages go from 0 to 100,
-        except those of a line-by-line exact match, which go from 0 to 1.
+        except those of a line-by-line boolean evaluator, which go from 0 to 1.
 
         Args:
             evaluator_scores: The average score by evaluator name
@@ -1053,9 +1122,7 @@ class StudioWebProgressReporter:
             if isinstance(evaluator, BaseLegacyEvaluator)
             and not (
                 evaluator.line_by_line_evaluation
-                and isinstance(
-                    evaluator, (LegacyExactMatchEvaluator, LegacyCSVExactMatchEvaluator)
-                )
+                and isinstance(evaluator, _BOOLEAN_LEGACY_EVALUATORS)
             )
         }
         return {
@@ -1110,7 +1177,7 @@ class StudioWebProgressReporter:
                 )
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
 
             evaluator_scores_list.append(
                 {
@@ -1169,7 +1236,7 @@ class StudioWebProgressReporter:
                 continue
 
             # Convert BaseModel justification to JSON string for API compatibility
-            justification = self._serialize_justification(eval_result.result.details)
+            justification = self._serialize_justification(eval_result.result)
             score_type, score = self._coded_score(
                 evaluators[eval_result.evaluator_id], eval_result.result
             )
@@ -1254,7 +1321,7 @@ class StudioWebProgressReporter:
             # Backend expects integer status
             "status": status.value,
             "result": {
-                "output": dict(actual_output),
+                "output": to_json_value(dict(actual_output)),
                 "evaluatorScores": evaluator_scores,
             },
             "completionMetrics": {"duration": int(execution_time * 1000)},
@@ -1306,7 +1373,7 @@ class StudioWebProgressReporter:
             # For coded evaluations, use integer status; for legacy, use string
             "status": status.value,
             "result": {
-                "output": dict(actual_output),
+                "output": to_json_value(dict(actual_output)),
                 "scores": evaluator_scores,
             },
             "completionMetrics": {"duration": int(execution_time * 1000)},

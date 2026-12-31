@@ -47,7 +47,8 @@ The evaluator uses a **tree-based matching algorithm**:
    - **Booleans**: Exact match required (binary comparison)
 3. **Structural Recursion**:
    - **Objects**: Recursively traverses and compares all expected keys
-   - **Arrays**: Compares elements by position (index-based matching)
+   - **Arrays**: Compares elements by position (index-based matching). Extra elements after the expected ones are ignored
+   - **Empty objects and arrays**: An expected `{}` or `[]` counts as one leaf, which matches only an empty one
 
 **Score Calculation**: `matched_leaves / total_leaves`
 
@@ -68,8 +69,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-1",
-    config={
+    id="875918a2-0e62-4a4d-a235-2c53ed595dab",
+    evaluatorConfig={
         "name": "JsonSimilarityEvaluator"
         # target_output_key defaults to "*" - compares entire output dict
     }
@@ -97,8 +98,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-numeric",
-    config={"name": "JsonSimilarityEvaluator"}
+    id="6c2cc7e2-70d4-4a6d-b469-c1520b11433f",
+    evaluatorConfig={"name": "JsonSimilarityEvaluator"}
 )
 
 # Slightly different numbers
@@ -126,8 +127,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-string",
-    config={"name": "JsonSimilarityEvaluator"}
+    id="23b889a7-611e-4abc-8e74-f5b2595895da",
+    evaluatorConfig={"name": "JsonSimilarityEvaluator"}
 )
 
 # Similar but not exact string
@@ -161,8 +162,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-nested",
-    config={"name": "JsonSimilarityEvaluator"}
+    id="4ce9750f-e41b-4e94-86de-2ce18c84ffdb",
+    evaluatorConfig={"name": "JsonSimilarityEvaluator"}
 )
 
 result = await evaluator.validate_and_evaluate_criteria(
@@ -194,11 +195,11 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-array",
-    config={"name": "JsonSimilarityEvaluator"}
+    id="c8ef7eb8-0c56-4c17-96e9-2d8484d1e278",
+    evaluatorConfig={"name": "JsonSimilarityEvaluator"}
 )
 
-# Partial match (2 out of 3 correct)
+# 2 items match exactly, the third is partly similar ("orange" vs "grape")
 result = await evaluator.validate_and_evaluate_criteria(
     workload_execution=workload_execution,
     evaluation_criteria={
@@ -206,7 +207,7 @@ result = await evaluator.validate_and_evaluate_criteria(
     }
 )
 
-print(f"Score: {result.score}")  # ~0.67 (2/3 correct)
+print(f"Score: {result.score}")  # ~0.83
 ```
 
 ### Handling Extra Keys in Actual Output
@@ -223,8 +224,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-extra",
-    config={"name": "JsonSimilarityEvaluator"}
+    id="8f5fd1a4-dd49-45c3-9103-441025de0d33",
+    evaluatorConfig={"name": "JsonSimilarityEvaluator"}
 )
 
 # Only expected keys are evaluated
@@ -254,8 +255,8 @@ workload_execution = WorkloadExecution(
 )
 
 evaluator = JsonSimilarityEvaluator(
-    id="json-sim-targeted",
-    config={
+    id="25dee2f5-3d1a-41d7-ba88-ebc2efd68184",
+    evaluatorConfig={
         "name": "JsonSimilarityEvaluator",
         "target_output_key": "result"
     }

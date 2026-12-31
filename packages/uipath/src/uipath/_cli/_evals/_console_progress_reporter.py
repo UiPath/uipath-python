@@ -1,11 +1,14 @@
 """Console progress reporter for evaluation runs with line-by-line output."""
 
 import logging
+import sys
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.rule import Rule
 from rich.table import Table
+from rich.text import Text
 
 from uipath.core.events import EventBus
 from uipath.eval.evaluators.base_evaluator import GenericBaseEvaluator
@@ -25,10 +28,17 @@ class ConsoleProgressReporter:
     """Handles displaying evaluation progress to the console with line-by-line output."""
 
     def __init__(self):
-        self.console = Console()
+        # Names and messages are printed as they are, so ":x:" does not become an emoji.
+        # Without a terminal, Rich takes Windows for a legacy console and writes each
+        # table cell on its own, which the log capture of the runtime puts on a line.
+        self.console = Console(
+            emoji=False, legacy_windows=None if sys.stdout.isatty() else False
+        )
         self.evaluators: dict[str, GenericBaseEvaluator[Any, Any, Any]] = {}
         self.display_started = False
-        self.eval_results_by_name: dict[str, list[Any]] = {}
+        self.eval_results: dict[str, tuple[str, list[Any]]] = {}
+        self.updated_evaluations: set[str] = set()
+        self.failed_evaluations: set[str] = set()
 
     def _convert_score_to_numeric(self, eval_result) -> float:
         """Convert evaluation result score to numeric value."""
@@ -50,8 +60,6 @@ class ConsoleProgressReporter:
 
     def _display_successful_evaluation(self, eval_name: str, eval_results) -> None:
         """Display results for a successful evaluation."""
-        from rich.text import Text
-
         if eval_results:
             result = Text()
             result.append("▌", style="bold green")
@@ -64,7 +72,7 @@ class ConsoleProgressReporter:
                 evaluator_name = self._get_evaluator_name(eval_result.evaluator_id)
                 score_value = self._convert_score_to_numeric(eval_result)
                 table.add_row(
-                    f"{evaluator_name}", f"[bold cyan]{score_value:.1f}[/bold cyan]"
+                    Text(evaluator_name), f"[bold cyan]{score_value:.1f}[/bold cyan]"
                 )
 
             self.console.print(table)
@@ -84,8 +92,6 @@ class ConsoleProgressReporter:
 
     def _display_failed_evaluation(self, eval_name: str) -> None:
         """Display results for a failed evaluation."""
-        from rich.text import Text
-
         result = Text()
         result.append("  ✗ ", style="bold red")
         result.append(eval_name, style="bold white")
@@ -112,7 +118,9 @@ class ConsoleProgressReporter:
             if not self.display_started:
                 self.start_display()
 
-            self.console.print(f"  ○ [dim]{payload.eval_item.name}[/dim] - Running...")
+            self.console.print(
+                f"  ○ [dim]{escape(payload.eval_item.name)}[/dim] - Running..."
+            )
         except Exception as e:
             logger.error(f"Failed to handle create eval run event: {e}")
 
@@ -120,7 +128,7 @@ class ConsoleProgressReporter:
         """Display execution logs panel with optional exception at the end."""
         self.console.print(
             Rule(
-                f"[dim italic]Execution Logs: {eval_name}[/dim italic]",
+                f"[dim italic]Execution Logs: {escape(eval_name)}[/dim italic]",
                 style="dim",
                 align="center",
             )
@@ -128,20 +136,26 @@ class ConsoleProgressReporter:
 
         if logs:
             for record in logs:
-                self.console.print(f"  [dim]{record.getMessage()}[/dim]")
+                self.console.print(f"  [dim]{escape(record.getMessage())}[/dim]")
         elif not error_msg:
             self.console.print("  [dim italic]No execution logs[/dim italic]")
 
         if error_msg:
-            self.console.print(f"  [red]{error_msg}[/red]")
+            self.console.print(f"  [red]{escape(error_msg)}[/red]")
 
         self.console.print(Rule(style="dim"))
 
     async def handle_update_eval_run(self, payload: EvalRunUpdatedEvent) -> None:
         """Handle evaluation run updates."""
+        self.updated_evaluations.add(payload.execution_id)
+        if not payload.success:
+            self.failed_evaluations.add(payload.execution_id)
         try:
             if payload.success:
-                self.eval_results_by_name[payload.eval_item.name] = payload.eval_results
+                self.eval_results[payload.execution_id] = (
+                    payload.eval_item.name,
+                    payload.eval_results,
+                )
                 self._display_successful_evaluation(
                     payload.eval_item.name, payload.eval_results
                 )
@@ -158,7 +172,7 @@ class ConsoleProgressReporter:
                         payload.eval_item.name, payload.logs, error_msg
                     )
                 else:
-                    self.console.print(f"  [red]{error_msg}[/red]")
+                    self.console.print(f"  [red]{escape(error_msg)}[/red]")
                     self.console.print()
         except Exception as e:
             logger.error(f"Console reporter error: {e}")
@@ -176,8 +190,6 @@ class ConsoleProgressReporter:
         self.console.print()
 
         if hasattr(self, "final_results") and self.final_results:
-            from rich.table import Table
-
             # Averages are by evaluator name, the results of each evaluation by id
             evaluator_names = list(self.final_results.keys())
 
@@ -191,11 +203,11 @@ class ConsoleProgressReporter:
 
             # Add column for each evaluator
             for evaluator_name in evaluator_names:
-                summary_table.add_column(evaluator_name, justify="right")
+                summary_table.add_column(Text(evaluator_name), justify="right")
 
             # Add row for each evaluation
-            for eval_name, eval_results in self.eval_results_by_name.items():
-                row_values = [eval_name]
+            for eval_name, eval_results in self.eval_results.values():
+                row_values: list[str | Text] = [Text(eval_name)]
 
                 # Get score for each evaluator
                 for evaluator_name in evaluator_names:
@@ -225,9 +237,16 @@ class ConsoleProgressReporter:
 
             self.console.print(summary_table)
             self.console.print()
-        else:
+        elif not self.failed_evaluations:
             self.console.print(
                 "→ [bold green]All evaluations completed successfully![/bold green]"
+            )
+            self.console.print()
+
+        if self.failed_evaluations:
+            self.console.print(
+                f"→ [bold red]{len(self.failed_evaluations)} of "
+                f"{len(self.updated_evaluations)} evaluations failed to run[/bold red]"
             )
             self.console.print()
 

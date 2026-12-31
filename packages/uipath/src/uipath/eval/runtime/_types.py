@@ -54,14 +54,22 @@ class UiPathEvalRunResultDto(BaseModel):
     evaluator_id: str
     result: EvaluationResultDto
     is_line_result: bool = False  # True if this is a line-by-line sub-result
+    # The evaluator raised, on the output or on one of its lines.
+    evaluator_failed: bool = Field(default=False, exclude=True)
 
 
 class UiPathEvalRunResult(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
     evaluation_name: str
+    evaluation_id: str | None = None
     evaluation_run_results: list[UiPathEvalRunResultDto]
     agent_execution_output: UiPathSerializableEvalRunExecutionOutput | None = None
+
+    @property
+    def datapoint_key(self) -> str:
+        """What tells the evaluations of a set apart. Two can share a name, or an id."""
+        return f"{self.evaluation_id}:{self.evaluation_name}"
 
     @property
     def score(self) -> float:
@@ -78,6 +86,7 @@ class UiPathEvalOutput(BaseModel):
 
     evaluation_set_name: str
     evaluation_set_results: list[UiPathEvalRunResult]
+    evaluator_error_count: int = 0
     dataset_evaluator_results: dict[str, EvaluationResultDto] = Field(
         default_factory=dict
     )

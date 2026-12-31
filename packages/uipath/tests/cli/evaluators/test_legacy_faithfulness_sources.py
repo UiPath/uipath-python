@@ -80,6 +80,20 @@ async def test_an_empty_input_is_not_a_source(
     assert seen == []
 
 
+async def test_an_answer_without_claims_needs_no_source(
+    evaluator: LegacyFaithfulnessEvaluator,
+) -> None:
+    with patch.object(evaluator, "_extract_claims", AsyncMock(return_value=[])):
+        result = await evaluator.evaluate(
+            WorkloadExecution(
+                agent_input={}, workload_trace=[], workload_output="Hello!"
+            ),
+            CRITERIA,
+        )
+
+    assert result.score == 100.0
+
+
 @pytest.mark.parametrize("key", ["*", "report.file"])
 async def test_line_by_line_downloads_a_file_output_once(
     evaluator: LegacyFaithfulnessEvaluator, key: str
