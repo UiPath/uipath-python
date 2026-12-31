@@ -221,6 +221,7 @@ def _stub_cli(monkeypatch) -> dict[str, Any]:
     """Disable telemetry + preload and record the args the CLI hands _run_server."""
     seen: dict[str, Any] = {}
     monkeypatch.setattr(_telemetry, "is_telemetry_enabled", lambda: False)
+    monkeypatch.setattr(cli_server, "fix_mmap_threshold", lambda: None)
     monkeypatch.setattr(cli_server, "preload_modules", lambda: None)
     monkeypatch.setattr(
         cli_server,
