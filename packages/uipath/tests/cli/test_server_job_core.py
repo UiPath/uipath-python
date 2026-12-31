@@ -5,8 +5,10 @@ standing up a transport, so they run fast on every OS/Python.
 """
 
 import asyncio
+import gc
 import logging
 import os
+import weakref
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -493,3 +495,42 @@ async def test_scope_teardown_sees_the_job_env_when_cancelled(
     # Asserted the moment the job coroutine unwinds: the teardown must already be done,
     # and must have run while the job's env was still in place.
     assert observed == ["job-1"]
+
+
+@pytest.fixture
+def no_automatic_gc() -> Iterator[None]:
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+class _Cycle:
+    def __init__(self) -> None:
+        self.itself = self
+
+
+def _leave_cycle(left: "list[weakref.ref[_Cycle]]") -> None:
+    left.append(weakref.ref(_Cycle()))
+
+
+@pytest.mark.parametrize("error", [None, ValueError("boom"), SystemExit(2)])
+async def test_a_jobs_reference_cycles_are_freed_before_its_result_returns(
+    restore_state: Any, no_automatic_gc: None, error: BaseException | None
+) -> None:
+    _init(restore_state)
+    left: list[weakref.ref[_Cycle]] = []
+
+    def _job(*args: Any, **kwargs: Any) -> None:
+        _leave_cycle(left)
+        if error is not None:
+            raise error
+
+    cmd = Mock()
+    cmd.main.side_effect = _job
+    await _server_core._run_command_isolated(cmd, [], {}, None)
+
+    assert [ref() for ref in left] == [None]
