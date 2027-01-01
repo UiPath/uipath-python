@@ -181,6 +181,45 @@ def mark_transaction_root_entrypoints(
         schema.is_transaction_root = True
 
 
+def _read_existing_entry_point_ids(path: Path) -> dict[str, str]:
+    """Read the uniqueId already assigned to each entry point in entry-points.json.
+
+    Args:
+        path: Path to the existing entry-points.json file.
+
+    Returns:
+        Mapping of entry point filePath to its existing uniqueId. Empty when
+        the file is missing or cannot be parsed.
+    """
+    try:
+        with open(path, "r") as existing_file:
+            existing = json.load(existing_file)
+    except (OSError, ValueError):
+        return {}
+
+    if not isinstance(existing, dict):
+        return {}
+
+    entry_points = existing.get("entryPoints")
+    if not isinstance(entry_points, list):
+        return {}
+
+    existing_ids: dict[str, str] = {}
+    for entry_point in entry_points:
+        if not isinstance(entry_point, dict):
+            continue
+        file_path = entry_point.get("filePath")
+        unique_id = entry_point.get("uniqueId")
+        if (
+            isinstance(file_path, str)
+            and isinstance(unique_id, str)
+            and unique_id
+            and file_path not in existing_ids
+        ):
+            existing_ids[file_path] = unique_id
+    return existing_ids
+
+
 def write_entry_points_file(entry_points: list[UiPathRuntimeSchema]) -> Path:
     """Write entrypoints to a JSON file.
 
@@ -190,19 +229,31 @@ def write_entry_points_file(entry_points: list[UiPathRuntimeSchema]) -> Path:
     Returns:
         str: The path to the written entry_points file
     """
+    entry_points_file_path = UiPathConfig.entry_points_file_path
+
+    # Keep the identity of entry points that already exist in entry-points.json,
+    # so an unchanged entry point keeps its uniqueId across `uipath init` runs.
+    existing_ids = _read_existing_entry_point_ids(entry_points_file_path)
+
+    dumped_entry_points = [
+        ep.model_dump(
+            by_alias=True,
+            exclude_unset=True,
+        )
+        for ep in entry_points
+    ]
+    if existing_ids:
+        for dumped in dumped_entry_points:
+            file_path = dumped.get("filePath")
+            if isinstance(file_path, str) and file_path in existing_ids:
+                dumped["uniqueId"] = existing_ids[file_path]
+
     json_object = {
         "$schema": "https://cloud.uipath.com/draft/2024-12/entry-point",
         "$id": ENTRY_POINTS_FILE,
-        "entryPoints": [
-            ep.model_dump(
-                by_alias=True,
-                exclude_unset=True,
-            )
-            for ep in entry_points
-        ],
+        "entryPoints": dumped_entry_points,
     }
 
-    entry_points_file_path = UiPathConfig.entry_points_file_path
     with open(entry_points_file_path, "w") as entry_points_file:
         json.dump(json_object, entry_points_file, indent=4)
 
