@@ -45,7 +45,7 @@ class ExecutionWithoutTrace(WorkloadExecution):
         return super().__getattribute__(name)
 
     @field_serializer("workload_trace")
-    def _refuse_to_dump(self, _: Any) -> NoReturn:
+    def _refuse_to_dump(self, _: Any) -> Any:
         self._reads.fail()
 
 
