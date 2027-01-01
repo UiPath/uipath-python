@@ -38,12 +38,16 @@ class PriceCheckEvaluator(BaseEvaluator[PriceCheckCriteria, PriceCheckConfig, ty
 """
 
 
-@pytest.fixture
-def evaluators_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+@pytest.fixture(params=["type(None)", "None"])
+def evaluators_dir(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
     monkeypatch.chdir(tmp_path)
     folder = tmp_path / "evaluations" / "evaluators"
     (folder / "custom").mkdir(parents=True)
-    (folder / "custom" / "price_check.py").write_text(OLD_TEMPLATE_EVALUATOR)
+    (folder / "custom" / "price_check.py").write_text(
+        OLD_TEMPLATE_EVALUATOR.replace("type(None)", request.param)
+    )
     return folder
 
 

@@ -393,6 +393,9 @@ class GenericBaseEvaluator(BaseModel, Generic[T, C, J], ABC):
                 )
 
             justification_type = args[0]
+            # A plain None in the class definition arrives here as None, not as type(None).
+            if justification_type is None:
+                justification_type = type(None)
 
             # Validate the justification type - must be str or BaseEvaluatorJustification subclass
             # Evaluators from the `uipath add evaluator` template before 2.17.25 have type(None).
