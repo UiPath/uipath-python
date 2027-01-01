@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from uipath_evals.scoring.number_text import (
     is_number,
     text_to_number,
-    with_plain_numbers,
 )
 from uipath_evals.scoring.output_path import resolve_output_path
 
@@ -26,9 +25,6 @@ from .base_evaluator import (
     BaseEvaluator,
     BaseEvaluatorConfig,
     BaseEvaluatorJustification,
-)
-from .line_by_line_utils import (
-    split_into_lines,
 )
 
 if TYPE_CHECKING:
@@ -109,6 +105,11 @@ class OutputEvaluatorConfig(BaseEvaluatorConfig[T]):
 
 C = TypeVar("C", bound=OutputEvaluatorConfig[Any])
 J = TypeVar("J", bound=Union[str, BaseEvaluatorJustification])
+
+
+def _line_to_number(line: Any) -> Any:
+    """Return the number that a line writes, and null as it is."""
+    return None if line is None else text_to_number(line)
 
 
 # NOTE: This evaluator is only used in coded evaluators
@@ -310,7 +311,11 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         Returns:
             NumericEvaluationResult with aggregated score
         """
-        from .line_by_line_utils import build_line_by_line_result, evaluate_lines
+        from .line_by_line_utils import (
+            build_line_by_line_result,
+            evaluate_lines,
+            split_outputs,
+        )
 
         key_str = (
             self.evaluator_config.target_output_key
@@ -321,26 +326,16 @@ class BaseOutputEvaluator(BaseEvaluator[T, C, J]):
         actual_output = self._get_actual_output(workload_execution)
         expected_output = self._get_expected_output(evaluation_criteria)
 
-        # An object or a list is split as text, so its numbers need one form.
-        if not isinstance(actual_output, str) and not isinstance(expected_output, str):
-            actual_output = with_plain_numbers(actual_output)
-            expected_output = with_plain_numbers(expected_output)
-
-        actual_lines: list[Any] = split_into_lines(
+        actual_lines, expected_lines = split_outputs(
             boolean_to_text(actual_output),
-            self.evaluator_config.line_delimiter,
-            key_str,
-        )
-        expected_lines: list[Any] = split_into_lines(
             boolean_to_text(expected_output),
             self.evaluator_config.line_delimiter,
-            key_str,
         )
 
         # As text, 10 and 10.0 are different lines, so a number is compared as one.
         if is_number(actual_output) or is_number(expected_output):
-            actual_lines = [text_to_number(line) for line in actual_lines]
-            expected_lines = [text_to_number(line) for line in expected_lines]
+            actual_lines = [_line_to_number(line) for line in actual_lines]
+            expected_lines = [_line_to_number(line) for line in expected_lines]
 
         original_agent_output = workload_execution.workload_output
 

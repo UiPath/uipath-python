@@ -149,5 +149,7 @@ def test_unusual_but_valid_output_paths(output: Any, path: str) -> None:
 def test_lines() -> None:
     assert split_into_lines({"out": "a\n\nb"}, "\n", "out") == ["a", "b"]
     assert split_into_lines(12, "\n") == ["12"]
+    assert split_into_lines("a\r\nb\r\nc", "\n") == ["a", "b", "c"]
+    assert split_into_lines("a\r\nb|c", "|") == ["a\r\nb", "c"]
     assert wrap_line_in_structure("a", "*") == "a"
     assert wrap_line_in_structure("a", "out") == {"out": "a"}

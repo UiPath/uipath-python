@@ -556,6 +556,31 @@ async def test_line_by_line_all_match():
 
 
 @pytest.mark.asyncio
+async def test_line_by_line_reads_windows_line_endings():
+    """Test that a Windows line ending is not part of a line."""
+    with patch("uipath.platform.UiPath"):
+        evaluator = LegacyExactMatchEvaluator(
+            **_make_base_params(),
+            lineByLineEvaluation=True,
+            lineDelimiter="\n",
+        )
+
+    result = await evaluator.validate_and_evaluate_criteria(
+        workload_execution=WorkloadExecution(
+            agent_input={},
+            workload_output="Line 1\r\nLine 2\r\nLine 3",
+            workload_trace=[],
+        ),
+        evaluation_criteria=LegacyEvaluationCriteria(
+            expected_output="Line 1\nLine 2\nLine 3",
+            expected_agent_behavior="",
+        ),
+    )
+
+    assert result.score == 1.0
+
+
+@pytest.mark.asyncio
 async def test_line_by_line_partial_match():
     """Test line-by-line evaluation with partial matches."""
     with patch("uipath.platform.UiPath"):

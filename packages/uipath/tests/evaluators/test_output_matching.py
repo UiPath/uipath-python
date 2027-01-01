@@ -131,6 +131,82 @@ async def test_line_by_line_matches_an_empty_output_that_is_expected(
     assert await _score(evaluator, at_key(output), criteria, **config) == score
 
 
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize("line_by_line", [False, True])
+@pytest.mark.parametrize("key", ["a", "a.b"])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        (None, "None", 0.0),
+        ("None", None, 0.0),
+        (None, None, 1.0),
+        (None, "", 0.0),
+        (None, 0, 0.0),
+        (0, None, 0.0),
+        ({"p": 1, "q": 2}, {"q": 2, "p": 1}, 1.0),
+        ({"p": 1, "q": 2}, {"q": 2.0, "p": 1}, 1.0),
+        ([{"p": {"x": 1, "y": 2}, "q": 3}], [{"q": 3, "p": {"y": 2, "x": 1}}], 1.0),
+    ],
+)
+async def test_null_and_key_order_score_the_same_line_by_line(
+    evaluator: Any,
+    line_by_line: bool,
+    key: str,
+    output: Any,
+    expected: Any,
+    score: float,
+) -> None:
+    def at_key(value: Any) -> Any:
+        return value if key == "a" else {"b": value}
+
+    criteria = {"expectedOutput": {"a": at_key(expected)}}
+    config = {"targetOutputKey": key, "lineByLineEvaluator": line_by_line}
+    assert await _score(evaluator, at_key(output), criteria, **config) == score
+
+
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        ({"p": 1, "q": 2}, {"p": 1, "q": 3}, 0.0),
+        ([1, 2], [2, 1], 0.0),
+        # The output key "a" is read once, not again inside the object.
+        ({"a": 1, "z": 2}, {"a": 1, "z": 3}, 0.0),
+        # Case is ignored, so it must not decide the order of the keys.
+        ({"B": 1, "a": 2}, {"b": 1, "a": 2}, 1.0),
+    ],
+)
+async def test_exact_match_line_by_line_compares_objects(
+    output: Any, expected: Any, score: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    config = {"lineByLineEvaluator": True}
+    assert await _score(ExactMatchEvaluator, output, criteria, **config) == score
+
+
+@pytest.mark.parametrize("line_by_line", [False, True])
+async def test_contains_finds_no_text_in_a_null_output(line_by_line: bool) -> None:
+    criteria = {"searchText": "None"}
+    config = {"lineByLineEvaluator": line_by_line}
+    assert await _score(ContainsEvaluator, None, criteria, **config) == 0.0
+
+
+@pytest.mark.parametrize("evaluator", [ExactMatchEvaluator, JsonSimilarityEvaluator])
+@pytest.mark.parametrize(
+    ("output", "expected", "score"),
+    [
+        ("a\r\nb\r\nc", "a\nb\nc", 1.0),
+        ("a\nb\nc", "a\r\nb\r\nc", 1.0),
+        ("a\r\nb\r\nc", "a\r\nb\r\nc", 1.0),
+        ("a\r\nx", "a\nb", 0.5),
+    ],
+)
+async def test_line_by_line_reads_windows_line_endings(
+    evaluator: Any, output: str, expected: str, score: float
+) -> None:
+    criteria = {"expectedOutput": {"a": expected}}
+    assert await _score(evaluator, output, criteria, lineByLineEvaluator=True) == score
+
+
 async def test_line_by_line_negated_fails_an_empty_output_that_is_expected() -> None:
     criteria = {"expectedOutput": {"a": ""}}
     config = {"lineByLineEvaluator": True, "negated": True}
