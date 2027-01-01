@@ -49,6 +49,7 @@ from uipath.runtime.logging import UiPathRuntimeExecutionLogHandler
 from uipath.runtime.schema import UiPathRuntimeSchema
 
 from .._execution_context import ExecutionSpanCollector
+from .._helpers.criteria import with_expected_output
 from ..evaluators.base_evaluator import (
     BaseEvaluatorJustification,
     GenericBaseEvaluator,
@@ -65,7 +66,6 @@ from ..evaluators.exact_match_evaluator import ExactMatchEvaluatorConfig
 from ..evaluators.multiclass_classification_evaluator import (
     MulticlassClassificationEvaluator,
 )
-from ..evaluators.output_evaluator import OutputEvaluationCriteria
 from ..helpers import get_agent_model
 from ..mocks._cache_manager import CacheManager
 from ..mocks._input_mocker import (
@@ -1214,21 +1214,11 @@ class UiPathEvalRuntime:
             )
         start_time = time()
         try:
-            evaluation_criteria = eval_item.evaluation_criterias[evaluator.id]
-
-            # Inject eval-level expectedOutput for output-based evaluators
-            if eval_item.expected_output is not None and issubclass(
+            evaluation_criteria = with_expected_output(
+                eval_item.evaluation_criterias[evaluator.id],
                 evaluator.evaluation_criteria_type,
-                OutputEvaluationCriteria,
-            ):
-                if evaluation_criteria is None:
-                    evaluation_criteria = {"expectedOutput": eval_item.expected_output}
-                elif "expectedOutput" not in evaluation_criteria:
-                    evaluation_criteria = {
-                        **evaluation_criteria,
-                        "expectedOutput": eval_item.expected_output,
-                    }
-                # else: per-evaluator expectedOutput takes precedence
+                eval_item.expected_output,
+            )
 
             return await self.run_evaluator(
                 evaluator=evaluator,

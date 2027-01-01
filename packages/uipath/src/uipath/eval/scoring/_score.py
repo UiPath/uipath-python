@@ -1,18 +1,23 @@
 """Score pre-computed workload outputs with a project's evaluators, without running the workload."""
 
-import copy
+import asyncio
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
+from ...functions.type_conversion import convert_from_class
+from .._helpers.criteria import with_expected_output, with_item_value
 from .._helpers.helpers import to_json_value
 from ..constants import CUSTOM_EVALUATOR_PREFIX
 from ..evaluators.base_evaluator import GenericBaseEvaluator
+from ..evaluators.base_legacy_evaluator import LegacyEvaluationCriteria
 from ..evaluators.evaluator_factory import EvaluatorFactory
+from ..evaluators.llm_judge_trajectory_evaluator import TrajectoryEvaluationCriteria
 from ..models.models import (
     EVALUATOR_FAILED_CODE,
     BooleanEvaluationResult,
@@ -64,27 +69,31 @@ def _pin_schema_inside(
     raise ValueError(f"evaluatorSchema '{schema}': no such file under {evaluators_dir}")
 
 
-def _with_expected_values(
+def _criteria(
     evaluator: GenericBaseEvaluator[Any, Any, Any], item: ScoringItem
-) -> Any:
-    """Criteria for this evaluator, filled with the item's expected output and behavior when it takes them."""
-    criteria = (item.evaluation_criterias or {}).get(evaluator.id)
-    if isinstance(criteria, dict) and not criteria:
-        criteria = None
-    criteria_type = getattr(evaluator, "evaluation_criteria_type", None)
-    fields = set(getattr(criteria_type, "model_fields", {}) or {})
-    additions: dict[str, Any] = {}
-    if "expected_output" in fields and item.expected_output is not None:
-        additions["expectedOutput"] = item.expected_output
-    if "expected_agent_behavior" in fields:
-        additions["expectedAgentBehavior"] = item.expected_behavior or ""
-    if not additions:
-        return criteria
-    if criteria is None:
-        return additions
-    if isinstance(criteria, dict):
-        return {**additions, **criteria}
-    return criteria
+) -> dict[str, Any] | None:
+    """This evaluator's criteria, filled with the item's values when it takes them."""
+    criteria_type = evaluator.evaluation_criteria_type
+    criteria = with_expected_output(
+        (item.evaluation_criterias or {}).get(evaluator.id),
+        criteria_type,
+        item.expected_output,
+    )
+    behavior = item.expected_behavior or ""
+    if issubclass(criteria_type, LegacyEvaluationCriteria):
+        # Both are required there, and `uipath eval` fills them from the row too.
+        if item.expected_output is not None:
+            criteria = with_item_value(
+                criteria, criteria_type, "expected_output", item.expected_output
+            )
+        return with_item_value(
+            criteria, criteria_type, "expected_agent_behavior", behavior
+        )
+    if behavior and issubclass(criteria_type, TrajectoryEvaluationCriteria):
+        criteria = with_item_value(
+            criteria, criteria_type, "expected_agent_behavior", behavior
+        )
+    return criteria or None
 
 
 def _error_text(error: UiPathEvaluationErrorContract) -> str:
@@ -124,6 +133,12 @@ def _to_result(
         failed = _error_result(item, evaluator.id, _to_scoring_error(result))
         return failed.model_copy(update={"evaluation_time_seconds": elapsed})
 
+    score = float(result.score)
+    if not math.isfinite(score):
+        raise ValueError(
+            f"The evaluator returned {score}, which is not a finite number."
+        )
+
     # Details can hold anything, and one value JSON can't write would lose every score.
     details = result.details
     fields: dict[str, Any] = {}
@@ -135,7 +150,7 @@ def _to_result(
         eval_item_id=item.eval_item_id,
         evaluator_id=evaluator.id,
         evaluator_name=getattr(evaluator, "name", None),
-        score=float(result.score),
+        score=score,
         score_type="boolean" if is_boolean else "numerical",
         details=details,
         justification=fields.get("justification"),
@@ -146,20 +161,20 @@ def _to_result(
 
 
 def _load(
-    evaluator: dict[str, Any], evaluators_dir: Path
+    evaluator: dict[str, Any], evaluators_dir: Path, agent_model: str | None
 ) -> GenericBaseEvaluator[Any, Any, Any]:
     # A name sent as null would overwrite the one in evaluatorConfig.
     config = {k: v for k, v in evaluator.items() if v is not None}
     return EvaluatorFactory.create_evaluator(
-        _pin_schema_inside(config, evaluators_dir), evaluators_dir
+        _pin_schema_inside(config, evaluators_dir), evaluators_dir, agent_model
     )
 
 
 def _load_or_error(
-    evaluator: dict[str, Any], evaluators_dir: Path
+    evaluator: dict[str, Any], evaluators_dir: Path, agent_model: str | None
 ) -> GenericBaseEvaluator[Any, Any, Any] | ScoringError:
     try:
-        return _load(evaluator, evaluators_dir)
+        return _load(evaluator, evaluators_dir, agent_model)
     except UiPathEvaluationError as e:
         return ScoringError(code=e.error_info.code, message=_error_text(e.error_info))
     except SystemExit as e:
@@ -170,13 +185,20 @@ def _load_or_error(
     return ScoringError(code="EvaluatorLoadFailed", message=message)
 
 
+def _workload_output(output: Any) -> dict[str, Any] | str:
+    """The output as `uipath eval` hands it over: a list or number is under "result"."""
+    if isinstance(output, str):
+        return output or {}
+    return convert_from_class(output)
+
+
 def _execution(item: ScoringItem) -> WorkloadExecution:
-    # A copy for each evaluator, because its code can change what it reads.
     return WorkloadExecution(
-        agent_input=copy.deepcopy(item.inputs),
-        workload_output=copy.deepcopy(item.output) if item.output is not None else {},
+        agent_input=item.inputs,
+        workload_output=_workload_output(item.output),
         workload_trace=[span.to_readable_span() for span in item.spans],
         expected_agent_behavior=item.expected_behavior,
+        simulation_instructions=item.simulation_instructions or "",
     )
 
 
@@ -185,14 +207,21 @@ async def _score_item(
 ) -> ScoringResult:
     start = time.perf_counter()
     try:
+        # A copy for each evaluator, because its code can change what it reads.
+        own = item.model_copy(deep=True)
         result = await evaluator.validate_and_evaluate_criteria(
-            _execution(item), _with_expected_values(evaluator, item)
+            _execution(own), _criteria(evaluator, own)
         )
         return _to_result(item, evaluator, result, time.perf_counter() - start)
     except SystemExit as e:
         failure: Exception = RuntimeError(
             f"The evaluator ended the process (SystemExit: {e.code})."
         )
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task and task.cancelling():
+            raise
+        failure = RuntimeError("A call inside the evaluator was cancelled.")
     except Exception as e:
         failure = e
     elapsed = time.perf_counter() - start
@@ -214,7 +243,10 @@ async def score_request(
         evaluators_dir: The project's evaluators directory, where custom evaluator source lives.
     """
     loaded = [
-        (str(config.get("id") or ""), _load_or_error(config, evaluators_dir))
+        (
+            str(config.get("id") or ""),
+            _load_or_error(config, evaluators_dir, request.agent_model),
+        )
         for config in request.evaluators
     ]
     results: list[ScoringResult] = []

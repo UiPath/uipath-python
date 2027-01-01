@@ -12,6 +12,7 @@ from uipath.eval.scoring import (
     ScoringRequest,
     ScoringResponse,
     ScoringResult,
+    ScoringSpan,
     score_request,
 )
 
@@ -543,11 +544,102 @@ async def test_a_span_read_back_from_the_trace_service_has_its_original_text(
     assert (result.error, result.score, result.details) == (None, 1.0, "[2.5]")
 
 
-def _run_file_mode(project: Path, request: dict[str, Any]) -> tuple[Any, Any]:
+@pytest.mark.parametrize("value, text", [(7, "7"), (True, "true"), (None, "null")])
+def test_a_scalar_the_trace_service_parsed_is_text_again(value: Any, text: str):
+    span = ScoringSpan(
+        name="tool",
+        attributes={"input.value": value, "output.value": value, "count": value},
+    ).to_readable_span()
+
+    assert span.attributes == {
+        "input.value": text,
+        "output.value": text,
+        "count": value,
+    }
+
+
+async def test_an_evaluator_cannot_change_the_trace_or_criteria_of_the_next_one(
+    project: Path, custom: Path
+):
+    both = (
+        "attributes = workload_execution.workload_trace[0].attributes\n"
+        "seen = [attributes['arguments']['item'], attributes['tags'][0]]\n"
+    )
+    first = _check(
+        custom,
+        "first",
+        both + "attributes['arguments']['item'] = 'changed'\n"
+        "attributes['tags'][0] = 'changed'\n"
+        "return NumericEvaluationResult(score=1)",
+    )
+    second = _check(
+        custom,
+        "second",
+        both + "return NumericEvaluationResult(score=1, details=str(seen))",
+    )
+    attributes = {"arguments": {"item": "pen"}, "tags": ["a"]}
+    row = {"evalItemId": "row", "spans": [{"name": "t", "attributes": attributes}]}
+
+    results = await _score(project, first, second, items=[row])
+
+    assert results[("row", "second")].details == "['pen', 'a']"
+
+
+@pytest.mark.parametrize("score", ["nan", "inf"])
+async def test_a_score_that_is_not_finite_is_an_error(
+    project: Path, custom: Path, score: str
+):
+    config = _check(
+        custom, "odd", f"return NumericEvaluationResult(score=float('{score}'))"
+    )
+
+    result = (await _score(project, config))[("row", "odd")]
+
+    assert result.score_type == "error"
+    assert result.error is not None
+    assert f"returned {score}" in result.error.message
+
+
+async def test_a_cancelled_call_inside_an_evaluator_only_fails_its_own_result(
+    project: Path, custom: Path
+):
+    cancelled = _check(
+        custom, "cancelled", "import asyncio\nraise asyncio.CancelledError()"
+    )
+    fine = _check(custom, "fine", "return NumericEvaluationResult(score=1)")
+
+    results = await _score(project, cancelled, fine)
+
+    error = results[("row", "cancelled")].error
+    assert error is not None
+    assert "cancelled" in error.message
+    assert results[("row", "fine")].score == 1.0
+
+
+async def test_cancelling_the_command_still_stops_it(project: Path, custom: Path):
+    config = _check(custom, "slow", "import asyncio\nawait asyncio.sleep(30)")
+    task = asyncio.create_task(_score(project, config))
+    await asyncio.sleep(0.1)
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def _run_file_mode(
+    project: Path, request: dict[str, Any], *flags: str
+) -> tuple[Any, Any]:
     (project / "request.json").write_text(json.dumps(request), encoding="utf-8")
     result = CliRunner().invoke(
         eval_command,
-        ["--score-request-file", "request.json", "--output-file", "results.json"],
+        [
+            "--score-request-file",
+            "request.json",
+            "--output-file",
+            "results.json",
+            *flags,
+        ],
     )
     output = project / "results.json"
     return result, json.loads(output.read_text("utf-8")) if output.exists() else None
@@ -581,6 +673,39 @@ def test_cli_exits_0_when_only_an_evaluator_failed(project: Path, custom: Path):
 
     assert result.exit_code == 0, result.output
     assert payload["results"][0]["error"]["message"] == "ValueError: no"
+
+
+@pytest.mark.parametrize("body, code", [("raise ValueError('no')", 1), (None, 0)])
+def test_cli_can_exit_1_when_an_evaluator_failed(
+    project: Path, custom: Path, body: str | None, code: int
+):
+    config = _check(custom, "one", body or "return NumericEvaluationResult(score=1)")
+
+    result, payload = _run_file_mode(
+        project,
+        {"evaluators": [config], "items": [{"evalItemId": "row"}]},
+        "--fail-on-evaluator-error",
+    )
+
+    assert result.exit_code == code, result.output
+    assert len(payload["results"]) == 1
+    assert ("1 of 1 evaluator scores failed" in result.output) == bool(code)
+
+
+def test_cli_refuses_a_request_file_without_an_output_file(project: Path, custom: Path):
+    config = _check(
+        custom,
+        "marks",
+        "open('ran.txt', 'w').close()\nreturn NumericEvaluationResult(score=1)",
+    )
+    request = {"evaluators": [config], "items": [{"evalItemId": "row"}]}
+    Path("request.json").write_text(json.dumps(request))
+
+    result = CliRunner().invoke(eval_command, ["--score-request-file", "request.json"])
+
+    assert result.exit_code == 2
+    assert "--output-file" in result.output
+    assert not Path("ran.txt").exists()
 
 
 def test_cli_refuses_a_newer_request_version(
@@ -622,8 +747,6 @@ async def test_model_calls_of_an_evaluator_count_as_evaluation(
 
 
 def test_span_ids_may_be_hex_strings():
-    from uipath.eval.scoring import ScoringSpan
-
     span = ScoringSpan.model_validate(
         {
             "name": "tool",

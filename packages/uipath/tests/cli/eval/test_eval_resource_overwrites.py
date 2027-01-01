@@ -127,7 +127,7 @@ class TestEvalResourceOverwritesOrdering:
                 _enter_base_patches(stack, mock_factory)
                 stack.enter_context(
                     patch(
-                        "uipath._cli.cli_eval.StudioClient",
+                        "uipath._cli._evals._resource_overwrites.StudioClient",
                         return_value=mock_studio_client,
                     )
                 )
@@ -159,7 +159,7 @@ class TestEvalResourceOverwritesOrdering:
             with ExitStack() as stack:
                 _enter_base_patches(stack, mock_factory)
                 mock_studio_client_cls = stack.enter_context(
-                    patch("uipath._cli.cli_eval.StudioClient")
+                    patch("uipath._cli._evals._resource_overwrites.StudioClient")
                 )
                 result = runner.invoke(cli, ["eval"])
 
@@ -184,7 +184,9 @@ class TestEvalResourceOverwritesOrdering:
 
             with ExitStack() as stack:
                 _enter_base_patches(stack, mock_factory)
-                stack.enter_context(patch("uipath._cli.cli_eval.StudioClient"))
+                stack.enter_context(
+                    patch("uipath._cli._evals._resource_overwrites.StudioClient")
+                )
                 result = runner.invoke(cli, ["eval"])
 
             assert result.exit_code != 0

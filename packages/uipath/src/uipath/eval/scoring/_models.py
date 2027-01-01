@@ -27,15 +27,17 @@ _EXPORTER_KEYS = {
 
 def _as_recorded(key: str, value: Any) -> Any:
     """Turn an attribute that the trace exporter parsed back into its JSON text."""
+    if key in _JSON_TEXT_KEYS:
+        return (
+            value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        )
     if not isinstance(value, (dict, list)) or key in _EXPORTER_KEYS:
         return value
     # A span can hold a list of plain values, but no objects.
     is_plain_list = isinstance(value, list) and not any(
         isinstance(v, (dict, list)) for v in value
     )
-    if is_plain_list and key not in _JSON_TEXT_KEYS:
-        return value
-    return json.dumps(value, ensure_ascii=False)
+    return value if is_plain_list else json.dumps(value, ensure_ascii=False)
 
 
 class _CamelModel(BaseModel):
@@ -106,12 +108,13 @@ class ScoringItem(_CamelModel):
 
     eval_item_id: str
     inputs: dict[str, Any] | None = None
-    output: dict[str, Any] | str | None = None
+    output: Any = None
     spans: list[ScoringSpan] = Field(default_factory=list)
     # Criteria keyed by evaluator id.
     evaluation_criterias: dict[str, Any] | None = None
     expected_output: Any = None
     expected_behavior: str | None = None
+    simulation_instructions: str | None = None
 
 
 class ScoringRequest(_CamelModel):
@@ -123,6 +126,8 @@ class ScoringRequest(_CamelModel):
     items: list[ScoringItem]
     # Don't run an evaluator on an item without an entry for it, as `uipath eval` does.
     skip_left_out_evaluators: bool = False
+    # For low-code evaluators whose model is "same-as-agent".
+    agent_model: str | None = None
 
     @field_validator("schema_version")
     @classmethod

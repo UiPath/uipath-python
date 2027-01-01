@@ -5,6 +5,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from uipath._cli._evals._resource_overwrites import project_resource_overwrites
 from uipath.eval.constants import EVALS_FOLDER, LEGACY_EVAL_FOLDER
 from uipath.eval.scoring import ScoringRequest, ScoringResponse, score_request
 from uipath.platform.common import ExecutionSourceContext
@@ -66,7 +67,7 @@ async def run_score_only(
     request_file: str | None,
     request_attachment: str | None,
     output_file: str | None,
-) -> None:
+) -> ScoringResponse:
     """Score a request and publish the results.
 
     With an attachment the results go to a new attachment whose id is the job output, so the caller never
@@ -75,9 +76,11 @@ async def run_score_only(
     ctx = UiPathRuntimeContext.with_defaults(command="eval")
     with ExecutionSourceContext(ctx.execution_source), ctx:
         request = await _read_request(request_file, request_attachment)
-        response = await score_request(request, _evaluators_dir())
+        async with project_resource_overwrites():
+            response = await score_request(request, _evaluators_dir())
         output = await _write_results(response, output_file, request_attachment)
         ctx.result = UiPathRuntimeResult(
             output=output, status=UiPathRuntimeStatus.SUCCESSFUL
         )
     print(json.dumps({"scored": len(response.results), **output}))
+    return response

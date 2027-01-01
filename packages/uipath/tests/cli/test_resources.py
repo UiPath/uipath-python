@@ -1061,7 +1061,7 @@ class TestOverridesRegeneration:
                 _enter_base_patches(stack, _make_mock_factory(mock_runtime))
                 stack.enter_context(
                     patch(
-                        "uipath._cli.cli_eval.StudioClient",
+                        "uipath._cli._evals._resource_overwrites.StudioClient",
                         return_value=_recording_studio_client(seen),
                     )
                 )
