@@ -1347,6 +1347,57 @@ class TestPack:
                 assert bindings_v2_data["resources"][0]["resource"] == "asset"
                 assert bindings_v2_data["resources"][0]["key"] == "test-asset"
 
+    def test_bindings_v2_omits_missing_display_name_in_nupkg(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+    ) -> None:
+        """A binding value without displayName is packed without a null displayName."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            with open("uipath.json", "w") as f:
+                json.dump(create_uipath_json(), f)
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+            with open("main.py", "w") as f:
+                f.write("def main(input): return input")
+
+            bindings_content = {
+                "version": "2.0",
+                "resources": [
+                    {
+                        "resource": "trigger",
+                        "key": "EventTrigger",
+                        "value": {
+                            "ConnectionId": {
+                                "defaultValue": "conn-1",
+                                "isExpression": False,
+                            }
+                        },
+                    }
+                ],
+            }
+            with open("bindings.json", "w") as f:
+                json.dump(bindings_content, f, indent=4)
+
+            with patch("uipath._cli.cli_init.Middlewares.next") as mock_middleware:
+                mock_middleware.return_value = MiddlewareResult(should_continue=True)
+                init_result = runner.invoke(cli, ["init"], env={})
+                assert init_result.exit_code == 0
+
+            result = runner.invoke(cli, ["pack", "./"], env={})
+            assert result.exit_code == 0
+
+            nupkg_path = (
+                f".uipath/{project_details.name}.{project_details.version}.nupkg"
+            )
+            with zipfile.ZipFile(nupkg_path, "r") as z:
+                bindings_v2_data = json.loads(
+                    z.read("content/bindings_v2.json").decode("utf-8")
+                )
+            value = bindings_v2_data["resources"][0]["value"]["ConnectionId"]
+            assert "displayName" not in value
+
     def test_evals_and_evaluations_directories_excluded(
         self,
         runner: CliRunner,

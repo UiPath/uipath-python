@@ -277,6 +277,10 @@ def push(root: str, ignore_resources: bool, nolock: bool, overwrite: bool) -> No
                 console.info("Operation aborted.")
                 return
 
+            # Validate bindings before uploading, so a refused push changes nothing.
+            if not ignore_resources:
+                await asyncio.to_thread(_read_bindings, root)
+
             async for update in upload_source_files_to_project(
                 project_id,
                 config.get("packOptions", {}),

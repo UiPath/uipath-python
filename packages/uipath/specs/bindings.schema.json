@@ -136,8 +136,7 @@
       "description": "Property configuration with default value and expression support",
       "required": [
         "defaultValue",
-        "isExpression",
-        "displayName"
+        "isExpression"
       ],
       "properties": {
         "defaultValue": {

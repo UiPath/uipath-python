@@ -3,7 +3,7 @@ import json
 import os
 import re
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -2197,6 +2197,57 @@ class TestPush:
             # Check that the deleted resource IDs are not present in the request
             assert b"evaluator-file-1" not in content
             assert b"eval-set-file-1" not in content
+
+    def test_push_refuses_invalid_bindings_before_uploading(
+        self,
+        runner: CliRunner,
+        temp_dir: str,
+        project_details: ProjectDetails,
+        mock_env_vars: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An invalid bindings.json stops push before any project file is uploaded."""
+        with runner.isolated_filesystem(temp_dir=temp_dir):
+            configure_env_vars(mock_env_vars)
+            monkeypatch.setenv(
+                "UIPATH_PROJECT_ID", "11111111-1111-1111-1111-111111111111"
+            )
+            self._create_required_files()
+            # The resource value lacks the required isExpression field.
+            invalid_bindings = {
+                "version": "2.0",
+                "resources": [
+                    {
+                        "resource": "asset",
+                        "key": "test-asset",
+                        "value": {"name": {"defaultValue": "test-asset"}},
+                    }
+                ],
+            }
+            with open("bindings.json", "w") as f:
+                json.dump(invalid_bindings, f)
+            with open("pyproject.toml", "w") as f:
+                f.write(project_details.to_toml())
+
+            async def no_updates(*args, **kwargs):
+                return
+                yield  # pragma: no cover
+
+            upload = MagicMock(side_effect=no_updates)
+            with (
+                patch("uipath._cli.cli_push.StudioClient"),
+                patch(
+                    "uipath._cli.cli_push.ensure_coded_project",
+                    new=AsyncMock(),
+                ),
+                patch("uipath._cli.cli_push.validate_project_files"),
+                patch("uipath._cli.cli_resources.regenerate_bindings"),
+                patch("uipath._cli.cli_push.upload_source_files_to_project", upload),
+            ):
+                result = runner.invoke(cli, ["push", "./", "--nolock", "--overwrite"])
+
+            assert result.exit_code != 0
+            upload.assert_not_called()
 
 
 class TestResourceCreation:
