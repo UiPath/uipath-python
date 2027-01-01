@@ -1044,3 +1044,8 @@ class TestSpanOutputAttributes:
         assert output_data["score"] == 92.0  # 0.92 normalized to 0-100 range
         assert "justification" in output_data
         assert output_data["justification"] == "The outputs are semantically equivalent"
+
+        # The evaluator's own span shows the same result
+        evaluator_spans = self.capturing_tracer.get_spans_by_type("evaluator")
+        assert len(evaluator_spans) == 1
+        assert json.loads(evaluator_spans[0]["attributes"]["output"]) == output_data
