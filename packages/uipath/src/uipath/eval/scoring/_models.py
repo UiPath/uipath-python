@@ -109,7 +109,8 @@ class ScoringItem(_CamelModel):
     eval_item_id: str
     inputs: dict[str, Any] | None = None
     output: Any = None
-    spans: list[ScoringSpan] = Field(default_factory=list)
+    # None when there is no trace, and an empty list when the agent made no calls.
+    spans: list[ScoringSpan] | None = None
     # Criteria keyed by evaluator id.
     evaluation_criterias: dict[str, Any] | None = None
     expected_output: Any = None

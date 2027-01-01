@@ -27,6 +27,7 @@ from ..models.models import (
     UiPathEvaluationErrorContract,
     WorkloadExecution,
 )
+from ._missing_trace import TRACE_MISSING, TraceReads, without_trace
 from ._models import (
     ScoringError,
     ScoringItem,
@@ -123,6 +124,13 @@ def _error_result(
     )
 
 
+def _trace_missing(
+    item: ScoringItem, evaluator: GenericBaseEvaluator[Any, Any, Any], elapsed: float
+) -> ScoringResult:
+    missing = _error_result(item, evaluator.id, TRACE_MISSING)
+    return missing.model_copy(update={"evaluation_time_seconds": elapsed})
+
+
 def _to_result(
     item: ScoringItem,
     evaluator: GenericBaseEvaluator[Any, Any, Any],
@@ -192,13 +200,16 @@ def _workload_output(output: Any) -> dict[str, Any] | str:
     return convert_from_class(output)
 
 
-def _execution(item: ScoringItem) -> WorkloadExecution:
-    return WorkloadExecution(
+def _execution(item: ScoringItem, trace_reads: TraceReads) -> WorkloadExecution:
+    execution = WorkloadExecution(
         agent_input=item.inputs,
         workload_output=_workload_output(item.output),
-        workload_trace=[span.to_readable_span() for span in item.spans],
+        workload_trace=[span.to_readable_span() for span in item.spans or []],
         expected_agent_behavior=item.expected_behavior,
         simulation_instructions=item.simulation_instructions or "",
+    )
+    return (
+        execution if item.spans is not None else without_trace(execution, trace_reads)
     )
 
 
@@ -206,12 +217,15 @@ async def _score_item(
     item: ScoringItem, evaluator: GenericBaseEvaluator[Any, Any, Any]
 ) -> ScoringResult:
     start = time.perf_counter()
+    trace_reads = TraceReads()
     try:
         # A copy for each evaluator, because its code can change what it reads.
         own = item.model_copy(deep=True)
         result = await evaluator.validate_and_evaluate_criteria(
-            _execution(own), _criteria(evaluator, own)
+            _execution(own, trace_reads), _criteria(evaluator, own)
         )
+        if trace_reads.seen:
+            return _trace_missing(item, evaluator, time.perf_counter() - start)
         return _to_result(item, evaluator, result, time.perf_counter() - start)
     except SystemExit as e:
         failure: Exception = RuntimeError(
@@ -225,6 +239,8 @@ async def _score_item(
     except Exception as e:
         failure = e
     elapsed = time.perf_counter() - start
+    if trace_reads.seen:
+        return _trace_missing(item, evaluator, elapsed)
     return _to_result(
         item, evaluator, ErrorEvaluationResult.from_exception(failure), elapsed
     )

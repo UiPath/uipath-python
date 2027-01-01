@@ -107,6 +107,7 @@ def _request(*evaluators: dict[str, Any]) -> ScoringRequest:
                     "evalItemId": "item-2",
                     "inputs": {"a": 1, "b": 2, "operator": "-"},
                     "output": {"result": -1},
+                    "spans": [],
                     "evaluationCriterias": {"correct-operator": {"operator": "+"}},
                     "expectedOutput": {"result": 3},
                 },

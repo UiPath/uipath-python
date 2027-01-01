@@ -626,6 +626,6 @@ Each entry of `evaluators` is the content of a file in `evaluations/evaluators`.
 |-------|---------|
 | `expectedOutput`, `expectedBehavior` | Used by an evaluator whose criteria don't have their own. |
 | `simulationInstructions` | The instructions the tools were simulated with, for a trajectory judge. |
-| `spans` | The trace of the run, for evaluators that read tool calls. |
+| `spans` | The trace of the run, for evaluators that read tool calls. An empty list says that the agent made no calls. Without `spans`, or with `null`, there is no trace, and an evaluator that reads it gets the error `TraceMissing` instead of a score. |
 
 With `"skipLeftOutEvaluators": true` at the top, an evaluator doesn't run on an item without an entry for it in `evaluationCriterias`. `"agentModel"` is the model for a low-code evaluator that uses the same one as the agent. An evaluator that fails has an `error` in its result, and the command exits with 0 unless `--fail-on-evaluator-error` is passed.
