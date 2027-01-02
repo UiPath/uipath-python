@@ -119,18 +119,8 @@ async def evaluate_lines(
         line_agent_output = wrap_line_in_structure(actual_line, target_output_key)
 
         # Create a modified workload execution for this line
-        from ..models.models import WorkloadExecution
-
-        line_agent_execution = WorkloadExecution(
-            agent_input=workload_execution.agent_input,
-            workload_output=line_agent_output,
-            workload_trace=workload_execution.workload_trace,
-            expected_agent_behavior=getattr(
-                workload_execution, "expected_agent_behavior", None
-            ),
-            simulation_instructions=getattr(
-                workload_execution, "simulation_instructions", ""
-            ),
+        line_agent_execution = workload_execution.model_copy(
+            update={"workload_output": line_agent_output}
         )
 
         # Create criteria for this line using the provided function
