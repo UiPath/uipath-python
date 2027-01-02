@@ -393,9 +393,13 @@ class GenericBaseEvaluator(BaseModel, Generic[T, C, J], ABC):
                 )
 
             justification_type = args[0]
+            # A plain None in the class definition arrives here as None, not as type(None).
+            if justification_type is None:
+                justification_type = type(None)
 
             # Validate the justification type - must be str or BaseEvaluatorJustification subclass
-            if justification_type is str:
+            # Evaluators from the `uipath add evaluator` template before 2.17.25 have type(None).
+            if justification_type in (str, type(None)):
                 return cast(type[J], justification_type)
             elif isinstance(justification_type, type) and issubclass(
                 justification_type, BaseEvaluatorJustification
@@ -461,6 +465,9 @@ class GenericBaseEvaluator(BaseModel, Generic[T, C, J], ABC):
         Returns:
             The validated justification of the correct type
         """
+        if self.justification_type is type(None):
+            return cast(J, None)
+
         try:
             # Handle str type - when J is bound to str
             if self.justification_type is str:
@@ -533,6 +540,8 @@ class GenericBaseEvaluator(BaseModel, Generic[T, C, J], ABC):
         justification_type = cls._extract_justification_type()
         if justification_type is str:
             return {"type": "string"}
+        elif justification_type is type(None):
+            return {"type": "null"}
         elif isinstance(justification_type, type) and issubclass(
             justification_type, BaseEvaluatorJustification
         ):
