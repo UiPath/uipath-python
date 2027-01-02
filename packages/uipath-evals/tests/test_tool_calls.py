@@ -16,6 +16,7 @@ from uipath_evals.scoring.tool_scores import (
     tool_calls_count_score,
     tool_calls_output_score,
 )
+from uipath_evals.tool_calls import _parse_tool_args
 
 
 @dataclass(frozen=True)
@@ -178,3 +179,10 @@ def test_the_order_of_expected_calls_does_not_change_a_subset_score(
         expected.reverse()
 
     assert tool_calls_args_score(actual, expected, subset=True)[0] == 1.0
+
+
+@pytest.mark.parametrize(
+    "text", ["[" * 200_000, "{'a':" * 200_000], ids=["lists", "dicts"]
+)
+def test_deeply_nested_arguments_read_as_none(text: str) -> None:
+    assert _parse_tool_args(text) == {}
