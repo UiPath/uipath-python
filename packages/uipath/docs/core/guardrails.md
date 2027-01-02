@@ -509,7 +509,7 @@ print(result.result, result.reason, result.flagged_attachment_ids)
 
 ### Service
 
-::: uipath.platform.guardrails._guardrails_service
+::: uipath.platform._guardrails_service._guardrails_service
     options:
       members:
         - GuardrailsService
