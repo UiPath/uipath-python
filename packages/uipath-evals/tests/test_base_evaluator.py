@@ -150,3 +150,22 @@ def test_a_config_for_other_criteria_is_refused() -> None:
 
     with pytest.raises(UiPathEvaluationError, match="matching T and C"):
         MixedEvaluator.model_validate({"id": "1", "evaluatorConfig": {}})
+
+
+@pytest.mark.parametrize("no_type", [None, type(None)])
+def test_an_evaluator_can_have_no_justification(no_type: Any) -> None:
+    class SilentEvaluator(BaseEvaluator[LengthCriteria, LengthConfig, no_type]):
+        @classmethod
+        def get_evaluator_id(cls) -> str:
+            return "silent"
+
+        async def evaluate(
+            self,
+            workload_execution: WorkloadExecution,
+            evaluation_criteria: LengthCriteria,
+        ) -> EvaluationResult:
+            return BooleanEvaluationResult(score=True)
+
+    silent = SilentEvaluator.model_validate({"id": "1", "evaluatorConfig": {}})
+    assert silent.validate_justification("too long") is None
+    assert silent.get_justification_schema() == {"type": "null"}
