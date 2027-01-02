@@ -1262,7 +1262,7 @@ class UiPathEvalRuntime:
                 "eval_item_id": eval_item.id,
                 "uipath.custom_instrumentation": True,
             },
-        ):
+        ) as evaluator_span:
             output_data: dict[str, Any] | str = {}
             if execution_output.result.output:
                 if isinstance(execution_output.result.output, BaseModel):
@@ -1314,6 +1314,14 @@ class UiPathEvalRuntime:
                 else:
                     justification = str(result.details)
                 eval_output_attrs["justification"] = justification
+
+            # The trace view shows a span's "output" as its result.
+            set_evaluation_output_span_output(
+                span=evaluator_span,
+                score=result.score,
+                evaluator_id=evaluator.id,
+                justification=justification,
+            )
 
             with tracer.start_as_current_span(
                 "Evaluation output",
