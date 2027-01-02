@@ -22,20 +22,13 @@ from ..common._execution_context import UiPathExecutionContext
 from ..common._folder_context import FolderContext, header_folder
 from ..common._http_config import get_httpx_client_kwargs
 from ..common._models import Endpoint, RequestSpec
+from ..common._trace_inputs import redact_upload_inputs
+from ..common._uploads import (
+    async_file_upload_content,
+    file_upload_content,
+    raise_for_blob_status,
+)
 from ..errors import EnrichedException
-
-
-def _upload_attachment_input_processor(inputs: dict[str, Any]) -> dict[str, Any]:
-    """Process attachment upload inputs to avoid logging large content."""
-    processed_inputs = inputs.copy()
-    if "source_path" in processed_inputs:
-        processed_inputs["source_path"] = f"<File at {processed_inputs['source_path']}>"
-    if "content" in processed_inputs:
-        if isinstance(processed_inputs["content"], str):
-            processed_inputs["content"] = "<Redacted String Content>"
-        else:
-            processed_inputs["content"] = "<Redacted Binary Content>"
-    return processed_inputs
 
 
 def _is_not_found(error: Exception) -> bool:
@@ -44,17 +37,6 @@ def _is_not_found(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         return error.response.status_code == 404
     return False
-
-
-def _raise_for_blob_status(response: Response) -> None:
-    if response.is_success:
-        return
-    url = response.request.url.copy_with(query=None)
-    raise httpx.HTTPStatusError(
-        f"Blob storage returned {response.status_code} for {url}",
-        request=response.request,
-        response=response,
-    )
 
 
 def _blob_headers(access: dict[str, Any]) -> dict[str, str]:
@@ -307,7 +289,7 @@ class AttachmentsService(FolderContext, BaseService):
                     with client.stream(
                         "GET", download_uri, headers=headers
                     ) as response:
-                        _raise_for_blob_status(response)
+                        raise_for_blob_status(response)
                         with open(destination_path, "wb") as file:
                             for chunk in response.iter_bytes(chunk_size=8192):
                                 file.write(chunk)
@@ -420,7 +402,7 @@ class AttachmentsService(FolderContext, BaseService):
                     async with client.stream(
                         "GET", download_uri, headers=headers
                     ) as response:
-                        _raise_for_blob_status(response)
+                        raise_for_blob_status(response)
                         async with await anyio.open_file(
                             destination_path, "wb"
                         ) as file:
@@ -478,7 +460,7 @@ class AttachmentsService(FolderContext, BaseService):
     @traced(
         name="attachments_upload",
         run_type="uipath",
-        input_processor=_upload_attachment_input_processor,
+        input_processor=redact_upload_inputs,
     )
     def upload(
         self,
@@ -557,19 +539,15 @@ class AttachmentsService(FolderContext, BaseService):
 
         if source_path:
             # Upload from file
-            with open(source_path, "rb") as file:
-                file_content = file.read()
-                if result["BlobFileAccess"]["RequiresAuth"]:
-                    self.request(
-                        "PUT", upload_uri, headers=headers, content=file_content
+            content_length_headers, body = file_upload_content(source_path)
+            upload_headers = {**headers, **content_length_headers}
+            if result["BlobFileAccess"]["RequiresAuth"]:
+                self.request("PUT", upload_uri, headers=upload_headers, content=body)
+            else:
+                with httpx.Client(**get_httpx_client_kwargs()) as client:
+                    raise_for_blob_status(
+                        client.put(upload_uri, headers=upload_headers, content=body)
                     )
-                else:
-                    with httpx.Client(**get_httpx_client_kwargs()) as client:
-                        _raise_for_blob_status(
-                            client.put(
-                                upload_uri, headers=headers, content=file_content
-                            )
-                        )
         else:
             # Upload from memory
             # Convert string to bytes if needed
@@ -580,7 +558,7 @@ class AttachmentsService(FolderContext, BaseService):
                 self.request("PUT", upload_uri, headers=headers, content=content)
             else:
                 with httpx.Client(**get_httpx_client_kwargs()) as client:
-                    _raise_for_blob_status(
+                    raise_for_blob_status(
                         client.put(upload_uri, headers=headers, content=content)
                     )
 
@@ -609,7 +587,7 @@ class AttachmentsService(FolderContext, BaseService):
     @traced(
         name="attachments_upload",
         run_type="uipath",
-        input_processor=_upload_attachment_input_processor,
+        input_processor=redact_upload_inputs,
     )
     async def upload_async(
         self,
@@ -692,16 +670,17 @@ class AttachmentsService(FolderContext, BaseService):
 
         if source_path:
             # Upload from file
-            file_content = await anyio.Path(source_path).read_bytes()
+            content_length_headers, body = await async_file_upload_content(source_path)
+            upload_headers = {**headers, **content_length_headers}
             if result["BlobFileAccess"]["RequiresAuth"]:
                 await self.request_async(
-                    "PUT", upload_uri, headers=headers, content=file_content
+                    "PUT", upload_uri, headers=upload_headers, content=body
                 )
             else:
                 async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                    _raise_for_blob_status(
+                    raise_for_blob_status(
                         await client.put(
-                            upload_uri, headers=headers, content=file_content
+                            upload_uri, headers=upload_headers, content=body
                         )
                     )
         else:
@@ -716,7 +695,7 @@ class AttachmentsService(FolderContext, BaseService):
                 )
             else:
                 async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-                    _raise_for_blob_status(
+                    raise_for_blob_status(
                         await client.put(upload_uri, headers=headers, content=content)
                     )
 

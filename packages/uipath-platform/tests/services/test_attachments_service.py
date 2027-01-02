@@ -1619,3 +1619,132 @@ async def test_blob_file_access_info_without_headers(
     info = await service.get_blob_file_access_uri_async(key=attachment_key)
 
     assert info.headers == {}
+
+
+class TestUploadStreamingAndSpans:
+    @pytest.fixture
+    def attachment_api(self, base_url: str, org: str, tenant: str) -> str:
+        return f"{base_url}{org}{tenant}/orchestrator_/odata/Attachments"
+
+    async def test_source_path_uploads_stream_with_content_length(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        content = b"0123456789abcdef" * 9000
+        source_file = tmp_path / "draft.bin"
+        source_file.write_bytes(content)
+        httpx_mock.add_response(
+            url=attachment_api,
+            method="POST",
+            json=blob_uri_response,
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            url=blob_uri_response["BlobFileAccess"]["Uri"],
+            method="PUT",
+            status_code=201,
+            is_reusable=True,
+        )
+
+        service.upload(name="draft.bin", source_path=str(source_file))
+        await service.upload_async(name="draft.bin", source_path=str(source_file))
+
+        puts = [
+            request for request in httpx_mock.get_requests() if request.method == "PUT"
+        ]
+        assert len(puts) == 2
+        for put in puts:
+            assert "transfer-encoding" not in put.headers
+            assert put.headers["content-length"] == str(len(content))
+            assert put.content == content
+
+    async def test_upload_async_retries_a_streamed_file_whole(
+        self,
+        httpx_mock: HTTPXMock,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        content = b"0123456789abcdef" * 9000
+        source_file = tmp_path / "draft.bin"
+        source_file.write_bytes(content)
+        blob_uri_response["BlobFileAccess"]["RequiresAuth"] = True
+        httpx_mock.add_response(
+            url=attachment_api, method="POST", json=blob_uri_response
+        )
+        httpx_mock.add_response(
+            url=blob_uri_response["BlobFileAccess"]["Uri"],
+            method="PUT",
+            status_code=503,
+            headers={"Retry-After": "0"},
+        )
+        httpx_mock.add_response(
+            url=blob_uri_response["BlobFileAccess"]["Uri"],
+            method="PUT",
+            status_code=201,
+        )
+
+        key = await service.upload_async(name="draft.bin", source_path=str(source_file))
+
+        assert key == uuid.UUID(blob_uri_response["Id"])
+        puts = [
+            request for request in httpx_mock.get_requests() if request.method == "PUT"
+        ]
+        assert len(puts) == 2
+        for put in puts:
+            assert "transfer-encoding" not in put.headers
+            assert put.headers["content-length"] == str(len(content))
+            assert put.content == content
+
+    async def test_upload_spans_redact_content_and_source_path(
+        self,
+        httpx_mock: HTTPXMock,
+        recorded_spans: InMemorySpanExporter,
+        service: AttachmentsService,
+        attachment_api: str,
+        blob_uri_response: dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        content = b"\x00\xff" * 4096
+        source_file = tmp_path / "secret-draft.bin"
+        source_file.write_bytes(content)
+        httpx_mock.add_response(
+            url=attachment_api,
+            method="POST",
+            json=blob_uri_response,
+            is_reusable=True,
+        )
+        httpx_mock.add_response(
+            url=blob_uri_response["BlobFileAccess"]["Uri"],
+            method="PUT",
+            status_code=201,
+            is_reusable=True,
+        )
+
+        service.upload(name="draft.bin", content=content)
+        await service.upload_async(name="draft.bin", content=content)
+        service.upload(name="draft.bin", source_path=str(source_file))
+        await service.upload_async(name="draft.bin", source_path=str(source_file))
+
+        spans = [
+            span
+            for span in recorded_spans.get_finished_spans()
+            if span.name == "attachments_upload"
+        ]
+        assert len(spans) == 4
+        source_paths = []
+        for span in spans:
+            assert span.attributes is not None
+            raw_input = str(span.attributes["input.value"])
+            assert len(raw_input) < 1024
+            assert "\\u0000" not in raw_input
+            inputs = json.loads(raw_input)
+            assert inputs["content"] == "<Redacted Binary Content>"
+            source_paths.append(inputs["source_path"])
+        assert source_paths.count(f"<File at {source_file}>") == 2
+        assert source_paths.count("<File at None>") == 2
