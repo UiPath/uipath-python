@@ -3,7 +3,6 @@ import asyncio
 import logging
 import os
 import uuid
-from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +11,9 @@ import click
 from uipath._cli._errors import EntrypointDiscoveryException
 from uipath._cli._evals._console_progress_reporter import ConsoleProgressReporter
 from uipath._cli._evals._progress_reporter import StudioWebProgressReporter
+from uipath._cli._evals._resource_overwrites import project_resource_overwrites
 from uipath._cli._evals._telemetry import EvalTelemetrySubscriber
 from uipath._cli._utils._folders import get_personal_workspace_key_async
-from uipath._cli._utils._studio_project import StudioClient
 from uipath._cli._utils._tracing import create_trace_manager
 from uipath._cli.middlewares import Middlewares
 from uipath.core.events import EventBus
@@ -24,7 +23,6 @@ from uipath.eval.runtime import UiPathEvalContext, evaluate
 from uipath.platform.chat import set_llm_concurrency
 from uipath.platform.common import (
     ExecutionSourceContext,
-    ResourceOverwritesContext,
     UiPathConfig,
 )
 from uipath.platform.constants import ENV_FOLDER_KEY
@@ -69,6 +67,15 @@ def setup_reporting_prereq(no_report: bool) -> bool:
         if folder_key:
             os.environ[ENV_FOLDER_KEY] = folder_key
     return True
+
+
+def _report_evaluator_errors(
+    error_count: int, score_count: int, fail_on_evaluator_error: bool
+) -> None:
+    message = f"{error_count} of {score_count} evaluator scores failed with an error"
+    if fail_on_evaluator_error:
+        console.error(message)
+    console.warning(message)
 
 
 def _resolve_model_settings_override(
@@ -303,6 +310,18 @@ def _discover_eval_sets() -> list[Path]:
     help="Include workload execution output (trace, result) in the output file",
 )
 @click.option(
+    "--score-request-file",
+    required=False,
+    type=click.Path(exists=True, dir_okay=False),
+    help="Score the pre-computed outputs in this JSON request without running the agent; needs --output-file",
+)
+@click.option(
+    "--score-request-attachment",
+    required=False,
+    type=click.UUID,
+    help="Like --score-request-file, read from an Orchestrator attachment; the results attachment id is the job output",
+)
+@click.option(
     "--fail-on-evaluator-error",
     is_flag=True,
     default=False,
@@ -326,6 +345,8 @@ def eval(
     resume: bool,
     verbose: bool,
     fail_on_evaluator_error: bool,
+    score_request_file: str | None,
+    score_request_attachment: uuid.UUID | None,
 ) -> None:
     """Run an evaluation set against the agent.
 
@@ -345,8 +366,37 @@ def eval(
         input_overrides: Input field overrides mapping (direct field override with deep merge)
         resume: Resume execution from a previous suspended state
         fail_on_evaluator_error: Exit with code 1 when an evaluator fails with an error
+        score_request_file: Score this request's outputs instead of running the agent
+        score_request_attachment: Score the request stored in this attachment instead of running the agent
     """
     set_llm_concurrency(max_llm_concurrency)
+
+    if score_request_file and score_request_attachment:
+        raise click.UsageError(
+            "Use either --score-request-file or --score-request-attachment, not both."
+        )
+    if score_request_file and not output_file:
+        raise click.UsageError(
+            "--score-request-file needs --output-file, where the scores are written."
+        )
+    if score_request_file or score_request_attachment:
+        from ._evals._score_only import run_score_only
+
+        try:
+            response = run_execution_loop(
+                run_score_only(
+                    score_request_file,
+                    str(score_request_attachment) if score_request_attachment else None,
+                    output_file,
+                )
+            )
+        finally:
+            flush_events()
+        if failed := sum(r.error is not None for r in response.results):
+            _report_evaluator_errors(
+                failed, len(response.results), fail_on_evaluator_error
+            )
+        return
 
     should_register_progress_reporter = setup_reporting_prereq(no_report)
 
@@ -468,8 +518,6 @@ def eval(
                                 settings=trace_settings,
                             )
 
-                        project_id = UiPathConfig.project_id
-
                         eval_context.execution_id = (
                             eval_context.job_id
                             or eval_context.eval_set_run_id
@@ -492,28 +540,7 @@ def eval(
                         # created: building the agent graph resolves folder-scoped
                         # resources (e.g. escalation memory spaces) at tool-creation
                         # time, and those lookups need the overwritten folder paths.
-                        async with AsyncExitStack() as stack:
-                            if project_id:
-                                # The overrides Studio Web returns are keyed by
-                                # the bindings it is sent, which are derived
-                                # from uipath_resources.py.
-                                from .cli_resources import regenerate_bindings
-
-                                await asyncio.to_thread(
-                                    regenerate_bindings, os.getcwd(), via_logger=True
-                                )
-                                studio_client = StudioClient(project_id)
-
-                                await stack.enter_async_context(
-                                    ResourceOverwritesContext(
-                                        lambda: studio_client.get_resource_overwrites()
-                                    )
-                                )
-                            else:
-                                logger.debug(
-                                    "No UIPATH_PROJECT_ID configured, executing evaluation without resource overwrites"
-                                )
-
+                        async with project_resource_overwrites():
                             runtime = await runtime_factory.new_runtime(
                                 entrypoint=eval_context.entrypoint or "",
                                 runtime_id=eval_context.execution_id,
@@ -572,12 +599,7 @@ def eval(
                 for row in output["evaluationSetResults"]
                 for score in row["evaluationRunResults"]
             )
-            message = (
-                f"{error_count} of {score_count} evaluator scores failed with an error"
-            )
-            if fail_on_evaluator_error:
-                console.error(message)
-            console.warning(message)
+            _report_evaluator_errors(error_count, score_count, fail_on_evaluator_error)
 
 
 if __name__ == "__main__":
