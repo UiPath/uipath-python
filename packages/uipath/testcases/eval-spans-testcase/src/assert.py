@@ -187,6 +187,10 @@ def assert_evaluator_spans(traces: list[dict[str, Any]]) -> None:
         )
         print(f"    eval_item_id: {attrs.get('eval_item_id')}")
 
+        # The trace view shows "output" as the evaluator's result
+        assert "output" in attrs, "Expected 'output' attribute in Evaluator span"
+        print(f"    output: {attrs.get('output')}")
+
     print("\nEvaluator spans assertion passed")
 
 
