@@ -563,6 +563,8 @@ Runs an evaluation set against your project. Entry point and eval set are auto-d
 | `--output-file` | Write the results to a JSON file. |
 | `--fail-on-evaluator-error` | Exit with code 1 when an evaluator fails with an error instead of scoring. |
 | `--resume` | Resume evaluation from a previous suspended state. |
+| `--score-request-file` | Score the outputs in this JSON file without running the agent. Needs `--output-file`. |
+| `--score-request-attachment` | The same, with the request in an Orchestrator attachment. The id of the results attachment is the job output. |
 
 An evaluator that fails with an error scores 0, and the command still exits with 0. The end of the run shows how many scores failed this way, for example `2 of 6 evaluator scores failed with an error`, and the output file has the number in `evaluatorErrorCount`. A row whose agent failed is not counted. In an automated build, pass `--fail-on-evaluator-error` to fail the build. The results are still written and reported.
 
@@ -586,3 +588,44 @@ Evaluation Results
 │  Average           │               0.7  │               1.0  │               1.0  │               1.0  │
 └────────────────────┴────────────────────┴────────────────────┴────────────────────┴────────────────────┘
 ```
+
+### Score outputs you already have
+
+`--score-request-file` scores outputs from an earlier run with the evaluators of your project. The agent doesn't run.
+
+```json
+{
+  "schemaVersion": 1,
+  "evaluators": [
+    {
+      "id": "PriceCheckEvaluator",
+      "version": "1.0",
+      "evaluatorTypeId": "file://types/price-check-evaluator-types.json",
+      "evaluatorSchema": "file://price_check.py:PriceCheckEvaluator",
+      "evaluatorConfig": { "name": "PriceCheckEvaluator" }
+    }
+  ],
+  "items": [
+    {
+      "evalItemId": "one-pen",
+      "inputs": { "item": "pen", "quantity": 1 },
+      "output": { "total": 2.0 },
+      "evaluationCriterias": { "PriceCheckEvaluator": { "limit": 5 } }
+    }
+  ]
+}
+```
+
+```shell
+uipath eval --score-request-file request.json --output-file results.json
+```
+
+Each entry of `evaluators` is the content of a file in `evaluations/evaluators`. An item can also have:
+
+| Field | Purpose |
+|-------|---------|
+| `expectedOutput`, `expectedBehavior` | Used by an evaluator whose criteria don't have their own. |
+| `simulationInstructions` | The instructions the tools were simulated with, for a trajectory judge. |
+| `spans` | The trace of the run, for evaluators that read tool calls. An empty list says that the agent made no calls. Without `spans`, or with `null`, there is no trace, and an evaluator that reads it gets the error `TraceMissing` instead of a score. |
+
+With `"skipLeftOutEvaluators": true` at the top, an evaluator doesn't run on an item without an entry for it in `evaluationCriterias`. `"agentModel"` is the model for a low-code evaluator that uses the same one as the agent. An evaluator that fails has an `error` in its result, and the command exits with 0 unless `--fail-on-evaluator-error` is passed.

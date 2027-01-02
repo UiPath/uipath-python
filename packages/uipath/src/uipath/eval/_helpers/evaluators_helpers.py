@@ -1,47 +1,53 @@
 import ast
 import json
-import re
-from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from opentelemetry.sdk.trace import ReadableSpan
+from uipath_evals.execution import Span
+from uipath_evals.scoring.tool_match import calls_match as _calls_match
+from uipath_evals.scoring.tool_match import (
+    count_tool_calls_by_name,
+    count_tool_calls_by_name_and_id,
+)
+from uipath_evals.scoring.tool_match import match_key as _match_key
+from uipath_evals.scoring.tool_match import sanitize_tool_name as _sanitize_tool_name
+from uipath_evals.scoring.tool_order import tool_calls_order_score_with_ids
+from uipath_evals.scoring.tool_scores import (
+    tool_calls_args_score,
+    tool_calls_count_score,
+    tool_calls_output_score,
+)
 
 from ..models import (
     ToolCall,
     ToolOutput,
 )
-from .helpers import json_equal
 from .renamed_keyword import accepts_old_keyword
+
+__all__ = [
+    "_calls_match",
+    "_match_key",
+    "_sanitize_tool_name",
+    "count_tool_calls_by_name",
+    "count_tool_calls_by_name_and_id",
+    "extract_tool_calls",
+    "extract_tool_calls_names",
+    "extract_tool_calls_outputs",
+    "tool_calls_args_score",
+    "tool_calls_count_score",
+    "tool_calls_order_score",
+    "tool_calls_order_score_with_ids",
+    "tool_calls_output_score",
+    "trace_to_str",
+]
 
 TOOL_NAME_ATTR = "tool.name"
 # Set on the attributes of a call that a UiPath span reports with an id, never on a span.
 _NAMED_BY_ID_OR_NAME = "uipath.eval.named_by_id_or_name"
 
-# Mirrors uipath_langchain.agent.tools.utils.sanitize_tool_name; pinned by TestSanitizedNameMatch.
-_TOOL_NAME_DISALLOWED = re.compile(r"[^a-zA-Z0-9_-]")
 
-
-def _sanitize_tool_name(name: str | None) -> str:
-    """Sanitise a tool name the same way the LangChain runtime does."""
-    if not name:
-        return ""
-    return _TOOL_NAME_DISALLOWED.sub("", "_".join(name.split()))[:64]
-
-
-COMPARATOR_MAPPINGS = {
-    ">": "gt",
-    "<": "lt",
-    ">=": "ge",
-    "<=": "le",
-    "=": "eq",
-    "==": "eq",
-    "!=": "ne",
-}
-
-
-def _unsynthesized_tool_attrs(span: ReadableSpan) -> Mapping[str, Any] | None:
+def _unsynthesized_tool_attrs(span: Span) -> Mapping[str, Any] | None:
     """Return span.attributes if this is a real tool invocation, else None."""
     attrs = span.attributes
     if (
@@ -53,7 +59,7 @@ def _unsynthesized_tool_attrs(span: ReadableSpan) -> Mapping[str, Any] | None:
     return attrs
 
 
-def _same_arguments(uipath_span: ReadableSpan, framework_span: ReadableSpan) -> bool:
+def _same_arguments(uipath_span: Span, framework_span: Span) -> bool:
     """Whether both spans of a pair hold the same tool arguments."""
     args = _parse_tool_args((uipath_span.attributes or {}).get("input"))
     raw = (framework_span.attributes or {}).get("input.value")
@@ -62,8 +68,8 @@ def _same_arguments(uipath_span: ReadableSpan, framework_span: ReadableSpan) -> 
 
 
 def _pair_with_framework_spans(
-    spans: Sequence[ReadableSpan],
-) -> list[tuple[ReadableSpan, ReadableSpan]]:
+    spans: Sequence[Span],
+) -> list[tuple[Span, Span]]:
     """Pair each UiPath tool span with the framework span of the same call.
 
     Low-code agents trace each tool call twice: in a UiPath span, and in the
@@ -97,7 +103,7 @@ def _pair_with_framework_spans(
 
 
 def _tool_call_attributes(
-    spans: Sequence[ReadableSpan],
+    spans: Sequence[Span],
 ) -> list[Mapping[str, Any]]:
     """Return the attributes of each tool call, one entry per call.
 
@@ -128,26 +134,6 @@ def _tool_call_attributes(
             attrs[_NAMED_BY_ID_OR_NAME] = True
         calls.append(attrs)
     return calls
-
-
-def _match_key(
-    actual_name: str,
-    actual_id: str | None,
-    expected_key: str,
-    id_or_name: bool = False,
-) -> bool:
-    """Id-only when actual has one, sanitised-name otherwise. With `id_or_name`, either one."""
-    if actual_id is not None and (expected_key == actual_id or not id_or_name):
-        return expected_key == actual_id
-    return _sanitize_tool_name(expected_key) == _sanitize_tool_name(actual_name)
-
-
-def _calls_match(actual, expected) -> bool:
-    """By id when both have one. By name when the trace has no id for the call."""
-    if expected.id is not None and actual.id is not None:
-        return actual.id == expected.id
-    # Picker stores the id under `expected.name` when an id was chosen.
-    return _match_key(actual.name, actual.id, expected.name, actual._id_or_name)
 
 
 def _parse_tool_args(input_value: Any) -> dict[str, Any]:
@@ -193,28 +179,11 @@ def _build_tool_call(attrs: Mapping[str, Any], include_args: bool) -> ToolCall:
     return call
 
 
-def count_tool_calls_by_name_and_id(tool_calls: Sequence[ToolCall]) -> dict[str, int]:
-    """Bucket each call under its id when present, else its name. A call that criteria can name by either is under both."""
-    counts: dict[str, int] = {}
-    for c in tool_calls:
-        keys = {c.id if c.id is not None else c.name}
-        if c._id_or_name:
-            keys.add(c.name)
-        for key in keys:
-            counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
-def count_tool_calls_by_name(tool_calls: Sequence[ToolCall]) -> dict[str, int]:
-    """Count the calls that criteria can name by their tool name, by that name."""
-    return dict(Counter(c.name for c in tool_calls if c.id is None or c._id_or_name))
-
-
-def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
+def extract_tool_calls_names(spans: Sequence[Span]) -> list[str]:
     """Extract the tool call names from execution spans IN ORDER.
 
     Args:
-        spans: List of ReadableSpan objects from workload execution.
+        spans: The spans from workload execution.
 
     Returns:
         List of tool names in the order they were called.
@@ -223,13 +192,13 @@ def extract_tool_calls_names(spans: Sequence[ReadableSpan]) -> list[str]:
 
 
 def extract_tool_calls(
-    spans: Sequence[ReadableSpan],
+    spans: Sequence[Span],
     include_args: bool = True,
 ) -> list[ToolCall]:
     """Extract the tool calls from execution spans.
 
     Args:
-        spans: List of ReadableSpan objects from workload execution.
+        spans: The spans from workload execution.
         include_args: When False, skip parsing `input.value` and return
             ToolCall objects with `args={}`. Use for evaluators that only
             need name/id (count, order) — avoids a parse per span on large
@@ -264,11 +233,11 @@ def _framework_tool_output(output: Any) -> Any:
     return message.get("content", "") if isinstance(message, dict) else ""
 
 
-def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput]:
+def extract_tool_calls_outputs(spans: Sequence[Span]) -> list[ToolOutput]:
     """Extract the outputs of the tool calls from execution spans.
 
     Args:
-        spans: List of ReadableSpan objects from workload execution.
+        spans: The spans from workload execution.
 
     Returns:
         List of tool calls outputs.
@@ -291,6 +260,16 @@ def extract_tool_calls_outputs(spans: Sequence[ReadableSpan]) -> list[ToolOutput
         tool_output._id_or_name = _NAMED_BY_ID_OR_NAME in attrs
         tool_calls_outputs.append(tool_output)
     return tool_calls_outputs
+
+
+def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
+    """Render a workload's own output for the run-history string."""
+    if isinstance(workload_output, str):
+        return workload_output
+    try:
+        return json.dumps(workload_output, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(workload_output)
 
 
 def tool_calls_order_score(
@@ -364,432 +343,9 @@ def tool_calls_order_score(
     return lcs_length / n, justification
 
 
-def _call_matches_key(call: ToolCall, expected_key: str) -> bool:
-    """`_match_key` for a tool call."""
-    return _match_key(call.name, call.id, expected_key, call._id_or_name)
-
-
-def _strict_order_score(
-    actual: Sequence[ToolCall],
-    expected: Sequence[str],
-    justification: dict[str, Any],
-) -> tuple[float, dict[str, Any]]:
-    """Strict-mode evaluation — only an exact positional match scores 1.0."""
-    if len(actual) != len(expected):
-        return 0.0, justification
-    for i, key in enumerate(expected):
-        if not _call_matches_key(actual[i], key):
-            return 0.0, justification
-    justification["lcs"] = list(expected)
-    return 1.0, justification
-
-
-def _build_lcs_dp(
-    actual: Sequence[ToolCall], expected: Sequence[str]
-) -> list[list[int]]:
-    """Fill the LCS dynamic-programming table for id-aware matching."""
-    m, n = len(actual), len(expected)
-    dp = [[0] * (n + 1) for _ in range(m + 1)]
-    for i in range(1, m + 1):
-        for j in range(1, n + 1):
-            if _call_matches_key(actual[i - 1], expected[j - 1]):
-                dp[i][j] = dp[i - 1][j - 1] + 1
-            else:
-                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
-    return dp
-
-
-def _reconstruct_lcs(
-    actual: Sequence[ToolCall],
-    expected: Sequence[str],
-    dp: list[list[int]],
-) -> list[str]:
-    """Walk the DP table backwards to recover the LCS as a list of expected keys."""
-    lcs: list[str] = []
-    i, j = len(actual), len(expected)
-    while i > 0 and j > 0:
-        if _call_matches_key(actual[i - 1], expected[j - 1]):
-            lcs.append(expected[j - 1])
-            i -= 1
-            j -= 1
-        elif dp[i - 1][j] > dp[i][j - 1]:
-            i -= 1
-        else:
-            j -= 1
-    lcs.reverse()
-    return lcs
-
-
-def tool_calls_order_score_with_ids(
-    actual_tool_calls: Sequence[ToolCall],
-    expected_tool_calls_keys: Sequence[str],
-    strict: bool = False,
-) -> tuple[float, dict[str, Any]]:
-    """LCS-based ordering score with id-aware matching.
-
-    Identical scoring algorithm to `tool_calls_order_score`, but each expected
-    key string is allowed to match either the actual call's `id` or its
-    `name`. Use this when eval-set criteria may be authored against the
-    stable tool id so renames of `name` don't silently break ordering checks.
-
-    Args:
-        actual_tool_calls: ToolCall objects in the actual order. Each may carry
-            an `id` from the runtime's `tool.id` span attribute.
-        expected_tool_calls_keys: List of names OR ids in the expected order.
-        strict: When True, only perfect matches score above 0.
-
-    Returns:
-        Same shape as `tool_calls_order_score`. The "actual" justification
-        shows each call by its id, or by its name when it has no id or when it
-        can be named by either and the criteria do not contain its id. "lcs"
-        uses the keys from the criteria, so it can show a call differently.
-    """
-    actual_keys: list[str] = [
-        c.name
-        if c.id is None or (c._id_or_name and c.id not in expected_tool_calls_keys)
-        else c.id
-        for c in actual_tool_calls
-    ]
-    justification: dict[str, Any] = {
-        "actual": str(list(actual_keys)),
-        "expected": str(list(expected_tool_calls_keys)),
-        "lcs": [],
-    }
-
-    if not expected_tool_calls_keys and not actual_tool_calls:
-        return 1.0, justification
-    if not expected_tool_calls_keys or not actual_tool_calls:
-        return 0.0, justification
-
-    if strict:
-        return _strict_order_score(
-            actual_tool_calls, expected_tool_calls_keys, justification
-        )
-
-    dp = _build_lcs_dp(actual_tool_calls, expected_tool_calls_keys)
-    lcs = _reconstruct_lcs(actual_tool_calls, expected_tool_calls_keys, dp)
-    justification["lcs"] = lcs
-    return len(lcs) / len(expected_tool_calls_keys), justification
-
-
-def tool_calls_count_score(
-    actual_tool_calls_count: Mapping[str, int],
-    expected_tool_calls_count: Mapping[str, tuple[str, int]],
-    strict: bool = False,
-    justification_key: str = "explained_tool_calls_count",
-    counts_by_name: Mapping[str, int] | None = None,
-) -> tuple[float, dict[str, Any]]:
-    """Check if the expected tool call counts match the actual tool call counts.
-
-    Args:
-        actual_tool_calls_count: Mapping of tool names to their actual call counts.
-        expected_tool_calls_count: Mapping of tool names to expected (comparator, count) tuples.
-        strict: If True, the function will return 0 if not all expected tool calls are matched.
-        justification_key: Key to use for the justification in the returned dict.
-        counts_by_name: The counts in which another spelling of a name is looked up. Pass it when
-            actual_tool_calls_count also has ids as keys, since an id has only one spelling.
-
-    Returns:
-        tuple[float, dict]: Score based on the number of matches, and the justification dict.
-    """
-    if not expected_tool_calls_count and not actual_tool_calls_count:
-        return 1.0, {
-            "expected": str(dict(expected_tool_calls_count)),
-            "actual": str(dict(actual_tool_calls_count)),
-            justification_key: {
-                "_result": "Both expected and actual tool calls are empty"
-            },
-        }
-    elif not expected_tool_calls_count:
-        return 0.0, {
-            "expected": str(dict(expected_tool_calls_count)),
-            "actual": str(dict(actual_tool_calls_count)),
-            justification_key: {
-                "_result": "Expected tool calls are empty but actual tool calls are not"
-            },
-        }
-
-    names = actual_tool_calls_count if counts_by_name is None else counts_by_name
-    score = 0.0
-    justifications: dict[str, Any] = {
-        "expected": str(dict(expected_tool_calls_count)),
-        "actual": str(dict(actual_tool_calls_count)),
-        justification_key: {},
-    }
-    for tool_name, (
-        expected_comparator,
-        expected_count,
-    ) in expected_tool_calls_count.items():
-        # Raw key first (id-keyed / exact-match), then every name that is the same once sanitised. `is None` not `or`: count of 0 is a hit.
-        actual_count = actual_tool_calls_count.get(tool_name)
-        if actual_count is None:
-            # A name without allowed characters is empty once sanitised, and matches nothing.
-            sanitized = _sanitize_tool_name(tool_name)
-            actual_count = sum(
-                count
-                for name, count in names.items()
-                if sanitized and _sanitize_tool_name(name) == sanitized
-            )
-        comparator = f"__{COMPARATOR_MAPPINGS[expected_comparator]}__"
-        to_add = float(getattr(actual_count, comparator)(expected_count))
-
-        justifications[justification_key][tool_name] = (
-            f"Actual: {actual_count}, Expected: {expected_count}, Score: {to_add}"
-        )
-        if strict and to_add == 0.0:
-            # When strict is True, if the actual count does not match the expected count, return 0
-            # The justification should only include the breaching tool name
-            return 0.0, {
-                "expected": str(dict(expected_tool_calls_count)),
-                "actual": str(dict(actual_tool_calls_count)),
-                justification_key: {
-                    tool_name: justifications[justification_key][tool_name]
-                },
-            }
-        score += to_add
-    return score / len(expected_tool_calls_count), justifications
-
-
-def _arguments_match(actual: ToolCall, expected: ToolCall, subset: bool) -> bool:
-    """Whether the call has the expected arguments, and no others unless subset."""
-    if not subset:
-        return json_equal(actual.args, expected.args)
-    return all(
-        key in actual.args and json_equal(actual.args[key], value)
-        for key, value in expected.args.items()
-    )
-
-
-def _assign_calls(
-    actual_tool_calls: list[ToolCall],
-    expected_tool_calls: list[ToolCall],
-    subset: bool,
-) -> dict[int, int]:
-    """Give as many expected calls as possible an actual call of their own.
-
-    With subset, one actual call can match several expected calls, so taking the
-    first match would make the score depend on the order of the expected calls.
-    """
-    candidates = [
-        [
-            index
-            for index, call in enumerate(actual_tool_calls)
-            if _calls_match(call, expected) and _arguments_match(call, expected, subset)
-        ]
-        for expected in expected_tool_calls
-    ]
-    actual_by_expected: dict[int, int] = {}
-    expected_by_actual: dict[int, int] = {}
-
-    for start in range(len(expected_tool_calls)):
-        if len(expected_by_actual) == len(actual_tool_calls):
-            break
-        # Look for a free call, asking the holders of taken calls to move to another.
-        asked_by: dict[int, int] = {}
-        free: int | None = None
-        queue = deque([start])
-        while queue and free is None:
-            asker = queue.popleft()
-            for index in candidates[asker]:
-                if index in asked_by:
-                    continue
-                asked_by[index] = asker
-                if index not in expected_by_actual:
-                    free = index
-                    break
-                queue.append(expected_by_actual[index])
-        while free is not None:
-            asker = asked_by[free]
-            left = actual_by_expected.get(asker)
-            expected_by_actual[free] = asker
-            actual_by_expected[asker] = free
-            free = left
-
-    return actual_by_expected
-
-
-def tool_calls_args_score(
-    actual_tool_calls: list[ToolCall],
-    expected_tool_calls: list[ToolCall],
-    strict: bool = False,
-    subset: bool = False,
-    justification_key: str = "explained_tool_calls_args",
-) -> tuple[float, dict[str, Any]]:
-    """Check if the expected tool calls are correctly called with matching arguments.
-
-    This function does not check the order of the tool calls!
-
-    Args:
-        actual_tool_calls: List of actual tool calls with their arguments.
-        expected_tool_calls: List of expected tool calls with their arguments.
-        strict: If True, the function will return 0 if not all expected tool calls are matched.
-        subset: If True, extra actual args are allowed. If False, the args must match exactly.
-        justification_key: Key to use for the justification in the returned dict.
-
-    Returns:
-        tuple[float, dict]: Score based on the number of matches, and the justification dict.
-    """
-    if not expected_tool_calls and not actual_tool_calls:
-        return 1.0, {
-            "expected": str(expected_tool_calls),
-            "actual": str(actual_tool_calls),
-            justification_key: {
-                "_result": "Both expected and actual tool calls are empty"
-            },
-        }
-    elif not expected_tool_calls or not actual_tool_calls:
-        return 0.0, {
-            "expected": str(expected_tool_calls),
-            "actual": str(actual_tool_calls),
-            justification_key: {
-                "_result": "Either expected or actual tool calls are empty"
-            },
-        }
-
-    cnt = 0
-    visited: set[int] = set()
-    justifications: dict[str, Any] = {
-        "expected": str(expected_tool_calls),
-        "actual": str(actual_tool_calls),
-        justification_key: {},
-    }
-    tool_counters: dict[str, int] = {}
-    assigned = _assign_calls(actual_tool_calls, expected_tool_calls, subset)
-
-    for expected_idx, expected_tool_call in enumerate(expected_tool_calls):
-        for idx, call in enumerate(actual_tool_calls):
-            if _calls_match(call, expected_tool_call) and idx not in visited:
-                args_match = assigned.get(expected_idx) == idx
-                if not args_match and _arguments_match(
-                    call, expected_tool_call, subset
-                ):
-                    # It matches, but another expected call needs it.
-                    continue
-
-                # Get or initialize counter for this tool name
-                tool_counters[call.name] = tool_counters.get(call.name, 0)
-                tool_key = f"{call.name}_{tool_counters[call.name]}"
-                tool_counters[call.name] += 1
-
-                justifications[justification_key][tool_key] = (
-                    f"Actual: {call.args}, Expected: {expected_tool_call.args}, Score: {float(args_match)}"
-                )
-                if args_match:
-                    cnt += 1
-                    visited.add(idx)
-                    break
-                # In case of mismatch, DON'T add to visited in non-strict mode
-                # so this actual tool call can be matched against other expected calls
-
-    return (
-        cnt / len(expected_tool_calls)
-        if not strict
-        else float(cnt == len(expected_tool_calls))
-    ), justifications
-
-
-def tool_calls_output_score(
-    actual_tool_calls_outputs: list[ToolOutput],
-    expected_tool_calls_outputs: list[ToolOutput],
-    strict: bool = False,
-    justification_key: str = "explained_tool_calls_outputs",
-) -> tuple[float, dict[str, Any]]:
-    """Check if the expected tool calls are correctly called, where expected args must be a subset of actual args.
-
-    Args:
-        actual_tool_calls_outputs: List of actual tool calls outputs.
-        expected_tool_calls_outputs: List of expected tool calls outputs.
-        strict: If True, the function will return 0 if not all expected tool calls are matched.
-
-    Returns:
-        tuple[float, str]: Score based on the number of matches, and the justification.
-    """
-    if not expected_tool_calls_outputs and not actual_tool_calls_outputs:
-        return 1.0, {
-            "expected": str(expected_tool_calls_outputs),
-            "actual": str(actual_tool_calls_outputs),
-            justification_key: {
-                "_result": "Both expected and actual tool calls outputs are empty"
-            },
-        }
-    elif not expected_tool_calls_outputs or not actual_tool_calls_outputs:
-        return 0.0, {
-            "expected": str(expected_tool_calls_outputs),
-            "actual": str(actual_tool_calls_outputs),
-            justification_key: {
-                "_result": "Either expected or actual tool calls outputs are empty"
-            },
-        }
-
-    cnt = 0.0
-    justifications: dict[str, Any] = {
-        "expected": str(expected_tool_calls_outputs),
-        "actual": str(actual_tool_calls_outputs),
-        justification_key: {},
-    }
-    visited: set[int] = set()
-    tool_counters: dict[str, int] = {}
-
-    for expected_tool_call_output in expected_tool_calls_outputs:
-        matched = False
-        mismatches: dict[str, str] = {}
-
-        # Look through ALL actual tool calls to find a match
-        for idx, actual_tool_call_output in enumerate(actual_tool_calls_outputs):
-            if idx in visited:
-                continue
-            if _calls_match(actual_tool_call_output, expected_tool_call_output):
-                # Get or initialize counter for this tool name
-                tool_counters[actual_tool_call_output.name] = tool_counters.get(
-                    actual_tool_call_output.name, 0
-                )
-                tool_key = f"{actual_tool_call_output.name}_{tool_counters[actual_tool_call_output.name]}"
-                tool_counters[actual_tool_call_output.name] += 1
-
-                justifications[justification_key][tool_key] = (
-                    f"Actual: {actual_tool_call_output.output}, Expected: {expected_tool_call_output.output}, Score: {float(actual_tool_call_output.output == expected_tool_call_output.output)}"
-                )
-
-                if actual_tool_call_output.output == expected_tool_call_output.output:
-                    # Perfect match found
-                    cnt += 1.0
-                    visited.add(idx)
-                    matched = True
-                    break
-                mismatches[tool_key] = justifications[justification_key][tool_key]
-                # Keep looking: a later call of the same tool can still match.
-
-        # If no match found and we're in strict mode, return 0
-        if not matched and strict:
-            return 0.0, {
-                "expected": str(expected_tool_calls_outputs),
-                "actual": str(actual_tool_calls_outputs),
-                justification_key: mismatches
-                or {
-                    "_result": f"No matching actual tool call found for expected {expected_tool_call_output.name}"
-                },
-            }
-
-    return (
-        cnt / len(expected_tool_calls_outputs)
-        if not strict
-        else float(cnt == len(expected_tool_calls_outputs))
-    ), justifications
-
-
-def _format_workload_output(workload_output: dict[str, Any] | str) -> str:
-    """Render a workload's own output for the run-history string."""
-    if isinstance(workload_output, str):
-        return workload_output
-    try:
-        return json.dumps(workload_output, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(workload_output)
-
-
 @accepts_old_keyword
 def trace_to_str(
-    workload_trace: Sequence[ReadableSpan],
+    workload_trace: Sequence[Span],
     workload_output: dict[str, Any] | str | None = None,
 ) -> str:
     """Convert OTEL spans to a platform-style workload run history string.
@@ -803,7 +359,7 @@ def trace_to_str(
     answer, so it is passed in rather than recovered from the trace.
 
     Args:
-        workload_trace: List of ReadableSpan objects from the workload execution
+        workload_trace: The spans from the workload execution
         workload_output: The workload's own output. Omit it to render the tool
             calls alone.
 
