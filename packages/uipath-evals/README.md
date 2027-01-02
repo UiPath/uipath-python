@@ -18,15 +18,27 @@ matched, total = compare_tokens(
 |---|---|
 | `json_similarity`, `edit_distance`, `number_similarity` | How close two values are |
 | `number_text` | Whether a text writes the same number |
+| `json_equal` | Whether two JSON values are the same |
 | `csv_match` | Chosen columns of two CSV texts |
+| `tool_match`, `call_assignment`, `tool_order`, `tool_scores` | Tool calls: which ones, in what order, how often, with which arguments and outputs |
 | `output_path`, `lines` | Picking a value out of an output, and splitting it into lines |
-
-Reading traces, resolving attachments, calling a judge model and the result types stay in `uipath`.
 
 ## Versions and scores
 
-A change that can alter a score bumps the minor version. `uipath` pins one minor version (`>=0.5.0, <0.6.0`), so a released SDK keeps the scores it was released with. A faster or cleaner version of the same rule is a patch, and so is a new rule.
+A change that can alter a score bumps the minor version. `uipath` pins one minor version (`>=0.5.1, <0.6.0`), so a released SDK keeps the scores it was released with. A faster or cleaner version of the same rule is a patch, and so is a new rule.
 
 `tests/known_scores/` has one file for each minor version. When a score moves, raise the minor version, copy the file and change the rows that moved. CI refuses a change to the rows of a version that is already on `main`. New rows are fine.
 
-This covers the rules in the table above. Tool call matching, classification and the judge prompts are still in `uipath`, and their scores move with the SDK's own version.
+This covers the rules in the table above. Classification and the judge prompts are still in `uipath`, and their scores move with the SDK's own version.
+
+## Evaluators
+
+| Module | What it holds |
+|---|---|
+| `execution` | What an evaluator gets: the input, output and trace of one execution, and its tool calls |
+| `results`, `errors` | What an evaluator returns or raises |
+| `aggregators` | The settings of the metrics over a whole run |
+
+A trace is a list of spans. OpenTelemetry spans work as they are, and so does any object with the same fields.
+
+The evaluators themselves, reading tool calls from a trace, attachments and judge models are still in `uipath`.
